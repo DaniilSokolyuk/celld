@@ -1,3 +1,4 @@
+// Modified by Zed Industries: structured Worker console logs.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 #![warn(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -46,6 +47,7 @@ pub mod cell_runtime;
 pub mod clean_reload;
 pub mod cli_options;
 pub mod cli_output;
+pub mod console;
 pub mod container;
 pub mod control_plane;
 pub mod d1_cli;

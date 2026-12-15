@@ -1,4 +1,5 @@
 // Modified by Zed Industries: pin the node-session id in the data dir (ported from ryuzcorp/cello, upstream #249); staged activation (ported from ryuzcorp/cello).
+// Modified by Zed Industries: document structured Worker console logs.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! The command line: what the process was asked to do, and the help text
@@ -390,6 +391,8 @@ TUNING:
   CELLD_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
   CELLD_LTX_TRUNCATE_PAGES        WAL pages before a truncate checkpoint (default: 128; Queues never truncate; 0 disables)
   CELLD_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
+  CELLD_CONSOLE_JSON              Worker console as JSON lines (1) or text (0);
+                                  defaults to JSON on non-terminal nodes, text in dev
   RUST_LOG                        Runtime log filter (default: info)
 
 Documentation: https://celld.dev/docs"#,

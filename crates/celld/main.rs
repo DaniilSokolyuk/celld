@@ -1,4 +1,5 @@
 // Modified by Zed Industries: pin the node-session id in the data dir (ported from ryuzcorp/cello, upstream #249); staged activation (ported from ryuzcorp/cello).
+// Modified by Zed Industries: structured Worker console logs.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // The binary contains connection, startup, shutdown, and V8 shell code. The
@@ -3517,6 +3518,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .lossy(true)
         .finish(log_sink);
     *LOG_GUARD.lock().unwrap() = Some(log_guard);
+    if let Action::Run(settings) = &action {
+        let default_json = !log_is_terminal && settings.dev_store.is_none();
+        if celld::env_vars::flag("CELLD_CONSOLE_JSON", default_json)? {
+            celld::console::enable_json(log_writer.clone());
+        }
+    }
     tracing_subscriber::fmt()
         .with_writer(log_writer)
         // The custom writer defeats fmt's own TTY detection, and journald

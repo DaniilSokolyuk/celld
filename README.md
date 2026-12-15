@@ -19,6 +19,8 @@ Self-hosted, distributed **Durable Objects**.
 >   directory (ported from ryuzcorp/cello; upstream issue #249).
 > - Operator-approved file-backed Worker secret bindings keep secret values
 >   out of fleet deployment metadata.
+> - [Structured Worker console logs](docs/telemetry.md#worker-console-on-stdout)
+>   preserve JSON fields and include the script name and severity on stdout.
 
 celld is an open-source daemon that runs a Cloudflare Workers application
 on your own machines: Workers, Durable Objects, KV, Queues, D1, R2,

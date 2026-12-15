@@ -1,4 +1,4 @@
-// Modified by Zed Industries: service binding props reach the target as ctx.props.
+// Modified by Zed Industries: service binding props and structured Worker console logs.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
@@ -10074,12 +10074,10 @@ fn op_log(
             });
         }
     }
-    let displayed = match level.as_str() {
-        "error" => format!("ERROR {body}"),
-        "warn" => format!("WARN {body}"),
-        _ => body,
-    };
-    tracing::info!(target: "cell_console", "{}", displayed);
+    let worker = scope
+        .get_slot::<Arc<ActorRuntimeState>>()
+        .map_or("unknown", |state| state.script_name.as_str());
+    crate::console::log(worker, &level, body);
 }
 /// `__isolate_condemn(reason)` -> whether this isolate will be replaced.
 ///

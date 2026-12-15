@@ -1,7 +1,35 @@
 # Telemetry
 
-celld can record traces and logs for the requests it serves. Telemetry is off
-by default and costs nothing when off. `CELLD_OTEL=1` writes Parquet files
+## Worker console on stdout
+
+A serving node with stdout connected to a pipe or file emits one JSON line
+per Worker console call. Terminals and `celld dev --logs` default to text.
+Set `CELLD_CONSOLE_JSON=1` to force JSON or `CELLD_CONSOLE_JSON=0` to force
+text. This only changes Worker console lines, not node diagnostics or CLI
+command output. Both formats use the `cell_console` tracing filter at `info`
+and the same bounded, non-blocking output queue.
+
+JSON objects keep their top-level fields. Other output, including multiline
+text, goes in `message`. Celld sets `worker` from the script name and
+`severity` from the console method. For `console.log` and `console.info`,
+it also recognizes a structured `severity` or `level` field.
+
+```js
+console.log({ level: "ERROR", request: { id: "abc" }, message: "Fetch failed" });
+```
+
+```json
+{"worker":"api","severity":"ERROR","level":"ERROR","request":{"id":"abc"},"message":"Fetch failed"}
+```
+
+On GKE with workload logging enabled, use `jsonPayload.worker="api"` and
+`jsonPayload.request.id="abc"` in Logs Explorer. Cloud Logging promotes
+`severity` to the log entry's severity. No OpenTelemetry collector is needed.
+
+## OpenTelemetry
+
+celld can also export traces and logs for the requests it serves. Export is off
+by default. `CELLD_OTEL=1` writes Parquet files
 under the `telemetry/` prefix of the fleet bucket, which DuckDB can query
 directly. `CELLD_OTEL=http://collector:4318` sends the same data to an
 OpenTelemetry collector.
@@ -10,7 +38,7 @@ The schema is version `v0-unstable`, so column names can change before a
 stable release. Each file carries the version in the object metadata name
 `celld-schema`, or `celld_schema` on an `az://` bucket.
 
-## Configuration
+### Configuration
 
 | variable | default | effect |
 | --- | --- | --- |
