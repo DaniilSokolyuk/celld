@@ -3518,11 +3518,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .lossy(true)
         .finish(log_sink);
     *LOG_GUARD.lock().unwrap() = Some(log_guard);
-    if let Action::Run(settings) = &action {
-        let default_json = !log_is_terminal && settings.dev_store.is_none();
-        if celld::env_vars::flag("CELLD_CONSOLE_JSON", default_json)? {
-            celld::console::enable_json(log_writer.clone());
-        }
+    if matches!(&action, Action::Run(_)) && celld::env_vars::flag("CELLD_CONSOLE_JSON", false)? {
+        celld::console::enable_json(log_writer.clone());
     }
     tracing_subscriber::fmt()
         .with_writer(log_writer)

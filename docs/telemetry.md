@@ -2,25 +2,37 @@
 
 ## Worker console on stdout
 
-A serving node with stdout connected to a pipe or file emits one JSON line
-per Worker console call. Terminals and `celld dev --logs` default to text.
-Set `CELLD_CONSOLE_JSON=1` to force JSON or `CELLD_CONSOLE_JSON=0` to force
-text. This only changes Worker console lines, not node diagnostics or CLI
+Worker console output defaults to text, including when stdout is piped.
+Set `CELLD_CONSOLE_JSON=1` for one JSON line per Worker console call.
+This only changes Worker console lines, not node diagnostics or CLI
 command output. Both formats use the `cell_console` tracing filter at `info`
 and the same bounded, non-blocking output queue.
 
-JSON objects keep their top-level fields. Other output, including multiline
-text, goes in `message`. Celld sets `worker` from the script name and
-`severity` from the console method. For `console.log` and `console.info`,
-it also recognizes a structured `severity` or `level` field.
+Celld adds the script name (`worker`), UTC time (`time`) and `severity`.
+`console.log` and `console.info` accept a Cloud Logging severity from
+`severity` or `level` (case insensitive). `TRACE`, `WARN` and `FATAL` map to
+`DEBUG`, `WARNING` and `CRITICAL`. Explicit `console.debug`, `console.warn`
+and `console.error` take precedence over fields in the message.
+
+JSON objects keep their top-level fields. Nested values retain their original
+number precision. Other output, including multiline text, goes in `message`.
 
 ```js
 console.log({ level: "ERROR", request: { id: "abc" }, message: "Fetch failed" });
 ```
 
 ```json
-{"worker":"api","severity":"ERROR","level":"ERROR","request":{"id":"abc"},"message":"Fetch failed"}
+{"worker":"api","severity":"ERROR","time":"2026-12-15T18:35:11.503662+00:00","level":"ERROR","request":{"id":"abc"},"message":"Fetch failed"}
 ```
+
+To avoid collisions, Celld moves `worker`, `worker_fields`, `truncated`,
+`stream`, `httpRequest`, `time`, `timestampSeconds`, `timestampNanos`,
+object-valued `timestamp` and `logging.googleapis.com/*` into `worker_fields`.
+
+Each JSON line is limited to 64 KiB, including the newline. If the input
+reaches that limit, Celld skips parsing it. If the input or encoded record
+is too large, Celld emits `truncated: true` with up to 8 KiB of the original
+text in `message` and up to 1 KiB of the script name.
 
 On GKE with workload logging enabled, use `jsonPayload.worker="api"` and
 `jsonPayload.request.id="abc"` in Logs Explorer. Cloud Logging promotes
