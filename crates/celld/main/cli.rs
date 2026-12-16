@@ -1,5 +1,6 @@
 // Modified by Zed Industries: pin the node-session id in the data dir (ported from ryuzcorp/cello, upstream #249); staged activation (ported from ryuzcorp/cello).
 // Modified by Zed Industries: document structured Worker console logs.
+// Modified by Zed Industries: document additional TCP trust roots.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! The command line: what the process was asked to do, and the help text
@@ -341,6 +342,8 @@ ENVIRONMENT:
                                   or restrict CELLD_INTERNAL_ADDR
   CELLD_TRUST_FORWARDED_HEADERS   `1` trusts X-Forwarded-Host and
                                   X-Forwarded-Proto
+  CELLD_EXTRA_CA_CERTS            PEM file of additional trusted CAs for
+                                  outbound Worker TCP sockets
   CELLD_NODE                      Node-session ID (default: generated and
                                   pinned to node-id in the data dir, reused
                                   across restarts on the same data dir; the

@@ -175,7 +175,14 @@ celld provides an always-miss cache because it has no shared edge cache.
 
 - A socket cannot outlive its event. A Durable Object must reconnect during a
   later event.
-- celld verifies a TLS server against its bundled Mozilla root store.
+- celld verifies a TLS server against its bundled Mozilla root store. To
+  trust additional CAs, set `CELLD_EXTRA_CA_CERTS` to the path of a PEM
+  certificate bundle on each node. The node reads it at startup and fails
+  to start if it cannot read the file, finds no certificates, or cannot
+  load a certificate. Restart the node after changing the bundle.
+  This extends trust for all Workers on the node using `cloudflare:sockets`
+  with `secureTransport: "on"` or `startTls()`. It does not change the trust
+  store for `fetch()`, WebSockets, or fleet storage.
 - celld does not block the destination ports that Cloudflare blocks. The fleet
   network controls the egress policy.
 

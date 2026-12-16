@@ -1,3 +1,4 @@
+// Modified by Zed Industries: operator-provided CA certificates for outbound sockets.
 //! Outbound TCP host ops for `cloudflare:sockets` `connect()`.
 //!
 //! A socket is a split tokio stream in a process-global registry: the
@@ -14,6 +15,7 @@
 //! survive the request driver.
 
 use super::*;
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -65,10 +67,6 @@ fn insert(id: u64, stream: Duplex) {
     );
 }
 
-/// Mozilla's roots, the same choice `ws_client` makes and for the same
-/// reason: a downloaded celld must reach TLS hosts on a machine with no
-/// `/etc/ssl/certs`. Test TLS servers use a root injected through the
-/// gated seam below.
 #[cfg(celld_internal_tests)]
 fn test_root() -> &'static Mutex<Option<Vec<u8>>> {
     static ROOT: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
@@ -83,36 +81,53 @@ pub fn test_extra_tls_root(der: Vec<u8>) {
     *test_root().lock().unwrap() = Some(der);
 }
 
-// Rebuilt per handshake only under the internal-tests cfg, where the
-// injected root must be visible; production caches the connector.
-#[cfg(celld_internal_tests)]
-fn tls_connector() -> tokio_rustls::TlsConnector {
-    build_tls_connector(test_root().lock().unwrap().clone())
+/// Load the operator's trust bundle before accepting Worker requests.
+pub fn init_socket_tls() -> anyhow::Result<()> {
+    tls_connector().map_err(anyhow::Error::msg)?;
+    Ok(())
 }
 
-#[cfg(not(celld_internal_tests))]
-fn tls_connector() -> tokio_rustls::TlsConnector {
-    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
-    CONNECTOR.get_or_init(|| build_tls_connector(None)).clone()
+fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+    #[cfg(celld_internal_tests)]
+    if let Some(der) = test_root().lock().unwrap().clone() {
+        return build_tls_connector(Some(der)).map_err(|error| format!("{error:#}"));
+    }
+    static CONNECTOR: OnceLock<Result<tokio_rustls::TlsConnector, String>> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| build_tls_connector(None).map_err(|error| format!("{error:#}")))
+        .clone()
 }
 
-fn build_tls_connector(extra_root: Option<Vec<u8>>) -> tokio_rustls::TlsConnector {
+fn build_tls_connector(extra_root: Option<Vec<u8>>) -> anyhow::Result<tokio_rustls::TlsConnector> {
+    // Keep public TLS working on hosts without a system certificate store.
     let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+    if let Some(path) = std::env::var_os("CELLD_EXTRA_CA_CERTS") {
+        let path = std::path::Path::new(&path);
+        let context = || format!("loading CELLD_EXTRA_CA_CERTS from {}", path.display());
+        let certificates = CertificateDer::pem_file_iter(path).with_context(context)?;
+        let before = roots.len();
+        for certificate in certificates {
+            roots
+                .add(certificate.with_context(context)?)
+                .with_context(context)?;
+        }
+        anyhow::ensure!(roots.len() > before, "{}: no certificates found", context());
+    }
     if let Some(der) = extra_root {
-        let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
+        roots.add(CertificateDer::from(der))?;
     }
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tokio_rustls::TlsConnector::from(Arc::new(config))
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
 async fn handshake(stream: Duplex, host: String) -> Result<Duplex, String> {
     let name = rustls::pki_types::ServerName::try_from(host)
         .map_err(|error| format!("invalid TLS server name: {error}"))?;
-    let tls = tls_connector()
+    let tls = tls_connector()?
         .connect(name, stream)
         .await
         .map_err(|error| format!("TLS handshake failed: {error}"))?;

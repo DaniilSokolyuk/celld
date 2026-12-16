@@ -1,4 +1,5 @@
 // Modified by Zed Industries: service binding props and structured Worker console logs.
+// Modified by Zed Industries: initialize outbound socket TLS at startup.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
@@ -9969,6 +9970,7 @@ mod container;
 mod crypto;
 mod html_rewriter;
 mod tcp;
+pub use tcp::init_socket_tls;
 #[cfg(celld_internal_tests)]
 pub use tcp::test_extra_tls_root;
 mod zlib;
