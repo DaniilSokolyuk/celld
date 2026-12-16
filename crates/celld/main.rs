@@ -1254,9 +1254,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     }
                     let status = response.status().as_u16();
                     if status == 101 {
-                        // A tunneled upgrade: the inner 101 is the cell's
-                        // own handshake for this client's key. Park the
-                        // inner upgrade; once this node's client socket
+                        // Park the inner upgrade; once this node's client socket
                         // upgrades, the two splice and the hop copies
                         // bytes. The handshake fields are dropped because
                         // the client-facing 101 regenerates them.

@@ -183,12 +183,33 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     .and_then(celld::js::parse_request_id),
                 capacity_handoff: inner.headers().get(HANDOFF_HEADER).is_some(),
             };
-            // A tunneled upgrade is the client's own handshake, so the
-            // owner answers it directly: fastwebsockets computes the 101
-            // for the client's key, and the inner connection becomes the
-            // socket the cell speaks — the same machinery a locally
-            // connected client gets.
-            let client_upgrade = if fastwebsockets::upgrade::is_upgrade_request(&inner) {
+            let headers: Vec<_> = inner
+                .headers()
+                .iter()
+                .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.as_str().to_string(), value.to_string()))
+                })
+                .collect();
+            // A Worker can request a socket with just `Upgrade: websocket`.
+            // Complete the tunnel handshake only after saving the headers the
+            // object should see. The ingress node answers the browser's key.
+            let tunnel_upgrade = if requests_websocket_upgrade(&headers) {
+                use hyper::header::{HeaderValue, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION};
+                inner
+                    .headers_mut()
+                    .entry(SEC_WEBSOCKET_KEY)
+                    .or_insert_with(|| {
+                        HeaderValue::from_str(&fastwebsockets::handshake::generate_key())
+                            .expect("WebSocket keys are base64")
+                    });
+                inner
+                    .headers_mut()
+                    .entry(SEC_WEBSOCKET_VERSION)
+                    .or_insert(HeaderValue::from_static("13"));
                 match fastwebsockets::upgrade::upgrade(&mut inner) {
                     Ok(pair) => Some(pair),
                     Err(error) => {
@@ -202,17 +223,6 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 None
             };
             let (parts, body) = inner.into_parts();
-            let headers = parts
-                .headers
-                .iter()
-                .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
-                .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|value| (name.as_str().to_string(), value.to_string()))
-                })
-                .collect();
             // Streaming by construction: the inner body is handed to the
             // isolate as a stream whatever its size, bounded the way the
             // enveloped path bounded its frame.
@@ -246,12 +256,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 ForwardedFetchOutcome::Reply(reply) => return Ok(reply),
                 ForwardedFetchOutcome::WebSocket { target, headers } => (target, headers),
             };
-            let Some((accept, upgrade)) = client_upgrade else {
-                // `dispatch_forwarded_fetch` refuses a request without
-                // `Upgrade: websocket`, so this branch sees only a request
-                // that names the upgrade but is not a valid handshake. The
-                // socket is registered with the core by now, and the refusal
-                // must release it.
+            let Some((accept, upgrade)) = tunnel_upgrade else {
                 let refusal = super::websocket::refuse_websocket_without_upgrade(
                     &app,
                     HttpResponseWebSocket::Cell(target),
