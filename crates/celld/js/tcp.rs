@@ -178,9 +178,8 @@ pub(super) fn op_tcp_connect(
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Tcp);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
-        // The proxy variables are per URL scheme and a socket has none. It is
-        // an opaque tunnel whether or not it carries TLS, so it goes by `https`.
-        let connection = crate::outbound::connect(&request.hostname, request.port, true)
+        let socket = crate::outbound::Socket::Connect;
+        let connection = crate::outbound::connect(&request.hostname, request.port, socket)
             .await
             .map_err(|error| {
                 format!(

@@ -58,15 +58,19 @@ const actions = {
     return { reply };
   },
   async upgrade(at) {
-    const response = await fetch(`http://${at}/`, { headers: { Upgrade: "websocket" } });
+    // The application's own header stays inside the tunnel.
+    const headers = { Upgrade: "websocket", "X-Celld-Socket": "forged" };
+    const response = await fetch(`http://${at}/`, { headers });
     if (!response.webSocket) return { status: response.status };
     response.webSocket.accept();
     const reply = await echo(response.webSocket);
     response.webSocket.close();
     return { reply };
   },
-  async tcp(at) {
-    const socket = connect(at);
+  async tcp(at, form) {
+    const colon = at.lastIndexOf(":");
+    const address = { hostname: at.slice(0, colon), port: Number(at.slice(colon + 1)) };
+    const socket = connect(form === "object" ? address : at);
     const { remoteAddress } = await socket.opened;
     const reply = await exchange(socket, "ping");
     await socket.close();

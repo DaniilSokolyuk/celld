@@ -192,6 +192,18 @@ celld provides an always-miss cache because it has no shared edge cache.
   `remoteAddress` is then `null`. The proxy URL must use `http://`: a socket
   fails if the proxy is an `https://` or SOCKS proxy. The proxy has 10 seconds
   to answer.
+- The `CONNECT` request has an `X-Celld-Socket` header, so that the proxy can
+  apply a different policy to each kind of socket. The value is `connect` for
+  `connect()`, with or without TLS, and `websocket` for `new WebSocket()` and for
+  `fetch()` with `Upgrade: websocket`. celld's own control plane connection is
+  also a `websocket`. Application code cannot change or remove the header.
+- A `CONNECT` request without the header is of an unknown kind. `fetch()`, an
+  older celld, and other programs do not send it.
+- The header helps the proxy to tell sockets apart. It is not a security
+  boundary: a WebSocket can carry any data, and code that reaches the proxy can
+  send its own `CONNECT` request with any header. The proxy must require
+  credentials and must refuse a tunnel to its own address. celld does not check
+  for that address.
 - A socket to a container port follows the same rules. Add the container
   addresses to `NO_PROXY`.
 - celld does not block the destination ports that Cloudflare blocks. The fleet

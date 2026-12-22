@@ -15,6 +15,7 @@
 //! `fastwebsockets::handshake::client` is not called directly -- it discards
 //! the response body, and `new WebSocket()` reports a declined upgrade with it.
 
+use crate::outbound::Socket;
 use anyhow::anyhow;
 use anyhow::Context;
 use base64::Engine;
@@ -134,7 +135,7 @@ pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
 
     // The cause stays in the message because `Error` prints only the outermost
     // one, and a proxy's refusal has to reach the application.
-    let tcp = crate::outbound::connect(&host, port, tls)
+    let tcp = crate::outbound::connect(&host, port, Socket::WebSocket { tls })
         .await
         .map_err(|error| anyhow!("connect {authority}: {error}"))?
         .stream;

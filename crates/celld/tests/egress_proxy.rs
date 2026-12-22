@@ -151,8 +151,8 @@ async fn servers() -> Servers {
     }
 }
 
-/// What the proxy saw: the request line's method and target, and the
-/// credentials that came with it.
+/// What the proxy saw: the request line's method and target, followed by the
+/// socket kind if the request named one, and the credentials that came with it.
 type Journal = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 struct Proxy {
@@ -185,12 +185,17 @@ impl Proxy {
     }
 }
 
+/// The journal entry of a tunnel that celld opened for a socket.
+fn tunnel(kind: &str, at: &str) -> String {
+    format!("CONNECT {at} [{kind}]")
+}
+
 async fn proxy(client: TcpStream, journal: Journal) -> std::io::Result<()> {
     let mut client = BufReader::new(client);
     let mut line = String::new();
     client.read_line(&mut line).await?;
     let request = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
-    let (mut credentials, mut host) = (None, None);
+    let (mut credentials, mut host, mut entry) = (None, None, request.clone());
     loop {
         line.clear();
         client.read_line(&mut line).await?;
@@ -200,10 +205,12 @@ async fn proxy(client: TcpStream, journal: Journal) -> std::io::Result<()> {
         match name.to_ascii_lowercase().as_str() {
             "proxy-authorization" => credentials = Some(value.to_owned()),
             "host" => host = Some(value.to_owned()),
+            // Appended each time, so a repeated or injected one shows.
+            "x-celld-socket" => entry.push_str(&format!(" [{value}]")),
             _ => {}
         }
     }
-    journal.lock().unwrap().push((request.clone(), credentials));
+    journal.lock().unwrap().push((entry, credentials));
 
     let Some(authority) = request.strip_prefix("CONNECT ") else {
         // A plain `http://` fetch is forwarded, not tunneled.
@@ -413,9 +420,13 @@ fn every_worker_socket_uses_the_proxy() {
             ),
         ] {
             let at = format!("{host}:{port}");
+            let kind = match action {
+                "websocket" | "upgrade" => "websocket",
+                _ => "connect",
+            };
             for action in [action.to_owned(), format!("object/{action}")] {
                 assert_eq!(node.call(&action, &at).await, expected, "{action}");
-                assert_eq!(proxy.take(), [format!("CONNECT {at}")], "{action}");
+                assert_eq!(proxy.take(), [tunnel(kind, &at)], "{action}");
             }
         }
     });
@@ -433,7 +444,7 @@ fn secure_websocket_opens_tls_inside_the_tunnel() {
         let reply = node.call("websocket:wss", &at).await;
         let error = reply["error"].as_str().unwrap();
         assert!(error.contains("TLS handshake with"), "{error}");
-        assert_eq!(proxy.take(), [format!("CONNECT {at}")]);
+        assert_eq!(proxy.take(), [tunnel("websocket", &at)]);
     });
 }
 
@@ -447,7 +458,7 @@ fn bytes_that_follow_the_proxy_answer_are_kept() {
             node.call("greeting", &at).await,
             json!({"reply": "hello from the server"})
         );
-        assert_eq!(proxy.take(), [format!("CONNECT {at}")]);
+        assert_eq!(proxy.take(), [tunnel("connect", &at)]);
     });
 }
 
@@ -474,9 +485,9 @@ fn no_proxy_means_the_same_for_fetch_and_sockets() {
             let tcp = format!("{host}:{}", servers.tcp);
             for (action, at, request) in [
                 ("fetch", &websocket, format!("GET http://{websocket}/plain")),
-                ("websocket", &websocket, format!("CONNECT {websocket}")),
-                ("upgrade", &websocket, format!("CONNECT {websocket}")),
-                ("tcp", &tcp, format!("CONNECT {tcp}")),
+                ("websocket", &websocket, tunnel("websocket", &websocket)),
+                ("upgrade", &websocket, tunnel("websocket", &websocket)),
+                ("tcp", &tcp, tunnel("connect", &tcp)),
             ] {
                 let reply = node.call(action, at).await;
                 assert_eq!(reply.get("error"), None, "{no_proxy} {host}");
@@ -499,7 +510,32 @@ fn a_refused_tunnel_is_a_clear_error() {
                 let error = reply["error"].as_str().unwrap();
                 let expected = format!("proxy refused CONNECT to {at}: {status}");
                 assert!(error.contains(&expected), "{action}: {error}");
-                assert_eq!(proxy.take(), [format!("CONNECT {at}")]);
+                let kind = match action {
+                    "tcp" | "tls" => "connect",
+                    _ => "websocket",
+                };
+                assert_eq!(proxy.take(), [tunnel(kind, &at)], "{action}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_host_name_cannot_add_proxy_headers() {
+    run(async {
+        let proxy = Proxy::start().await;
+        let (_root, node) = proxied_node(&proxy).await;
+        for host in [
+            "ws.test\r\nX-Celld-Socket: forged",
+            "ws.test\nX-Celld-Socket: forged",
+            "ws.test:81 HTTP/1.1\r\nX-Celld-Socket: forged\r\n\r\n",
+            "ws.test X-Celld-Socket",
+        ] {
+            let at = format!("{host}:81");
+            for action in ["websocket", "upgrade", "tcp", "tcp:object"] {
+                let reply = node.call(action, &at).await;
+                assert!(reply["error"].is_string(), "{action} {host:?}: {reply}");
+                assert_eq!(proxy.take(), [""; 0], "{action} {host:?}");
             }
         }
     });
@@ -572,7 +608,7 @@ fn an_object_socket_outlives_the_request_that_opened_it() {
         let (_root, node) = proxied_node(&proxy).await;
         let at = format!("ws.test:{}", servers.websocket);
         assert_eq!(node.call("object/hold", &at).await, json!({}));
-        assert_eq!(proxy.take(), [format!("CONNECT {at}")]);
+        assert_eq!(proxy.take(), [tunnel("websocket", &at)]);
         for _ in 0..2 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let reply = node.call("object/held", "").await;
@@ -598,7 +634,7 @@ fn no_proxy_keeps_peer_traffic_between_nodes() {
         let at = format!("ws.test:{}", servers.websocket);
         let owner = Node::start(root.path(), "owner", &environment).await;
         assert_eq!(owner.call("object/hold", &at).await, json!({}));
-        assert_eq!(proxy.take(), [format!("CONNECT {at}")]);
+        assert_eq!(proxy.take(), [tunnel("websocket", &at)]);
         // Only the owner holds the socket, so the reply proves the peer hop.
         let peer = Node::start(root.path(), "peer", &environment).await;
         let reply = peer.call("object/held", "").await;

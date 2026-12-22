@@ -25,17 +25,49 @@ use tokio::net::TcpStream;
 const PROXY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_HEAD: usize = 16 * 1024;
 
+/// What the application opened. The proxy gets it as `X-Celld-Socket`, because
+/// a CONNECT request alone does not separate a raw socket from a WebSocket.
+///
+/// The registered `ALPN` field (RFC 7639) does not either: it names the
+/// protocol in the tunnel, and a WebSocket's is the `http/1.1` of any request.
+#[derive(Clone, Copy)]
+pub enum Socket {
+    /// `connect()` from `cloudflare:sockets`.
+    Connect,
+    /// An outbound WebSocket, over TLS for `wss`.
+    WebSocket { tls: bool },
+}
+
+impl Socket {
+    /// The URL scheme that selects the proxy. The variables are per scheme and
+    /// a raw socket has none. It is an opaque tunnel whether or not it carries
+    /// TLS, so it goes by `https`.
+    fn scheme(self) -> Scheme {
+        match self {
+            Socket::Connect | Socket::WebSocket { tls: true } => Scheme::HTTPS,
+            Socket::WebSocket { tls: false } => Scheme::HTTP,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Socket::Connect => "connect",
+            Socket::WebSocket { .. } => "websocket",
+        }
+    }
+}
+
 pub struct Connection {
     pub stream: TcpStream,
     /// The stream's peer is the proxy, not the host the caller named.
     pub proxied: bool,
 }
 
-/// Connect to `host`, through the proxy that `fetch()` would use for an
-/// `https` (`tls`) or `http` URL on it.
+/// Connect to `host`, through the proxy that `fetch()` would use for a URL on
+/// it with the socket's scheme.
 ///
 /// Errors name neither the proxy nor its credentials: they reach Worker code.
-pub async fn connect(host: &str, port: u16, tls: bool) -> std::io::Result<Connection> {
+pub async fn connect(host: &str, port: u16, socket: Socket) -> std::io::Result<Connection> {
     static PROXIES: OnceLock<Matcher> = OnceLock::new();
 
     let authority = match host.parse::<Ipv6Addr>() {
@@ -43,7 +75,7 @@ pub async fn connect(host: &str, port: u16, tls: bool) -> std::io::Result<Connec
         Err(_) => format!("{host}:{port}"),
     };
     let target = Uri::builder()
-        .scheme(if tls { Scheme::HTTPS } else { Scheme::HTTP })
+        .scheme(socket.scheme())
         .authority(authority.as_str())
         .path_and_query("/")
         .build()
@@ -54,7 +86,7 @@ pub async fn connect(host: &str, port: u16, tls: bool) -> std::io::Result<Connec
             proxied: false,
         });
     };
-    let stream = crate::asyncrt::timeout(PROXY_TIMEOUT, tunnel(&proxy, &authority))
+    let stream = crate::asyncrt::timeout(PROXY_TIMEOUT, tunnel(&proxy, &authority, socket))
         .await
         .map_err(|_| {
             Error::new(
@@ -71,7 +103,7 @@ pub async fn connect(host: &str, port: u16, tls: bool) -> std::io::Result<Connec
     })
 }
 
-async fn tunnel(proxy: &Intercept, authority: &str) -> std::io::Result<TcpStream> {
+async fn tunnel(proxy: &Intercept, authority: &str, socket: Socket) -> std::io::Result<TcpStream> {
     let uri = proxy.uri();
     if uri.scheme() != Some(&Scheme::HTTP) {
         return Err(Error::new(
@@ -88,7 +120,11 @@ async fn tunnel(proxy: &Intercept, authority: &str) -> std::io::Result<TcpStream
         .await
         .map_err(|error| Error::new(error.kind(), format!("connect to proxy: {error}")))?;
 
-    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
+    let mut request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nX-Celld-Socket: {}\r\n",
+        socket.name()
+    )
+    .into_bytes();
     if let Some(credentials) = proxy.basic_auth() {
         request.extend_from_slice(b"Proxy-Authorization: ");
         request.extend_from_slice(credentials.as_bytes());
