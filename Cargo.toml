@@ -129,7 +129,9 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 # on a host whose own trust store still holds the emSign ECC root.
 rustls-webpki = { version = "0.103.16", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# float_roundtrip: SQL parameters reach SQLite through JSON, and the default
+# parser changes the last digit of one double in ten.
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 sha1 = "0.10"
 sha2 = "0.10"
 # sqlite-vec is pre-v1, and its Rust binding is outside its compatibility
