@@ -216,6 +216,13 @@ Recovery has these limits:
   until valid data covers it.
 - An older node's entries-only tail (`CLT1`) proves neither completeness nor
   loss, so recovery or startup can stall during a mixed-version update.
+- A restore applies a cell's rows as one unbroken chain. If the session recorded
+  a loss, recovery discards the rows of a cell past a missing one and logs an
+  error. If rows are missing and the session has no loss record, recovery fails
+  with `recorded no loss`. To permit the discard, write any JSON object that
+  states your reason to `log/<node>/<generation>.e<epoch>.loss.json`, with the
+  session and the epoch that the error and the record in `nodes/<node>.json`
+  name.
 - A deleted final batch is undetectable if no later batch or persisted end
   records its range.
 - A torn batch with an unacknowledged write looks like damage after an

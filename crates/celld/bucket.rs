@@ -1371,6 +1371,22 @@ impl Bucket {
             .collect())
     }
 
+    /// The keys of the objects directly under `prefix/`, without listing
+    /// what lies below its child "directories".
+    pub async fn children(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let path = Path::from(self.key(prefix.trim_end_matches('/')));
+        let result = self
+            .store
+            .list_with_delimiter(Some(&path))
+            .await
+            .with_context(|| format!("list {}://{}/{path}", self.scheme(), self.name))?;
+        Ok(result
+            .objects
+            .into_iter()
+            .map(|meta| self.unkey(meta.location.as_ref()).to_string())
+            .collect())
+    }
+
     // ---- R2 binding primitives ------------------------------------------
     //
     // An `r2_buckets` binding is served out of the fleet bucket under the
