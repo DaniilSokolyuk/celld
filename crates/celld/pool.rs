@@ -84,6 +84,26 @@ struct TurnScheduler {
 
 struct TurnPermit<'a>(&'a TurnScheduler);
 
+/// A place in the turn queue. `release` skips a waiter that was dropped before
+/// its grant. A waiter dropped after its grant holds the turn without a
+/// permit, so it hands the turn on.
+struct TurnWaiter<'a> {
+    scheduler: &'a TurnScheduler,
+    receive: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Drop for TurnWaiter<'_> {
+    fn drop(&mut self) {
+        // The grant is sent under the schedule's lock. After `close`, it was
+        // either sent and is read here, or it fails and `release` goes on.
+        // `acquire` has read the grant that it turned into a permit.
+        self.receive.close();
+        if self.receive.try_recv().is_ok() {
+            self.scheduler.release();
+        }
+    }
+}
+
 impl TurnScheduler {
     async fn acquire(&self, lane: TurnLane) -> TurnPermit<'_> {
         let receive = {
@@ -102,9 +122,11 @@ impl TurnScheduler {
             }
         };
         if let Some(receive) = receive {
-            // Cancellation leaves a closed sender in this lane. `release`
-            // skips it, so a dropped waiter cannot strand the active token.
-            let _ = receive.await;
+            let mut waiter = TurnWaiter {
+                scheduler: self,
+                receive,
+            };
+            let _ = (&mut waiter.receive).await;
         }
         TurnPermit(self)
     }
@@ -927,3 +949,36 @@ const _: fn() = || {
     assert_send_sync::<Slot>();
     assert_send_sync::<Affiliation>();
 };
+
+#[cfg(test)]
+mod turn_scheduler_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn a_waiter_dropped_around_its_grant_does_not_keep_the_turn() {
+        for granted in [false, true] {
+            let scheduler = TurnScheduler::default();
+            let running = scheduler.acquire(TurnLane::Stateless).now_or_never();
+            let mut dropped = Box::pin(scheduler.acquire(TurnLane::Cell("a".into())));
+            let mut next = Box::pin(scheduler.acquire(TurnLane::Cell("b".into())));
+            assert!((&mut dropped).now_or_never().is_none());
+            assert!((&mut next).now_or_never().is_none());
+            if granted {
+                // The turn goes to "a", which is never polled again.
+                drop(running);
+                drop(dropped);
+            } else {
+                drop(dropped);
+                drop(running);
+            }
+            let permit = next.now_or_never();
+            assert!(permit.is_some(), "granted before the drop: {granted}");
+            drop(permit);
+            assert!(scheduler
+                .acquire(TurnLane::Stateless)
+                .now_or_never()
+                .is_some());
+        }
+    }
+}

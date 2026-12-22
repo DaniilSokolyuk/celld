@@ -534,6 +534,33 @@ pub fn enqueue<T: Into<OpOut>>(
     enqueue_with_lifetime(future, OpLifetime::Handler)
 }
 
+/// Register an operation whose body runs on its own task, which ends with the
+/// operation.
+///
+/// The request driver polls an operation only between its own turns. A body
+/// that waits for a turn on an isolate can receive it while the driver itself
+/// waits for a turn there. Nothing would poll the body again, and the isolate
+/// would stop. A panic in the body still panics the driver.
+pub(crate) fn enqueue_on_own_task<T: Into<OpOut> + Send + 'static>(
+    body: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    enqueue(async move {
+        let task = current_domain().owner.handle.spawn(body);
+        let _abort = AbortOnDrop(task.abort_handle());
+        match task.await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(format!("the operation's task ended: {error}")),
+        }
+    })
+}
+
 /// Register an operation that keeps its `IoContext` alive after the handler ends.
 pub(crate) fn enqueue_io_context<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
