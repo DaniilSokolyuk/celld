@@ -2517,6 +2517,9 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                     return cancelled;
                 }
             }
+            if entry.background_look_due() {
+                return Wake::Poll;
+            }
             continue;
         };
         // A disconnect is raised on another thread with nothing to wake this

@@ -39,6 +39,8 @@ const io = async (kind, env, upstream) => {
   return "ok";
 };
 
+let shared;
+
 export class Cell extends DurableObject {
   state = "idle";
   ping() { return "ok"; }
@@ -107,6 +109,11 @@ export class Cell extends DurableObject {
       case "/cell/abort":
         this.controller.abort();
         return new Response("aborted");
+      // Only the first request has an operation. The others wait for it.
+      case "/cell/wait-until":
+        this.shared ??= sleep(500);
+        this.ctx.waitUntil(this.shared);
+        return new Response("ok");
     }
     return new Response("not found", { status: 404 });
   }
@@ -117,6 +124,12 @@ export default {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/cell/"))
       return env.CELL.getByName(url.searchParams.get("cell")).fetch(request);
+    switch (url.pathname) {
+      case "/wait-until":
+        shared ??= sleep(500);
+        ctx.waitUntil(shared);
+        return new Response("ok");
+    }
     return new Response("ready");
   },
 };
@@ -387,5 +400,17 @@ fn a_transaction_gets_a_timer_of_the_event_that_waits_for_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
     node.wait_for("/cell/state?cell=one", "committed");
+    node.wait_for_no_requests();
+}
+
+/// denoland/celld#258: another request settles the `waitUntil` promise.
+#[test]
+fn a_request_ends_when_another_settles_its_wait_until() {
+    let node = Node::start();
+    for path in ["/cell/wait-until?cell=one", "/wait-until"] {
+        for _ in 0..5 {
+            assert_eq!(node.get(path), "ok");
+        }
+    }
     node.wait_for_no_requests();
 }
