@@ -5184,20 +5184,18 @@ impl State {
                 // claim epoch+1 before reusing the preserved SQLite image.
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
-            // The node began leaving while the cell was between isolates.
-            // Started again it would only be one more resident for the
-            // drain to evict; dormant, the drain releases its record like
-            // any other.
-            StopCause::Swap if self.draining => {
-                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
-                self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
-            }
             // The swap's second half: the same epoch, the same owner record,
             // the same replica, a new isolate. `Starting` without `Restore`
             // is deliberate — the database is open on disk and the LTX
             // handle never closed — and without `CasOwner`, because nothing
             // about ownership changed. Requests queued while the cell
             // quiesced release when it publishes.
+            //
+            // A node that began draining between the halves takes the same
+            // path. The swap stop proved nothing, so the cell's last writes
+            // can live only in the node log and bundles, and a dormant cell's
+            // record is released without a proof. Resident again, the cell
+            // leaves through the drain's ordinary proof and eviction.
             StopCause::Swap => {
                 let op = self.cell_op(&id);
                 set_phase(&mut self.occupied, &mut cell, Phase::Starting { op, epoch });
