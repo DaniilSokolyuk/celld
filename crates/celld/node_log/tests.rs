@@ -6,20 +6,8 @@
 use super::*;
 use crate::ownership_store::{BucketOwnership, NodeLeaseWire, NodeLogWire};
 
-/// `asyncrt::set_host_handle` runs once per process, so the tests share one
-/// runtime.
 fn run<F: std::future::Future>(future: F) -> F::Output {
-    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            crate::asyncrt::set_host_handle(runtime.handle().clone());
-            runtime
-        })
-        .block_on(future)
+    crate::asyncrt::unit_test_runtime().block_on(future)
 }
 
 /// What listens where: the follower routes a booting node already serves

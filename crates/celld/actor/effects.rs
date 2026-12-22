@@ -319,10 +319,6 @@ mod tests {
     use futures_util::StreamExt;
     use std::collections::BTreeSet;
 
-    /// The process domain is installed once for the whole test binary. These
-    /// tests read its clock and spawn nothing on its runtime.
-    static DOMAIN: std::sync::Once = std::sync::Once::new();
-
     #[test]
     fn lease_renewal_is_not_queued_behind_expired_cell_deadlines() {
         tokio::runtime::Builder::new_current_thread()
@@ -330,9 +326,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                DOMAIN.call_once(|| {
-                    crate::asyncrt::set_host_handle(tokio::runtime::Handle::current())
-                });
+                crate::asyncrt::unit_test_runtime();
                 let mut out = StepOutput::default();
                 let now = crate::asyncrt::mono_ms();
                 for op in 0..800 {
@@ -397,7 +391,7 @@ mod tests {
         use std::collections::BTreeMap;
         use std::sync::Arc;
 
-        DOMAIN.call_once(|| crate::asyncrt::set_host_handle(tokio::runtime::Handle::current()));
+        crate::asyncrt::unit_test_runtime();
         let memory = Arc::new(tokio::sync::Mutex::new(MemoryOwnership {
             node: "n".to_owned(),
             owners: BTreeMap::new(),

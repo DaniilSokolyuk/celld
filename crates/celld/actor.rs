@@ -4472,18 +4472,9 @@ mod release_retry_tests {
     /// Far longer than any test may take: only a wakeup can end this pause.
     const LONG: Duration = Duration::from_secs(3_600);
 
-    /// The process domain keeps one runtime for the whole test binary.
+    /// The release loop needs the process domain.
     fn install_domain() {
-        static DOMAIN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-        DOMAIN.get_or_init(|| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .unwrap();
-            crate::asyncrt::set_host_handle(runtime.handle().clone());
-            runtime
-        });
+        crate::asyncrt::unit_test_runtime();
     }
 
     async fn run<F, Fut, P, PauseFut>(deadline: Option<u64>, pause: P, release: F) -> Event

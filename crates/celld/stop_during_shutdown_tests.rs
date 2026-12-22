@@ -10,7 +10,6 @@ use crate::facet_streams::FacetStreams;
 use crate::ltx_replication::Replication;
 use crate::runtime::{RuntimeManager, StopMode};
 use std::future::Future;
-use std::sync::LazyLock;
 
 const ROOT: &str = "Room:a";
 const EPOCH: u64 = 1;
@@ -20,12 +19,7 @@ const EVICT: StopMode = StopMode::Evict {
 };
 
 fn run(test: impl Future<Output = ()>) {
-    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        asyncrt::set_host_handle(runtime.handle().clone());
-        runtime
-    });
-    RUNTIME.block_on(test);
+    asyncrt::unit_test_runtime().block_on(test);
 }
 
 /// A resident root with one facet. Each has a write that no bucket holds.
