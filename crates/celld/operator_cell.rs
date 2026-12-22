@@ -171,6 +171,16 @@ impl Reachable {
                 refused.push(format!("{url}: the node's dispatcher is unavailable"));
                 continue;
             }
+            // The lease of a node that stopped is good until it expires, and
+            // meanwhile its address may be another node's: of this fleet (the
+            // signature names a different session) or of another one (the
+            // secret is a different one). A node that still recovers its
+            // predecessor serves nothing else. Each refuses before it
+            // dispatches, so the request provably did not run.
+            if refused_before_dispatch(status, &text) && !last {
+                refused.push(format!("{url}: {text}"));
+                continue;
+            }
             let value: Value = serde_json::from_str(&text)
                 .with_context(|| format!("decode the reply ({status}): {text}"))?;
             if let Some(error) = value.get("error").and_then(Value::as_str) {
@@ -190,6 +200,18 @@ impl Reachable {
         }
         bail!("no node in the fleet answered{}", report(&refused))
     }
+}
+
+/// Whether an entrance refused the request at its door: by its signature, or
+/// because it only recovers its predecessor (`HttpSurface::Recovery`).
+fn refused_before_dispatch(status: reqwest::StatusCode, text: &str) -> bool {
+    use crate::peer_auth::VerifyError;
+    let by_signature = [VerifyError::Unauthorized, VerifyError::WrongTarget]
+        .iter()
+        .any(|refusal| status == refusal.status() && text == refusal.message());
+    by_signature
+        || (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && text == "predecessor recovery in progress")
 }
 
 async fn live_nodes(
@@ -247,5 +269,35 @@ pub(crate) fn report(refused: &[String]) -> String {
         String::new()
     } else {
         format!("\n  {}", refused.join("\n  "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refused_before_dispatch;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn a_refusal_at_the_door_moves_to_the_next_entrance() {
+        for (status, text) in [
+            (StatusCode::UNAUTHORIZED, "peer authentication failed"),
+            (
+                StatusCode::CONFLICT,
+                "peer request targets a different node session",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "predecessor recovery in progress",
+            ),
+        ] {
+            assert!(refused_before_dispatch(status, text), "{text}");
+        }
+        for (status, text) in [
+            (StatusCode::CONFLICT, "peer request replay rejected"),
+            (StatusCode::SERVICE_UNAVAILABLE, "cell Worker failed: gone"),
+            (StatusCode::OK, "{\"result\":null}"),
+        ] {
+            assert!(!refused_before_dispatch(status, text), "{text}");
+        }
     }
 }
