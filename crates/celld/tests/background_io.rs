@@ -115,6 +115,11 @@ export class Cell extends DurableObject {
         this.shared ??= sleep(500);
         this.ctx.waitUntil(this.shared);
         return new Response("ok");
+      case "/cell/lazy":
+        this.ready ??= io(kind, this.env, upstream, 500);
+        return new Response(await this.ready);
+      case "/cell/forever":
+        for (this.state = 0; ; this.state++) await sleep(1);
     }
     return new Response("not found", { status: 404 });
   }
@@ -212,7 +217,7 @@ impl Drop for Node {
 }
 
 impl Node {
-    fn start() -> Self {
+    fn start(env: &[(&str, &str)]) -> Self {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
         std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
@@ -228,6 +233,7 @@ impl Node {
             .env("CELLD_NODE", "node")
             // Requests share module state only when they share an isolate.
             .env("CELLD_MAX_STATELESS_ISOLATES", "1")
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -355,7 +361,7 @@ fn receive(mut stream: TcpStream) -> String {
 /// denoland/celld#289: the request that started the work has ended.
 #[test]
 fn work_resumed_after_its_request_ended_keeps_its_io() {
-    let node = Node::start();
+    let node = Node::start(&[]);
     let upstream = upstream();
     for kind in ["timer", "fetch", "rpc"] {
         let query = format!("?cell={kind}&kind={kind}&upstream={upstream}");
@@ -371,7 +377,7 @@ fn work_resumed_after_its_request_ended_keeps_its_io() {
 /// timer that kept it is cancelled in the turn that resumes the work.
 #[test]
 fn work_resumed_as_its_request_ends_keeps_its_timer() {
-    let node = Node::start();
+    let node = Node::start(&[]);
     for cell in 0..8 {
         assert_eq!(node.get(&format!("/cell/loop?cell={cell}")), "started");
     }
@@ -390,7 +396,7 @@ fn work_resumed_as_its_request_ends_keeps_its_timer() {
 /// WebSocket event waits this way: one with a request id polls its mailbox.
 #[test]
 fn a_transaction_gets_a_timer_of_the_event_that_waits_for_it() {
-    let node = Node::start();
+    let node = Node::start(&[]);
     let mut socket = TcpStream::connect(&node.public).unwrap();
     write!(
         socket,
@@ -419,7 +425,7 @@ fn a_transaction_gets_a_timer_of_the_event_that_waits_for_it() {
 /// denoland/celld#258: another request settles the `waitUntil` promise.
 #[test]
 fn a_request_ends_when_another_settles_its_wait_until() {
-    let node = Node::start();
+    let node = Node::start(&[]);
     for path in ["/cell/wait-until?cell=one", "/wait-until"] {
         for _ in 0..5 {
             assert_eq!(node.get(path), "ok");
@@ -432,7 +438,7 @@ fn a_request_ends_when_another_settles_its_wait_until() {
 /// the request whose promise it awaited, and then starts its own work.
 #[test]
 fn a_stateless_request_keeps_the_io_it_starts_in_another_turn() {
-    let node = Node::start();
+    let node = Node::start(&[]);
     let upstream = upstream();
     for kind in ["timer", "fetch", "rpc"] {
         let start = node.send(&format!("/start?upstream={upstream}"));
@@ -441,5 +447,36 @@ fn a_stateless_request_keeps_the_io_it_starts_in_another_turn() {
         assert_eq!(receive(start), "ok");
         assert_eq!(receive(join), "ok ok", "{kind}");
     }
+    node.wait_for_no_requests();
+}
+
+/// denoland/celld#294: the client that started an object's shared work left.
+#[test]
+fn an_object_keeps_the_io_of_a_cancelled_request() {
+    let node = Node::start(&[]);
+    let upstream = upstream();
+    for kind in ["timer", "fetch"] {
+        let path = format!("/cell/lazy?cell={kind}&kind={kind}&upstream={upstream}");
+        let cancelled = node.send(&path);
+        std::thread::sleep(Duration::from_millis(200));
+        drop(cancelled);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(node.get(&path), "ok", "{kind}");
+    }
+    node.wait_for_no_requests();
+}
+
+/// A cancelled handler that never ends must not outlive the handler budget.
+#[test]
+fn a_cancelled_handler_ends_at_its_budget() {
+    let node = Node::start(&[("CELLD_HANDLER_BUDGET_S", "2")]);
+    let cancelled = node.send("/cell/forever?cell=one");
+    std::thread::sleep(Duration::from_millis(200));
+    drop(cancelled);
+    std::thread::sleep(Duration::from_millis(200));
+    let turns = || node.get("/cell/state?cell=one").parse::<u32>().unwrap();
+    let seen = turns();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(turns() > seen, "the handler stopped at {seen}");
     node.wait_for_no_requests();
 }
