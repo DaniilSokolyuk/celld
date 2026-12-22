@@ -9130,6 +9130,9 @@ fn op_fetch(
     if !args.get(7).boolean_value(scope) {
         headers.retain(|(name, _)| !name.eq_ignore_ascii_case("host"));
     }
+    // A proxy reads `Proxy-*` as addressed to itself, and reqwest leaves its
+    // own credentials out when the request already has some.
+    headers.retain(|(name, _)| !name.to_ascii_lowercase().starts_with("proxy-"));
     // Select the client only for direct egress: a broker must not initialize
     // an unused network client and its TLS stack.
     let client = match redirect.as_str() {

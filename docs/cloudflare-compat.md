@@ -67,6 +67,11 @@ An unsupported feature that does not cause an error is a defect.
 - An outbound `fetch()` sends the host of its URL in `Host`. celld ignores a
   `Host` header that the application sets, or copies from an incoming request. A
   service binding or a `globalOutbound` Fetcher still receives that header.
+- An outbound `fetch()` drops the application's `Proxy-*` headers, because the
+  egress proxy would read them as its own. Each redirect is a new request to the
+  proxy, or a direct one if `NO_PROXY` matches the new host. A redirect to a
+  plain `http:` URL on another host reaches the proxy without credentials, so a
+  proxy that requires them refuses it.
 - celld removes `Content-Length` from a Worker response, except for a `HEAD`
   response.
 - A remote Durable Object call cannot retry after request-body transmission

@@ -79,9 +79,22 @@ async fn echo(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> std::io::Resul
     }
 }
 
+/// Where a request for `path` is sent on to, from any host.
+fn redirect(path: &str) -> Option<&'static str> {
+    path.ends_with("/redirect")
+        .then_some("https://refuse-403.test/plain")
+}
+
 async fn echo_websocket(stream: TcpStream) -> std::io::Result<()> {
     let service = service_fn(|mut request| async move {
         let Ok((response, socket)) = fastwebsockets::upgrade::upgrade(&mut request) else {
+            if let Some(location) = redirect(request.uri().path()) {
+                return Ok(hyper::Response::builder()
+                    .status(hyper::StatusCode::FOUND)
+                    .header(hyper::header::LOCATION, location)
+                    .body(Default::default())
+                    .unwrap());
+            }
             // The test reads back the host that the request named.
             let host = request.headers()[hyper::header::HOST].clone();
             return Ok(hyper::Response::builder()
@@ -219,6 +232,12 @@ async fn proxy(client: TcpStream, journal: Journal) -> std::io::Result<()> {
 
     let Some(authority) = request.strip_prefix("CONNECT ") else {
         // A plain `http://` fetch is forwarded, not tunneled.
+        if let Some(location) = redirect(&request) {
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return client.write_all(answer.as_bytes()).await;
+        }
         let answer = format!(
             "HTTP/1.1 200 OK\r\nX-Host: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             host.unwrap_or_default()
@@ -506,20 +525,47 @@ fn no_proxy_means_the_same_for_fetch_and_sockets() {
 }
 
 #[test]
-fn fetch_names_the_host_of_its_url() {
+fn fetch_cannot_forge_the_host_or_the_proxy_credentials() {
     run(async {
         let (servers, proxy) = (servers().await, Proxy::start().await);
         let url = proxy.url();
         let (_root, node) = node(&[("HTTP_PROXY", &url), ("NO_PROXY", "localhost")]).await;
         for (host, direct) in [("ws.test", false), ("localhost", true)] {
             let at = format!("{host}:{}", servers.websocket);
-            for form in ["init", "headers", "incoming", "argument"] {
+            for form in ["init", "headers", "incoming", "argument", "proxy"] {
                 let reply = node.call(&format!("host:{form}"), &at).await;
                 assert_eq!(reply, json!({"status": 200, "host": at}), "{form}");
                 let forwarded = vec![format!("GET http://{at}/plain")];
                 let expected = if direct { vec![] } else { forwarded };
                 assert_eq!(proxy.take(), expected, "{form}");
             }
+        }
+    });
+}
+
+#[test]
+fn each_redirect_goes_through_the_proxy() {
+    run(async {
+        let (servers, proxy) = (servers().await, Proxy::start().await);
+        let url = proxy.url();
+        let environment = [
+            ("HTTP_PROXY", url.as_str()),
+            ("HTTPS_PROXY", url.as_str()),
+            ("NO_PROXY", "localhost"),
+        ];
+        let (_root, node) = node(&environment).await;
+        // `NO_PROXY` for the first host must not carry over to the second.
+        for (host, direct) in [("first.test", false), ("localhost", true)] {
+            let at = format!("{host}:{}", servers.websocket);
+            // The second host has no server. That the proxy got the request,
+            // with its credentials, is the point.
+            assert!(node.call("redirect", &at).await["error"].is_string());
+            let mut expected = vec![format!("GET http://{at}/redirect")];
+            if direct {
+                expected.clear();
+            }
+            expected.push("CONNECT refuse-403.test:443".into());
+            assert_eq!(proxy.take(), expected, "{host}");
         }
     });
 }
