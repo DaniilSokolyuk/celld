@@ -196,7 +196,7 @@ Each process session therefore creates a conditional node-log record before its
 first fleet-durable acknowledgement.
 
 A cold activation checks the prior owner's log records before it reads the
-bucket. An absent record proves that the session never acknowledged past the
+bucket. An absent log record proves that the session never acknowledged past the
 bucket; a sealed record proves that recovery completed. An open or recovering
 record forces recovery before the restore: compare-and-swap the record to fence
 it, seal the reachable followers, upload their retained segments and bundles
@@ -223,6 +223,11 @@ Recovery has these limits:
   states your reason to `log/<node>/<generation>.e<epoch>.loss.json`, with the
   session and the epoch that the error and the record in `nodes/<node>.json`
   name.
+- Do not delete `nodes/<node>.json` of a dead node: no recovery then reads the
+  node's bundles or followers. If the record is gone and `log/<node>/` still
+  holds bundles or recovery checkpoints of a session, celld writes
+  `log/<node>/<generation>.loss.json`, keeps those objects, and restores the
+  cells without them.
 - A deleted final batch is undetectable if no later batch or persisted end
   records its range.
 - A torn batch with an unacknowledged write looks like damage after an
