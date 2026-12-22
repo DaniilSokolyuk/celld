@@ -262,6 +262,18 @@ async fn proxy(client: TcpStream, journal: Journal) -> std::io::Result<()> {
             let _ = client.read_u8().await;
             return Ok(());
         }
+        // Answers after the event that asked has ended, then waits for celld
+        // to close the tunnel.
+        "slow.test" => {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // The write fails if celld already gave the connection up.
+            let _ = client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            let end = client.read_u8().await;
+            assert!(end.is_err());
+            let closed = (format!("closed {authority}"), Some(authorization()));
+            journal.lock().unwrap().push(closed);
+            return Ok(());
+        }
         "endless.test" => loop {
             client.write_all(b"HTTP/1.1 200 OK\r\nX-Fill: ").await?;
             client.write_all(&[b'x'; 4096]).await?;
@@ -593,6 +605,35 @@ fn a_refused_tunnel_is_a_clear_error() {
 }
 
 #[test]
+fn a_failed_websocket_always_says_why() {
+    run(async {
+        let proxy = Proxy::start().await;
+        let (_root, node) = proxied_node(&proxy).await;
+        let reply = node.call("refusals", "refuse-403.test:81").await;
+        assert_eq!(
+            reply,
+            json!({"reasons": ["WebSocket connection failed: connect refuse-403.test:81: \
+                                proxy refused CONNECT to refuse-403.test:81: 403"]})
+        );
+    });
+}
+
+#[test]
+fn a_socket_that_opens_after_its_event_is_closed() {
+    run(async {
+        let proxy = Proxy::start().await;
+        let (_root, node) = proxied_node(&proxy).await;
+        let at = "slow.test:81";
+        for action in ["abandon", "object/abandon"] {
+            assert_eq!(node.call(action, at).await, json!({}));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let expected = [tunnel("connect", at), format!("closed {at}")];
+            assert_eq!(proxy.take(), expected, "{action}");
+        }
+    });
+}
+
+#[test]
 fn a_host_name_cannot_add_proxy_headers() {
     run(async {
         let proxy = Proxy::start().await;
@@ -700,6 +741,10 @@ fn sockets_connect_directly_without_a_proxy() {
             let reply = node.call(action, &at(servers.websocket)).await;
             assert_eq!(reply, json!({"reply": "ping"}), "{action}");
         }
+        // The listeners are IPv4 only, so a refusal shows a dialed literal.
+        let reply = node.call("tcp", "[::1]:1").await;
+        let error = reply["error"].as_str().unwrap();
+        assert!(!error.contains("lookup"), "{error}");
         assert_eq!(
             node.call("tcp", &at(servers.tcp)).await,
             json!({"reply": "ping", "remoteAddress": format!("127.0.0.1:{}", servers.tcp)})
