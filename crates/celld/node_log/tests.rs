@@ -186,6 +186,11 @@ impl Fleet {
         keys
     }
 
+    async fn bundles(&self, session: &str) -> usize {
+        let prefix = format!("log/{session}/bundle/");
+        self.keys(&prefix).await.len()
+    }
+
     async fn losses(&self) -> Vec<String> {
         let mut keys = self.keys("log/").await;
         keys.retain(|key| key.ends_with(".loss.json"));
@@ -354,5 +359,63 @@ fn a_hole_without_a_recorded_loss_discards_nothing() {
             .unwrap();
         assert_eq!(uploaded, 1);
         assert_eq!(fleet.restorable("c").await, Ok(3));
+    });
+}
+
+/// A deleted lease record leaves the session's objects behind. A takeover of
+/// its cells then records the loss, once, and leaves the objects alone.
+#[test]
+fn a_deleted_lease_with_surviving_objects_is_a_recorded_loss() {
+    run(async {
+        let fleet = Fleet::new();
+        let stranger = fleet.manager("n2/g1");
+        // Loss records and the objects of another name are no session of n0.
+        fleet.bundle("n00/g1", "c", &[1]).await;
+        for key in ["log/n0/g0.e1.loss.json", "log/n0/g0.bundle-x.loss.json"] {
+            fleet.bucket.put(key, b"{}".to_vec()).await.unwrap();
+        }
+        let before = fleet.losses().await;
+        stranger.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.losses().await, before);
+
+        fleet.bundle("n0/g1", "c", &[1, 2]).await;
+        stranger.ensure_recovered(Some("n0")).await.unwrap();
+        let first = fleet.bucket.get("log/n0/g1.loss.json").await.unwrap();
+        let first = first.expect("the loss is recorded").0;
+        stranger.ensure_recovered(Some("n0")).await.unwrap();
+        let again = fleet.bucket.get("log/n0/g1.loss.json").await.unwrap();
+        assert_eq!(first, again.unwrap().0);
+        assert_eq!(fleet.bundles("n0/g1").await, 1);
+
+        // A lease that exists, here without a log, is nobody's loss.
+        fleet.dead_lease("n3/g2", "n3:1", &[]).await;
+        fleet.bundle("n3/g1", "c", &[1]).await;
+        stranger.ensure_recovered(Some("n3")).await.unwrap();
+        assert_eq!(
+            fleet.keys("log/n3/").await,
+            ["log/n3/g1/bundle/e1-00000001.ltxb"]
+        );
+    });
+}
+
+/// The next boot under the same name deletes the bundles of generations that
+/// were recovered. One whose lease was deleted never was.
+#[test]
+fn a_boot_after_a_deleted_lease_keeps_the_unrecovered_bundles() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.bundle("n0/g1", "c", &[1, 2]).await;
+        fleet.manager("n0/g2").recover_self().await.unwrap();
+        assert_eq!(fleet.losses().await, ["log/n0/g1.loss.json"]);
+        assert_eq!(fleet.bundles("n0/g1").await, 1);
+
+        // g2 installed its lease and wrote bundles, then stopped cleanly.
+        // Its successor deletes those and still keeps the lost ones.
+        fleet.dead_lease("n0/g2", "n0:1", &[]).await;
+        fleet.bundle("n0/g2", "c", &[3]).await;
+        fleet.manager("n0/g3").recover_self().await.unwrap();
+        assert_eq!(fleet.bundles("n0/g2").await, 0);
+        assert_eq!(fleet.bundles("n0/g1").await, 1);
+        assert_eq!(fleet.losses().await, ["log/n0/g1.loss.json"]);
     });
 }

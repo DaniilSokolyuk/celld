@@ -620,6 +620,68 @@ pub(crate) async fn write_dead_record(
     bucket.put_cas(&lease_key(node), body, Some(token)).await
 }
 
+/// Settle a node whose lease record is gone before its cells are claimed or
+/// its successor installs a lease.
+///
+/// The dead-node sweep deletes the record of a session that never logged
+/// anything, which leaves nothing behind. A record that an operator deleted
+/// leaves the session's bundles and recovery checkpoints under `log/<node>/`,
+/// and no record says whether they were recovered. Each such generation gets
+/// a loss record, `log/<node>/<generation>.loss.json`, and keeps its objects.
+/// A conditional create keeps the time and author of the first declaration.
+async fn declare_absent_lease(bucket: &Bucket, node: &str, by: &str) -> anyhow::Result<()> {
+    let prefix = format!("log/{node}/");
+    let mut generations = BTreeSet::new();
+    for meta in bucket.list(&prefix).await? {
+        let rest = meta.location.as_ref().strip_prefix(&prefix);
+        if let Some((generation, tail)) = rest.and_then(|rest| rest.split_once('/')) {
+            if tail.starts_with("bundle/") || tail.starts_with("recovered/") {
+                generations.insert(generation.to_string());
+            }
+        }
+    }
+    // The listing ran after the read that missed the lease. A session that
+    // installed one in between is alive, not lost, and it installed it before
+    // it wrote any bundle listed here.
+    if generations.is_empty() || bucket.get(&lease_key(node)).await?.is_some() {
+        return Ok(());
+    }
+    for generation in generations {
+        let key = absent_loss_key(node, &generation);
+        let loss = serde_json::json!({
+            "leader": format!("{node}/{generation}"),
+            "declared_at_ms": crate::ownership_store::now_ms(),
+            "declared_by": by,
+            "note": "the lease record of this session is gone but its objects remain; \
+                     nothing shows that they were recovered, so acked writes in them, \
+                     or on its followers, may be unrecovered",
+        });
+        if bucket
+            .put_cas(&key, serde_json::to_vec(&loss)?, None)
+            .await?
+            .is_some()
+        {
+            warn!(
+                node,
+                generation,
+                "declared bounded loss: the session's lease record is gone but its objects \
+                 remain; loss record written"
+            );
+        } else {
+            // A refused create can also be a transient conflict.
+            anyhow::ensure!(
+                bucket.get(&key).await?.is_some(),
+                "loss record {key} was refused but reads absent; retrying"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn absent_loss_key(node: &str, generation: &str) -> String {
+    format!("log/{node}/{generation}.loss.json")
+}
+
 /// The LIVE session's writer for its own folded log: publish the desired
 /// object to the ownership store, nudge the core into an immediate
 /// renewal, and wait until an APPLIED lease write carries it. The lease
@@ -4514,6 +4576,8 @@ impl NodeLogManager {
                 info!(session, "recovering a predecessor session's node log");
                 self.recover_as(&session, RecoverMode::Boot).await?;
             }
+        } else if self.bucket.get(&lease_key(&self.node)).await?.is_none() {
+            declare_absent_lease(&self.bucket, &self.node, &self.node).await?;
         }
         // The install about to follow erases the record's only pointer to
         // the predecessor generation, and no GC path can rediscover a
@@ -4533,12 +4597,20 @@ impl NodeLogManager {
     /// install has already sealed the predecessor by the time this runs,
     /// and a sealed session's bundles are garbage (recovery folded every
     /// acked row per-cell first). Its recovery checkpoints are obsolete too.
-    /// Loss declarations and all other keys stay untouched.
+    /// Loss declarations and all other keys stay untouched, and so do the
+    /// objects of a generation that `declare_absent_lease` declared lost:
+    /// they can be the only copy of its acknowledged writes.
     async fn gc_stale_generation_bundles(&self) -> anyhow::Result<()> {
         let prefix = format!("log/{}/", self.node);
         let mut stale: Vec<String> = Vec::new();
-        for meta in self.bucket.list(&prefix).await? {
-            let key = meta.location.as_ref().to_string();
+        let keys: BTreeSet<String> = self
+            .bucket
+            .list(&prefix)
+            .await?
+            .into_iter()
+            .map(|meta| meta.location.as_ref().to_string())
+            .collect();
+        for key in &keys {
             let Some(rest) = key.strip_prefix(&prefix) else {
                 continue;
             };
@@ -4548,10 +4620,12 @@ impl NodeLogManager {
             if !tail.starts_with("bundle/") && !tail.starts_with("recovered/") {
                 continue;
             }
-            if format!("{}/{generation}", self.node) == self.session {
+            if format!("{}/{generation}", self.node) == self.session
+                || keys.contains(&absent_loss_key(&self.node, generation))
+            {
                 continue;
             }
-            stale.push(key);
+            stale.push(key.clone());
         }
         if stale.is_empty() {
             return Ok(());
@@ -5508,8 +5582,10 @@ impl NodeLogManager {
     /// reconciliation names the displaced owner exactly like one confirmed
     /// by the CAS response — the v0 ambiguous-CAS window is closed. `None`
     /// means the consumed record was released or absent, which the release
-    /// path already proved durable. Absence of a log record is a proof (the
-    /// node never acked past the bucket); a sealed record means recovery
+    /// path already proved durable. A lease without a log record is a proof
+    /// (the node never acked past the bucket); an absent lease is one only
+    /// when the node left no session objects, and is otherwise declared as a
+    /// loss (`declare_absent_lease`); a sealed record means recovery
     /// already ran; anything else runs it now.
     pub async fn ensure_recovered(&self, prior: Option<&str>) -> anyhow::Result<()> {
         self.ensure_predecessors_recovered().await?;
@@ -5526,6 +5602,9 @@ impl NodeLogManager {
         // before-install is what keeps a predecessor's Open state from
         // being replaced unrecovered — so a single GET decides.
         let folded = read_record(&self.bucket, prior).await?;
+        if folded.is_none() {
+            declare_absent_lease(&self.bucket, prior, &self.node).await?;
+        }
         let session = folded
             .as_ref()
             .map(|folded| format!("{prior}/{}", folded.wire.generation));
