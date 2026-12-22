@@ -4911,12 +4911,14 @@ impl State {
                     epoch,
                 });
             }
-            // The second half of a swap failed. The swap stop proved nothing
-            // and left the database open, so the cell's last writes can live
-            // only in the node log and bundles. A cleanup stop proves and
-            // closes the database before the cell parks dormant, where a
-            // release or the next activation here restores past them.
-            Err(_) if cell.swapping => {
+            // The restore, or the swap stop before a restart, left the database
+            // open, and nothing but a stop closes it: the next activation here
+            // opens the next epoch beside it. After a swap the database is
+            // also unproven, so the cell's last writes can live only in the
+            // node log and bundles, where a release or the next activation
+            // restores past them. A cleanup stop proves and closes the
+            // database before the cell parks dormant.
+            Err(_) => {
                 let next = self.cell_op(&id);
                 set_phase(
                     &mut self.occupied,
@@ -4934,11 +4936,6 @@ impl State {
                     cause: StopCause::Cleanup,
                     bounded: false,
                 });
-                self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
-                resume_failed = cell.resume_demand;
-            }
-            Err(_) => {
-                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
                 resume_failed = cell.resume_demand;
             }
