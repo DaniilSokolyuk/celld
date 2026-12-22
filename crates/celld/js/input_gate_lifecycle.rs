@@ -6,7 +6,7 @@
 //! rechecks retirement, and the prepared value owns the wait priority. Keeping
 //! those steps here prevents a caller from missing the final claim release.
 
-use super::{InFlight, IoContext};
+use super::{InFlight, IoContext, Op};
 use crate::asyncrt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -111,21 +111,21 @@ impl IoContext {
 
     /// Read the claim count and subscribe while holding the same lock.
     /// A release cannot fall between the observation and the subscription.
-    fn subscribe_cross_entry_gate_changes(&self) -> WaitPlan {
+    fn subscribe_cross_entry_gate_changes(self: &Arc<Self>) -> WaitPlan {
         let claims = self.cross_entry_gates.state.lock().unwrap();
         match claims.lifecycle {
             CrossEntryGateLifecycle::Accepting { active: 0 } => {
                 WaitPlan::NoActiveClaims(claims.activity.subscribe())
             }
             CrossEntryGateLifecycle::Accepting { .. } => {
-                WaitPlan::ActiveClaims(claims.activity.subscribe())
+                WaitPlan::ActiveClaims(claims.activity.subscribe(), Arc::clone(self))
             }
             CrossEntryGateLifecycle::Retired { .. } => WaitPlan::Ordinary,
         }
     }
 
     fn prepare_cross_entry_gate_wait(
-        &self,
+        self: &Arc<Self>,
         answered: bool,
         retirement_recheck: impl FnOnce() -> bool,
     ) -> PreparedWait {
@@ -169,7 +169,38 @@ impl IoContext {
     }
 }
 
+pub(crate) enum CellProgress {
+    Finished,
+    Adopt(Vec<Op>),
+    Wait,
+}
+
 impl InFlight {
+    /// Whether a cell event's driver can stop. The turn that cancels its last
+    /// timer can also resume its work, whose next operation is then in the
+    /// mailbox and not in `ops`. The caller asks again after it adopts, because
+    /// an unreferenced operation alone does not keep the driver.
+    pub(crate) fn cell_progress(&mut self) -> CellProgress {
+        if !self.finished() {
+            CellProgress::Wait
+        } else if self.completed_cell_event && !self.context.close_handed_ops_if_empty() {
+            CellProgress::Adopt(self.take_handed_ops())
+        } else {
+            CellProgress::Finished
+        }
+    }
+
+    /// End an event that its driver found idle. Call it in a turn: another
+    /// event's turn can have resumed `waitUntil` work since the verdict, and
+    /// then the driver takes the operation of that work and goes on.
+    pub(crate) fn end_idle(&mut self) -> bool {
+        if self.answered() && self.context.has_handed_ops() {
+            return false;
+        }
+        self.stuck();
+        true
+    }
+
     /// Prepare the next wait without exposing the subscription and recheck
     /// as separately callable operations.
     pub(crate) fn prepare_cross_entry_gate_wait(&self) -> PreparedWait {
@@ -182,7 +213,7 @@ enum WaitPlan {
     Ordinary,
     RecheckRetirement,
     NoActiveClaims(tokio::sync::watch::Receiver<usize>),
-    ActiveClaims(tokio::sync::watch::Receiver<usize>),
+    ActiveClaims(tokio::sync::watch::Receiver<usize>, Arc<IoContext>),
 }
 
 /// The subscription, retirement decision, and answer status travel together.
@@ -208,7 +239,7 @@ impl PreparedWait {
         ordinary_wake: impl Future<Output = T>,
         is_idle: impl FnOnce(&T) -> bool,
     ) -> WaitOutcome<T> {
-        let mut activity = match self.plan {
+        let (mut activity, context) = match self.plan {
             WaitPlan::Ordinary => return WaitOutcome::Ordinary(ordinary_wake.await),
             WaitPlan::RecheckRetirement => return WaitOutcome::StateChanged,
             WaitPlan::NoActiveClaims(mut activity) => {
@@ -221,7 +252,7 @@ impl PreparedWait {
                     wake = ordinary_wake => WaitOutcome::Ordinary(wake),
                 };
             }
-            WaitPlan::ActiveClaims(activity) => activity,
+            WaitPlan::ActiveClaims(activity, context) => (activity, context),
         };
         // Neither arm needs priority. An ordinary wake leaves retirement
         // visible on the next pass, and a release leaves the ordinary wake
@@ -241,8 +272,12 @@ impl PreparedWait {
             // An answered event can have no operation of its own while a
             // block it created runs in another event. The claim release is
             // still a source of progress, so an empty local operation set
-            // cannot end the event.
-            let _ = activity.wait_for(|active| *active == 0).await;
+            // cannot end the event. The block can itself wait for an operation
+            // that another turn hands to this event, so listen for one too.
+            asyncrt::select! {
+                _ = activity.wait_for(|active| *active == 0) => {},
+                _ = context.handed_ready() => {},
+            }
             WaitOutcome::StateChanged
         } else {
             outcome

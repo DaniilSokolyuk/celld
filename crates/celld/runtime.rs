@@ -3322,6 +3322,8 @@ async fn drive_cell_inner(
     request_cancellation: Option<Arc<RequestCancellationLifetime>>,
     #[cfg(celld_internal_tests)] mut test_observers: DriveCellTestObservers,
 ) -> anyhow::Result<Option<u64>> {
+    use js::input_gate_lifecycle::CellProgress;
+
     let _request_cancellation = request_cancellation.map(RequestCancellationGuard::shared);
     // Held to the end of this function: the event's claim on the isolate
     // outlives every suspension, so the pool cannot free the worker under
@@ -3467,7 +3469,15 @@ async fn drive_cell_inner(
         notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
-    while !entry.finished() {
+    loop {
+        match entry.cell_progress() {
+            CellProgress::Finished => break,
+            CellProgress::Adopt(handed) => {
+                adopt(&mut ops, handed);
+                continue;
+            }
+            CellProgress::Wait => {}
+        }
         let (started, moves) = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await
         {
             Wake::Op(op, result) => {
@@ -3514,9 +3524,12 @@ async fn drive_cell_inner(
                 (Vec::new(), Vec::new())
             }
             Wake::Idle => {
-                entry.stuck();
-                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
-                    .await;
+                slot.turn(|worker| {
+                    if entry.end_idle() {
+                        worker.turn_retire_input_gates(&entry);
+                    }
+                })
+                .await;
                 #[cfg(celld_internal_tests)]
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                 (Vec::new(), Vec::new())
