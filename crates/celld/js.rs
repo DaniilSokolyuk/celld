@@ -3788,6 +3788,21 @@ impl InFlight {
         self.reply.is_none() && self.gated_reply.is_none()
     }
 
+    /// Whether to look, on this tick, if another event has settled the
+    /// `waitUntil` work. Nothing wakes this event for that, and without a look
+    /// it never ends. A look enters the isolate, and one object can have many
+    /// such events, so the interval grows to a hundred ticks.
+    pub(crate) fn background_look_due(&self) -> bool {
+        if self.background.is_none() || self.has_refed_ops() {
+            return false;
+        }
+        let tick = self
+            .context
+            .background_ticks
+            .fetch_add(1, Ordering::Relaxed);
+        tick.is_power_of_two() || tick.is_multiple_of(100)
+    }
+
     /// Whether a native operation can still resume JavaScript for this event.
     ///
     /// A detached reply gate is host work. It cannot keep handler operations
@@ -11080,6 +11095,8 @@ pub struct IoContext {
     /// Wakes this event's driver when `handed` grows or a pending entrypoint
     /// starts. Both changes can make the driver's current wait obsolete.
     handed_wake: tokio::sync::Notify,
+    /// Ticks that `InFlight::background_look_due` has counted.
+    background_ticks: AtomicU64,
     /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
     /// driver consumes these IDs only when the request has no native work, so
     /// it can reject the calls instead of timing out the enclosing event.
@@ -11266,6 +11283,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
@@ -11298,6 +11316,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: runtime_state
                 .resource_limits
