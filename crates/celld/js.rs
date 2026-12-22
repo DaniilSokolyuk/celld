@@ -9574,14 +9574,21 @@ fn op_timer(
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
-    let id = asyncrt::enqueue(async move {
+    let timer = async move {
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
         timer_cancels().lock().unwrap().remove(&timer_id);
         Ok(String::new())
-    });
+    };
+    // A true third argument keeps the event alive after its handler ends, as
+    // a queued gate acquisition does.
+    let id = if args.get(2).is_true() {
+        asyncrt::enqueue_io_context(timer)
+    } else {
+        asyncrt::enqueue(timer)
+    };
     let p = promise_for(scope, id);
     rv.set(p);
 }
