@@ -3888,28 +3888,37 @@ impl InFlight {
         &self.context
     }
 
-    /// Give an op to the event whose continuation enqueued it.
+    /// Give an op to the event whose continuation enqueued it, or return it
+    /// when that event has ended.
     ///
     /// The owner's driver polls it, so the owner's retirement decides when it
-    /// is cancelled and this event's retirement cannot take it away. An owner
-    /// that is already gone can never run the continuation again, so its
-    /// resolver goes with the op, exactly as `abandon` drops this event's own.
+    /// is cancelled and this event's retirement cannot take it away. An ended
+    /// owner cannot poll it, but its continuation is running: a promise this
+    /// event settled resumed it, as one resumes an object's background work
+    /// after the event that started it. The caller then owns the op, as
+    /// workerd lets such work keep doing I/O.
     fn hand_op(
         &mut self,
         owner: u64,
         id: u64,
         future: asyncrt::OpFuture,
         lifetime: asyncrt::OpLifetime,
-    ) {
-        // One branch for both refusals — an owner that is already gone, and
-        // one whose mailbox closed while this turn ran. Splitting them let the
-        // second forget to drop the resolver, which is the whole defect.
-        let delivered = self
-            .runtime_state
-            .io_context(owner)
-            .is_some_and(|context| context.hand_op(id, future, lifetime));
-        if !delivered {
-            self.runtime_state.promises.lock().unwrap().remove(&id);
+    ) -> Result<(), asyncrt::OpFuture> {
+        match self.runtime_state.io_context(owner) {
+            Some(context) => context.hand_op(id, future, lifetime),
+            None => Err(future),
+        }
+    }
+
+    /// Record an op as this event's own, so that `deliver` and `abandon`
+    /// treat it like the rest.
+    fn own_op(&mut self, id: u64, lifetime: asyncrt::OpLifetime) {
+        self.ops.insert(id);
+        if lifetime == asyncrt::OpLifetime::IoContext {
+            self.io_context_ops.insert(id);
+        }
+        if lifetime == asyncrt::OpLifetime::Unrefed {
+            self.unrefed_ops.insert(id);
         }
     }
 
@@ -3924,13 +3933,7 @@ impl InFlight {
         let handed = self.context.take_handed_ops();
         let mut ops = Vec::with_capacity(handed.len());
         for (id, future, lifetime) in handed {
-            self.ops.insert(id);
-            if lifetime == asyncrt::OpLifetime::IoContext {
-                self.io_context_ops.insert(id);
-            }
-            if lifetime == asyncrt::OpLifetime::Unrefed {
-                self.unrefed_ops.insert(id);
-            }
+            self.own_op(id, lifetime);
             ops.push((id, future));
         }
         ops
@@ -4523,7 +4526,8 @@ pub type Op = (u64, asyncrt::OpFuture);
 /// and retiring then cancelled it together with the resolver, so the event
 /// really waiting never settled and every later event queued behind it. The op
 /// layer names the enqueueing continuation,
-/// so an op with a foreign name goes to that event's driver instead. Critical
+/// so an op with a foreign name goes to that event's driver instead, and stays
+/// here only when that event has ended. Critical
 /// sections carry an explicit driver alongside their resource context; the
 /// op wrapper uses that driver so gate retirement and op cancellation agree.
 fn adopt(entry: &mut InFlight) -> Vec<Op> {
@@ -4531,17 +4535,14 @@ fn adopt(entry: &mut InFlight) -> Vec<Op> {
     let mine = entry.context.continuation_id();
     let mut ops = Vec::with_capacity(spawns.len());
     for (id, future, lifetime, owner) in spawns {
-        if let Some(owner) = owner.filter(|owner| Some(*owner) != mine) {
-            entry.hand_op(owner, id, future, lifetime);
-            continue;
-        }
-        entry.ops.insert(id);
-        if lifetime == asyncrt::OpLifetime::IoContext {
-            entry.io_context_ops.insert(id);
-        }
-        if lifetime == asyncrt::OpLifetime::Unrefed {
-            entry.unrefed_ops.insert(id);
-        }
+        let future = match owner.filter(|owner| Some(*owner) != mine) {
+            Some(owner) => match entry.hand_op(owner, id, future, lifetime) {
+                Ok(()) => continue,
+                Err(refused) => refused,
+            },
+            None => future,
+        };
+        entry.own_op(id, lifetime);
         ops.push((id, future));
     }
     ops
@@ -11066,8 +11067,7 @@ pub struct IoContext {
     /// that arrives after that is refused rather than parked. A parked op no
     /// driver will ever take is a `Global<PromiseResolver>` held for the life
     /// of the isolate, which is the leak `InFlight::abandon` exists to
-    /// prevent; refusing lets the handing turn drop the resolver instead,
-    /// while it still owns the isolate.
+    /// prevent; refusing leaves the op with the event whose turn made it.
     handed: Mutex<Option<Vec<HandedOp>>>,
     /// How many ops `handed` holds, readable without taking its lock.
     ///
@@ -11326,14 +11326,17 @@ impl IoContext {
 
     /// Take an op that another event's turn enqueued for this event.
     ///
-    /// Reports whether the mailbox accepted it. A closed mailbox refuses, and
-    /// the caller must then drop the op's resolver: this event will never run
-    /// the continuation waiting on it.
-    #[must_use]
-    fn hand_op(&self, id: u64, future: asyncrt::OpFuture, lifetime: asyncrt::OpLifetime) -> bool {
+    /// A closed mailbox refuses and returns the op: this event will not poll
+    /// it.
+    fn hand_op(
+        &self,
+        id: u64,
+        future: asyncrt::OpFuture,
+        lifetime: asyncrt::OpLifetime,
+    ) -> Result<(), asyncrt::OpFuture> {
         let mut handed = self.handed.lock().unwrap();
         let Some(queue) = handed.as_mut() else {
-            return false;
+            return Err(future);
         };
         queue.push((id, future, lifetime));
         // Published under the lock, so a reader that sees this count can take
@@ -11341,7 +11344,7 @@ impl IoContext {
         self.handed_len.store(queue.len(), Ordering::Release);
         drop(handed);
         self.handed_wake.notify_one();
-        true
+        Ok(())
     }
 
     /// Whether a foreign turn has left this event an op, without locking.
@@ -11674,11 +11677,13 @@ impl IoContextRegistryForTest {
     /// only stores it, so nothing here polls it.
     #[doc(hidden)]
     pub fn hand_pending_op(&self, context: &Arc<IoContext>, id: u64) -> bool {
-        context.hand_op(
-            id,
-            Box::pin(std::future::pending()),
-            asyncrt::OpLifetime::Handler,
-        )
+        context
+            .hand_op(
+                id,
+                Box::pin(std::future::pending()),
+                asyncrt::OpLifetime::Handler,
+            )
+            .is_ok()
     }
 
     /// The op ids `context` still holds for a driver that has not taken them.
