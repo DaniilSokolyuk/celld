@@ -98,6 +98,9 @@ export class Cell extends DurableObject {
       .then(() => this.ctx.storage.transaction(() => {}))
       .then(() => { outcomes[name] = "committed"; }, (error) => { outcomes[name] = error.message; }));
   }
+  // The transaction starts in the turn of `block`, and queues for its gate.
+  async parked() { await new Promise((resolve) => { this.release = resolve; }); await this.add("p"); }
+  block(ms) { this.ctx.blockConcurrencyWhile(() => sleep(ms)); this.release(); }
   outcome(name) { return outcomes[name] ?? "none"; }
 
   // Without the public request's id, an event ends as soon as it is idle.
@@ -221,5 +224,36 @@ async fn a_transaction_queued_behind_an_event_that_expires_is_refused() {
         ),
         "{}",
         dev.log()
+    );
+}
+
+/// The event of a transaction can expire while the transaction still waits
+/// for a gate that another event's block holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_retired_before_it_starts_gives_its_place_back() {
+    let dev = Dev::start(CONFIG, WORKER, &[("CELLD_HANDLER_BUDGET_S", "2")]).await;
+    let (parked, _) = tokio::join!(dev.get("/retired/parked"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let blocked = dev.get("/retired/block/3000").await;
+        assert_eq!(blocked.0, 200, "{blocked:?}\n{}", dev.log());
+    });
+    assert!(
+        parked.0 == 500 && parked.1.contains("budget"),
+        "{parked:?}\n{}",
+        dev.log()
+    );
+    // The block of the other event ends.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let started = Instant::now();
+    let next = dev.get("/retired/pair").await;
+    assert_eq!(next.0, 200, "{next:?}\n{}", dev.log());
+    assert!(started.elapsed() < Duration::from_secs(1), "{started:?}");
+    assert_eq!(
+        dev.get("/retired/state").await,
+        (
+            200,
+            "a ok,b ok,p: the cell event ended before its transaction could start | a=0,b=1,n=2"
+                .to_string()
+        )
     );
 }
