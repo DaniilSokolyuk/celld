@@ -1,0 +1,198 @@
+//! A node keeps the owner record of a cell whose last writes it has not proved
+//! to be in the bucket. A peer that claims a released record restores from the
+//! bucket alone, so a release before the proof loses acknowledged writes.
+
+use celld_logic::pressure::PressureConfig;
+use celld_logic::{
+    on_event, CasOutcome, Config, Effect, Event, Failure, OwnerRecord, OwnershipOnEvict, Phase,
+    RequestError, RestoreOutcome, State,
+};
+use std::collections::VecDeque;
+
+const NODE: &str = "node";
+const CELL: &str = "Room:a";
+const QUEUE: &str = "__Queue:jobs";
+
+fn config() -> Config {
+    Config {
+        max_resident: 64,
+        max_activations: 64,
+        max_evictions: 2,
+        max_releases: 2,
+        max_outbound_websockets: 1,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        require_node_lease: false,
+        peer_protocol: 1,
+        operation_deadline_ms: None,
+        owner_log_recovery_backoff_ms: 1_000,
+        owner_log_recovery_attempts: 1,
+        alarm_resident_ms: 60_000,
+        idle_evict_ms: None,
+        pressure: PressureConfig::default(),
+    }
+}
+
+/// A shell which answers every effect at once with success, except the ones a
+/// test makes it fail or hold.
+struct Shell {
+    state: State,
+    /// The epoch that the bucket's record names this node at.
+    owned: Option<u64>,
+    fail_restore: bool,
+    fail_start: bool,
+    next_request: u64,
+    /// Every effect since the last `clear`, in order.
+    log: Vec<Effect>,
+}
+
+impl Shell {
+    fn new() -> Self {
+        Self {
+            state: State::new(NODE, config()),
+            owned: None,
+            fail_restore: false,
+            fail_start: false,
+            next_request: 1,
+            log: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, event: Event) {
+        let mut events = VecDeque::from([event]);
+        while let Some(event) = events.pop_front() {
+            for effect in on_event(&mut self.state, event) {
+                self.log.push(effect.clone());
+                events.extend(self.answer(effect));
+            }
+            self.state.validate().expect("the state is consistent");
+        }
+    }
+
+    fn answer(&mut self, effect: Effect) -> Option<Event> {
+        Some(match effect {
+            Effect::ReadOwner { op, .. } => Event::OwnerRead {
+                op,
+                now_ms: 1,
+                result: Ok(self.owned.map(|epoch| OwnerRecord {
+                    node: Some(NODE.into()),
+                    epoch,
+                    etag: format!("e{epoch}"),
+                })),
+            },
+            Effect::CasOwner { op, epoch, .. } => {
+                self.owned = Some(epoch);
+                Event::OwnerCasCompleted {
+                    op,
+                    result: Ok(CasOutcome::Applied),
+                }
+            }
+            Effect::Restore { op, .. } => Event::RestoreCompleted {
+                op,
+                result: if self.fail_restore {
+                    Err(Failure::Definite)
+                } else {
+                    Ok(RestoreOutcome {
+                        restored: false,
+                        alarm: None,
+                    })
+                },
+            },
+            Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
+                op,
+                isolate: None,
+                generation: self.state.current_generation(),
+                result: if self.fail_start {
+                    Err(Failure::Definite)
+                } else {
+                    Ok(())
+                },
+            },
+            Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
+            Effect::EnsureDurable { op, .. } => Event::DurabilityChecked { op, result: Ok(()) },
+            Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
+            Effect::Complete {
+                request,
+                result: Ok(_),
+            } => Event::ActivityFinished { request },
+            _ => return None,
+        })
+    }
+
+    /// Send one request and return what the node answered, if it did.
+    fn request(&mut self, cell: &str) -> Option<Result<(), RequestError>> {
+        let request = self.next_request;
+        self.next_request += 1;
+        self.send(Event::RequestAt {
+            request,
+            cell: cell.into(),
+            now_mono_ms: request,
+        });
+        self.log.iter().find_map(|effect| match effect {
+            Effect::Complete {
+                request: answered,
+                result,
+            } if *answered == request => Some(result.clone().map(|_| ())),
+            _ => None,
+        })
+    }
+
+    fn releases(&self) -> usize {
+        self.count(|effect| matches!(effect, Effect::ReleaseOwner { .. }))
+    }
+
+    fn count(&self, matches: impl Fn(&Effect) -> bool) -> usize {
+        self.log.iter().filter(|effect| matches(effect)).count()
+    }
+
+    fn is_dormant(&self, cell: &str) -> bool {
+        matches!(self.state.phase(cell), Some(Phase::Dormant { .. }))
+    }
+}
+
+/// A node whose one cell is dormant after a restore that failed.
+fn after_a_failed_restore(cell: &str) -> Shell {
+    let mut shell = Shell::new();
+    shell.fail_restore = true;
+    assert_eq!(shell.request(cell), Some(Err(RequestError::RestoreFailed)));
+    assert!(shell.is_dormant(cell));
+    shell
+}
+
+#[test]
+fn the_drain_keeps_a_cell_whose_restore_failed() {
+    for cell in [CELL, QUEUE] {
+        let mut shell = after_a_failed_restore(cell);
+        shell.send(Event::ReleaseAll);
+        assert_eq!(shell.releases(), 0, "{cell} was released");
+        assert!(shell.is_dormant(cell));
+    }
+}
+
+#[test]
+fn the_balancer_keeps_a_cell_whose_restore_failed() {
+    let mut shell = after_a_failed_restore(CELL);
+    shell.send(Event::Rebalance { cells: 4 });
+    assert_eq!(shell.releases(), 0);
+}
+
+#[test]
+fn a_draining_node_refuses_a_request_for_a_cell_it_keeps() {
+    let mut shell = after_a_failed_restore(CELL);
+    shell.send(Event::ReleaseAll);
+    assert_eq!(
+        shell.request(CELL),
+        Some(Err(RequestError::NodeUnavailable)),
+        "no successor will answer the request"
+    );
+}
+
+#[test]
+fn a_restore_that_succeeds_makes_the_cell_movable_again() {
+    let mut shell = after_a_failed_restore(CELL);
+    shell.fail_restore = false;
+    assert_eq!(shell.request(CELL), Some(Ok(())));
+    shell.send(Event::Evict { cell: CELL.into() });
+    assert!(shell.is_dormant(CELL));
+    shell.send(Event::Rebalance { cells: 1 });
+    assert_eq!(shell.releases(), 1);
+}
