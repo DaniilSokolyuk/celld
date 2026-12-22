@@ -1204,18 +1204,27 @@ impl CellRouteTiming {
 /// error. Neither this await nor the core's `Cleaning` phase has an overall
 /// timeout. A pending release must not trigger a restart against a database
 /// that the old runtime can still own; it can keep the eviction reply pending.
-async fn report_stopped_when_released<F, Fut>(
+///
+/// The retries back off exponentially. `pause` waits out one delay, and
+/// returns true when an abandon request ended it early. The loop then only
+/// tries the release again: the release knows whether the eviction can still
+/// be abandoned, and the loop does not.
+async fn report_stopped_when_released<F, Fut, P, PauseFut>(
     op: OpId,
     cell: String,
     epoch: u64,
     event: &'static str,
     deadline_mono_ms: Option<u64>,
+    mut pause: P,
     mut release: F,
 ) -> CompletedEffect
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
+    P: FnMut(std::time::Duration) -> PauseFut,
+    PauseFut: std::future::Future<Output = bool>,
 {
+    let mut backoff_ms = crate::replication::CELL_RELEASE_RETRY_BASE_MS;
     while let Err(error) = release().await {
         // An abandoned eviction is the one failure that must not be retried.
         // The cell is resident at its own epoch with a request waiting on it,
@@ -1232,7 +1241,9 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
         }
-        if deadline_mono_ms.is_some_and(|deadline| crate::asyncrt::mono_ms() >= deadline) {
+        let remaining_ms =
+            deadline_mono_ms.map(|deadline| deadline.saturating_sub(crate::asyncrt::mono_ms()));
+        if remaining_ms == Some(0) {
             tracing::warn!(
                 event,
                 %cell,
@@ -1242,19 +1253,39 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopFailed { op });
         }
+        let delay_ms = remaining_ms.map_or(backoff_ms, |remaining| backoff_ms.min(remaining));
         tracing::warn!(
             event,
             %cell,
             epoch,
             %error,
+            retry_in_ms = delay_ms,
             "the host did not release the cell; retrying before reporting it stopped"
         );
-        crate::asyncrt::sleep(std::time::Duration::from_millis(
-            crate::replication::CELL_RELEASE_RETRY_BASE_MS,
-        ))
-        .await;
+        backoff_ms = if pause(std::time::Duration::from_millis(delay_ms)).await {
+            // A request waits for the cell now, so start over from the
+            // shortest delay.
+            crate::replication::CELL_RELEASE_RETRY_BASE_MS
+        } else {
+            (backoff_ms * 2).min(crate::replication::CELL_RELEASE_RETRY_MAX_MS)
+        };
     }
     CompletedEffect::plain(Event::RuntimeStopped { op })
+}
+
+/// Wait out one release backoff. Return true when an abandon request ended it
+/// early.
+async fn pause_release(
+    delay: std::time::Duration,
+    abandon: Option<Arc<crate::replication::EvictionAbandon>>,
+) -> bool {
+    match abandon {
+        Some(signal) => crate::asyncrt::timeout(delay, signal.woken()).await.is_ok(),
+        None => {
+            crate::asyncrt::sleep(delay).await;
+            false
+        }
+    }
 }
 
 fn mono_elapsed_us(started_mono_ms: u64) -> u64 {
@@ -4010,6 +4041,7 @@ impl Actor {
                             epoch,
                             "generation_swap_out_retry",
                             None,
+                            |delay| pause_release(delay, None),
                             move || {
                                 let runtime = runtime.clone();
                                 let cell = released.clone();
@@ -4040,6 +4072,7 @@ impl Actor {
                         self.eviction_abandons.insert(op, signal.clone());
                         signal
                     });
+                    let pause_abandon = abandon.clone();
                     let stop_mode = match cause {
                         StopCause::Evict { rebalance } => crate::runtime::StopMode::Evict {
                             preserve_local: !rebalance,
@@ -4071,6 +4104,7 @@ impl Actor {
                             epoch,
                             "stop_runtime_retry",
                             deadline_mono_ms,
+                            move |delay| pause_release(delay, pause_abandon.clone()),
                             move || {
                                 let runtime = runtime.clone();
                                 let cell = released.clone();
@@ -4087,7 +4121,7 @@ impl Actor {
                 // The stop may already have passed the point where it can
                 // stop, or may already have finished. Either way this only
                 // sets a bit that `LtxRepl::evict` reads at the points where
-                // it can still act on it.
+                // it can still act on it, and ends a release backoff early.
                 if let Some(signal) = self.eviction_abandons.get(&op) {
                     signal.request();
                     tracing::info!(
@@ -4420,3 +4454,184 @@ fn apply_core_event(state: &mut ActorState, event: Event) -> Vec<Effect> {
 
 #[cfg(all(test, celld_internal_tests))]
 include!(env!("CELLD_INTERNAL_ACTOR_OBSERVERS"));
+
+// The simulated asyncrt of an internal test build has no host handle.
+#[cfg(all(test, not(celld_internal_tests)))]
+mod release_retry_tests {
+    use super::*;
+    use crate::replication::{EvictionAbandon, EvictionAbandoned};
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    const OP: OpId = 7;
+    /// Far longer than any test may take: only a wakeup can end this pause.
+    const LONG: Duration = Duration::from_secs(3_600);
+
+    /// The process domain keeps one runtime for the whole test binary.
+    fn install_domain() {
+        static DOMAIN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        DOMAIN.get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            crate::asyncrt::set_host_handle(runtime.handle().clone());
+            runtime
+        });
+    }
+
+    async fn run<F, Fut, P, PauseFut>(deadline: Option<u64>, pause: P, release: F) -> Event
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+        P: FnMut(Duration) -> PauseFut,
+        PauseFut: Future<Output = bool>,
+    {
+        let stop =
+            report_stopped_when_released(OP, "cell".into(), 1, "test", deadline, pause, release);
+        crate::asyncrt::timeout(Duration::from_secs(10), stop)
+            .await
+            .expect("the release loop did not finish")
+            .event
+    }
+
+    /// What `LtxRepl::evict` answers before its handoff snapshot.
+    fn evict(signal: &EvictionAbandon) -> anyhow::Result<()> {
+        if signal.requested() {
+            return Err(anyhow::Error::new(EvictionAbandoned {
+                cell: "cell".into(),
+                epoch: 1,
+            }));
+        }
+        Err(anyhow::anyhow!("the host keeps the cell"))
+    }
+
+    /// Fail `failures` releases and return the delays that the loop asked
+    /// for. No time passes. `woken_at` names the pause that a request ends.
+    async fn delays_ms(failures: usize, woken_at: Option<usize>) -> Vec<u64> {
+        install_domain();
+        let delays = RefCell::new(Vec::new());
+        let attempts = Cell::new(0);
+        let event = run(
+            None,
+            |delay| {
+                delays.borrow_mut().push(delay.as_millis() as u64);
+                std::future::ready(woken_at == Some(delays.borrow().len()))
+            },
+            || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(if attempts.get() > failures {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("the host keeps the cell"))
+                })
+            },
+        )
+        .await;
+        assert_eq!(event, Event::RuntimeStopped { op: OP });
+        delays.into_inner()
+    }
+
+    #[tokio::test]
+    async fn failed_releases_back_off_up_to_the_cap() {
+        assert_eq!(
+            delays_ms(10, None).await,
+            [50, 100, 200, 400, 800, 1_600, 3_200, 5_000, 5_000, 5_000]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wakeup_restarts_the_backoff() {
+        assert_eq!(delays_ms(6, Some(4)).await, [50, 100, 200, 400, 50, 100]);
+    }
+
+    #[tokio::test]
+    async fn a_request_during_a_backoff_abandons_the_eviction_at_once() {
+        install_domain();
+        let signal = Arc::new(EvictionAbandon::default());
+        let attempts = Cell::new(0);
+        let pausing = Cell::new(false);
+        let stop = run(
+            None,
+            |_| {
+                pausing.set(true);
+                pause_release(LONG, Some(signal.clone()))
+            },
+            || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(evict(&signal))
+            },
+        );
+        let request = async {
+            while !pausing.get() {
+                tokio::task::yield_now().await;
+            }
+            signal.request();
+        };
+        let (event, ()) = tokio::join!(stop, request);
+        assert_eq!(event, Event::RuntimeStopCancelled { op: OP });
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_before_the_backoff_starts_is_not_lost() {
+        install_domain();
+        let signal = Arc::new(EvictionAbandon::default());
+        let attempts = Cell::new(0);
+        let event = run(
+            None,
+            |_| pause_release(LONG, Some(signal.clone())),
+            || {
+                attempts.set(attempts.get() + 1);
+                let result = evict(&signal);
+                // The request lands after `evict` read the signal.
+                signal.request();
+                std::future::ready(result)
+            },
+        )
+        .await;
+        assert_eq!(event, Event::RuntimeStopCancelled { op: OP });
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_request_ends_only_one_backoff() {
+        install_domain();
+        let short = Duration::from_millis(5);
+        let signal = Arc::new(EvictionAbandon::default());
+        assert!(!pause_release(short, Some(signal.clone())).await);
+        assert!(!pause_release(short, Some(signal.clone())).await);
+        signal.request();
+        signal.request();
+        let long = pause_release(LONG, Some(signal.clone()));
+        assert_eq!(
+            crate::asyncrt::timeout(Duration::from_secs(10), long).await,
+            Ok(true)
+        );
+        // A release that still fails must not turn the loop into a spin.
+        signal.request();
+        assert!(!pause_release(short, Some(signal.clone())).await);
+    }
+
+    #[tokio::test]
+    async fn the_backoff_does_not_overshoot_the_deadline() {
+        install_domain();
+        const BUDGET_MS: u64 = 200;
+        let delays = RefCell::new(Vec::new());
+        let deadline = crate::asyncrt::mono_ms() + BUDGET_MS;
+        let event = run(
+            Some(deadline),
+            |delay| {
+                delays.borrow_mut().push(delay.as_millis() as u64);
+                pause_release(delay, None)
+            },
+            || std::future::ready(Err(anyhow::anyhow!("the host keeps the cell"))),
+        )
+        .await;
+        assert_eq!(event, Event::RuntimeStopFailed { op: OP });
+        // Without the limit the third delay alone would be 200 ms.
+        let total: u64 = delays.borrow().iter().sum();
+        assert!(total <= BUDGET_MS, "{delays:?}");
+    }
+}
