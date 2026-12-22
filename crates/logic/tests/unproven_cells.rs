@@ -344,3 +344,18 @@ fn a_failed_swap_restart_proves_the_cell_before_its_next_epoch() {
 
     assert_eq!(shell.request(CELL), Some(Ok(())));
 }
+
+#[test]
+fn a_failed_first_start_closes_the_database_before_the_cell_parks() {
+    let mut shell = Shell::new();
+    shell.fail_start = true;
+    shell.hold_stops = true;
+    assert_eq!(shell.request(CELL), Some(Err(RequestError::RuntimeFailed)));
+    assert_eq!(shell.count(is_cleanup), 1, "the database stays open");
+    assert!(!shell.is_dormant(CELL));
+
+    shell.finish_held_stop();
+
+    assert!(shell.is_dormant(CELL));
+    assert_eq!(shell.state.occupied(), 0);
+}
