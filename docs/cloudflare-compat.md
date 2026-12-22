@@ -110,6 +110,10 @@ The `tail` and `email` handlers are unavailable.
 - A tunneled connection forwards the owner's Close without an additional Close.
   If the owner connection fails between frames before a Close, the ingress sends
   code 1012. If a frame is incomplete, the ingress closes the transport instead.
+- An outbound WebSocket uses the proxy from the environment, as `fetch()` does.
+  `wss:` follows `HTTPS_PROXY` and `ws:` follows `HTTP_PROXY`. Both go through a
+  `CONNECT` tunnel, so the proxy must permit `CONNECT` to the destination port.
+  See [TCP sockets](#tcp-sockets) for the limits.
 - `acceptWebSocket()` throws above 90 percent of the V8 heap limit.
 - A response with a WebSocket to a request without `Upgrade: websocket` fails,
   as in workerd. A Durable Object's `stub.fetch()` call then rejects, and an
@@ -183,6 +187,13 @@ celld provides an always-miss cache because it has no shared edge cache.
   This extends trust for all Workers on the node using `cloudflare:sockets`
   with `secureTransport: "on"` or `startTls()`. It does not change the trust
   store for `fetch()`, WebSockets, or fleet storage.
+- `connect()` opens a `CONNECT` tunnel through `HTTPS_PROXY`, with or without
+  TLS, unless `NO_PROXY` matches the host. The proxy resolves the host name.
+  `remoteAddress` is then `null`. The proxy URL must use `http://`: a socket
+  fails if the proxy is an `https://` or SOCKS proxy. The proxy has 10 seconds
+  to answer.
+- A socket to a container port follows the same rules. Add the container
+  addresses to `NO_PROXY`.
 - celld does not block the destination ports that Cloudflare blocks. The fleet
   network controls the egress policy.
 

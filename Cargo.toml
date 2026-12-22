@@ -76,7 +76,7 @@ h2 = "0.4.18"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 httpdate = "1"
 lol_html = "3.0"
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["client-proxy", "tokio"] }
 libc = "0.2"
 lz4_flex = { version = "0.11", features = ["frame"] }
 md-5 = "0.10"

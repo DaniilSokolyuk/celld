@@ -82,6 +82,7 @@ pub mod node_log;
 pub(crate) mod operator_cell;
 #[doc(hidden)]
 pub mod otlp;
+pub(crate) mod outbound;
 pub mod ownership_store;
 pub mod peer_auth;
 pub mod peer_probe;

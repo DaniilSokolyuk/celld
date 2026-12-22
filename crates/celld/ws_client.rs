@@ -132,9 +132,12 @@ pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
         None => url.path().to_string(),
     };
 
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+    // The cause stays in the message because `Error` prints only the outermost
+    // one, and a proxy's refusal has to reach the application.
+    let tcp = crate::outbound::connect(&host, port, tls)
         .await
-        .with_context(|| format!("connect {authority}"))?;
+        .map_err(|error| anyhow!("connect {authority}: {error}"))?
+        .stream;
     let stream: Box<dyn Stream> = if tls {
         let name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|_| anyhow!("invalid TLS server name: {host}"))?;

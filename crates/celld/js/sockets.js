@@ -76,7 +76,8 @@
       this._opened = opening.then((info) => {
         this._id = info.id;
         return {
-          remoteAddress: info.remoteAddress ?? undefined,
+          // null through a proxy: the peer is the proxy, not the host.
+          remoteAddress: info.remoteAddress,
           localAddress: info.localAddress ?? undefined,
         };
       });
