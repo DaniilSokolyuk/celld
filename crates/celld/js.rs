@@ -743,18 +743,62 @@ impl std::fmt::Display for RedirectSubrequestLimit {
 
 impl std::error::Error for RedirectSubrequestLimit {}
 
+/// What a failed `fetch()` tells the Worker and the trace: the request that
+/// failed, then the root cause.
+///
+/// Like a socket error from `outbound`, it names neither the proxy nor its
+/// credentials. The errors never hold the credentials we send, so only text
+/// that a peer supplied could show them, and `fetch_error_cause` stops above
+/// that.
 fn fetch_request_error(error: &reqwest::Error) -> String {
-    let mut source: &(dyn std::error::Error + 'static) = error;
+    let mut root: &(dyn std::error::Error + 'static) = error;
     loop {
-        if let Some(limit) = source.downcast_ref::<RedirectSubrequestLimit>() {
+        if let Some(limit) = root.downcast_ref::<RedirectSubrequestLimit>() {
             return limit.0.clone();
         }
-        let Some(next) = source.source() else {
-            return format!("fetch: {error}");
+        let Some(cause) = fetch_error_cause(root) else {
+            break;
         };
-        source = next;
+        root = cause;
     }
+    use rustls::{CertificateError, Error::InvalidCertificate};
+    let root = match root.downcast_ref::<rustls::Error>() {
+        // An `https://` proxy has a certificate too, and the context spells
+        // out the proxy's name.
+        Some(InvalidCertificate(CertificateError::NotValidForNameContext { .. })) => {
+            InvalidCertificate(CertificateError::NotValidForName).to_string()
+        }
+        _ => root.to_string(),
+    };
+    let message = format!("fetch: {error}");
+    if message.contains(&root) {
+        return message;
+    }
+    format!("{message}: {root}")
 }
+
+/// The error behind `error`, unless its text may come from the peer.
+fn fetch_error_cause<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    // `source()` of an I/O error skips the error that it wraps.
+    if let Some(error) = error.downcast_ref::<std::io::Error>() {
+        return error.get_ref().map(|cause| cause as _);
+    }
+    let cause = error.source()?;
+    // An HTTP/2 error prints the debug data of a GOAWAY frame, where a proxy
+    // can repeat the credentials it got. hyper's own text is fixed. A user
+    // error is the request body's, so it does not come from the peer.
+    let fixed_text = error
+        .downcast_ref::<hyper::Error>()
+        .is_none_or(|error| error.is_user())
+        || cause.is::<hyper::Error>()
+        || cause.is::<std::io::Error>();
+    fixed_text.then_some(cause)
+}
+
+#[cfg(test)]
+mod fetch_error_tests;
 
 #[doc(hidden)]
 pub mod websocket;

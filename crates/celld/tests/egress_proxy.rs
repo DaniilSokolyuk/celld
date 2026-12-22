@@ -604,6 +604,73 @@ fn a_refused_tunnel_is_a_clear_error() {
     });
 }
 
+/// A loopback port without a listener, and what the system says about it. The
+/// error number differs between systems.
+async fn closed_port() -> (u16, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let error = TcpStream::connect(("127.0.0.1", port)).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    (port, error.to_string())
+}
+
+#[test]
+fn a_failed_fetch_says_why() {
+    run(async {
+        let (_root, node) = node(&[]).await;
+        let (port, refused) = closed_port().await;
+        let reply = node.call("fetch", &format!("127.0.0.1:{port}")).await;
+        let error = reply["error"].as_str().unwrap();
+        let expected = format!(
+            "fetch: error sending request for url (http://127.0.0.1:{port}/plain): {refused}"
+        );
+        assert!(error.contains(&expected), "{error}");
+    });
+}
+
+#[test]
+fn a_fetch_that_the_proxy_fails_says_why_without_naming_it() {
+    run(async {
+        let proxy = Proxy::start().await;
+        let (_root, proxied) = proxied_node(&proxy).await;
+        let (port, refused) = closed_port().await;
+        let unreachable = format!("http://user:{PASSWORD_IN_URL}@127.0.0.1:{port}");
+        let (_root, cut_off) =
+            node(&[("HTTPS_PROXY", &unreachable), ("HTTP_PROXY", &unreachable)]).await;
+        let proxy_port = proxy.address.port();
+        // `Node::call` checks the reply and the log for the password.
+        for (node, port, action, host, cause) in [
+            (&cut_off, port, "fetch", "ws.test", refused.as_str()),
+            (&cut_off, port, "fetch:https", "ws.test", refused.as_str()),
+            (
+                &proxied,
+                proxy_port,
+                "fetch:https",
+                "refuse-407.test",
+                "tunnel error: proxy authorization required",
+            ),
+            (
+                &proxied,
+                proxy_port,
+                "fetch:https",
+                "refuse-403.test",
+                "tunnel error: unsuccessful",
+            ),
+        ] {
+            let reply = node.call(action, &format!("{host}:81")).await;
+            let error = reply["error"].as_str().unwrap();
+            assert!(error.contains(&format!("/plain): {cause}")), "{error}");
+            assert!(!error.contains("user"), "{error}");
+            assert!(!error.contains(&format!("127.0.0.1:{port}")), "{error}");
+        }
+        assert_eq!(
+            proxy.take(),
+            ["CONNECT refuse-407.test:81", "CONNECT refuse-403.test:81"]
+        );
+    });
+}
+
 #[test]
 fn a_failed_websocket_always_says_why() {
     run(async {
