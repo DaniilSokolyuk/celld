@@ -200,6 +200,8 @@ celld provides an always-miss cache because it has no shared edge cache.
   `remoteAddress` is then `null`. The proxy URL must use `http://`: a socket
   fails if the proxy is an `https://` or SOCKS proxy. The proxy has 10 seconds
   to answer.
+- The proxy must forward a half-close. If it closes both directions when the
+  application closes `writable`, the rest of the reply is lost.
 - The `CONNECT` request has an `X-Celld-Socket` header, so that the proxy can
   apply a different policy to each kind of socket. The value is `connect` for
   `connect()`, with or without TLS, and `websocket` for `new WebSocket()` and for
