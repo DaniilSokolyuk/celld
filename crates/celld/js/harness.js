@@ -10479,6 +10479,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       __sockets.set(this._id, this);
       const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
       __registerWaitUntil(connection);
+      this._connection = connection;
       if (this._polled) this._startPump();
       connection.then((protocol) => {
         if (this.readyState === WebSocket.READY_STATE_CLOSING) {
@@ -10532,6 +10533,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           this.dispatchEvent(new Event("open"));
         }
       } else {
+        // A failed connection also ends this queue, and either can arrive
+        // first. Only the connection knows the reason, so it reports first.
+        if (this.readyState === WebSocket.READY_STATE_CONNECTING)
+          await this._connection?.catch(() => {});
         const info = JSON.parse(new TextDecoder().decode(body));
         this._dispatchClose(info.code, info.reason, info.wasClean);
         return;

@@ -44,6 +44,18 @@ const exchange = async (socket, text, length = text.length) => {
 let held;
 
 const actions = {
+  // The reasons that many failed sockets give, without repeats.
+  async refusals(at) {
+    const attempts = Array.from({ length: 200 }, () => open(`ws://${at}/`).then(
+      () => "opened", (error) => error.message));
+    return { reasons: [...new Set(await Promise.all(attempts))] };
+  },
+  // Ends the event while the socket is still opening.
+  async abandon(at) {
+    connect(at);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return {};
+  },
   async hold(at) {
     held = await open(`ws://${at}/`);
     return {};

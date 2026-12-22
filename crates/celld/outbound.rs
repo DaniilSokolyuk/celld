@@ -115,7 +115,7 @@ pub async fn connect(host: &str, port: u16, socket: Socket) -> std::io::Result<C
         .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
     let Some(proxy) = PROXIES.get_or_init(Matcher::from_env).intercept(&target) else {
         return Ok(Connection {
-            stream: TcpStream::connect((host, port)).await?,
+            stream: TcpStream::connect((unbracketed(host), port)).await?,
             proxied: false,
         });
     };
@@ -136,6 +136,13 @@ pub async fn connect(host: &str, port: u16, socket: Socket) -> std::io::Result<C
     })
 }
 
+/// A URL writes an IPv6 address in brackets, and the resolver takes it without.
+fn unbracketed(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 async fn tunnel(proxy: &Intercept, authority: &str, socket: Socket) -> std::io::Result<TcpStream> {
     let uri = proxy.uri();
     if uri.scheme() != Some(&Scheme::HTTP) {
@@ -147,8 +154,7 @@ async fn tunnel(proxy: &Intercept, authority: &str, socket: Socket) -> std::io::
             ),
         ));
     }
-    let host = uri.host().unwrap_or_default();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = unbracketed(uri.host().unwrap_or_default());
     let mut stream = TcpStream::connect((host, uri.port_u16().unwrap_or(80)))
         .await
         .map_err(|error| Error::new(error.kind(), format!("connect to proxy: {error}")))?;

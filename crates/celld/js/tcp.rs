@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
@@ -54,6 +55,32 @@ fn next_id() -> u64 {
 /// abandoned socket cannot outlive its event. Idempotent.
 pub(super) fn free(id: u64) {
     registry().lock().unwrap().remove(&id);
+}
+
+/// The event that owns a socket, held from before the socket opens.
+struct Owner(Weak<IoContext>);
+
+impl Owner {
+    fn claim(id: u64) -> Self {
+        let context = current_context();
+        context.tcp_sockets.lock().unwrap().push(id);
+        Self(Arc::downgrade(&context))
+    }
+
+    /// Register the open stream, unless the event ended first. The event frees
+    /// its sockets once, so a later entry would hold the connection open for
+    /// the life of the process.
+    fn insert(&self, id: u64, stream: Duplex) -> Result<(), String> {
+        let ended = || "the event ended before the socket opened".to_string();
+        let context = self.0.upgrade().ok_or_else(ended)?;
+        // Held across the insert, so `close_sockets` runs before or after it.
+        let sockets = context.tcp_sockets.lock().unwrap();
+        if !sockets.contains(&id) {
+            return Err(ended());
+        }
+        insert(id, stream);
+        Ok(())
+    }
 }
 
 fn insert(id: u64, stream: Duplex) {
@@ -174,7 +201,7 @@ pub(super) fn op_tcp_connect(
     // The id exists before the connection does, so the request context
     // can own the socket even if the event ends mid-connect.
     let id = next_id();
-    current_context().tcp_sockets.lock().unwrap().push(id);
+    let owner = Owner::claim(id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Tcp);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
@@ -199,7 +226,7 @@ pub(super) fn op_tcp_connect(
             let host = request.expected_host.unwrap_or(request.hostname);
             stream = handshake(stream, host).await?;
         }
-        insert(id, stream);
+        owner.insert(id, stream)?;
         Ok::<String, String>(
             serde_json::json!({
                 "id": id,
@@ -311,7 +338,7 @@ pub(super) fn op_tcp_starttls(
         Err(error) => return loader_throw(scope, &format!("startTls(): {error}")),
     };
     let new_id = next_id();
-    current_context().tcp_sockets.lock().unwrap().push(new_id);
+    let owner = Owner::claim(new_id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Tcp);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
@@ -324,7 +351,7 @@ pub(super) fn op_tcp_starttls(
         let write = socket.write.lock().await.take().ok_or("socket is closed")?;
         let stream = read.unsplit(write);
         let stream = handshake(stream, request.host).await?;
-        insert(new_id, stream);
+        owner.insert(new_id, stream)?;
         Ok::<String, String>(serde_json::json!({ "id": new_id }).to_string())
     });
     rv.set(promise_for(scope, async_id));
