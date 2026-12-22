@@ -103,7 +103,13 @@ const actions = {
     const response = await fetch(`http://${at}/plain`);
     return { status: response.status, host: response.headers.get("x-host") };
   },
-  // Each way that an application can put its own `Host` on a request.
+  async redirect(at) {
+    const headers = { Host: "forged.test", "Proxy-Authorization": "Basic Zm9yZ2Vk" };
+    const response = await fetch(`http://${at}/redirect`, { headers });
+    return { status: response.status, host: response.headers.get("x-host") };
+  },
+  // Each way that an application can put its own `Host` on a request, or claim
+  // the proxy's credentials.
   async host(at, form, incoming) {
     const url = `http://${at}/plain`;
     const forged = new Headers();
@@ -112,6 +118,7 @@ const actions = {
       init: () => fetch(url, { headers: { Host: "forged.test" } }),
       headers: () => fetch(new Request(url, { headers: forged })),
       incoming: () => fetch(url, incoming),
+      proxy: () => fetch(url, { headers: { "proxy-AUTHORIZATION": "Basic Zm9yZ2Vk" } }),
       argument: () => fetch(url, { headers: { Host: "forged.test" } }, true),
     }[form]();
     return { status: response.status, host: response.headers.get("x-host") };
