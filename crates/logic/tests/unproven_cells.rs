@@ -42,6 +42,9 @@ struct Shell {
     fail_start: bool,
     /// The next claim lands, but its answer is lost and its caller leaves.
     lose_claim: bool,
+    /// Stops wait here for the test instead of completing.
+    hold_stops: bool,
+    held_stop: Option<u64>,
     next_request: u64,
     /// Every effect since the last `clear`, in order.
     log: Vec<Effect>,
@@ -55,6 +58,8 @@ impl Shell {
             fail_restore: false,
             fail_start: false,
             lose_claim: false,
+            hold_stops: false,
+            held_stop: None,
             next_request: 1,
             log: Vec::new(),
         }
@@ -122,6 +127,10 @@ impl Shell {
             },
             Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
             Effect::EnsureDurable { op, .. } => Event::DurabilityChecked { op, result: Ok(()) },
+            Effect::StopRuntime { op, .. } if self.hold_stops => {
+                self.held_stop = Some(op);
+                return None;
+            }
             Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
             Effect::Complete {
                 request,
@@ -147,6 +156,29 @@ impl Shell {
             } if *answered == request => Some(result.clone().map(|_| ())),
             _ => None,
         })
+    }
+
+    /// Serve a new generation, so that the resident cell swaps to it.
+    fn change_generation(&mut self) {
+        self.send(Event::GenerationChanged {
+            generation: self.state.current_generation() + 1,
+            now_mono_ms: self.next_request,
+            max_age_ms: 3_600_000,
+            eager_classes: Vec::new(),
+        });
+    }
+
+    fn finish_held_stop(&mut self) {
+        self.hold_stops = false;
+        let op = self.held_stop.take().expect("a stop is held");
+        self.send(Event::RuntimeStopped { op });
+    }
+
+    fn position(&self, matches: impl Fn(&Effect) -> bool) -> usize {
+        self.log
+            .iter()
+            .position(matches)
+            .unwrap_or_else(|| panic!("no such effect in {:#?}", self.log))
     }
 
     fn releases(&self) -> usize {
@@ -241,4 +273,21 @@ fn a_restore_after_an_unrestored_claim_makes_the_cell_movable_again() {
     shell.send(Event::Evict { cell: CELL.into() });
     shell.send(Event::Rebalance { cells: 1 });
     assert_eq!(shell.releases(), 1);
+}
+
+#[test]
+fn a_drain_proves_a_cell_it_caught_between_the_halves_of_a_swap() {
+    let mut shell = Shell::new();
+    assert_eq!(shell.request(CELL), Some(Ok(())));
+    shell.hold_stops = true;
+    shell.change_generation();
+    shell.send(Event::ReleaseAll);
+    shell.log.clear();
+
+    shell.finish_held_stop();
+
+    let restart = shell.position(|effect| matches!(effect, Effect::StartRuntime { .. }));
+    let proof = shell.position(|effect| matches!(effect, Effect::EnsureDurable { .. }));
+    let release = shell.position(|effect| matches!(effect, Effect::ReleaseOwner { .. }));
+    assert!(restart < proof && proof < release);
 }
