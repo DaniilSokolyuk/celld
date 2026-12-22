@@ -42,6 +42,24 @@ const io = async (kind, env, upstream) => {
 export class Cell extends DurableObject {
   state = "idle";
   ping() { return "ok"; }
+  // "run" leaves a transaction that a later message drives. The transaction
+  // waits for a timer that belongs to "run", whose own timer has ended.
+  webSocketMessage(socket, message) {
+    if (message === "continue") return this.resume();
+    let arm;
+    const timer = new Promise((resolve) => { arm = resolve; }).then(() => sleep(10));
+    const resumed = new Promise((resolve) => { this.resume = resolve; });
+    this.ctx.waitUntil((async () => {
+      await resumed;
+      await this.ctx.storage.transaction(async () => {
+        await sleep(600);
+        arm();
+        await timer;
+      });
+      this.state = "committed";
+    })());
+    this.ctx.waitUntil(sleep(300));
+  }
   async fetch(request) {
     const url = new URL(request.url);
     const kind = url.searchParams.get("kind");
@@ -49,6 +67,11 @@ export class Cell extends DurableObject {
     switch (url.pathname) {
       case "/cell/state":
         return new Response(this.state);
+      case "/cell/socket": {
+        const [client, server] = Object.values(new WebSocketPair());
+        this.ctx.acceptWebSocket(server);
+        return new Response(null, { status: 101, webSocket: client });
+      }
       // Background work that only a later request can resume.
       case "/cell/start": {
         const released = new Promise((resolve) => { this.release = resolve; });
@@ -63,6 +86,27 @@ export class Cell extends DurableObject {
       case "/cell/release":
         this.release();
         return new Response("released");
+      // The issue's loop: a signal cuts its only timer short.
+      case "/cell/loop": {
+        const { signal } = this.controller = new AbortController();
+        this.state = "looping";
+        (async () => {
+          while (!signal.aborted) {
+            await new Promise((resolve) => {
+              const timer = setTimeout(done, 200);
+              function done() { clearTimeout(timer); resolve(); }
+              signal.addEventListener("abort", done, { once: true });
+            });
+          }
+          this.state = "aborted";
+          await sleep(10);
+          this.state = "done";
+        })();
+        return new Response("started");
+      }
+      case "/cell/abort":
+        this.controller.abort();
+        return new Response("aborted");
     }
     return new Response("not found", { status: 404 });
   }
@@ -294,5 +338,54 @@ fn work_resumed_after_its_request_ended_keeps_its_io() {
         assert_eq!(node.get(&format!("/cell/release{query}")), "released");
         node.wait_for(&format!("/cell/state{query}"), "done ok");
     }
+    node.wait_for_no_requests();
+}
+
+/// denoland/celld#309: the request that started the work still runs, but the
+/// timer that kept it is cancelled in the turn that resumes the work.
+#[test]
+fn work_resumed_as_its_request_ends_keeps_its_timer() {
+    let node = Node::start();
+    for cell in 0..8 {
+        assert_eq!(node.get(&format!("/cell/loop?cell={cell}")), "started");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    for cell in 0..8 {
+        assert_eq!(node.get(&format!("/cell/abort?cell={cell}")), "aborted");
+    }
+    for cell in 0..8 {
+        node.wait_for(&format!("/cell/state?cell={cell}"), "done");
+    }
+    node.wait_for_no_requests();
+}
+
+/// The event that opened a transaction has no operation left, and waits for
+/// the transaction. The transaction waits for a timer of that event. Only a
+/// WebSocket event waits this way: one with a request id polls its mailbox.
+#[test]
+fn a_transaction_gets_a_timer_of_the_event_that_waits_for_it() {
+    let node = Node::start();
+    let mut socket = TcpStream::connect(&node.public).unwrap();
+    write!(
+        socket,
+        "GET /cell/socket?cell=one HTTP/1.1\r\nHost: localhost\r\n\
+         Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+    .unwrap();
+    let mut status = String::new();
+    BufReader::new(socket.try_clone().unwrap())
+        .read_line(&mut status)
+        .unwrap();
+    assert!(status.contains(" 101 "), "{status}");
+    for message in ["run", "continue"] {
+        // A final text frame with a zero mask.
+        socket
+            .write_all(&[0x81, 0x80 | message.len() as u8, 0, 0, 0, 0])
+            .unwrap();
+        socket.write_all(message.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    node.wait_for("/cell/state?cell=one", "committed");
     node.wait_for_no_requests();
 }

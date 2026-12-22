@@ -11406,6 +11406,18 @@ impl IoContext {
         handed.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// Close the mailbox if it is empty. The check holds the lock that
+    /// `hand_op` takes, so no hand-off lands between it and the close, and a
+    /// later one stays with the event whose turn made it.
+    fn close_handed_ops_if_empty(&self) -> bool {
+        let mut handed = self.handed.lock().unwrap();
+        if handed.as_ref().is_some_and(|queue| !queue.is_empty()) {
+            return false;
+        }
+        *handed = None;
+        true
+    }
+
     /// Close the mailbox and return whatever no driver took.
     ///
     /// Called when the event retires. The caller drops the resolvers of the
