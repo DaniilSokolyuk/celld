@@ -28,6 +28,7 @@ pub(crate) enum LeaseRequest {
     ReadSelf {
         op: OpId,
         node: String,
+        authority_expires_ms: Option<u64>,
     },
     Cas {
         op: OpId,
@@ -35,6 +36,14 @@ pub(crate) enum LeaseRequest {
         record: NodeLeaseRecord,
         authority_expires_ms: Option<u64>,
     },
+}
+
+/// How long one lease request of a renewal can run. Half of the remaining
+/// authority leaves the other half for the readback or the retry. The floor
+/// gives a slow store a chance near the expiry, and it never extends past the
+/// expiry, where the answer can no longer preserve authority.
+fn lease_attempt_bound(remaining_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis((remaining_ms / 2).clamp(250, 2_500).min(remaining_ms))
 }
 
 /// Futures and timer arms emitted by one Actor transition.
@@ -81,8 +90,33 @@ impl StepOutput {
     pub(crate) fn lease(&mut self, request: LeaseRequest, ownership: &Ownership) {
         let ownership = ownership.clone();
         let future: EffectFuture = match request {
-            LeaseRequest::ReadSelf { op, node } => Box::pin(async move {
-                let result = ownership.read_self_node_lease(&node).await;
+            LeaseRequest::ReadSelf {
+                op,
+                node,
+                authority_expires_ms,
+            } => Box::pin(async move {
+                let read = ownership.read_self_node_lease(&node);
+                // A store that stops answering must not hold the readback
+                // until the fence. A read commits nothing, so a timeout is a
+                // definite failure, and the core retries from the authority
+                // that it still has.
+                let result = match authority_expires_ms {
+                    Some(expires_ms) => {
+                        let bound = lease_attempt_bound(expires_ms.saturating_sub(now_ms()));
+                        crate::asyncrt::timeout(bound, read)
+                            .await
+                            .unwrap_or_else(|_| {
+                                tracing::warn!(
+                                    event = "node_lease_readback_timeout",
+                                    %node,
+                                    bound_ms = bound.as_millis() as u64,
+                                    "node lease readback did not finish in time"
+                                );
+                                Err(Failure::Definite)
+                            })
+                    }
+                    None => read.await,
+                };
                 CompletedEffect::plain(Event::SelfNodeLeaseRead {
                     op,
                     now_ms: now_ms(),
@@ -121,7 +155,7 @@ impl StepOutput {
                 // brownout fenced 9 nodes whose sole hung attempt was
                 // still inside the transport's 15 s timeout when the
                 // 10 s TTL expired. Bound the attempt to half the
-                // remaining authority (capped, floored) and map timeout
+                // remaining authority (see `lease_attempt_bound`) and map timeout
                 // to Ambiguous — the same conservative outcome a lost
                 // response already produces, so safety is unchanged.
                 // The stamp survives a timed-out attempt: the backend
@@ -132,9 +166,7 @@ impl StepOutput {
                 let mut stamped_log_state = None;
                 let result = match authority_expires_ms {
                     Some(expires_ms) => {
-                        let remaining = expires_ms.saturating_sub(now_ms());
-                        let bound =
-                            std::time::Duration::from_millis((remaining / 2).clamp(250, 2_500));
+                        let bound = lease_attempt_bound(expires_ms.saturating_sub(now_ms()));
                         match crate::asyncrt::timeout(
                             bound,
                             ownership.cas_node_lease(guard, record, &mut stamped_log_state),
@@ -277,6 +309,10 @@ mod tests {
     use futures_util::StreamExt;
     use std::collections::BTreeSet;
 
+    /// The process domain is installed once for the whole test binary. These
+    /// tests read its clock and spawn nothing on its runtime.
+    static DOMAIN: std::sync::Once = std::sync::Once::new();
+
     #[test]
     fn lease_renewal_is_not_queued_behind_expired_cell_deadlines() {
         tokio::runtime::Builder::new_current_thread()
@@ -284,7 +320,9 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                crate::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+                DOMAIN.call_once(|| {
+                    crate::asyncrt::set_host_handle(tokio::runtime::Handle::current())
+                });
                 let mut out = StepOutput::default();
                 let now = crate::asyncrt::mono_ms();
                 for op in 0..800 {
@@ -341,5 +379,64 @@ mod tests {
                 }
                 assert_eq!(delivered, (0..800).collect());
             });
+    }
+
+    #[tokio::test]
+    async fn a_renewal_readback_on_a_silent_store_ends_before_the_lease_expires() {
+        use super::super::MemoryOwnership;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        DOMAIN.call_once(|| crate::asyncrt::set_host_handle(tokio::runtime::Handle::current()));
+        let memory = Arc::new(tokio::sync::Mutex::new(MemoryOwnership {
+            node: "n".to_owned(),
+            owners: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            next_etag: 1,
+        }));
+        // The held lock is the store that does not answer.
+        let _silent = memory.lock().await;
+        let ownership = Ownership::Memory(memory.clone());
+        // The second case is shorter than the floor of an attempt.
+        for authority_ms in [1_000, 100] {
+            let expires_ms = now_ms() + authority_ms;
+            let mut out = StepOutput::default();
+            out.lease(
+                LeaseRequest::ReadSelf {
+                    op: 7,
+                    node: "n".to_owned(),
+                    authority_expires_ms: Some(expires_ms),
+                },
+                &ownership,
+            );
+            let Some(EffectJob::Lease(read)) = out.effects.pop() else {
+                panic!("the readback is a lease effect");
+            };
+            let completed = crate::asyncrt::timeout(std::time::Duration::from_secs(5), read)
+                .await
+                .expect("the readback ends by itself");
+            let Event::SelfNodeLeaseRead {
+                op: 7,
+                now_ms,
+                result: Err(Failure::Definite),
+                ..
+            } = completed.event
+            else {
+                panic!("a read that did not answer is a definite failure");
+            };
+            // The timer can fire a few milliseconds late on a busy machine.
+            assert!(now_ms < expires_ms + 100, "the readback outlived the lease");
+        }
+    }
+
+    #[test]
+    fn a_lease_attempt_never_outlives_the_authority() {
+        let bound_ms = |remaining| lease_attempt_bound(remaining).as_millis() as u64;
+        assert_eq!(bound_ms(10_000), 2_500);
+        assert_eq!(bound_ms(4_000), 2_000);
+        assert_eq!(bound_ms(400), 250);
+        assert_eq!(bound_ms(250), 250);
+        assert_eq!(bound_ms(249), 249);
+        assert_eq!(bound_ms(0), 0);
     }
 }

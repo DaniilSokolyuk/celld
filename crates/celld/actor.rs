@@ -3257,11 +3257,15 @@ impl Actor {
                 let (arm, _) = self.timer_slots.arm(timer, at_mono_ms, ());
                 out.timers.push(arm);
             }
-            Effect::ReadSelfNodeLease { op } => {
+            Effect::ReadSelfNodeLease {
+                op,
+                authority_expires_ms,
+            } => {
                 out.lease(
                     LeaseRequest::ReadSelf {
                         op,
                         node: self.state.node().to_string(),
+                        authority_expires_ms,
                     },
                     &self.ownership,
                 );

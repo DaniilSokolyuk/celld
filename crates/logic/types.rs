@@ -1039,6 +1039,11 @@ pub enum Effect {
     },
     ReadSelfNodeLease {
         op: OpId,
+        /// The prior record's peer-visible expiry for the readback of a
+        /// renewal. The shell ends the read while part of that authority
+        /// remains, so the core can still retry. An initial acquisition has
+        /// no prior authority, and its read has no such limit.
+        authority_expires_ms: Option<u64>,
     },
     CasNodeLease {
         op: OpId,
