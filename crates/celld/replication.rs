@@ -12,9 +12,13 @@ use std::time::Duration;
 
 /// The first retry delay for a cell-release operation.
 ///
-/// The actor uses this delay when a host keeps a cell. The snapshot publisher
-/// uses it as the first step of a linear backoff after the L0 proof passes.
+/// The actor doubles this delay up to [`CELL_RELEASE_RETRY_MAX_MS`] while a
+/// host keeps a cell. The snapshot publisher uses it as the first step of a
+/// linear backoff after the L0 proof passes.
 pub(crate) const CELL_RELEASE_RETRY_BASE_MS: u64 = 50;
+
+/// The longest delay between two attempts to make a host release a cell.
+pub(crate) const CELL_RELEASE_RETRY_MAX_MS: u64 = 5_000;
 
 /// The remote artifact that a successor can use after an eviction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,19 +34,38 @@ pub enum EvictionRestoreArtifact {
 /// The core sets it when a request arrives for a cell in `Phase::Cleaning`,
 /// after the runtime is gone and before the eviction has taken the database.
 /// `LtxRepl::evict` reads it at the points where it can still stop, which are
-/// the points before the handoff snapshot becomes visible.
+/// the points before the handoff snapshot becomes visible. The request also
+/// wakes the actor's release loop from its backoff, so that `evict` reads the
+/// bit at once.
 #[derive(Default)]
-pub struct EvictionAbandon(std::sync::atomic::AtomicBool);
+pub struct EvictionAbandon {
+    requested: std::sync::atomic::AtomicBool,
+    wake: tokio::sync::Notify,
+}
 
 impl EvictionAbandon {
     /// Ask the eviction to stop. Repeating the request changes nothing, so a
     /// second waiting request costs no more than the first.
     pub fn request(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        if !self
+            .requested
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // One stored permit: a request that lands before the wait starts
+            // is not lost, and only one wait ends early for it.
+            self.wake.notify_one();
+        }
     }
 
     pub fn requested(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait for the request. This completes once for each signal: a release
+    /// that still fails after the request must back off again, not spin. Only
+    /// one task may wait.
+    pub(crate) async fn woken(&self) {
+        self.wake.notified().await;
     }
 }
 
