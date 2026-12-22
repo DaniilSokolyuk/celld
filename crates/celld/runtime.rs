@@ -1465,6 +1465,19 @@ impl RuntimeManager {
             self.facets.forget(cell, epoch);
             return Ok(());
         };
+        Self::stop_streams(replication, &self.facets, cell, epoch, &mode).await
+    }
+
+    /// Stop the streams of a root and its facets.
+    pub(crate) async fn stop_streams(
+        replication: &Replication,
+        facets: &crate::facet_streams::FacetStreams,
+        cell: &str,
+        epoch: u64,
+        mode: &StopMode,
+    ) -> anyhow::Result<()> {
+        // A fence and a reset end a stream without a proof.
+        let proves = matches!(mode, StopMode::Evict { .. } | StopMode::Rebase);
         // The root and its facets stop in the order `FacetStreams::stop_root`
         // owns, which a test drives through its failures.
         let stop_root = || async {
@@ -1478,7 +1491,7 @@ impl RuntimeManager {
             // The mode pairs the durability authority with the file outcome.
             // Passing these as independent booleans let cleanup close a proved
             // remote restore in place, where no later activation could use it.
-            match &mode {
+            match mode {
                 // A failed final sync leaves the handle and files in place.
                 // This call is therefore intentionally retryable after the
                 // runtime itself has already stopped. An abandoned one is not:
@@ -1500,11 +1513,10 @@ impl RuntimeManager {
             }
         };
         let stop_facet = |facet: String| {
-            let mode = &mode;
             async move {
-                // A retry after the facet's stream stopped, or after shutdown
-                // took the handle, has nothing left to stop.
-                if !replication.ltx().is_resident(&facet, epoch) {
+                // A retry after the facet's stream stopped has nothing left to
+                // stop.
+                if !replication.ltx().needs_stop(&facet, epoch, proves) {
                     return Ok(());
                 }
                 match mode {
@@ -1526,11 +1538,11 @@ impl RuntimeManager {
                 }
             }
         };
-        self.facets
+        facets
             .stop_root(
                 cell,
                 epoch,
-                replication.ltx().is_resident(cell, epoch),
+                replication.ltx().needs_stop(cell, epoch, proves),
                 stop_root,
                 stop_facet,
             )

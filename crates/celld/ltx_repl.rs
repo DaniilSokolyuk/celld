@@ -1309,6 +1309,9 @@ pub struct LtxRepl {
     /// process death hands the same duty to boot recovery, which drains
     /// whole predecessor sessions.
     dirty_tails: Mutex<BTreeMap<String, BTreeMap<u64, RetainedTail>>>,
+    /// The streams that shutdown took out of `cells` with no final proof.
+    /// `needs_stop` tells them from a stream that a stop removed.
+    taken_by_shutdown: Mutex<BTreeSet<(String, u64)>>,
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     task_owner: Mutex<Option<LtxTaskOwner>>,
@@ -1620,6 +1623,7 @@ impl LtxRepl {
             preserved,
             dirty_ship,
             dirty_tails: Mutex::new(BTreeMap::new()),
+            taken_by_shutdown: Mutex::new(BTreeSet::new()),
             registration,
             stop: stop.clone(),
             task_owner: Mutex::new(Some(LtxTaskOwner {
@@ -1662,13 +1666,24 @@ impl LtxRepl {
         // unbounded wait. Detach every handle without touching its replica, so
         // awaited shutdown can close it after all admitted workers have joined.
         // The close gate makes this snapshot atomic with release admission.
-        let cells = std::mem::take(&mut *self.cells.lock().unwrap());
+        let cells = self.take_cells_for_shutdown();
         self.stopped_cells.lock().unwrap().extend(cells);
+    }
+
+    /// Empty the active map, and remember what it held. The caller holds
+    /// `replica_close_gate`.
+    fn take_cells_for_shutdown(&self) -> BTreeMap<(String, u64), CellHandle> {
+        let cells = std::mem::take(&mut *self.cells.lock().unwrap());
+        self.taken_by_shutdown
+            .lock()
+            .unwrap()
+            .extend(cells.keys().cloned());
+        cells
     }
 
     pub(crate) fn start_close_local_replicas(&self) -> Option<asyncrt::TaskHandle<()>> {
         let _close_gate = self.replica_close_gate.lock().unwrap();
-        let mut cells = std::mem::take(&mut *self.cells.lock().unwrap());
+        let mut cells = self.take_cells_for_shutdown();
         cells.append(&mut *self.stopped_cells.lock().unwrap());
         let mut failed_release_closes = self.failed_release_closes.lock().unwrap();
         for key in cells.keys() {
@@ -3546,13 +3561,20 @@ impl LtxRepl {
         });
     }
 
-    /// Whether a stream is resident: a stop that is retried after the stream
-    /// stopped must not stop it again.
-    pub(crate) fn is_resident(&self, cell: &str, epoch: u64) -> bool {
-        self.cells
-            .lock()
-            .unwrap()
-            .contains_key(&(cell.to_string(), epoch))
+    /// Whether a stop still has work on a stream. A stop that is retried after
+    /// the stream stopped must not stop it again.
+    ///
+    /// Shutdown also removes streams from the active map, with no final proof.
+    /// A stop that `proves` the stream must not take that for a finished stop,
+    /// or the core releases the owner record of a cell whose last writes only
+    /// the node log holds. The stream still needs the stop, which then fails,
+    /// because no active handle is left to prove. The close gate makes the
+    /// answer atomic with the shutdown's removal.
+    pub(crate) fn needs_stop(&self, cell: &str, epoch: u64, proves: bool) -> bool {
+        let _close_gate = self.replica_close_gate.lock().unwrap();
+        let key = (cell.to_string(), epoch);
+        self.cells.lock().unwrap().contains_key(&key)
+            || (proves && self.taken_by_shutdown.lock().unwrap().contains(&key))
     }
 
     /// Discard a reset runtime without another durability attempt.
@@ -5573,3 +5595,7 @@ impl Drop for LtxRepl {
 
 #[cfg(celld_internal_tests)]
 include!(env!("CELLD_INTERNAL_LTX_REPL_OBSERVERS"));
+
+#[cfg(test)]
+#[path = "stop_during_shutdown_tests.rs"]
+mod stop_during_shutdown_tests;
