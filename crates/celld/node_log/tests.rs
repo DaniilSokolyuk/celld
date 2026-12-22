@@ -153,6 +153,15 @@ impl Fleet {
         self.bucket.put(&lease_key(node), body).await.unwrap();
     }
 
+    /// Move the published expiry of a node's lease.
+    async fn expire(&self, node: &str, expires_ms: u64) {
+        let (bytes, _) = self.bucket.get(&lease_key(node)).await.unwrap().unwrap();
+        let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+        lease.expires_ms = expires_ms;
+        let body = serde_json::to_vec(&lease).unwrap();
+        self.bucket.put(&lease_key(node), body).await.unwrap();
+    }
+
     /// A bundle of `session` that holds these rows of `cell` at epoch 1.
     async fn bundle(&self, session: &str, cell: &str, txids: &[u64]) {
         let rows: Vec<_> = txids
@@ -273,6 +282,64 @@ fn a_replaced_follower_does_not_hold_back_the_bundles() {
         assert!(fleet.sealed("n0").await);
         assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
         assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// The dead-node sweep deletes the lease record of a follower that never
+/// opened a log, so a replaced pod can leave none. Its grace counts from the
+/// dead session's own expiry, which no attempt and no restart moves.
+#[test]
+fn a_follower_without_a_lease_record_is_given_up_after_the_grace() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["gone"]).await;
+        fleet.bundle("n0/g1", "c", &[1, 2]).await;
+        let expiry = crate::ownership_store::now_ms() - 1_000;
+        fleet.expire("n0", expiry).await;
+
+        // Each manager is a restart of the node that recovers.
+        for session in ["n2/g1", "n2/g2"] {
+            let node = fleet.manager(session);
+            let error = node.ensure_recovered(Some("n0")).await.unwrap_err();
+            assert!(error.to_string().contains("undecided"), "{error:#}");
+        }
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.keys("cells/c/").await, [""; 0]);
+        let folded = read_record(&fleet.bucket, "n0").await.unwrap().unwrap();
+        assert_eq!(folded.wire.expires_ms, expiry);
+
+        // The grace is over, for a process that never saw it begin.
+        fleet.expire("n0", expiry - 20_000).await;
+        let node = fleet.manager("n2/g3");
+        node.ensure_recovered(Some("n0")).await.unwrap();
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+#[test]
+fn a_follower_whose_lease_record_cannot_be_read_is_never_given_up() {
+    run(async {
+        let fleet = Fleet::new();
+        // Both sessions expired decades ago. One follower is absent, and the
+        // other's record is there but unreadable.
+        fleet.dead_lease("n0/g1", "n0:1", &["gone", "n1"]).await;
+        fleet.bundle("n0/g1", "c", &[1, 2]).await;
+        fleet
+            .bucket
+            .put(&lease_key("n1"), b"not json".to_vec())
+            .await
+            .unwrap();
+
+        let node = fleet.manager("n2/g1");
+        let error = node.ensure_recovered(Some("n0")).await.unwrap_err();
+        assert!(
+            error.to_string().contains("1 member(s) undecided"),
+            "{error:#}"
+        );
+        assert!(!fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [""; 0]);
     });
 }
 

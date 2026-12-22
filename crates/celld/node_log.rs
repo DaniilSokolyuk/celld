@@ -5170,7 +5170,7 @@ impl NodeLogManager {
                 record,
                 may_have_fleet_acks,
                 token: _,
-                wire: _,
+                wire: dead_wire,
             } = folded;
             if record.state == LogState::Sealed {
                 return Ok(());
@@ -5180,7 +5180,7 @@ impl NodeLogManager {
             let pass_started = mono_ms();
             let mut complete_witnesses = 0_usize;
             // A member is CONCLUSIVE when its fate is known: lease provably
-            // expired and unreachable, reachable with a different fragment
+            // expired and unreachable, lease record absent, reachable with a different fragment
             // epoch, or reachable with an explicitly incomplete retained
             // range. A failed tail or an old response without that range is
             // inconclusive. Only a fully conclusive, witness-free epoch with
@@ -5196,14 +5196,32 @@ impl NodeLogManager {
             // sweep (which, under the fold, judges the record's own
             // published expiry with no grace).
             let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
+            // A member without a lease record has no expiry to count from:
+            // the dead-node sweep deletes the record of a node that never
+            // opened a log, and a replaced pod never writes it again. Its
+            // grace counts from the expiry of the dead session itself. That
+            // instant is in the bucket and no recovery write moves it, so a
+            // restart of this node, or a takeover of the claim by another,
+            // does not start the grace again.
+            let absent_is_gone = dead_wire.expires_ms.saturating_add(grace_ms) < now;
             for member in &record.ensemble {
                 self.beat_claim(dead, &mut beat).await?;
                 let lease = self.ownership.read_node_lease(member).await;
                 let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
-                let lease_long_dead = matches!(
-                    &lease,
-                    Ok(Some(lease)) if lease.expires_ms.saturating_add(grace_ms) < now
-                );
+                // A failed read is not an absent record: it says nothing.
+                let lease_long_dead = match &lease {
+                    Ok(Some(lease)) => lease.expires_ms.saturating_add(grace_ms) < now,
+                    Ok(None) => absent_is_gone,
+                    Err(_) => false,
+                };
+                if matches!(&lease, Ok(None)) && absent_is_gone {
+                    warn!(
+                        member,
+                        dead,
+                        epoch = record.epoch,
+                        "follower has no lease record past the grace; treating it as gone"
+                    );
+                }
                 let addr = match lease {
                     Ok(Some(lease)) => Some(lease.addr),
                     _ => None,
