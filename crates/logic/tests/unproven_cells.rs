@@ -40,6 +40,8 @@ struct Shell {
     owned: Option<u64>,
     fail_restore: bool,
     fail_start: bool,
+    /// The next claim lands, but its answer is lost and its caller leaves.
+    lose_claim: bool,
     next_request: u64,
     /// Every effect since the last `clear`, in order.
     log: Vec<Effect>,
@@ -52,6 +54,7 @@ impl Shell {
             owned: None,
             fail_restore: false,
             fail_start: false,
+            lose_claim: false,
             next_request: 1,
             log: Vec::new(),
         }
@@ -81,6 +84,16 @@ impl Shell {
             },
             Effect::CasOwner { op, epoch, .. } => {
                 self.owned = Some(epoch);
+                if std::mem::take(&mut self.lose_claim) {
+                    let request = self.next_request - 1;
+                    for effect in on_event(&mut self.state, Event::Cancel { request }) {
+                        self.log.push(effect);
+                    }
+                    return Some(Event::OwnerCasCompleted {
+                        op,
+                        result: Err(Failure::Ambiguous),
+                    });
+                }
                 Event::OwnerCasCompleted {
                     op,
                     result: Ok(CasOutcome::Applied),
@@ -193,6 +206,39 @@ fn a_restore_that_succeeds_makes_the_cell_movable_again() {
     assert_eq!(shell.request(CELL), Some(Ok(())));
     shell.send(Event::Evict { cell: CELL.into() });
     assert!(shell.is_dormant(CELL));
+    shell.send(Event::Rebalance { cells: 1 });
+    assert_eq!(shell.releases(), 1);
+}
+
+/// A node which claimed its own cell again and never restored it: the claim's
+/// answer was lost, and its caller left before the record confirmed it.
+fn after_an_unrestored_claim() -> Shell {
+    let mut shell = Shell::new();
+    shell.owned = Some(1);
+    shell.lose_claim = true;
+    shell.request(CELL);
+    assert_eq!(shell.state.phase(CELL), Some(&Phase::Dormant { epoch: 2 }));
+    assert_eq!(
+        shell.count(|effect| matches!(effect, Effect::Restore { .. })),
+        0
+    );
+    shell
+}
+
+#[test]
+fn a_claim_that_never_restored_keeps_the_record() {
+    let mut shell = after_an_unrestored_claim();
+    shell.send(Event::Rebalance { cells: 4 });
+    assert_eq!(shell.releases(), 0, "the balancer released the cell");
+    shell.send(Event::ReleaseAll);
+    assert_eq!(shell.releases(), 0, "the drain released the cell");
+}
+
+#[test]
+fn a_restore_after_an_unrestored_claim_makes_the_cell_movable_again() {
+    let mut shell = after_an_unrestored_claim();
+    assert_eq!(shell.request(CELL), Some(Ok(())));
+    shell.send(Event::Evict { cell: CELL.into() });
     shell.send(Event::Rebalance { cells: 1 });
     assert_eq!(shell.releases(), 1);
 }
