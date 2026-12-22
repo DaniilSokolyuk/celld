@@ -851,6 +851,31 @@ impl Db {
         Ok((min_txid, max_txid))
     }
 
+    /// The local L0 files whose transactions are all at or below `through`,
+    /// oldest first. Takes the metadata path instead of a `Db`, so that the
+    /// caller can list a large directory without the lock that guards the `Db`.
+    pub fn l0_files_through(
+        host: &crate::LtxHost,
+        meta_path: &Path,
+        through: TXID,
+    ) -> Result<Vec<PathBuf>> {
+        let dir = ltx_level_dir(&meta_path.to_string_lossy(), 0);
+        let entries = match host.read_dir(Path::new(&dir)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut files: Vec<(TXID, PathBuf)> = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let (_, max) = ltx::parse_filename(&entry.file_name.to_string_lossy()).ok()?;
+                (max <= through).then_some((max, entry.path))
+            })
+            .collect();
+        files.sort_unstable();
+        Ok(files.into_iter().map(|(_, path)| path).collect())
+    }
+
     /// The current replication position (cached; recomputed from the max L0 file).
     ///
     /// Ported from `DB.Pos` (db.go:392-425). Wraps fs/decode failures in
