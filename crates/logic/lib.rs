@@ -6,7 +6,8 @@
 //! executor and deterministic simulator both feed it events and perform the
 //! returned effects. No adapter may mutate [`State`] directly.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 pub mod alarm;
 pub mod cache;
@@ -463,7 +464,8 @@ struct Cell {
     /// and the one after. Enough of those and the node has no shed candidate
     /// it will ever succeed with. Recording the refusal lets the order prefer
     /// cells that have not just failed, while still coming back to them when
-    /// they are all that is left.
+    /// they are all that is left. Idle eviction also records a cell it could
+    /// not nominate, because its alarm is imminent.
     eviction_refused_mono_ms: Option<u64>,
     /// The node-wide identity of the V8 heap holding this cell's realm.
     /// Eviction order reads it: taking a heap's last cell returns the heap,
@@ -6043,15 +6045,21 @@ impl State {
     }
 
     fn shed_candidate(&self) -> Option<CellId> {
-        self.shed_candidate_where(|_| true)
+        self.shed_candidates_where(|_| true)
+            .min()
+            .map(|(.., id)| id)
     }
 
-    /// The shed victim among the cells `keep` accepts. The idle path
-    /// passes a coldness filter here: without it, one warm cell in the
+    /// The shed candidates among the cells `keep` accepts, each as its place
+    /// in the eviction order: the least is the one to take first. The idle
+    /// path passes a coldness filter here: without it, one warm cell in the
     /// emptiest isolate is the single candidate every sample, and idle
     /// eviction stalls while cold cells sit in fuller isolates.
-    fn shed_candidate_where(&self, keep: impl Fn(&Cell) -> bool) -> Option<CellId> {
-        let evictable = |id: &CellId, cell: &Cell| {
+    fn shed_candidates_where<'a>(
+        &'a self,
+        keep: impl Fn(&Cell) -> bool + 'a,
+    ) -> impl Iterator<Item = (usize, Option<u64>, u64, CellId)> + 'a {
+        let evictable = move |id: &CellId, cell: &Cell| {
             self.is_hibernatable(id)
                 && keep(cell)
                 && cell
@@ -6072,7 +6080,7 @@ impl State {
         }
         self.cells
             .iter()
-            .filter(|(id, cell)| evictable(id, cell))
+            .filter(move |(id, cell)| evictable(id, cell))
             // Within an isolate the order is unchanged: never-refused first,
             // then by how long ago the refusal was, then least recently used,
             // with the id as a tiebreak so the choice is a function of the
@@ -6081,7 +6089,7 @@ impl State {
             // A cell the shell never placed sorts last rather than first. It
             // has no heap to give back, so preferring it would reintroduce the
             // scatter this ordering exists to remove.
-            .min_by_key(|(id, cell)| {
+            .map(move |(id, cell)| {
                 let emptiest = cell
                     .isolate
                     .and_then(|isolate| occupancy.get(&isolate).copied())
@@ -6090,10 +6098,9 @@ impl State {
                     emptiest,
                     cell.eviction_refused_mono_ms,
                     cell.last_used_mono_ms,
-                    (*id).clone(),
+                    id.clone(),
                 )
             })
-            .map(|(id, _)| id.clone())
     }
 
     /// Release one cell that has gone cold, with nothing asking for the room.
@@ -6121,21 +6128,36 @@ impl State {
         // of a game or chat fleet after activity stops — then keep
         // their isolates pinned for the better part of an hour, and an
         // autoscaler reading occupancy never sees the node go quiet.
-        while self.eviction_permits.len() < self.config.max_evictions {
-            // A refused eviction waits out another idle period. Retrying it
-            // on every sample stops and restarts a cell whose proof cannot
-            // complete for as long as that lasts.
-            let Some(candidate) = self.shed_candidate_where(|cell| {
+        if self.eviction_permits.len() >= self.config.max_evictions {
+            return;
+        }
+        // The candidates are read once for the whole pass. An alarm-driven
+        // node can hold thousands of cells that all refuse, and a new scan
+        // after each refusal would block the core for seconds.
+        //
+        // A refused eviction waits out another idle period. Retrying it
+        // on every sample stops and restarts a cell whose proof cannot
+        // complete for as long as that lasts.
+        let mut candidates: BinaryHeap<_> = self
+            .shed_candidates_where(|cell| {
                 now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
                     && cell
                         .eviction_refused_mono_ms
                         .is_none_or(|refused| now_mono_ms.saturating_sub(refused) >= idle_ms)
-            }) else {
+            })
+            .map(Reverse)
+            .collect();
+        while self.eviction_permits.len() < self.config.max_evictions {
+            let Some(Reverse((.., candidate))) = candidates.pop() else {
                 return;
             };
             // Idle eviction is a local residency decision, not a handoff.
             if self.begin_eviction(&candidate, false, effects).is_err() {
-                return;
+                // The candidate filter does not test for an imminent alarm,
+                // so the refusal arrives here and took no permit. It says
+                // nothing about the other cells: record it and go on.
+                let cell = self.cells.get_mut(&candidate).expect("candidate is a cell");
+                cell.eviction_refused_mono_ms = Some(now_mono_ms);
             }
         }
     }
