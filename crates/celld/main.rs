@@ -3645,6 +3645,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         Action::Run(settings) => settings,
     };
     celld::js::init_socket_tls()?;
+    celld::outbound::check_proxy_environment()?;
     // Operators need the applied worker count to verify CELLD_TOKIO_THREADS;
     // a count of process threads also includes unrelated, lazily started
     // thread pools, so it cannot stand in for this value.

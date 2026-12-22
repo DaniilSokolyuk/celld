@@ -57,6 +57,39 @@ impl Socket {
     }
 }
 
+/// Refuse to start with a proxy variable that names no usable proxy.
+///
+/// The matcher, here and in reqwest, reads such a value as no proxy at all, so
+/// a typing error would send application traffic past the proxy. The error
+/// leaves the value out, because it can contain a password.
+pub fn check_proxy_environment() -> anyhow::Result<()> {
+    let probe = Uri::from_static("http://proxied.invalid/");
+    for names in [
+        ["ALL_PROXY", "all_proxy"],
+        ["HTTP_PROXY", "http_proxy"],
+        ["HTTPS_PROXY", "https_proxy"],
+    ] {
+        for name in names {
+            let Some(value) = std::env::var_os(name) else {
+                continue;
+            };
+            let usable = value.to_str().is_some_and(|value| {
+                value.is_empty()
+                    || Matcher::builder()
+                        .all(value)
+                        .build()
+                        .intercept(&probe)
+                        .is_some()
+            });
+            anyhow::ensure!(
+                usable,
+                "{name} is not a valid proxy URL: use http://[user:password@]host:port"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub struct Connection {
     pub stream: TcpStream,
     /// The stream's peer is the proxy, not the host the caller named.
