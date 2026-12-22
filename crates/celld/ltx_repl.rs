@@ -880,6 +880,10 @@ struct Cell {
     /// this epoch proves durability through the L0 chain instead of building
     /// and timing out on the same snapshot again.
     snapshot_declined: AtomicBool,
+    /// The handoff snapshot could not be made from the local database. The file
+    /// can be damaged, so an eviction must not keep it as the baseline of the
+    /// next activation.
+    snapshot_failed: AtomicBool,
     /// The paged VFS registered for this activation (paged restore only). The
     /// local db is then a sparse cache of the cut: every reader of the file
     /// must go through this VFS, the file is not a reusable eviction baseline,
@@ -2688,6 +2692,7 @@ impl LtxRepl {
             });
         let handle = Arc::new(Cell {
             snapshot_declined: AtomicBool::new(false),
+            snapshot_failed: AtomicBool::new(false),
             paged_vfs: paged_vfs_name.clone(),
             hydration: hydration.clone(),
             replica: Mutex::new(Some(replica)),
@@ -3411,7 +3416,8 @@ impl LtxRepl {
         if abandon.is_some_and(EvictionAbandon::requested) {
             return Err(abandoned());
         }
-        let (snapshot, compaction_pause) = self.prepare_handoff_snapshot(&handle).await?;
+        let (snapshot, compaction_pause) =
+            self.prepare_handoff_snapshot(cell, epoch, &handle).await?;
         if abandon.is_some_and(EvictionAbandon::requested) {
             return Err(abandoned());
         }
@@ -3484,6 +3490,7 @@ impl LtxRepl {
         if let Some(pause) = compaction_pause {
             pause.handed_off();
         }
+        let preserve_local = preserve_local && !handle.snapshot_failed.load(Ordering::Relaxed);
         self.remove_local(cell, epoch, preserve_local);
         Ok(artifact)
     }
@@ -3766,8 +3773,15 @@ impl LtxRepl {
     /// The returned pause holds compaction off until the caller drops it or
     /// hands the cell off. It comes back with the snapshot because a
     /// snapshot read without the pause can race a fold of the same rows.
+    ///
+    /// A snapshot that cannot be made is declined, as one that cannot be
+    /// uploaded is: the L0 chain comes from the WAL and does not need the
+    /// image, so the caller proves durability through it. A database that
+    /// cannot be captured fails here, because no artifact can cover it.
     async fn prepare_handoff_snapshot(
         &self,
+        cell: &str,
+        epoch: u64,
         handle: &CellHandle,
     ) -> anyhow::Result<(Option<HandoffSnapshot>, Option<HandoffCompactionPause>)> {
         // A paged activation's local file is sparse. The snapshot page
@@ -3794,6 +3808,7 @@ impl LtxRepl {
         }
 
         let snapshot_handle = handle.clone();
+        let cell = cell.to_string();
         // The deadline covers the snapshot's upload. A database the deadline
         // cannot carry at a conservative store rate is not attempted, so a
         // whale does not allocate and time out on its whole image at every
@@ -3820,13 +3835,24 @@ impl LtxRepl {
                 budget,
             }) {
                 Ok(position) => position,
-                Err(_) if data.len() >= budget => {
+                Err(error) => {
+                    if data.len() < budget {
+                        snapshot_handle
+                            .snapshot_failed
+                            .store(true, Ordering::Relaxed);
+                        warn!(
+                            event = "eviction_snapshot_create_failed",
+                            cell,
+                            epoch,
+                            %error,
+                            "the handoff snapshot could not be made, so the handoff requires its L0 chain"
+                        );
+                    }
                     snapshot_handle
                         .snapshot_declined
                         .store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
-                Err(error) => return Err(anyhow!("create handoff snapshot: {error}")),
             };
             anyhow::ensure!(
                 position.txid == durable_txid,

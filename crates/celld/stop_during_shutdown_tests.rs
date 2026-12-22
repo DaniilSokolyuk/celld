@@ -203,3 +203,64 @@ fn an_overtaken_eviction_finishes_only_with_its_proof() {
         assert!(node.ltx().epoch_replicated(ROOT, EPOCH).await);
     });
 }
+
+/// Make the snapshot of the root fail: checkpoint its rows into the database
+/// file, and then cut the file. The L0 files still hold every row.
+async fn break_the_snapshot(node: &Node) {
+    let ltx = node.ltx();
+    let path = ltx.db_path(ROOT, EPOCH);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE big (value); INSERT INTO big VALUES (randomblob(4000000));")
+        .unwrap();
+    let key = (ROOT.to_string(), EPOCH);
+    let handle = ltx.cells.lock().unwrap().get(&key).unwrap().clone();
+    let mut replica = handle.replica.lock().unwrap();
+    let db = replica.as_mut().unwrap().db_mut().unwrap();
+    db.sync().unwrap();
+    db.sync().unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    assert!(file.metadata().unwrap().len() > 4_000_000);
+    file.set_len(1_000_000).unwrap();
+    assert!(db.snapshot_to_writer(&mut Vec::new()).is_err());
+}
+
+#[test]
+fn an_eviction_without_a_snapshot_proves_its_l0_chain() {
+    run(async {
+        let node = Node::start().await;
+        break_the_snapshot(&node).await;
+        let artifact = node.ltx().evict(ROOT, EPOCH, true, None).await.unwrap();
+        assert_eq!(artifact, EvictionRestoreArtifact::L0Chain);
+        let kept = node.ltx().db_path(ROOT, EPOCH).with_extension("evicted");
+        assert!(!kept.exists(), "the next activation would open a cut file");
+
+        let restored = node.ltx().restore_snapshot(ROOT).await.unwrap().unwrap();
+        let kept: i64 = rusqlite::Connection::open(restored.path())
+            .unwrap()
+            .query_row("SELECT sum(length(value)) FROM big", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 4_000_000);
+    });
+}
+
+#[test]
+fn an_eviction_without_a_snapshot_or_an_l0_chain_fails() {
+    run(async {
+        let node = Node::start().await;
+        break_the_snapshot(&node).await;
+        let database = node.ltx().db_path(ROOT, EPOCH);
+        let l0 = Db::meta_path_for_path(&database).join("ltx/0");
+        let mut files: Vec<_> = std::fs::read_dir(l0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert!(files.len() > 1, "the capture position needs the last file");
+        std::fs::remove_file(&files[0]).unwrap();
+        for _ in 0..2 {
+            assert!(node.ltx().evict(ROOT, EPOCH, false, None).await.is_err());
+        }
+        assert!(node.ltx().needs_stop(ROOT, EPOCH, true));
+    });
+}
