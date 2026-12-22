@@ -1248,7 +1248,7 @@ where
                 event,
                 %cell,
                 epoch,
-                %error,
+                error = %format_args!("{error:#}"),
                 "the host did not release the cell before the deadline; restarting it in place"
             );
             return CompletedEffect::plain(Event::RuntimeStopFailed { op });
@@ -1258,7 +1258,7 @@ where
             event,
             %cell,
             epoch,
-            %error,
+            error = %format_args!("{error:#}"),
             retry_in_ms = delay_ms,
             "the host did not release the cell; retrying before reporting it stopped"
         );
