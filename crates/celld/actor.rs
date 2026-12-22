@@ -398,6 +398,7 @@ impl Ownership {
         &self,
         guard: CasGuard,
         mut record: NodeLeaseRecord,
+        authority_expires_ms: Option<u64>,
         stamped: &mut Option<celld_logic::log_tier::LogState>,
     ) -> Result<LeaseCasOutcome, Failure> {
         match self {
@@ -421,7 +422,7 @@ impl Ownership {
                 Ok(LeaseCasOutcome::Applied { etag })
             }
             Self::Bucket(bucket) => bucket
-                .cas_node_lease(guard, &record, stamped)
+                .cas_node_lease(guard, &record, authority_expires_ms, stamped)
                 .await
                 .map_err(|error| match error {
                     // The write provably did not commit, so the record
