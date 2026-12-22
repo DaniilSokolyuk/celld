@@ -57,6 +57,10 @@ use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
 
+#[cfg(test)]
+#[path = "l0_retention_tests.rs"]
+mod l0_retention_tests;
+
 /// Max cells uploading concurrently across the node. Caps blocking-pool threads
 /// and in-flight object-store requests under high write fan-out.
 const SYNC_CONCURRENCY: usize = 64;
@@ -4199,12 +4203,14 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         );
     }
     if let Some(last) = last {
-        // Advance the replica's uploaded watermark; `syncing` serializes
-        // passes, so nothing else moved it meanwhile.
+        // Advance the replica's uploaded watermark.
         // A close can win after staging, so credit only a still-open replica.
         // The durable watermark remains valid when the replica is closed.
+        // A fold that ran during the upload can have moved the watermark past
+        // `last`. After a step back the next pass would read local files that
+        // `retain_local_l0` has deleted, and every later pass would fail.
         if let Some(replica) = handle.replica.lock().unwrap().as_mut() {
-            replica.seed_pos(Pos::new(TXID(last), 0));
+            advance_uploaded(replica, last);
         }
         credit_percell_upload(&handle, last);
         #[cfg(all(test, celld_internal_tests))]
@@ -4218,6 +4224,122 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
     note_proof(&handle);
     handle.ready.notify_waiters();
     Some(true)
+}
+
+/// Move the position that the next direct drain starts above, never back.
+fn advance_uploaded(replica: &mut Replica<SharedObjectStoreClient>, txid: u64) {
+    if replica.pos().txid.0 < txid {
+        replica.seed_pos(Pos::new(TXID(txid), 0));
+    }
+}
+
+/// Files that one hold of the replica mutex deletes. Every capture waits on
+/// that mutex, so a long hold would delay the acknowledgement of a write.
+const L0_RETENTION_BATCH: usize = 256;
+
+/// Files that one compaction round deletes. A handoff waits for the round, and
+/// an upgraded node can find a very large backlog. Later rounds delete the rest.
+const L0_RETENTION_MAX_FILES: usize = 16 * L0_RETENTION_BATCH;
+
+/// Delete the local L0 files that L1 covers through `folded`, which the caller
+/// proved from the bucket. Every capture leaves one file, and nothing else
+/// deletes it while the cell is resident.
+///
+/// Each local reader starts above a watermark: the direct drain above the
+/// replica's position, the bundle flush above `durable_txid`, and the ship
+/// capture above `submitted_txid`, where it skips a missing file at or below
+/// `durable_txid`. No file above the lowest of the fold and the first two is
+/// deleted. Bundles leave the replica's position at the activation's seed, so
+/// this moves it first, up to what the fold and `durable_txid` both cover. A
+/// drain then also does not upload again the rows that L1 holds. All these
+/// readers hold the replica mutex while they read, so a file at or below
+/// `through` has no reader once the position has moved. A fold treats a
+/// missing local file as a remote read.
+///
+/// The newest file always stays: the position, the next capture and a clean
+/// reload read it. A failure keeps the files for the next round and does not
+/// fail the fold.
+async fn retain_local_l0(handle: &CellHandle, folded: u64) {
+    let Some(compaction) = &handle.compaction else {
+        return;
+    };
+    let owned = handle.clone();
+    let host = compaction.host.clone();
+    let meta = compaction.local_path.clone();
+    let listed = asyncrt::blocking(move || -> celld_ltx::Result<Vec<PathBuf>> {
+        let through = {
+            let mut slot = owned.replica.lock().unwrap();
+            let Some(replica) = slot.as_mut() else {
+                return Ok(Vec::new());
+            };
+            let through = folded.min(owned.durable_txid.load(Ordering::SeqCst));
+            advance_uploaded(replica, through);
+            let Some(db) = replica.db_mut() else {
+                return Ok(Vec::new());
+            };
+            through.min(db.pos()?.txid.0.saturating_sub(1))
+        };
+        let mut files = Db::l0_files_through(&host, &meta, TXID(through))?;
+        files.truncate(L0_RETENTION_MAX_FILES);
+        Ok(files)
+    })
+    .await;
+    let files = match listed {
+        Ok(Ok(files)) => files,
+        Ok(Err(error)) => {
+            warn!(cell = %compaction.cell, epoch = compaction.epoch, %error, "list local L0 files failed");
+            return;
+        }
+        Err(error) => {
+            warn!(cell = %compaction.cell, epoch = compaction.epoch, %error, "local L0 retention task failed");
+            return;
+        }
+    };
+    let (mut deleted, mut failed) = (0_usize, 0_usize);
+    for batch in files.chunks(L0_RETENTION_BATCH) {
+        let owned = handle.clone();
+        let host = compaction.host.clone();
+        let batch = batch.to_vec();
+        let result = asyncrt::blocking(move || {
+            // Another activation can use this path once the replica is closed,
+            // and its files have the same names.
+            let slot = owned.replica.lock().unwrap();
+            if slot.is_none() || owned.compaction.as_ref().is_none_or(CellCompaction::halted) {
+                return None;
+            }
+            let (mut deleted, mut failed) = (0_usize, 0_usize);
+            for path in batch {
+                match host.remove_file(&path) {
+                    Ok(()) => deleted += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        if failed == 0 {
+                            warn!(path = %path.display(), %error, "delete local L0 file failed");
+                        }
+                        failed += 1;
+                    }
+                }
+            }
+            Some((deleted, failed))
+        })
+        .await;
+        let Ok(Some((batch_deleted, batch_failed))) = result else {
+            break;
+        };
+        deleted += batch_deleted;
+        failed += batch_failed;
+    }
+    if deleted + failed > 0 {
+        info!(
+            event = "ltx_l0_retention",
+            cell = %compaction.cell,
+            epoch = compaction.epoch,
+            folded,
+            deleted,
+            failed,
+            "deleted local L0 files that L1 covers"
+        );
+    }
 }
 
 fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
@@ -4483,6 +4605,13 @@ async fn compact_cell(
             CompactionOutcome::Cancelled
         }
     };
+    // `Current` proves L1 coverage too. It deletes what an earlier round left.
+    if matches!(
+        outcome,
+        CompactionOutcome::Advanced | CompactionOutcome::Current
+    ) {
+        retain_local_l0(&handle, compaction.compacted_txid.load(Ordering::SeqCst)).await;
+    }
     let failure_pause = if outcome == CompactionOutcome::Failed {
         let failures = compaction.failures.fetch_add(1, Ordering::SeqCst);
         let pause = Duration::from_secs((30u64 << failures.min(4)).min(300));

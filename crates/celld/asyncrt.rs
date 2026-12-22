@@ -195,6 +195,18 @@ pub fn set_host_handle(handle: tokio::runtime::Handle) {
     );
 }
 
+/// The one host runtime of the unit test binary. `set_host_handle` runs once
+/// per process, so every test module takes the runtime from here.
+#[cfg(all(test, not(celld_internal_tests)))]
+pub(crate) fn unit_test_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        set_host_handle(runtime.handle().clone());
+        runtime
+    });
+    &RUNTIME
+}
+
 /// Return the Tokio handle for the V8 arm.
 pub fn op_handle() -> tokio::runtime::Handle {
     current_domain().owner.handle.clone()
