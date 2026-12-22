@@ -3879,6 +3879,22 @@ impl InFlight {
         self.request_id
     }
 
+    /// Reject the promises of the operations that a disconnect ends, because
+    /// another request of the isolate can await them.
+    ///
+    /// An unreferenced operation is a listener that a later event starts again,
+    /// so its promise is dropped and not rejected. A timer has no way to report
+    /// the rejection to its callback, so the callback never runs, as before.
+    fn reject_ops(&mut self, tc: &mut v8::PinScope, message: &str) {
+        let handed = self.context.close_handed_ops();
+        for (id, _, lifetime) in handed {
+            self.own_op(id, lifetime);
+        }
+        for id in self.ops.difference(&self.unrefed_ops) {
+            resolve_res(tc, *id, Err(message.to_string()));
+        }
+    }
+
     /// The request is over and its remaining ops are being dropped. Purge
     /// their resolvers.
     ///
@@ -5752,6 +5768,9 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     // Not at shutdown: nothing will run the block to its end, so its gate is
     // given up instead.
     if shutdown || !entry.keeps_native_ops_after_disconnect() {
+        if !shutdown {
+            entry.reject_ops(tc, "The client has disconnected");
+        }
         entry.abandon();
     }
 }
