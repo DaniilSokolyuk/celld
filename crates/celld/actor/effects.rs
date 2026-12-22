@@ -169,7 +169,12 @@ impl StepOutput {
                         let bound = lease_attempt_bound(expires_ms.saturating_sub(now_ms()));
                         match crate::asyncrt::timeout(
                             bound,
-                            ownership.cas_node_lease(guard, record, &mut stamped_log_state),
+                            ownership.cas_node_lease(
+                                guard,
+                                record,
+                                authority_expires_ms,
+                                &mut stamped_log_state,
+                            ),
                         )
                         .await
                         {
@@ -179,7 +184,12 @@ impl StepOutput {
                     }
                     None => {
                         ownership
-                            .cas_node_lease(guard, record, &mut stamped_log_state)
+                            .cas_node_lease(
+                                guard,
+                                record,
+                                authority_expires_ms,
+                                &mut stamped_log_state,
+                            )
                             .await
                     }
                 };

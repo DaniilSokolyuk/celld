@@ -967,10 +967,13 @@ impl BucketOwnership {
         }
     }
 
+    /// `authority_expires_ms` is the expiry of the lease that a renewal
+    /// extends, and `None` for an acquisition.
     pub async fn cas_node_lease(
         &self,
         guard: CasGuard,
         record: &NodeLeaseRecord,
+        authority_expires_ms: Option<u64>,
         stamped: &mut Option<celld_logic::log_tier::LogState>,
     ) -> Result<LeaseCasOutcome, LeaseCasError> {
         // Both guards below stop the attempt before the transport, so the
@@ -1013,7 +1016,10 @@ impl BucketOwnership {
             CasGuard::Match(etag) => Some(etag.as_str()),
         };
         let started_us = lease_request_started_us();
-        let written = self.lease_bucket.put_cas(&key, body, etag).await;
+        let written = self
+            .lease_bucket
+            .put_cas_until(&key, body, etag, authority_expires_ms)
+            .await;
         log_lease_request(
             "node_lease_write",
             format_args!("{key}"),
@@ -1025,7 +1031,7 @@ impl BucketOwnership {
                 Err(error) => LeaseRequestOutcome::Error(error),
             },
         );
-        // `put_cas` folds a clean 412/409 into `Ok(None)`, so every failure
+        // The bucket folds a clean 412/409 into `Ok(None)`, so every failure
         // left here either carries a store answer that proves no object was
         // written, or describes a write that can have committed.
         let applied = written.map_err(|error| {

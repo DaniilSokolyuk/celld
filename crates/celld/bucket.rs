@@ -29,6 +29,7 @@
 use anyhow::anyhow;
 use anyhow::Context;
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 use object_store::aws::AmazonS3Builder;
@@ -54,6 +55,7 @@ use object_store::PutMode;
 use object_store::PutMultipartOptions;
 use object_store::PutOptions;
 use object_store::PutPayload;
+use object_store::PutResult;
 use object_store::RetryConfig;
 use object_store::UpdateVersion;
 use std::borrow::Cow;
@@ -218,13 +220,75 @@ pub(crate) struct ObjectPage {
 /// Whether a conditional write reached a provider-enforced conflict.
 /// Azure reports a failed `If-None-Match` as `Precondition`, while some
 /// stores report the same create conflict as `AlreadyExists`. Both are a
-/// clean lost race. Every other error remains ambiguous.
+/// clean lost race. Every other error remains ambiguous, and so does an
+/// aborted write (see [`is_aborted_write`]), which names no winner.
 #[doc(hidden)]
 pub fn is_clean_cas_rejection(error: &Error) -> bool {
     matches!(
         error,
         Error::Precondition { .. } | Error::AlreadyExists { .. }
+    ) && !is_aborted_write(error)
+}
+
+/// Whether the store aborted this write because another write to the same key
+/// was in progress. Some S3-compatible stores answer 409 `OperationAborted`
+/// then, for a plain write too. The aborted write did not apply, and the
+/// other one can still fail, so nobody has won.
+///
+/// `object_store` reports every 409 as `AlreadyExists` and keeps its HTTP
+/// error type private, so the service code is only in the text of the source.
+/// The outer text also carries the object key, which must not decide this.
+fn is_aborted_write(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::AlreadyExists { source, .. }
+            if source.to_string().contains("<Code>OperationAborted</Code>")
     )
+}
+
+/// Retries of an aborted write. With the backoff below they take 200 ms, and
+/// the write that holds the key takes milliseconds.
+const ABORTED_WRITE_RETRIES: u64 = 4;
+
+/// Write an object, and repeat a write that the store aborted. Only an abort
+/// is repeated: it proves that the attempt did not apply, so a later 412 is
+/// never the answer to a write of our own. Any other failure returns at once,
+/// and so does the abort when the retries end.
+///
+/// `retry_until_ms` is the wall-clock instant after which no retry starts.
+///
+/// The future is boxed because debug builds reach the callers on a deep stack
+/// during startup.
+fn put_retrying_aborts<'a>(
+    store: &'a Arc<dyn ObjectStore>,
+    path: &'a Path,
+    body: PutPayload,
+    options: PutOptions,
+    retry_until_ms: Option<u64>,
+) -> BoxFuture<'a, object_store::Result<PutResult>> {
+    let in_time = move |wait: Duration| {
+        let at_ms = crate::ownership_store::now_ms().saturating_add(wait.as_millis() as u64);
+        retry_until_ms.is_none_or(|until_ms| at_ms < until_ms)
+    };
+    Box::pin(async move {
+        let mut attempt = 0;
+        loop {
+            let result = store.put_opts(path, body.clone(), options.clone()).await;
+            if !result.as_ref().is_err_and(is_aborted_write) || attempt == ABORTED_WRITE_RETRIES {
+                return result;
+            }
+            attempt += 1;
+            let backoff = Duration::from_millis(20 * attempt);
+            if !in_time(backoff) {
+                return result;
+            }
+            crate::asyncrt::sleep(backoff).await;
+            // A suspended machine can wake up long after the backoff.
+            if !in_time(Duration::ZERO) {
+                return result;
+            }
+        }
+    })
 }
 
 /// Whether a failed conditional write proves that the store holds no new
@@ -964,8 +1028,8 @@ impl Bucket {
 
     pub async fn put(&self, key: &str, body: impl Into<PutPayload>) -> anyhow::Result<()> {
         let key = self.key(key);
-        self.store
-            .put(&Path::from(key.as_str()), body.into())
+        let path = Path::from(key.as_str());
+        put_retrying_aborts(&self.store, &path, body.into(), PutOptions::default(), None)
             .await
             .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
         Ok(())
@@ -1023,8 +1087,8 @@ impl Bucket {
             attributes: attributes.write(self.backend),
             ..PutOptions::default()
         };
-        self.store
-            .put_opts(&Path::from(key.as_str()), body.into(), options)
+        let path = Path::from(key.as_str());
+        put_retrying_aborts(&self.store, &path, body.into(), options, None)
             .await
             .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
         Ok(())
@@ -1042,19 +1106,34 @@ impl Bucket {
         body: impl Into<PutPayload>,
         token: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
+        self.put_cas_until(key, body, token, None).await
+    }
+
+    /// [`Self::put_cas`] that repeats an aborted write only before the
+    /// wall-clock instant `retry_until_ms`. A lease renewal passes the expiry
+    /// of the lease it extends: a retry after that instant could publish a
+    /// live lease for a node that has already lost its authority.
+    pub(crate) async fn put_cas_until(
+        &self,
+        key: &str,
+        body: impl Into<PutPayload>,
+        token: Option<&str>,
+        retry_until_ms: Option<u64>,
+    ) -> anyhow::Result<Option<String>> {
         let key = self.key(key);
         let mode = match token {
             None => PutMode::Create,
             Some(token) => PutMode::Update(self.backend.update(token)),
         };
-        match self
-            .cas_store
-            .put_opts(
-                &Path::from(key.as_str()),
-                body.into(),
-                PutOptions::from(mode),
-            )
-            .await
+        let path = Path::from(key.as_str());
+        match put_retrying_aborts(
+            &self.cas_store,
+            &path,
+            body.into(),
+            PutOptions::from(mode),
+            retry_until_ms,
+        )
+        .await
         {
             Ok(result) => {
                 // The write applied; a result without a usable token still
@@ -1448,7 +1527,7 @@ impl Bucket {
             attributes: attributes.write(self.backend),
             ..PutOptions::default()
         };
-        match store.put_opts(&self.blob_path(key), body, options).await {
+        match put_retrying_aborts(store, &self.blob_path(key), body, options, None).await {
             Ok(result) => Ok(Some(BlobMeta {
                 size,
                 cas: self
