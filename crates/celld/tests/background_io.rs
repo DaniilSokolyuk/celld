@@ -32,13 +32,14 @@ import { DurableObject } from "cloudflare:workers";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const io = async (kind, env, upstream) => {
+const io = async (kind, env, upstream, ms = 50) => {
   if (kind === "rpc") return env.CELL.getByName("other").ping();
-  if (kind === "fetch") return (await fetch(upstream + "/0")).text();
-  await sleep(50);
+  if (kind === "fetch") return (await fetch(`${upstream}/${ms}`)).text();
+  await sleep(ms);
   return "ok";
 };
 
+let flight;
 let shared;
 
 export class Cell extends DurableObject {
@@ -124,7 +125,19 @@ export default {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/cell/"))
       return env.CELL.getByName(url.searchParams.get("cell")).fetch(request);
+    const kind = url.searchParams.get("kind");
+    const upstream = url.searchParams.get("upstream");
     switch (url.pathname) {
+      // One request starts the shared work, and others wait for it.
+      case "/start":
+        flight = fetch(upstream + "/1000", { signal: AbortSignal.timeout(5000) })
+          .then((response) => response.text())
+          .catch((error) => "failed: " + error.message);
+        return new Response(await flight);
+      case "/join": {
+        const value = await flight;
+        return new Response(value + (kind ? " " + await io(kind, env, upstream, 300) : ""));
+      }
       case "/wait-until":
         shared ??= sleep(500);
         ctx.waitUntil(shared);
@@ -411,6 +424,22 @@ fn a_request_ends_when_another_settles_its_wait_until() {
         for _ in 0..5 {
             assert_eq!(node.get(path), "ok");
         }
+    }
+    node.wait_for_no_requests();
+}
+
+/// denoland/celld#316 and #319: a stateless request resumes in the turn of
+/// the request whose promise it awaited, and then starts its own work.
+#[test]
+fn a_stateless_request_keeps_the_io_it_starts_in_another_turn() {
+    let node = Node::start();
+    let upstream = upstream();
+    for kind in ["timer", "fetch", "rpc"] {
+        let start = node.send(&format!("/start?upstream={upstream}"));
+        std::thread::sleep(Duration::from_millis(300));
+        let join = node.send(&format!("/join?kind={kind}&upstream={upstream}"));
+        assert_eq!(receive(start), "ok");
+        assert_eq!(receive(join), "ok ok", "{kind}");
     }
     node.wait_for_no_requests();
 }

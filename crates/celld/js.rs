@@ -4047,7 +4047,7 @@ fn set_cped(
 ///
 /// Returns the previous slot value *only when a trace was installed*; the
 /// caller restores it before releasing the isolate. An untraced turn does not
-/// install the trace rider. A cell event separately installs its `IoContext`
+/// install the trace rider. An event separately installs its `IoContext`
 /// token, so V8 can attribute a continuation that runs during another event's
 /// checkpoint.
 fn install_trace<'s>(
@@ -4078,7 +4078,7 @@ fn restore_trace(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>
     }
 }
 
-/// Install the current cell event's native context in CPED. V8 restores this
+/// Install the current event's native context in CPED. V8 restores this
 /// token for each reaction, including a reaction that runs during another
 /// event's microtask checkpoint.
 fn install_io_context<'s>(
@@ -4173,9 +4173,9 @@ fn op_with_input_gate_context(
 /// Resolve the exact tracked reaction, or use the active context when this
 /// isolate does not track reactions at all.
 ///
-/// Cell events always install a token. A token that no longer resolves names
-/// a retired event and must not borrow another event's ambient context.
-/// Stateless requests install no token, so their current turn remains the
+/// Every event installs a token. A token that no longer resolves names a
+/// retired event and must not borrow another event's ambient context. Code
+/// that runs outside an event has no token, so its current turn remains the
 /// only context that can own a synchronous operation such as `process.exit`.
 fn current_reaction_or_untracked_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     if cped_io_context(scope).is_undefined() {
@@ -4291,7 +4291,9 @@ impl Worker {
                 // A handler that returned an already-resolved promise is
                 // finished before it ever suspends, and must not wait for an
                 // op it will never start.
+                let previous_io_context = install_io_context(tc, &entry.context);
                 let ops = finish_turn(tc, &mut entry);
+                restore_io_context(tc, previous_io_context);
                 (Some(*entry), ops)
             }
             Begun::Threw(failure) => {
@@ -4638,7 +4640,12 @@ fn begin<'s>(
     // option also applies to RPC and cell events, but those events have no
     // report to consume retained logs, so enabling capture for them only
     // holds records until their IoContext retires.
-    let context = IoContext::with_options(
+    // Tracked, as a cell event is. One request can await a promise that
+    // another one made, such as a lazy initialization in a module variable,
+    // and then resumes in the turn of the other. An operation it starts there
+    // must go to its own driver, not end when the other request answers.
+    let context = IoContext::tracked_with_options(
+        &runtime_state,
         effective_resource_limits(runtime_state.resource_limits, invocation_limits),
         tail_reporting,
     );
@@ -4646,6 +4653,7 @@ fn begin<'s>(
         context.own_body_stream(stream_id);
     }
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let target = match entrypoint {
         Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
@@ -4670,6 +4678,7 @@ fn begin<'s>(
         },
         Ok(Started::Threw) => {
             let cpu_error = context.finish_cpu_turn().err();
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             return Begun::Threw(Box::new(BegunFailure {
                 answer: Answer::Fetch(reply),
@@ -4703,6 +4712,7 @@ fn begin<'s>(
                 failure: None,
                 tail_report,
             };
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             Begun::Running(Box::new(entry))
         }
@@ -4715,6 +4725,7 @@ fn begin<'s>(
                 report.record_failure(format!("{error:#}"));
                 report.finish(&context);
             }
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -4736,11 +4747,14 @@ fn begin_entrypoint_rpc(
     invocation_limits: Option<ResourceLimits>,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(effective_resource_limits(
-        actor_runtime_state(tc).resource_limits,
-        invocation_limits,
-    ));
+    let runtime_state = actor_runtime_state(tc);
+    let context = IoContext::tracked_with_options(
+        &runtime_state,
+        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
+        false,
+    );
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let started = (|| {
         let f = internal_function(tc, "__dispatchEntrypointRpc")?;
@@ -4777,7 +4791,7 @@ fn begin_entrypoint_rpc(
         Ok(promise) => {
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state,
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -4797,6 +4811,7 @@ fn begin_entrypoint_rpc(
                 failure: None,
                 tail_report: None,
             };
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             Begun::Running(Box::new(entry))
         }
@@ -4806,6 +4821,7 @@ fn begin_entrypoint_rpc(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -4995,8 +5011,11 @@ fn begin_queue(
     batch: QueueBatch,
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(actor_runtime_state(tc).resource_limits);
+    let runtime_state = actor_runtime_state(tc);
+    let context =
+        IoContext::tracked_with_options(&runtime_state, runtime_state.resource_limits, false);
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let started = (|| {
         let dispatch = internal_function(tc, "__dispatchEntrypointQueue")?;
@@ -5016,7 +5035,7 @@ fn begin_queue(
         Ok(promise) => {
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state,
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -5036,6 +5055,7 @@ fn begin_queue(
                 failure: None,
                 tail_report: None,
             };
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             Begun::Running(Box::new(entry))
         }
@@ -5045,6 +5065,7 @@ fn begin_queue(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -6446,7 +6467,13 @@ impl Worker {
             entry.context.remaining_cpu_budget(),
             entry.context.cpu_limit_ms(),
         );
-        let ids = entry.context.take_pending_events();
+        // The call can start in another event's turn. It wakes this driver at
+        // once, but its operation reaches the mailbox at the end of that turn.
+        let ids = if entry.context.has_handed_ops() {
+            Vec::new()
+        } else {
+            entry.context.take_pending_events()
+        };
         let called = (|| {
             let function = internal_function(tc, "__cancelPendingEvents").ok()?;
             let values = ids
@@ -11299,6 +11326,16 @@ impl IoContext {
     }
 
     fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
+        Self::tracked_with_options(runtime_state, runtime_state.resource_limits, false)
+    }
+
+    /// A tracked context with the limits and the tail capture of one
+    /// invocation.
+    fn tracked_with_options(
+        runtime_state: &Arc<ActorRuntimeState>,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
         let id = allocate_io_context_id();
         let context = Arc::new(Self {
             continuation: Some((id, Arc::downgrade(runtime_state))),
@@ -11318,21 +11355,17 @@ impl IoContext {
             handed_wake: tokio::sync::Notify::new(),
             background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
-            subrequest_limit: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.sub_requests),
+            subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
             redirect_client: OnceLock::new(),
-            cpu_limit_nanos: runtime_state
-                .resource_limits
+            cpu_limit_nanos: limits
                 .and_then(|limits| limits.cpu_ms)
                 .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
             cpu_used_nanos: AtomicU64::new(0),
             cpu_turn: Mutex::new(None),
-            // Tracked contexts drive cell and RPC events. Dynamic Worker tail
-            // reports currently belong only to fetch jobs, whose untracked
+            // Dynamic Worker tail reports belong only to fetch jobs, whose
             // context is constructed from the report sender in `begin`.
-            tail_reporting: false,
+            tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
         });
         runtime_state
