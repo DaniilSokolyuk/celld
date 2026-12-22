@@ -649,7 +649,11 @@ const __dataUrlResponse = (url) => {
     headers: { "content-type": meta || "text/plain;charset=US-ASCII" },
   });
 };
-globalThis.fetch = async (input, init) => {
+globalThis.fetch = (input, init) => __outboundFetch(input, init, false);
+// `keepHost` is for a container port, whose address stands in for the host the
+// application named. It is not a parameter of `fetch`, so the application
+// cannot ask for it.
+const __outboundFetch = async (input, init, keepHost) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
     return __dataUrlResponse(rawUrl);
@@ -679,7 +683,7 @@ globalThis.fetch = async (input, init) => {
     const dispatch = __op_fetch(
       req.method, req.url, body,
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
-      streamId, signal != null,
+      streamId, signal != null, keepHost,
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -2416,7 +2420,7 @@ class ContainerPort {
     const forwarded = new Request(url.toString(), request);
     forwarded.headers.set("host", authority);
     try {
-      return await fetch(forwarded);
+      return await __outboundFetch(forwarded, undefined, true);
     } catch (error) {
       // A refused or reset connection is the port not listening yet, which
       // the `@cloudflare/containers` start loop recognizes by this phrase

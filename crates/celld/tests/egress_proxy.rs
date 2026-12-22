@@ -82,7 +82,12 @@ async fn echo(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> std::io::Resul
 async fn echo_websocket(stream: TcpStream) -> std::io::Result<()> {
     let service = service_fn(|mut request| async move {
         let Ok((response, socket)) = fastwebsockets::upgrade::upgrade(&mut request) else {
-            return Ok(hyper::Response::default());
+            // The test reads back the host that the request named.
+            let host = request.headers()[hyper::header::HOST].clone();
+            return Ok(hyper::Response::builder()
+                .header("x-host", host)
+                .body(Default::default())
+                .unwrap());
         };
         tokio::spawn(async move {
             let mut socket = socket.await.unwrap();
@@ -214,9 +219,11 @@ async fn proxy(client: TcpStream, journal: Journal) -> std::io::Result<()> {
 
     let Some(authority) = request.strip_prefix("CONNECT ") else {
         // A plain `http://` fetch is forwarded, not tunneled.
-        return client
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nX-Host: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            host.unwrap_or_default()
+        );
+        return client.write_all(answer.as_bytes()).await;
     };
     assert_eq!(host.as_deref(), Some(authority));
     let (name, port) = authority.rsplit_once(':').unwrap();
@@ -493,6 +500,25 @@ fn no_proxy_means_the_same_for_fetch_and_sockets() {
                 assert_eq!(reply.get("error"), None, "{no_proxy} {host}");
                 let expected = if direct { vec![] } else { vec![request] };
                 assert_eq!(proxy.take(), expected, "{no_proxy} {host} {action}");
+            }
+        }
+    });
+}
+
+#[test]
+fn fetch_names_the_host_of_its_url() {
+    run(async {
+        let (servers, proxy) = (servers().await, Proxy::start().await);
+        let url = proxy.url();
+        let (_root, node) = node(&[("HTTP_PROXY", &url), ("NO_PROXY", "localhost")]).await;
+        for (host, direct) in [("ws.test", false), ("localhost", true)] {
+            let at = format!("{host}:{}", servers.websocket);
+            for form in ["init", "headers", "incoming", "argument"] {
+                let reply = node.call(&format!("host:{form}"), &at).await;
+                assert_eq!(reply, json!({"status": 200, "host": at}), "{form}");
+                let forwarded = vec![format!("GET http://{at}/plain")];
+                let expected = if direct { vec![] } else { forwarded };
+                assert_eq!(proxy.take(), expected, "{form}");
             }
         }
     });

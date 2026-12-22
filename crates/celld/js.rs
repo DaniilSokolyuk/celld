@@ -9124,6 +9124,12 @@ fn op_fetch(
         rv.set(promise);
         return;
     }
+    // The connection goes to the URL's host, so the request names that host
+    // too. A `Host` from the application, often one copied from the incoming
+    // request, could name another and get past a proxy that checks the URL.
+    if !args.get(7).boolean_value(scope) {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("host"));
+    }
     // Select the client only for direct egress: a broker must not initialize
     // an unused network client and its TLS stack.
     let client = match redirect.as_str() {

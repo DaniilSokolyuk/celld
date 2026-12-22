@@ -100,7 +100,21 @@ const actions = {
     return { reply };
   },
   async fetch(at) {
-    return { status: (await fetch(`http://${at}/plain`)).status };
+    const response = await fetch(`http://${at}/plain`);
+    return { status: response.status, host: response.headers.get("x-host") };
+  },
+  // Each way that an application can put its own `Host` on a request.
+  async host(at, form, incoming) {
+    const url = `http://${at}/plain`;
+    const forged = new Headers();
+    forged.append("hOsT", "forged.test");
+    const response = await {
+      init: () => fetch(url, { headers: { Host: "forged.test" } }),
+      headers: () => fetch(new Request(url, { headers: forged })),
+      incoming: () => fetch(url, incoming),
+      argument: () => fetch(url, { headers: { Host: "forged.test" } }, true),
+    }[form]();
+    return { status: response.status, host: response.headers.get("x-host") };
   },
 };
 
@@ -108,7 +122,7 @@ const run = async (request) => {
   const { pathname, searchParams } = new URL(request.url);
   const [action, scheme = "ws"] = pathname.slice(1).split("/").at(-1).split(":");
   try {
-    return Response.json(await actions[action](searchParams.get("at"), scheme));
+    return Response.json(await actions[action](searchParams.get("at"), scheme, request));
   } catch (error) {
     // The node log and the application must both stay free of credentials.
     console.error(error);

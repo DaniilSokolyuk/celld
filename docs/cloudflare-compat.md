@@ -64,6 +64,9 @@ An unsupported feature that does not cause an error is a defect.
 - The `cache` request option is unavailable.
 - An inbound `Request` has a `cf` object without Cloudflare edge fields. celld
   cannot prove the geolocation, colo, or TLS metadata.
+- An outbound `fetch()` sends the host of its URL in `Host`. celld ignores a
+  `Host` header that the application sets, or copies from an incoming request. A
+  service binding or a `globalOutbound` Fetcher still receives that header.
 - celld removes `Content-Length` from a Worker response, except for a `HEAD`
   response.
 - A remote Durable Object call cannot retry after request-body transmission
