@@ -480,3 +480,20 @@ fn a_cancelled_handler_ends_at_its_budget() {
     assert!(turns() > seen, "the handler stopped at {seen}");
     node.wait_for_no_requests();
 }
+
+/// denoland/celld#317: the client that started stateless shared work left.
+/// The work ends with its request, so the promise must reject.
+#[test]
+fn a_cancelled_stateless_request_rejects_its_shared_work() {
+    let node = Node::start(&[]);
+    let upstream = upstream();
+    let cancelled = node.send(&format!("/start?upstream={upstream}"));
+    std::thread::sleep(Duration::from_millis(200));
+    let waiting = node.send("/join");
+    std::thread::sleep(Duration::from_millis(200));
+    drop(cancelled);
+    let expected = "failed: The client has disconnected";
+    assert_eq!(receive(waiting), expected);
+    assert_eq!(node.get("/join"), expected);
+    node.wait_for_no_requests();
+}
