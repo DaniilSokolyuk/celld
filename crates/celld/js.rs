@@ -3351,6 +3351,10 @@ pub struct InFlight {
     /// native operation alive. Workerd does not require `waitUntil` for this
     /// I/O, so dropping these operations loses detached timers and subrequests.
     completed_cell_event: bool,
+    /// The caller of this Durable Object event hung up before the answer. Its
+    /// operations stay, as those of a completed event do, but only until the
+    /// handler budget ends: the budget bounds an unanswered handler.
+    disconnected_cell_event: bool,
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
     ops: std::collections::HashSet<u64>,
@@ -3760,8 +3764,17 @@ impl InFlight {
             .then(|| budget.saturating_sub(self.started.elapsed()))
     }
 
+    /// Whether a disconnected handler has used its budget. `waitUntil` work
+    /// and a held gate outlast a disconnect in any case, so they go first.
+    pub(crate) fn disconnected_past(&self, budget: Duration) -> bool {
+        self.disconnected_cell_event
+            && self.started.elapsed() >= budget
+            && !self.keeps_native_ops_after_disconnect()
+    }
+
     /// Give up on a handler that will not settle.
     pub fn time_out(&mut self, budget: Duration) {
+        self.disconnected_cell_event = false;
         self.fail(anyhow!("handler exceeded {}s budget", budget.as_secs()));
     }
 
@@ -3807,7 +3820,8 @@ impl InFlight {
     ///
     /// A detached reply gate is host work. It cannot keep handler operations
     /// alive after the handler ends. A successfully completed Durable Object
-    /// event keeps its pending I/O without `waitUntil`, as Workerd does. An
+    /// event keeps its pending I/O without `waitUntil`, as Workerd does, and
+    /// so does one whose caller hung up. An
     /// operation that owns the event's `IoContext` and a block that holds or
     /// is queued to take a cell's input gate can also continue. The block
     /// belongs to the object, not to the client: it runs to completion as
@@ -3817,6 +3831,7 @@ impl InFlight {
     pub(crate) fn keeps_native_ops(&self) -> bool {
         self.reply.is_some()
             || self.completed_cell_event
+            || self.disconnected_cell_event
             || !self.io_context_ops.is_empty()
             || self.keeps_native_ops_after_disconnect()
     }
@@ -4703,6 +4718,7 @@ fn begin<'s>(
                 gated_reply: None,
                 background: None,
                 completed_cell_event: false,
+                disconnected_cell_event: false,
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
@@ -4802,6 +4818,7 @@ fn begin_entrypoint_rpc(
                 gated_reply: None,
                 background: None,
                 completed_cell_event: false,
+                disconnected_cell_event: false,
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
@@ -5046,6 +5063,7 @@ fn begin_queue(
                 gated_reply: None,
                 background: None,
                 completed_cell_event: false,
+                disconnected_cell_event: false,
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
@@ -5231,6 +5249,7 @@ fn start_cell_event<'s>(
                 gated_reply: None,
                 background: None,
                 completed_cell_event: false,
+                disconnected_cell_event: false,
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
@@ -5286,6 +5305,7 @@ fn start_cell_event<'s>(
                     gated_reply,
                     background,
                     completed_cell_event: false,
+                    disconnected_cell_event: false,
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
@@ -5716,6 +5736,12 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
         // during an operation turn. Keep the background cleanup here so both
         // paths retire the same work.
         entry.retire_background_for_shutdown();
+    }
+    // An object's I/O belongs to the object and not to the caller, and a later
+    // request can wait for it, so the handler runs on without an answer.
+    entry.disconnected_cell_event = !shutdown && entry.scope.is_some();
+    if entry.disconnected_cell_event {
+        return;
     }
     // A cancelled handler with no waitUntil work has nothing left to drive.
     // Drop its host ops now, so their guards cancel routed work. Explicit

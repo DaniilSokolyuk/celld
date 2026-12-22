@@ -2496,6 +2496,9 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                     None => continue,
                 }
             };
+            if entry.disconnected_past(budget) {
+                return Wake::Expired;
+            }
             let next = if ops.is_empty() {
                 asyncrt::sleep(CANCELLATION_TICK).await;
                 None
