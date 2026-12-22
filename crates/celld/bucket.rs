@@ -688,6 +688,10 @@ impl Bucket {
         let mut options = ClientOptions::new()
             .with_timeout(Duration::from_secs(15))
             .with_connect_timeout(Duration::from_secs(3))
+            // A connection to an address that disappeared silently still
+            // looks idle, and each one taken from the pool costs the full
+            // request timeout. Drop idle connections early instead.
+            .with_pool_idle_timeout(Duration::from_secs(3))
             .with_allow_http(true);
         if let Some(app) = app {
             options = options.with_user_agent(
