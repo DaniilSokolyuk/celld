@@ -5,7 +5,7 @@
 use celld_logic::pressure::PressureConfig;
 use celld_logic::{
     on_event, CasOutcome, Config, Effect, Event, Failure, OwnerRecord, OwnershipOnEvict, Phase,
-    RequestError, RestoreOutcome, State,
+    RequestError, RestoreOutcome, State, StopCause,
 };
 use std::collections::VecDeque;
 
@@ -290,4 +290,57 @@ fn a_drain_proves_a_cell_it_caught_between_the_halves_of_a_swap() {
     let proof = shell.position(|effect| matches!(effect, Effect::EnsureDurable { .. }));
     let release = shell.position(|effect| matches!(effect, Effect::ReleaseOwner { .. }));
     assert!(restart < proof && proof < release);
+}
+
+fn is_cleanup(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::StopRuntime {
+            cause: StopCause::Cleanup,
+            ..
+        }
+    )
+}
+
+/// A node whose resident cell stopped for a swap and did not start again. The
+/// stop which must prove and close the cell's database is held.
+fn after_a_failed_swap_restart() -> Shell {
+    let mut shell = Shell::new();
+    assert_eq!(shell.request(CELL), Some(Ok(())));
+    shell.hold_stops = true;
+    shell.change_generation();
+    shell.fail_start = true;
+    let swap_stop = shell.held_stop.take().expect("the swap stop is held");
+    shell.log.clear();
+    shell.send(Event::RuntimeStopped { op: swap_stop });
+    shell.fail_start = false;
+    shell
+}
+
+#[test]
+fn a_failed_swap_restart_proves_the_cell_before_its_release() {
+    let mut shell = after_a_failed_swap_restart();
+    shell.send(Event::ReleaseAll);
+    assert_eq!(shell.releases(), 0, "the cell was released with no proof");
+
+    shell.finish_held_stop();
+
+    assert!(
+        shell.position(is_cleanup) < shell.position(|e| matches!(e, Effect::ReleaseOwner { .. }))
+    );
+}
+
+#[test]
+fn a_failed_swap_restart_proves_the_cell_before_its_next_epoch() {
+    let mut shell = after_a_failed_swap_restart();
+    assert_eq!(shell.request(CELL), None, "the request waits for the proof");
+    assert_eq!(
+        shell.count(|effect| matches!(effect, Effect::CasOwner { .. })),
+        0,
+        "the next epoch restores without the unproven writes"
+    );
+
+    shell.finish_held_stop();
+
+    assert_eq!(shell.request(CELL), Some(Ok(())));
 }
