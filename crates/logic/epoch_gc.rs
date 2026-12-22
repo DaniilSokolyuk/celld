@@ -53,11 +53,11 @@ pub struct Plan {
 /// a paged cell faults pages from those objects until its background fill
 /// completes. The chain can gain a later base in the meantime (a fenced
 /// owner's late snapshot that ends exactly at the cut links in above the old
-/// base), and deleting below the new base would remove objects the fill
-/// still reads. An epoch is deleted only when it is below the
-/// base, is neither the owner's epoch nor the one before it, and its newest
-/// object is at least `grace_ms` old. The previous-epoch rule is a margin
-/// against a lagging listing, not the safety argument.
+/// base, when the marker at the cut names no source epoch), and deleting below
+/// the new base would remove objects the fill still reads. An epoch is deleted
+/// only when it is below the base, is neither the owner's epoch nor the one
+/// before it, and its newest object is at least `grace_ms` old. The previous-
+/// epoch rule is a margin against a lagging listing, not the safety argument.
 pub fn plan(
     own_epoch: Epoch,
     chain: &[Epoch],

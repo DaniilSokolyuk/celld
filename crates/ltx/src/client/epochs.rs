@@ -14,6 +14,8 @@ use crate::compaction_level::SNAPSHOT_LEVEL;
 use crate::error::Error;
 use crate::error::Result;
 use crate::ltx::FileInfo;
+use crate::ltx::Header;
+use crate::ltx::HEADER_SIZE;
 use crate::TXID;
 use async_trait::async_trait;
 use futures_util::stream;
@@ -44,11 +46,20 @@ impl<C: ReplicaClient> EpochChain<C> {
     /// epoch below that ends elsewhere is skipped. A fenced owner's late
     /// snapshot can land in an intermediate epoch, whole but older than the
     /// cut, and taking it as the base loses the writes between it and the
-    /// cut (CelldPersistencePaged.tla, `BreakLinkByOrder`). An epoch without
-    /// objects contributes nothing; no chain at all is `TxNotAvailable`.
+    /// cut (CelldPersistencePaged.tla, `BreakLinkByOrder`). A late snapshot
+    /// can also end exactly at the cut with other writes, so when the
+    /// continuation's marker names the epoch it continued, only that epoch
+    /// links. A marker from before markers named it keeps the rule of the
+    /// cut alone. An epoch without objects contributes nothing; no chain at
+    /// all is `TxNotAvailable`.
     pub async fn build(mut epochs: Vec<(u64, C)>) -> Result<Self> {
         let mut spans: Vec<Span<C>> = Vec::new();
+        // The epoch the last span continued, when its marker names one.
+        let mut source = None;
         while let Some((epoch, client)) = epochs.pop() {
+            if source.is_some_and(|source| source != epoch) {
+                continue;
+            }
             let mut levels = list_levels(&client).await?;
             if let Some(above) = spans.last() {
                 // Clip to the txids before the continuation's first, then
@@ -63,6 +74,10 @@ impl<C: ReplicaClient> EpochChain<C> {
             }
             let Some(lo) = levels.iter().flatten().map(|f| f.min_txid).min() else {
                 continue;
+            };
+            source = match lo {
+                TXID(1) => None,
+                _ => marker_source(&client, &levels[0], lo).await?,
             };
             spans.push(Span {
                 epoch,
@@ -104,6 +119,21 @@ impl<C: ReplicaClient> EpochChain<C> {
             .find(|s| s.lo <= txid)
             .unwrap_or(&self.spans[0])
     }
+}
+
+/// The epoch that a continuation's marker names, `None` when it names none.
+/// The marker is the level-0 object at the epoch's first txid alone.
+async fn marker_source<C: ReplicaClient>(
+    client: &C,
+    level0: &[FileInfo],
+    lo: TXID,
+) -> Result<Option<u64>> {
+    if !level0.iter().any(|f| f.min_txid == lo && f.max_txid == lo) {
+        return Ok(None);
+    }
+    let header = client.read_range(0, lo, lo, 0, HEADER_SIZE as u64).await?;
+    let source = Header::parse(&header)?.node_id;
+    Ok((source != 0).then_some(source))
 }
 
 async fn list_levels<C: ReplicaClient>(client: &C) -> Result<Vec<Vec<FileInfo>>> {
