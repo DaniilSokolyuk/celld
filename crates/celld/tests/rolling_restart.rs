@@ -1,0 +1,283 @@
+// Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
+
+// The tests drive real node processes outside the execution domain.
+#![allow(clippy::disallowed_methods)]
+
+//! A rolling restart whose donor stops before the bucket has the last writes
+//! of its cells.
+//!
+//! The follower acknowledged these writes, so they are in the node log of the
+//! donor and nowhere under `cells/`. The donor cannot evict such a cell, and
+//! its drain ends at the no-progress interval. The next owner must then
+//! recover the log. It must not open the cell from an empty prefix.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use celld::deploy;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::{Child, Command};
+
+/// The deploy library runs in this process and takes one host runtime.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    celld::asyncrt::set_host_handle(runtime.handle().clone());
+    runtime
+});
+
+/// A stop retries each eviction until the process exits. Each cell is one more
+/// chance that a retry falls between the end of the drain and the exit.
+const CELLS: usize = 24;
+
+/// The recovery of a log waits for the lease of its node, 10 seconds.
+const RECOVERY_LIMIT: Duration = Duration::from_secs(60);
+
+const CONFIG: &str = r#"{
+  "name":"rolling", "main":"index.js", "no_bundle":true,
+  "compatibility_date":"2026-01-01",
+  "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
+}"#;
+
+const WORKER: &str = r#"
+export default {
+  fetch(request, env) {
+    const [, room] = new URL(request.url).pathname.split("/");
+    return env.ROOM.get(env.ROOM.idFromName(room)).fetch(request);
+  },
+};
+
+export class Room {
+  constructor(state) {
+    this.sql = state.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS kept (value TEXT)");
+  }
+  fetch(request) {
+    const value = new URL(request.url).searchParams.get("put");
+    if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
+    const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
+    return new Response(rows.map((row) => row.value).join());
+  }
+}
+"#;
+
+/// The local bucket, whose objects are the rows of one SQLite table.
+struct Store(PathBuf);
+
+impl Store {
+    fn execute(&self, sql: &str) {
+        let db = rusqlite::Connection::open(&self.0).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db.execute_batch(sql).unwrap();
+    }
+
+    /// Refuse every object of a cell's own history, as a bucket that is slow
+    /// or unavailable does. Node bundles, leases and ownership still land.
+    fn refuse_cells(&self) {
+        self.execute(
+            "CREATE TRIGGER refuse_cells BEFORE INSERT ON objects
+             WHEN NEW.key LIKE '%cells/%/ltx/%'
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        );
+    }
+
+    fn accept_cells(&self) {
+        self.execute("DROP TRIGGER refuse_cells");
+    }
+
+    fn count(&self, pattern: &str) -> usize {
+        let db = rusqlite::Connection::open(&self.0).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db.query_row(
+            "SELECT count(*) FROM objects WHERE key LIKE ?1",
+            [pattern],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+}
+
+async fn deploy(root: &Path) -> Store {
+    std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
+    std::fs::write(root.join("index.js"), WORKER).unwrap();
+    let store = Store(root.join("objects.sqlite3"));
+    let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
+    let built = deploy::build(&deploy::Options {
+        config: Some(root.to_owned()),
+        bucket: None,
+        endpoint: None,
+        region: None,
+        dry_run: false,
+        json: false,
+        vars: deploy::VarOverrides::None,
+        local_images: true,
+        no_activate: false,
+    })
+    .unwrap();
+    celld::wake_format::ensure_ready(&bucket).await.unwrap();
+    deploy::write(&bucket, &built).await.unwrap();
+    store
+}
+
+struct Node {
+    child: Child,
+    address: String,
+    log: Arc<Mutex<String>>,
+    client: reqwest::Client,
+}
+
+fn capture(output: impl AsyncRead + Send + Unpin + 'static, log: Arc<Mutex<String>>) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut log = log.lock().unwrap();
+            log.push_str(&line);
+            log.push('\n');
+        }
+    });
+}
+
+impl Node {
+    /// Start a node with a name, a disk and an address of its own.
+    async fn start(root: &Path, name: &str) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
+            .current_dir(root)
+            .args(["--no-control-plane", "--bucket", "celld-dev"])
+            .args(["--listen", "127.0.0.1:0"])
+            .env_clear()
+            .env("CELLD_INTERNAL_DEV_STORE", root.join("objects.sqlite3"))
+            .env("CELLD_WATCH", root.join(name))
+            .env("CELLD_NODE", name)
+            // The no-progress interval is five eighths of this.
+            .env("CELLD_SHUTDOWN_TOTAL_MS", "8000")
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let log = Arc::new(Mutex::new(String::new()));
+        capture(child.stdout.take().unwrap(), log.clone());
+        capture(child.stderr.take().unwrap(), log.clone());
+        let address = loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let log = log.lock().unwrap();
+            if let Some(line) = log
+                .lines()
+                .find_map(|line| line.strip_prefix("celld listening on "))
+            {
+                break line.split_whitespace().next().unwrap().to_owned();
+            }
+            assert!(child.try_wait().unwrap().is_none(), "{log}");
+        };
+        let node = Self {
+            child,
+            address,
+            log,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap(),
+        };
+        while node.get("/.well-known/celld/health").await.unwrap().0 != 200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        node
+    }
+
+    async fn get(&self, path: &str) -> reqwest::Result<(u16, String)> {
+        let url = format!("http://{}{path}", self.address);
+        let response = self.client.get(url).send().await?;
+        Ok((response.status().as_u16(), response.text().await?))
+    }
+
+    fn logged(&self, text: &str) -> bool {
+        self.log.lock().unwrap().contains(text)
+    }
+
+    async fn wait_for(&self, text: &str) {
+        let started = Instant::now();
+        while !self.logged(text) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no {text:?} in\n{}",
+                self.log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Stop the node as a rolling restart does, and return its log.
+    async fn stop(mut self) -> String {
+        let pid = self.child.id().unwrap().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(kill.unwrap().success());
+        self.child.wait().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let log = self.log.lock().unwrap().clone();
+        log
+    }
+
+    /// Read a cell until it answers. An error is a cell that is still being
+    /// recovered. A success with other rows is a lost write.
+    async fn assert_rows(&self, cell: usize, rows: &str) {
+        let started = Instant::now();
+        loop {
+            let reply = self.get(&format!("/{cell}")).await;
+            if let Ok((200, body)) = &reply {
+                assert_eq!(body, rows, "cell {cell}");
+                return;
+            }
+            assert!(started.elapsed() < RECOVERY_LIMIT, "cell {cell}: {reply:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+fn run(test: impl std::future::Future<Output = ()>) {
+    RUNTIME
+        .block_on(async { tokio::time::timeout(Duration::from_secs(240), test).await })
+        .expect("the rolling restart test timed out");
+}
+
+#[test]
+fn a_donor_that_cannot_evict_does_not_release_its_cells() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let (first, second) = tokio::join!(
+            Node::start(root.path(), "first"),
+            Node::start(root.path(), "second")
+        );
+        first.wait_for("fleet acks enabled").await;
+
+        // From here a write is acknowledged by the other node's disk alone.
+        store.refuse_cells();
+        for cell in 0..CELLS {
+            for (value, rows) in [("a", "a"), ("b", "a,b")] {
+                let reply = first.get(&format!("/{cell}?put={value}")).await.unwrap();
+                assert_eq!(reply, (200, rows.into()));
+            }
+        }
+
+        let log = first.stop().await;
+        assert!(log.contains("shutdown_handoff_stalled"), "{log}");
+        assert_eq!(store.count("%cells/%/ltx/%"), 0);
+        store.accept_cells();
+
+        for cell in 0..CELLS {
+            second.assert_rows(cell, "a,b").await;
+        }
+
+        // The restart goes on: a new node replaces the first one, and then the
+        // node that holds the only copy on a disk stops too.
+        let third = Node::start(root.path(), "third").await;
+        second.stop().await;
+        for cell in 0..CELLS {
+            third.assert_rows(cell, "a,b").await;
+        }
+    });
+}
