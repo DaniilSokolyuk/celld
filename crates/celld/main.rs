@@ -5156,6 +5156,26 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
                 }
                 Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
+                // An admitted request can wait for a socket, so the pre-drain must
+                // drive the sockets as the other two loops do.
+                socket = websocket_rx.recv() => {
+                    let Some(socket) = socket else {
+                        anyhow::bail!("WebSocket channel closed during shutdown pre-drain");
+                    };
+                    websockets.push(socket);
+                }
+                outbound = outbound_ws_rx.recv() => {
+                    let Some(outbound) = outbound else {
+                        anyhow::bail!("outbound WebSocket channel closed during shutdown pre-drain");
+                    };
+                    let app = app.clone();
+                    websockets.push(Box::pin(async move {
+                        if let Err(error) = outbound_websocket_task(app, outbound).await {
+                            eprintln!("celld outbound WebSocket failed: {error:#}");
+                        }
+                    }));
+                }
+                Some(_) = websockets.next(), if !websockets.is_empty() => {}
                 code = fence_rx.recv() => exit_flushed(code.unwrap_or(3)),
                 actor_exit = actor_exit_rx.recv() => {
                     let error = match actor_exit {
