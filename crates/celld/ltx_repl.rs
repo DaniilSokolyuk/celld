@@ -979,6 +979,36 @@ fn percell_coverage(handle: &Cell) -> u64 {
     )
 }
 
+/// The rows of one cell epoch that a recovery uploads: [`LtxRepl::chain_rows`].
+#[derive(Debug)]
+pub(crate) struct Chain {
+    /// Ascending, and continuing the bucket's chain without a break.
+    pub(crate) rows: Vec<(u64, Vec<u8>)>,
+    /// How far the bucket's chain runs once `rows` are uploaded.
+    pub(crate) through: u64,
+    /// The rows that can never be restored, when the gathered ones skip a
+    /// txid that neither the bucket nor the gather holds.
+    pub(crate) hole: Option<Hole>,
+}
+
+/// A break in a cell epoch's chain: no row continues it past `after`, and
+/// the `discarded` gathered rows from `next` on lie beyond it.
+#[derive(Debug)]
+pub(crate) struct Hole {
+    pub(crate) after: u64,
+    pub(crate) next: u64,
+    pub(crate) discarded: usize,
+}
+
+/// How many of `rows`, ascending by txid, continue a chain that runs
+/// through `base`.
+fn continued(base: u64, rows: &[(u64, Vec<u8>)]) -> usize {
+    rows.iter()
+        .zip(base.saturating_add(1)..)
+        .take_while(|((txid, _), next)| txid == next)
+        .count()
+}
+
 /// Credit an upload that the per-cell prefix holds through `txid`. A per-cell
 /// object is also bucket coverage, so both watermarks move together. Per-cell
 /// coverage is published first: a concurrent stop reads the bucket credit
@@ -1781,7 +1811,7 @@ impl LtxRepl {
         Self::all_cells_shipped_tiered(&cells) && self.dirty_tails.lock().unwrap().is_empty()
     }
 
-    /// The highest TXID the cell's per-cell prefix already covers, over
+    /// The TXID through which the cell's per-cell prefix is complete, over
     /// every level, or `u64::MAX` for a retired epoch. The caller passes the
     /// highest row it needs covered. Recovery uses the answer to skip
     /// re-uploading rows the drain points (compaction, eviction sync) have
@@ -1856,17 +1886,10 @@ impl LtxRepl {
             // value never over-reports. A restarting node recovers thousands
             // of cells it never served, so this listing, and a mark read for
             // a row it does not cover, is its recovery cost.
-            None => match self.client_for(cell, epoch).max_txid_all_levels().await {
-                Ok(txid) => {
-                    // Zero is a useful answer too: undrained cells otherwise
-                    // force the same empty-prefix LIST on every GC tick. A
-                    // read error is not zero coverage and must remain
-                    // retryable.
-                    self.note_covered(cell, epoch, txid.0);
-                    txid.0
-                }
-                Err(_) => 0,
-            },
+            // Zero is a useful answer too: undrained cells otherwise force
+            // the same empty-prefix LIST on every GC tick. A read error is
+            // not zero coverage: it is not remembered, so it is retried.
+            None => self.listed_txid(cell, epoch).await.unwrap_or(0),
         };
         if covered >= needed {
             return covered;
@@ -1875,6 +1898,66 @@ impl LtxRepl {
             return u64::MAX;
         }
         covered
+    }
+
+    /// How far a restore of this cell epoch reaches without a break, listed
+    /// now, and remembered. A failed listing is an error, not zero.
+    async fn listed_txid(&self, cell: &str, epoch: u64) -> anyhow::Result<u64> {
+        let txid = self
+            .client_for(cell, epoch)
+            .chain_txid_all_levels()
+            .await
+            .map_err(|error| anyhow!("list ltx {cell} e{epoch}: {error}"))?;
+        self.note_covered(cell, epoch, txid.0);
+        Ok(txid.0)
+    }
+
+    /// Which of a recovery's gathered `rows` of one cell epoch, ascending by
+    /// txid, to upload. A restore applies an epoch as one unbroken chain of
+    /// page images, so only rows that continue the bucket's chain can ever
+    /// be applied: a row past a hole, uploaded, fails every restore of the
+    /// epoch. [`Self::covered_txid`] can answer below the bucket (a held
+    /// handle's watermark, a failed listing), so a gap against it is checked
+    /// against a fresh listing before anything counts as a hole.
+    pub(crate) async fn chain_rows(
+        &self,
+        cell: &str,
+        epoch: u64,
+        mut rows: Vec<(u64, Vec<u8>)>,
+    ) -> anyhow::Result<Chain> {
+        let last = rows.last().map_or(0, |(txid, _)| *txid);
+        let whole = |rows| Chain {
+            rows,
+            through: last,
+            hole: None,
+        };
+        let watermark = self.covered_txid(cell, epoch, last).await;
+        rows.retain(|(txid, _)| *txid > watermark);
+        if continued(watermark, &rows) == rows.len() {
+            return Ok(whole(rows));
+        }
+        let end = self.listed_txid(cell, epoch).await?;
+        rows.retain(|(txid, _)| *txid > end);
+        let kept = continued(end, &rows);
+        if kept == rows.len() {
+            return Ok(whole(rows));
+        }
+        // Epoch GC deleted a retired epoch's prefix, and nothing restores
+        // it: every row is covered by the base, not missing.
+        if celld_logic::epoch_gc::retired(epoch, self.retired_mark(cell).await) {
+            return Ok(whole(Vec::new()));
+        }
+        let hole = Hole {
+            after: rows[..kept].last().map_or(end, |(txid, _)| *txid),
+            next: rows[kept].0,
+            discarded: rows.len() - kept,
+        };
+        rows.truncate(kept);
+        Ok(Chain {
+            rows,
+            through: hole.after,
+            hole: Some(hole),
+        })
     }
 
     /// Remember that the bucket holds this cell epoch through `txid`.
