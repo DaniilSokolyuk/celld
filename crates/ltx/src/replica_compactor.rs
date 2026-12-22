@@ -33,6 +33,25 @@ pub struct CompactionOutput {
 pub struct CompactionResult {
     pub covered_txid: TXID,
     pub output: Option<CompactionOutput>,
+    /// The last destination object that this attempt listed or published. The
+    /// next attempt can start its listing there.
+    pub destination_tail: Option<DestinationTail>,
+}
+
+/// The last object of a destination level whose prefix is already verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DestinationTail {
+    pub min_txid: TXID,
+    pub max_txid: TXID,
+}
+
+impl From<&FileInfo> for DestinationTail {
+    fn from(file: &FileInfo) -> Self {
+        Self {
+            min_txid: file.min_txid,
+            max_txid: file.max_txid,
+        }
+    }
 }
 
 /// Compacts LTX objects between two adjacent replica levels.
@@ -45,6 +64,7 @@ pub struct ReplicaCompactor<'a, C> {
     /// starts at its cut, not at 1, so an empty destination level continues
     /// from here rather than from the first txid that never existed here.
     base: TXID,
+    destination_tail: Option<DestinationTail>,
     local_path: Option<PathBuf>,
     host: LtxHost,
 }
@@ -57,6 +77,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             max_files: usize::MAX,
             max_input_bytes: u64::MAX,
             base: TXID(1),
+            destination_tail: None,
             local_path: None,
             host: LtxHost::default(),
         }
@@ -68,8 +89,23 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
         self
     }
 
+    /// Starts the destination listings at the tail that an earlier attempt
+    /// reported for the same level and base, instead of at the level's first
+    /// object. A retained level only grows, so listing all of it on every
+    /// attempt costs the square of its length.
+    ///
+    /// The tail is a hint. An attempt that does not find exactly this object
+    /// reads the complete level. A matching tail stands for the verified
+    /// prefix below it, so damage below the tail stays unseen until an attempt
+    /// without a hint.
+    pub fn with_destination_tail(mut self, tail: Option<DestinationTail>) -> Self {
+        self.destination_tail = tail;
+        self
+    }
+
     /// Checks destination continuity again after publication. Every attempt
-    /// checks the existing destination before it selects a source.
+    /// checks the existing destination before it selects a source. Both checks
+    /// start at the destination tail when the attempt has one.
     pub fn with_verification(mut self, verify: bool) -> Self {
         self.verify = verify;
         self
@@ -114,17 +150,21 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             return Err(invalid("the compaction limits must be positive"));
         }
 
-        let destination = self.client.ltx_files(destination_level, TXID(0)).await?;
-        self.verify_files(&destination)?;
-        let previous_max = destination
-            .iter()
-            .map(|file| file.max_txid)
-            .max()
-            .unwrap_or(TXID(0));
+        let destination = self
+            .verified_files(destination_level, self.destination_tail)
+            .await?;
+        // The listing is contiguous, so its last object has the highest txid.
+        let previous = destination.last().map(DestinationTail::from);
+        let previous_max = previous.map_or(TXID(0), |tail| tail.max_txid);
+        // Without a hint, or with one that this listing refuted, the check
+        // after publication also reads the complete level.
+        let first = destination.first().map(DestinationTail::from);
+        let verify_from = previous.filter(|_| first.is_some() && first == self.destination_tail);
         let Some(next) = previous_max.0.checked_add(1) else {
             return Ok(CompactionResult {
                 covered_txid: previous_max,
                 output: None,
+                destination_tail: previous,
             });
         };
         let seek = TXID(next.max(self.base.0));
@@ -167,10 +207,11 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             if total > self.max_input_bytes {
                 if source.is_empty() {
                     let output = self
-                        .compact_large_source(destination_level, seek, file)
+                        .compact_large_source(destination_level, seek, file, verify_from)
                         .await?;
                     return Ok(CompactionResult {
                         covered_txid: output.info.max_txid,
+                        destination_tail: Some(DestinationTail::from(&output.info)),
                         output: Some(output),
                     });
                 }
@@ -188,6 +229,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             return Ok(CompactionResult {
                 covered_txid: previous_max,
                 output: None,
+                destination_tail: previous,
             });
         }
 
@@ -259,10 +301,11 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             .await?;
 
         if self.verify {
-            self.verify_level(destination_level).await?;
+            self.verified_files(destination_level, verify_from).await?;
         }
         Ok(CompactionResult {
             covered_txid: info.max_txid,
+            destination_tail: Some(DestinationTail::from(&info)),
             output: Some(CompactionOutput {
                 info,
                 input_files: source.len(),
@@ -281,6 +324,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
         destination_level: i32,
         min: TXID,
         source: FileInfo,
+        verify_from: Option<DestinationTail>,
     ) -> Result<CompactionOutput> {
         let host = self.host.clone();
         let local = self.local_path.as_ref().map(|path| {
@@ -363,7 +407,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             )
             .await?;
         if self.verify {
-            self.verify_level(destination_level).await?;
+            self.verified_files(destination_level, verify_from).await?;
         }
         Ok(CompactionOutput {
             info,
@@ -385,12 +429,31 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
 
     /// Verifies that a destination level has neither gaps nor overlaps.
     pub async fn verify_level(&self, level: i32) -> Result<()> {
-        let files = self.client.ltx_files(level, TXID(0)).await?;
-        self.verify_files(&files)
+        self.verified_files(level, None).await?;
+        Ok(())
     }
 
-    fn verify_files(&self, files: &[FileInfo]) -> Result<()> {
-        if files.first().is_some_and(|file| file.min_txid != self.base)
+    /// Lists a level from `tail`, or from its start without one, and verifies
+    /// the continuity of what it lists.
+    async fn verified_files(
+        &self,
+        level: i32,
+        tail: Option<DestinationTail>,
+    ) -> Result<Vec<FileInfo>> {
+        if let Some(tail) = tail {
+            let files = self.client.ltx_files(level, tail.min_txid).await?;
+            if files.first().map(DestinationTail::from) == Some(tail) {
+                Self::verify_files(&files, tail.min_txid)?;
+                return Ok(files);
+            }
+        }
+        let files = self.client.ltx_files(level, TXID(0)).await?;
+        Self::verify_files(&files, self.base)?;
+        Ok(files)
+    }
+
+    fn verify_files(files: &[FileInfo], first: TXID) -> Result<()> {
+        if files.first().is_some_and(|file| file.min_txid != first)
             || files.iter().any(|file| file.min_txid > file.max_txid)
         {
             return Err(invalid("the compaction level is not contiguous"));

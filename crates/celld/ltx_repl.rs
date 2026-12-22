@@ -30,7 +30,7 @@ use anyhow::anyhow;
 use celld_ltx::client::epochs::EpochChain;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
-use celld_ltx::replica_compactor::{CompactionResult, ReplicaCompactor};
+use celld_ltx::replica_compactor::{CompactionResult, DestinationTail, ReplicaCompactor};
 use celld_ltx::Db;
 use celld_ltx::HostTaskError;
 use celld_ltx::LtxHost;
@@ -724,6 +724,13 @@ struct CellCompaction {
     /// L0 bytes uploaded since the last fold, the size trigger's measure.
     pending_bytes: AtomicU64,
     compacted_txid: AtomicU64,
+    /// The last L1 object that a round of this epoch listed or published, so
+    /// the next round does not list every earlier fold again. `None` makes a
+    /// round list and verify the complete level: the first round, and the
+    /// round after a failure. A cancelled round leaves it alone. That round
+    /// can have published an object, which the next listing finds behind
+    /// this one.
+    destination_tail: Mutex<Option<DestinationTail>>,
     /// Ship rounds also queue work, so the failure delay must gate admission
     /// rather than only delaying the worker's own requeue task.
     retry_after_ms: AtomicU64,
@@ -2728,6 +2735,7 @@ impl LtxRepl {
                     min_bytes: self.compaction_min_bytes,
                     pending_bytes: AtomicU64::new(0),
                     compacted_txid: AtomicU64::new(0),
+                    destination_tail: Mutex::new(None),
                     retry_after_ms: AtomicU64::new(0),
                     failures: AtomicU64::new(0),
                     queued: AtomicBool::new(false),
@@ -4348,12 +4356,14 @@ async fn compact_cell(
     // The run lock keeps the snapshot stable through listing and every row
     // open. The next round must see bundles published since this one began.
     *compaction.fetcher.rows.lock().await = None;
+    let destination_tail = *compaction.destination_tail.lock().unwrap();
     let compactor = ReplicaCompactor::new(&compaction.client)
         .with_host(compaction.host.clone())
         .with_verification(true)
         .with_local_path(&compaction.local_path)
         .with_limits(COMPACTION_MAX_FILES, COMPACTION_MAX_INPUT_BYTES)
-        .with_base(TXID(compaction.base_txid));
+        .with_base(TXID(compaction.base_txid))
+        .with_destination_tail(destination_tail);
     let result = {
         let worker = compactor.compact_with_progress(1);
         tokio::pin!(worker);
@@ -4369,6 +4379,13 @@ async fn compact_cell(
     };
 
     *compaction.fetcher.rows.lock().await = None;
+    match &result {
+        Some(Ok(result)) => {
+            *compaction.destination_tail.lock().unwrap() = result.destination_tail;
+        }
+        Some(Err(_)) => *compaction.destination_tail.lock().unwrap() = None,
+        None => {}
+    }
     #[cfg(all(test, celld_internal_tests))]
     {
         let pause = compaction.finish_pause.lock().unwrap().take();
@@ -4414,6 +4431,7 @@ async fn compact_cell(
         Some(Ok(CompactionResult {
             covered_txid,
             output: None,
+            ..
         })) => {
             compaction
                 .compacted_txid
