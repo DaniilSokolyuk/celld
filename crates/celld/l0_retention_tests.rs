@@ -104,9 +104,20 @@ struct Node {
     store: Arc<Store>,
     ltx: Arc<LtxRepl>,
     cell: String,
+    epoch: u64,
+    /// The VFS of a paged activation.
+    vfs: Option<String>,
 }
 
 fn start(watch: &Path, store: Arc<Store>) -> LtxRepl {
+    start_with(watch, store, |_| Ok(None))
+}
+
+fn start_with(
+    watch: &Path,
+    store: Arc<Store>,
+    env: impl Fn(&str) -> anyhow::Result<Option<String>>,
+) -> LtxRepl {
     LtxRepl::assemble(
         watch,
         store,
@@ -126,11 +137,17 @@ fn start(watch: &Path, store: Arc<Store>) -> LtxRepl {
         production_ltx_host(),
         None,
         DEFAULT_DURABILITY_TIMEOUT_SECS * 1_000,
-        LtxConfig::from_lookup(|_| Ok(None)),
+        LtxConfig::from_lookup(env),
     )
 }
 
-async fn activate(ltx: &LtxRepl, cell: &str, epoch: u64, fresh: bool, resume_local: bool) {
+async fn activate(
+    ltx: &LtxRepl,
+    cell: &str,
+    epoch: u64,
+    fresh: bool,
+    resume_local: bool,
+) -> ActivationResult {
     ltx.activate(ActivationOptions {
         cell,
         epoch,
@@ -140,7 +157,7 @@ async fn activate(ltx: &LtxRepl, cell: &str, epoch: u64, fresh: bool, resume_loc
         prior: None,
     })
     .await
-    .unwrap();
+    .unwrap()
 }
 
 impl Node {
@@ -154,6 +171,8 @@ impl Node {
             store,
             ltx,
             cell: cell.into(),
+            epoch: 1,
+            vfs: None,
         };
         node.sql("CREATE TABLE t (value INTEGER);");
         node.capture();
@@ -161,13 +180,23 @@ impl Node {
     }
 
     fn sql(&self, sql: &str) {
-        let connection = rusqlite::Connection::open(self.ltx.db_path(&self.cell, 1)).unwrap();
+        let connection = self.connect();
         connection.busy_timeout(Duration::from_secs(10)).unwrap();
         connection.execute_batch(sql).unwrap();
     }
 
+    fn connect(&self) -> rusqlite::Connection {
+        let path = self.ltx.db_path(&self.cell, self.epoch);
+        let flags = rusqlite::OpenFlags::default();
+        match &self.vfs {
+            Some(vfs) => rusqlite::Connection::open_with_flags_and_vfs(path, flags, vfs.as_str()),
+            None => rusqlite::Connection::open_with_flags(path, flags),
+        }
+        .unwrap()
+    }
+
     fn handle(&self) -> CellHandle {
-        self.ltx.cells.lock().unwrap()[&(self.cell.clone(), 1)].clone()
+        self.ltx.cells.lock().unwrap()[&(self.cell.clone(), self.epoch)].clone()
     }
 
     /// One capture, as the ship and bundle loops make it. Returns its position.
@@ -190,7 +219,7 @@ impl Node {
     async fn synced(&self) {
         let synced = self
             .ltx
-            .sync_wait(&self.cell, 1, Duration::from_secs(10))
+            .sync_wait(&self.cell, self.epoch, Duration::from_secs(10))
             .await;
         assert!(matches!(synced, SyncWait::Durable));
     }
@@ -224,7 +253,7 @@ impl Node {
     }
 
     fn local(&self) -> Vec<u64> {
-        let meta = Db::meta_path_for_path(self.ltx.db_path(&self.cell, 1));
+        let meta = Db::meta_path_for_path(self.ltx.db_path(&self.cell, self.epoch));
         let entries = std::fs::read_dir(celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0));
         let mut txids: Vec<u64> = entries
             .unwrap()
@@ -531,5 +560,303 @@ fn concurrent_captures_drains_and_folds_lose_nothing() {
         assert!(node.local().len() < 300, "folds deleted files meanwhile");
         assert_eq!(node.hand_off().await, values(300));
         assert!(folds.await.unwrap() > 1);
+    });
+}
+
+/// Pages every restore, as `CELLD_LTX_PAGED_MIN_MB=0` does.
+fn start_paged(watch: &Path, store: Arc<Store>, hydrate_mbps: &str) -> LtxRepl {
+    let ltx = start_with(watch, store, |name| {
+        Ok(match name {
+            "CELLD_LTX_PAGED_MIN_MB" => Some("0".into()),
+            "CELLD_LTX_HYDRATE_MBPS" => Some(hydrate_mbps.into()),
+            _ => None,
+        })
+    });
+    ltx.set_paged_fleet(true);
+    ltx
+}
+
+/// Every row of the database, with the content of the pages behind the cut.
+#[derive(Debug, PartialEq, Eq)]
+struct Image {
+    values: Vec<i64>,
+    base: Vec<(i64, i64, Vec<u8>)>,
+}
+
+impl Node {
+    /// Epoch 1 of a database of many pages, with values 1 to 3.
+    async fn start_large() -> Self {
+        let node = Self::start(CELL).await;
+        node.sql(
+            "CREATE TABLE base (id INTEGER PRIMARY KEY, written INTEGER, fill BLOB);
+             WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 40)
+             INSERT INTO base SELECT id, 0, randomblob(3000) FROM n;",
+        );
+        node.write(1..=3);
+        node
+    }
+
+    /// Page the cell in at the next epoch, on a node that has only the bucket.
+    async fn page_in(&self, hydrate_mbps: &str) -> Self {
+        let epoch = self.epoch + 1;
+        let directory = tempfile::tempdir().unwrap();
+        let watch = directory.path().join("node");
+        let ltx = Arc::new(start_paged(&watch, self.store.clone(), hydrate_mbps));
+        let vfs = activate(&ltx, CELL, epoch, false, false).await.vfs;
+        assert!(vfs.is_some(), "epoch {epoch} is paged");
+        Self {
+            directory,
+            store: self.store.clone(),
+            ltx,
+            cell: CELL.into(),
+            epoch,
+            vfs,
+        }
+    }
+
+    fn image(&self) -> Image {
+        read_image(&self.connect())
+    }
+
+    async fn evict(&self) -> EvictionRestoreArtifact {
+        let evicted = self.ltx.evict(&self.cell, self.epoch, false, None).await;
+        evicted.unwrap()
+    }
+
+    /// This epoch's objects of one level in the bucket.
+    async fn objects(&self, level: i32) -> Vec<(u64, u64)> {
+        let client = self.ltx.client_for(&self.cell, self.epoch);
+        let files = client.ltx_files(level, TXID(0)).await.unwrap();
+        files.iter().map(|f| (f.min_txid.0, f.max_txid.0)).collect()
+    }
+
+    /// The epoch that the marker at `cut` names in the bucket.
+    async fn marker_source(&self, cut: u64) -> u64 {
+        let client = self.ltx.client_for(&self.cell, self.epoch);
+        let marker = client.open_ltx_file(0, TXID(cut), TXID(cut)).await.unwrap();
+        celld_ltx::ltx::Header::parse(&marker).unwrap().node_id
+    }
+
+    fn l0_key(&self, txid: u64) -> ObjPath {
+        let (cell, epoch) = (&self.cell, self.epoch);
+        ObjPath::from(format!(
+            "cells/{cell}/ltx/e{epoch}/0000/{txid:016x}-{txid:016x}.ltx"
+        ))
+    }
+
+    /// The local rows `txids`, as a gather returns them.
+    fn rows(&self, txids: std::ops::RangeInclusive<u64>) -> Vec<(u64, Vec<u8>)> {
+        let handle = self.handle();
+        let mut replica = handle.replica.lock().unwrap();
+        let db = managed_db_mut(&mut replica).unwrap();
+        txids
+            .map(|txid| {
+                let row = db.read_ltx_file(0, TXID(txid), TXID(txid));
+                (txid, row.unwrap())
+            })
+            .collect()
+    }
+
+    /// What a restore from the bucket alone holds.
+    async fn restored(&self) -> Image {
+        let watch = self.directory.path().join("restore");
+        let ltx = start(&watch, self.store.clone());
+        let restored = ltx.restore_snapshot(&self.cell).await.unwrap().unwrap();
+        read_image(&rusqlite::Connection::open(restored.path()).unwrap())
+    }
+}
+
+fn read_image(connection: &rusqlite::Connection) -> Image {
+    let check: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    let mut values = connection
+        .prepare("SELECT value FROM t ORDER BY value")
+        .unwrap();
+    let values = values.query_map([], |row| row.get(0)).unwrap();
+    let mut base = connection
+        .prepare("SELECT id, written, fill FROM base ORDER BY id")
+        .unwrap();
+    let base = base
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap();
+    Image {
+        values: values.map(Result::unwrap).collect(),
+        base: base.map(Result::unwrap).collect(),
+    }
+}
+
+/// Each epoch deletes its local marker, and the next one still finds the
+/// epoch below it through the marker in the bucket.
+#[test]
+fn paged_epochs_restore_after_their_local_markers_are_deleted() {
+    run(async {
+        // A sparse local file, and one that the background fill completes.
+        for hydrate_mbps in ["0", "16"] {
+            let mut node = Node::start_large().await;
+            let mut image = node.image();
+            node.evict().await;
+            for epoch in 2..=4 {
+                let paged = node.page_in(hydrate_mbps).await;
+                let [cut] = paged.local()[..] else {
+                    panic!("only the marker: {:?}", paged.local());
+                };
+                assert_eq!(paged.image(), image, "epoch {epoch} paged in");
+
+                let first = epoch as i64 * 10;
+                paged.sql(&format!(
+                    "UPDATE base SET written = {epoch} WHERE id = {epoch};"
+                ));
+                let top = paged.write(first..=first + 2);
+                paged.synced().await;
+                assert_eq!(paged.fold().await, CompactionOutcome::Advanced);
+                assert_eq!(paged.objects(1).await, [(cut, top)]);
+                assert_eq!(paged.local(), [top], "the marker {cut} is deleted");
+
+                paged.write(first + 3..=first + 4);
+                image = paged.image();
+                assert_eq!(image.base[epoch - 1].1, epoch as i64);
+                assert_eq!(image.values.len(), 3 + 5 * (epoch - 1));
+                assert_eq!(paged.evict().await, EvictionRestoreArtifact::L0Chain);
+                assert_eq!(paged.marker_source(cut).await, epoch as u64 - 1);
+                assert_eq!(paged.restored().await, image);
+                node = paged;
+            }
+        }
+    });
+}
+
+/// The rows below the tail reached the bucket only through the fold, and the
+/// replica's position never moved past the marker by itself.
+#[test]
+fn a_paged_handoff_after_a_fold_uploads_only_the_tail() {
+    run(async {
+        let first = Node::start_large().await;
+        first.evict().await;
+        let paged = first.page_in("0").await;
+        let cut = paged.local()[0];
+        let top = paged.write(4..=8);
+        paged.tiered(cut + 1..=top).await;
+        paged.credit(top);
+        paged.fold().await;
+        assert_eq!(paged.local(), [top]);
+
+        let end = paged.write(9..=10);
+        let image = paged.image();
+        assert_eq!(paged.evict().await, EvictionRestoreArtifact::L0Chain);
+        assert_eq!(paged.objects(1).await, [(cut, top)]);
+        assert_eq!(paged.objects(0).await.last(), Some(&(top + 1, end)));
+
+        // A bundle keeps no per-cell object: only the marker, L1 and the tail.
+        for txid in cut + 1..=top {
+            paged.store.delete(&paged.l0_key(txid)).await.unwrap();
+        }
+        assert_eq!(paged.objects(0).await, [(cut, cut), (top + 1, end)]);
+        assert_eq!(paged.restored().await, image);
+        assert_eq!(paged.page_in("0").await.image(), image);
+        assert_eq!(image.values, values(10));
+    });
+}
+
+/// The node dies with rows that only its followers hold. The gather has a
+/// break where the ship loop skipped files that retention had deleted.
+#[test]
+fn a_recovery_after_retention_continues_from_l1() {
+    run(async {
+        for paged in [false, true] {
+            let mut node = Node::start_large().await;
+            if paged {
+                node.evict().await;
+                node = node.page_in("0").await;
+            }
+            let opener = if paged { node.local()[0] } else { 1 };
+            let folded = node.write(11..=15);
+            let unfolded = if paged { opener + 1 } else { opener };
+            node.tiered(unfolded..=folded).await;
+            node.credit(folded);
+            let shipped = node.rows(folded - 3..=folded - 2);
+            node.fold().await;
+            assert_eq!(node.objects(1).await, [(opener, folded)]);
+            assert_eq!(node.local(), [folded]);
+            let end = node.write(16..=18);
+            let image = node.image();
+            let tail = node.rows(folded + 1..=end);
+            let mut gathered = shipped;
+            gathered.extend(node.rows(folded..=end));
+
+            let marker = node.store.get(&node.l0_key(opener)).await.unwrap();
+            let marker = marker.bytes().await.unwrap();
+            for txid in opener..=folded {
+                node.store.delete(&node.l0_key(txid)).await.unwrap();
+            }
+            assert_eq!(node.objects(0).await, []);
+
+            for (name, rows) in [("tail", &tail), ("gathered", &gathered)] {
+                // One node that never served the cell, and the one that did.
+                let watch = node.directory.path().join(name);
+                let other = start(&watch, node.store.clone());
+                for ltx in [&other, &*node.ltx] {
+                    let chain = ltx.chain_rows(CELL, node.epoch, rows.clone()).await;
+                    let chain = chain.unwrap();
+                    assert!(chain.hole.is_none(), "paged {paged}: {:?}", chain.hole);
+                    assert_eq!((&chain.rows, chain.through), (&tail, end));
+                }
+                // A row that really is missing still counts as a hole.
+                let chain = other.chain_rows(CELL, node.epoch, tail[1..].to_vec()).await;
+                let chain = chain.unwrap();
+                let hole = chain.hole.expect("a missing row is a hole");
+                assert_eq!((hole.after, hole.next), (folded, folded + 2));
+                assert!(chain.rows.is_empty());
+            }
+
+            // Upload as the recovery does. A paged epoch keeps its marker.
+            if paged {
+                let key = node.l0_key(opener);
+                node.store.put(&key, marker.into()).await.unwrap();
+            }
+            let merged = LtxRepl::merge_l0_rows(&tail).unwrap();
+            node.ltx
+                .upload_raw_l0(CELL, node.epoch, folded + 1, end, &merged)
+                .await
+                .unwrap();
+            assert_eq!(node.restored().await, image, "paged {paged}");
+        }
+    });
+}
+
+#[test]
+fn a_failed_snapshot_after_retention_proves_the_l0_chain() {
+    run(async {
+        let node = Node::start_large().await;
+        node.sql("CREATE TABLE big (value); INSERT INTO big VALUES (randomblob(4000000));");
+        // The second capture finds the rows checkpointed into the database.
+        node.capture();
+        let top = node.capture();
+        node.synced().await;
+        node.fold().await;
+        assert_eq!(node.local(), [top]);
+        let end = node.write(4..=5);
+        let image = node.image();
+
+        let path = node.ltx.db_path(CELL, 1);
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        assert!(file.metadata().unwrap().len() > 4_000_000);
+        file.set_len(1_000_000).unwrap();
+        let handle = node.handle();
+        assert_eq!(node.evict().await, EvictionRestoreArtifact::L0Chain);
+        assert!(handle.snapshot_failed.load(Ordering::Relaxed));
+        assert_eq!(node.objects(celld_ltx::replica::SNAPSHOT_LEVEL).await, []);
+        assert_eq!(node.objects(0).await.last(), Some(&(top + 1, end)));
+        assert_eq!(node.restored().await, image);
+
+        let watch = node.directory.path().join("big");
+        let ltx = start(&watch, node.store.clone());
+        let restored = ltx.restore_snapshot(CELL).await.unwrap().unwrap();
+        let length: i64 = rusqlite::Connection::open(restored.path())
+            .unwrap()
+            .query_row("SELECT sum(length(value)) FROM big", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(length, 4_000_000);
     });
 }
