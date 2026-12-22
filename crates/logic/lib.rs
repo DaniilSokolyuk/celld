@@ -461,6 +461,11 @@ struct Cell {
     /// bucket alone, while one that takes the cell over from this node
     /// recovers this node's log first.
     restore_failed: bool,
+    /// A claim from this node landed over its own earlier epoch, and no
+    /// restore has succeeded since: the demand went away while the claim was
+    /// out. The restore is what folds the tail that the earlier epoch may
+    /// have left in this node's log, so that tail can still be there.
+    unrestored_claim: bool,
     /// A restarted process is reading this cell's record to confirm what it
     /// owns. Like startup demand it keeps the read queued, but it wakes
     /// nothing: the read settles the cell to dormant or inactive.
@@ -514,6 +519,15 @@ struct Cell {
     /// cell. The count is process-local because the drain orders only this
     /// process's resident set.
     local_request_count: u64,
+}
+
+impl Cell {
+    /// Whether the drain and the balancer must keep this dormant cell's
+    /// record: this node's log may hold acknowledged writes of the cell that
+    /// no restore here has folded into the bucket.
+    fn keeps_record(&self) -> bool {
+        self.restore_failed || self.unrestored_claim
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -629,6 +643,7 @@ impl Default for Cell {
             alarm_wake: false,
             resume_demand: false,
             restore_failed: false,
+            unrestored_claim: false,
             confirming: false,
             isolate: None,
             generation: 0,
@@ -3737,7 +3752,7 @@ impl State {
             }
             // The drain keeps this cell's record, so no successor will adopt
             // the cell and answer a request that waits for one.
-            Phase::Dormant { .. } if self.draining && cell.restore_failed => {
+            Phase::Dormant { .. } if self.draining && cell.keeps_record() => {
                 effects.push(Effect::Complete {
                     request,
                     result: Err(RequestError::NodeUnavailable),
@@ -4130,6 +4145,7 @@ impl State {
                         .and_then(|claim| claim.prior.clone()),
                 };
                 self.record_acquisition(&spec);
+                cell.unrestored_claim = spec.prior.as_deref() == Some(self.node.as_str());
                 let ownership_only = !cell.requests.is_empty()
                     && cell
                         .requests
@@ -4691,6 +4707,7 @@ impl State {
                     prior: claim.prior.clone(),
                 };
                 self.record_acquisition(&spec);
+                cell.unrestored_claim = spec.prior.as_deref() == Some(self.node.as_str());
                 let ownership_only = !cell.requests.is_empty()
                     && cell
                         .requests
@@ -4803,6 +4820,7 @@ impl State {
         match result {
             Ok(outcome) => {
                 cell.restore_failed = false;
+                cell.unrestored_claim = false;
                 if outcome.restored {
                     self.activity.restored = self.activity.restored.saturating_add(1);
                 }
@@ -5687,7 +5705,7 @@ impl State {
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
                 Phase::Dormant { epoch }
-                    if cell.releasing.is_none() && !cell.restore_failed && is_queue_broker(id) =>
+                    if cell.releasing.is_none() && !cell.keeps_record() && is_queue_broker(id) =>
                 {
                     Some((id.clone(), epoch))
                 }
@@ -5788,7 +5806,7 @@ impl State {
             .cells
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
-                Phase::Dormant { epoch } if cell.releasing.is_none() && !cell.restore_failed => {
+                Phase::Dormant { epoch } if cell.releasing.is_none() && !cell.keeps_record() => {
                     Some((id.clone(), epoch))
                 }
                 _ => None,
@@ -5861,7 +5879,7 @@ impl State {
             .filter_map(|(id, cell)| match cell.phase {
                 Phase::Dormant { epoch }
                     if cell.releasing.is_none()
-                        && !cell.restore_failed
+                        && !cell.keeps_record()
                         && cell.requests.is_empty()
                         && !self.alarm_is_imminent(cell) =>
                 {
