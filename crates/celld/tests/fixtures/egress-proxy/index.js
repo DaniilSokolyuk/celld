@@ -111,8 +111,9 @@ const actions = {
     await socket.close();
     return { reply };
   },
-  async fetch(at) {
-    const response = await fetch(`http://${at}/plain`);
+  async fetch(at, scheme) {
+    const url = `${scheme === "https" ? "https" : "http"}://${at}/plain`;
+    const response = await fetch(url);
     return { status: response.status, host: response.headers.get("x-host") };
   },
   async redirect(at) {
