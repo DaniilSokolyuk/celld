@@ -2102,11 +2102,15 @@ impl Db {
         if wal_commit > 0 {
             commit = wal_commit;
         }
-        let wal_offset = rd.offset();
-        let sz = if max_offset > 0 {
-            max_offset - wal_offset
+        // Name the last committed frame, not the last frame read. A large
+        // transaction spills pages to the WAL before it commits, and a
+        // rollback leaves them there as valid frames after the last commit.
+        // `rd.offset()` counts those, so it can lie past `max_offset`.
+        let (wal_offset, sz) = if max_offset > 0 {
+            let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
+            (max_offset - frame_size, frame_size)
         } else {
-            0
+            (WAL_HEADER_SIZE as i64, 0)
         };
         let (salt1, salt2) = rd.salt();
 
