@@ -1,0 +1,298 @@
+// Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
+
+// A black-box runner: it boots the binary and polls TCP with wall-clock
+// deadlines, outside the node's injected clock and filesystem.
+#![allow(clippy::disallowed_methods)]
+
+//! Work that outlives, or is resumed outside, the request that started it.
+//!
+//! Requests of one isolate interleave, so a promise that one request settles
+//! can resume a continuation of another. That continuation must keep the
+//! timers, fetches and calls it starts, and a request must still end when it
+//! has nothing left to do: an old deployment generation unloads only then.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Once};
+use std::time::{Duration, Instant};
+
+use celld::deploy;
+
+const CONFIG: &str = r#"{
+  "name":"background", "main":"index.js", "no_bundle":true,
+  "compatibility_date":"2026-01-01",
+  "durable_objects":{"bindings":[{"name":"CELL","class_name":"Cell"}]},
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Cell"]}]
+}"#;
+
+const WORKER: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const io = async (kind, env, upstream) => {
+  if (kind === "rpc") return env.CELL.getByName("other").ping();
+  if (kind === "fetch") return (await fetch(upstream + "/0")).text();
+  await sleep(50);
+  return "ok";
+};
+
+export class Cell extends DurableObject {
+  state = "idle";
+  ping() { return "ok"; }
+  async fetch(request) {
+    const url = new URL(request.url);
+    const kind = url.searchParams.get("kind");
+    const upstream = url.searchParams.get("upstream");
+    switch (url.pathname) {
+      case "/cell/state":
+        return new Response(this.state);
+      // Background work that only a later request can resume.
+      case "/cell/start": {
+        const released = new Promise((resolve) => { this.release = resolve; });
+        this.state = "waiting";
+        (async () => {
+          await released;
+          this.state = "resumed";
+          this.state = "done " + await io(kind, this.env, upstream);
+        })();
+        return new Response("started");
+      }
+      case "/cell/release":
+        this.release();
+        return new Response("released");
+    }
+    return new Response("not found", { status: 404 });
+  }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/cell/"))
+      return env.CELL.getByName(url.searchParams.get("cell")).fetch(request);
+    return new Response("ready");
+  },
+};
+"#;
+
+/// An HTTP server that answers `/N` with "ok" after N milliseconds.
+fn upstream() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut line).unwrap();
+                let delay = line.split(['/', ' ']).nth(2).unwrap().parse().unwrap();
+                std::thread::sleep(Duration::from_millis(delay));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+fn deploy(root: &Path) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // The deploy library takes one host runtime for the whole process.
+    static HOST: Once = Once::new();
+    HOST.call_once(|| {
+        let host = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+        celld::asyncrt::set_host_handle(host.handle().clone());
+    });
+    let built = deploy::build(&deploy::Options {
+        config: Some(root.to_owned()),
+        bucket: None,
+        endpoint: None,
+        region: None,
+        dry_run: false,
+        json: false,
+        vars: deploy::VarOverrides::None,
+        local_images: true,
+        no_activate: false,
+    })
+    .unwrap();
+    runtime.block_on(async {
+        let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
+        celld::wake_format::ensure_ready(&bucket).await.unwrap();
+        deploy::write(&bucket, &built).await.unwrap();
+    });
+}
+
+struct Node {
+    child: Child,
+    public: String,
+    internal: String,
+    _project: tempfile::TempDir,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Node {
+    fn start() -> Self {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
+        std::fs::write(root.join("index.js"), WORKER).unwrap();
+        deploy(root);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
+            .current_dir(root)
+            .args(["--no-control-plane", "--bucket", "celld-dev"])
+            .args(["--listen", "127.0.0.1:0"])
+            .env_clear()
+            .env("CELLD_INTERNAL_DEV_STORE", root.join("objects.sqlite3"))
+            .env("CELLD_WATCH", root.join("node"))
+            .env("CELLD_NODE", "node")
+            // Requests share module state only when they share an isolate.
+            .env("CELLD_MAX_STATELESS_ISOLATES", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (announce, announced) = mpsc::channel();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let _ = announce.send(line);
+            }
+        });
+        let (mut public, mut internal) = (None, None);
+        while public.is_none() || internal.is_none() {
+            let line = announced
+                .recv_timeout(Duration::from_secs(60))
+                .expect("celld announces its listeners");
+            for (prefix, address) in [
+                ("celld listening on ", &mut public),
+                ("celld internal listening on ", &mut internal),
+            ] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    *address = rest.split(' ').next().map(str::to_owned);
+                }
+            }
+        }
+        let node = Self {
+            child,
+            public: public.unwrap(),
+            internal: internal.unwrap(),
+            _project: project,
+        };
+        node.wait_for("/", "ready");
+        node
+    }
+
+    fn send(&self, path: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(&self.public).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream
+    }
+
+    /// The body, or why there is none within ten seconds.
+    fn get(&self, path: &str) -> String {
+        receive(self.send(path))
+    }
+
+    fn wait_for(&self, path: &str, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = self.get(path);
+            if seen == expected {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{path} is still {seen:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Wait until no isolate holds a request. One that never ends keeps its
+    /// deployment generation loaded.
+    fn wait_for_no_requests(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut stream = TcpStream::connect(&self.internal).unwrap();
+            write!(
+                stream,
+                "GET /state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let state: serde_json::Value = serde_json::from_str(&receive(stream)).unwrap();
+            let isolates = &state["deployment"]["isolates"];
+            let mut requests = Vec::new();
+            count_requests(isolates, &mut requests);
+            assert!(!requests.is_empty(), "no request count in {state}");
+            if requests.iter().all(|requests| *requests == 0) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "requests remain: {isolates}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn count_requests(value: &serde_json::Value, found: &mut Vec<u64>) {
+    if let Some(object) = value.as_object() {
+        for (key, value) in object {
+            match value.as_u64() {
+                Some(requests) if key == "requests" => found.push(requests),
+                _ => count_requests(value, found),
+            }
+        }
+    }
+}
+
+fn receive(mut stream: TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut response = Vec::new();
+    if let Err(error) = stream.read_to_end(&mut response) {
+        return format!("no response: {error}");
+    }
+    let response = String::from_utf8(response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or_default();
+    if !head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return body.to_owned();
+    }
+    let mut rest = body;
+    let mut decoded = String::new();
+    while let Some((size, chunk)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size, 16).unwrap();
+        decoded.push_str(&chunk[..size]);
+        rest = chunk[size..].trim_start_matches("\r\n");
+    }
+    decoded
+}
+
+/// denoland/celld#289: the request that started the work has ended.
+#[test]
+fn work_resumed_after_its_request_ended_keeps_its_io() {
+    let node = Node::start();
+    let upstream = upstream();
+    for kind in ["timer", "fetch", "rpc"] {
+        let query = format!("?cell={kind}&kind={kind}&upstream={upstream}");
+        assert_eq!(node.get(&format!("/cell/start{query}")), "started");
+        node.wait_for_no_requests();
+        assert_eq!(node.get(&format!("/cell/release{query}")), "released");
+        node.wait_for(&format!("/cell/state{query}"), "done ok");
+    }
+    node.wait_for_no_requests();
+}
