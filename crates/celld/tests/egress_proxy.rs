@@ -584,6 +584,39 @@ fn an_unsupported_proxy_is_not_bypassed() {
 }
 
 #[test]
+fn an_invalid_proxy_url_stops_startup() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, value) in [
+        (
+            "HTTPS_PROXY",
+            format!("htp://user:{PASSWORD_IN_URL}@127.0.0.1:1"),
+        ),
+        (
+            "http_proxy",
+            format!("http://user:{PASSWORD_IN_URL}@127.0.0.1:1\n"),
+        ),
+        ("ALL_PROXY", "http://".to_owned()),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_celld"))
+            .current_dir(root.path())
+            .args(["--no-control-plane", "--listen", "127.0.0.1:0"])
+            .env_clear()
+            // Bound the failure case even if the node ignores the value.
+            .env("CELLD_TEST_SCRIPT_PATH", root.path().join("missing.js"))
+            .env(name, value)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            error.contains(&format!("{name} is not a valid proxy URL")),
+            "{error}"
+        );
+        assert!(!error.contains(PASSWORD_IN_URL), "{error}");
+    }
+}
+
+#[test]
 fn a_bad_proxy_cannot_hang_the_node() {
     run(async {
         let (servers, proxy) = (servers().await, Proxy::start().await);
@@ -614,7 +647,8 @@ fn a_bad_proxy_cannot_hang_the_node() {
 fn sockets_connect_directly_without_a_proxy() {
     run(async {
         let servers = servers().await;
-        let (_root, node) = node(&[]).await;
+        // An empty value is how an environment turns an inherited proxy off.
+        let (_root, node) = node(&[("HTTPS_PROXY", ""), ("ALL_PROXY", "")]).await;
         let at = |port| format!("localhost:{port}");
         for action in ["websocket", "upgrade", "object/websocket"] {
             let reply = node.call(action, &at(servers.websocket)).await;
