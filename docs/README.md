@@ -519,6 +519,7 @@ default 10 seconds) hands off without the snapshot. Busy cells move first.
 | `CELLD_RELEASES` | 128 | Concurrent complete handoffs |
 | `CELLD_ACTIVATIONS` | see [table](#environment-variables) | Demand-driven restores and startup work |
 | `CELLD_READY_FLEET_GATE_MS` | 120000 | The first-readiness gate deadline; `0` disables the gate |
+| `CELLD_BUCKET_WAIT_S` | 0 | How long a node that starts waits for a bucket that gives no answer (no connection, a timeout, a 5xx) before it exits. Set it where the supervisor waits longer after each exit, as Kubernetes does: after an outage of the store the nodes of a fleet must come back within 30 seconds of each other, because a node may hold the last writes of another |
 
 You must set the orchestrator stop grace (systemd `TimeoutStopSec`,
 Kubernetes `terminationGracePeriodSeconds`) above
