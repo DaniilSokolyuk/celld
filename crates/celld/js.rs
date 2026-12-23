@@ -2501,6 +2501,8 @@ struct ActorRuntimeState {
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
     ws_capture_touched: Mutex<Vec<Weak<IoContext>>>,
+    /// Sockets this isolate's `__sockets` cached that the host unregistered.
+    ws_releases: Arc<crate::ws_registry::WsReleases>,
     egress: EgressPolicy,
     resource_limits: Option<ResourceLimits>,
     tail_reporting: bool,
@@ -6866,6 +6868,7 @@ ops! { OP_NAMES, install_op_functions,
         "__ws_accept" => websocket::op_ws_accept,
         "__ws_accept_regular" => websocket::op_ws_accept_regular,
         "__ws_list" => websocket::op_ws_list,
+        "__ws_take_released" => websocket::op_ws_take_released,
         "__ws_attachment_set" => websocket::op_ws_attachment_set,
         "__ws_auto_response_set" => websocket::op_ws_auto_response_set,
         "__ws_auto_response_get" => websocket::op_ws_auto_response_get,

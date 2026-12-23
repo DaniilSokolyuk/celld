@@ -11,6 +11,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use celld::{deploy, ws_client};
@@ -27,12 +28,27 @@ export default {
     const url = new URL(request.url);
     const name = url.searchParams.get("n");
     if (url.pathname === "/heard") return told(env, name).fetch(request);
+    if (url.pathname === "/greeted") return told(env, name).fetch(request);
+    if (url.pathname === "/talk") {
+      // The Worker keeps the client's end of an object's socket.
+      const count = Number(url.searchParams.get("count"));
+      const answer = await told(env, name).fetch(request.url, { headers: { Upgrade: "websocket" } });
+      const socket = answer.webSocket;
+      let heard = 0, last = "";
+      const ended = new Promise((resolve) => socket.addEventListener("close", resolve));
+      socket.addEventListener("message", (event) => { heard++; last = event.data; });
+      socket.accept();
+      if (count === 0) socket.close(4003, "mine");
+      const { code, reason, wasClean } = await ended;
+      return Response.json({ heard, last, code, reason, wasClean });
+    }
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     let heard = 0, last = "";
     server.addEventListener("message", (event) => {
       heard++;
       last = event.data;
+      if (last === "throw") throw new Error("stop");
       if (last === "leave") {
         const codes = [];
         for (const code of [999, 1004, 1005, 1006, 1015, 5000]) {
@@ -53,6 +69,30 @@ export default {
 export class Room {
   constructor(state) { this.state = state; }
   async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/greeted") {
+      // An object dials a server that speaks first, and accepts late.
+      const answer = await fetch("http://" + url.searchParams.get("host"), {
+        headers: { Upgrade: "websocket" },
+      });
+      const socket = answer.webSocket, heard = [];
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      socket.accept();
+      await null;
+      socket.addEventListener("message", (event) => heard.push(event.data.slice(0, 5)));
+      socket.addEventListener("close", (event) =>
+        this.state.storage.put("told", [...heard, event.code].join()));
+      // The event ends here, before anything is delivered.
+      return new Response();
+    }
+    if (request.headers.get("upgrade") === "websocket") {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      const count = Number(url.searchParams.get("count"));
+      for (let i = 0; i < count; i++) server.send(String(i));
+      if (count) server.close(4002, "all");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     if (request.method === "POST") await this.state.storage.put("told", await request.text());
     return new Response((await this.state.storage.get("told")) ?? "");
   }
@@ -129,9 +169,25 @@ async fn heard(address: &str, name: &str) -> String {
     panic!("the Worker heard no end of {name}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_worker_hears_what_came_before_the_close() {
-    celld::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+/// The deploy library runs in this process and takes one host runtime.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    celld::asyncrt::set_host_handle(runtime.handle().clone());
+    runtime
+});
+
+fn run(test: impl std::future::Future<Output = ()>) {
+    RUNTIME
+        .block_on(async { tokio::time::timeout(Duration::from_secs(120), test).await })
+        .expect("the WebSocket test timed out");
+}
+
+#[test]
+fn a_worker_hears_what_came_before_the_close() {
+    run(before_the_close());
+}
+
+async fn before_the_close() {
     let root = tempfile::tempdir().unwrap();
     deploy(root.path()).await;
     let (_node, address) = node(root.path()).await;
@@ -191,4 +247,127 @@ async fn a_worker_hears_what_came_before_the_close() {
         (&frame.payload[..2], &frame.payload[2..]),
         (&1011u16.to_be_bytes()[..], &b"InvalidAccessError"[..])
     );
+}
+
+/// The same for the socket of an object on this node, which the host pipes.
+#[test]
+fn a_worker_hears_what_an_object_said_before_its_close() {
+    run(what_an_object_said());
+}
+
+async fn what_an_object_said() {
+    let root = tempfile::tempdir().unwrap();
+    deploy(root.path()).await;
+    let (_node, address) = node(root.path()).await;
+    let mut failures = Vec::new();
+    for count in [10, 3000, 0] {
+        let url = format!("http://{address}/talk?n=talk{count}&count={count}");
+        let told = reqwest::get(url).await.unwrap().text().await.unwrap();
+        let (last, code, reason) = match count {
+            // The Worker closes, and hears its own close.
+            0 => (String::new(), 4003, "mine"),
+            _ => ((count - 1).to_string(), 4002, "all"),
+        };
+        let all = serde_json::json!({
+            "heard": count, "last": last, "code": code, "reason": reason, "wasClean": true,
+        });
+        if serde_json::from_str(&told).ok() != Some(all) {
+            failures.push(format!("{count}: {told}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// A listener that throws ends its socket, as in workerd. The connection used
+/// to stay, with a full queue that nobody reads, until the event ended.
+#[test]
+fn a_listener_that_throws_ends_its_socket() {
+    run(listener_that_throws());
+}
+
+async fn listener_that_throws() {
+    let root = tempfile::tempdir().unwrap();
+    deploy(root.path()).await;
+    let (_node, address) = node(root.path()).await;
+    // The second client sends more than the queue takes (1 MiB).
+    for (name, more) in [("thrown", 0), ("flooded", 60)] {
+        let url = format!("ws://{address}/?n={name}");
+        let mut socket = ws_client::connect(&url, Default::default())
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .socket;
+        let words = std::iter::once(b"throw".to_vec());
+        for word in words.chain(std::iter::repeat_n(vec![b'a'; 60_000], more)) {
+            // The node can hang up in the middle.
+            if socket.write_frame(Frame::text(word.into())).await.is_err() {
+                break;
+            }
+        }
+        if more == 0 {
+            let frame = socket.read_frame().await.unwrap();
+            assert_eq!(frame.opcode, OpCode::Close);
+            assert_eq!(frame.payload[..2], 1011u16.to_be_bytes());
+        }
+        let told: serde_json::Value = serde_json::from_str(&heard(&address, name).await).unwrap();
+        let all = serde_json::json!({
+            "heard": 1, "last": "throw", "code": 1006, "reason": "Error: stop", "wasClean": false,
+        });
+        assert_eq!(told, all, "{name}");
+    }
+}
+
+/// A server that greets its client and leaves at once.
+async fn greeter(messages: usize, size: usize) -> std::net::SocketAddr {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let service = hyper::service::service_fn(move |mut request| async move {
+        let (answer, upgrade) = fastwebsockets::upgrade::upgrade(&mut request).unwrap();
+        tokio::spawn(async move {
+            let mut socket = upgrade.await.unwrap();
+            for i in 0..messages {
+                let mut text = i.to_string().into_bytes();
+                text.resize(size, b' ');
+                if socket.write_frame(Frame::text(text.into())).await.is_err() {
+                    return;
+                }
+            }
+            let _ = socket.write_frame(Frame::close(4001, b"all")).await;
+            let _ = socket.read_frame().await;
+        });
+        Ok::<_, std::convert::Infallible>(answer)
+    });
+    tokio::spawn(async move {
+        let (stream, _) = server.accept().await.unwrap();
+        let stream = hyper_util::rt::TokioIo::new(stream);
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(stream, service)
+            .with_upgrades()
+            .await;
+    });
+    address
+}
+
+#[test]
+fn an_object_hears_what_a_server_said_before_accept() {
+    run(said_before_accept());
+}
+
+async fn said_before_accept() {
+    let root = tempfile::tempdir().unwrap();
+    deploy(root.path()).await;
+    let (_node, address) = node(root.path()).await;
+    // One message above the budget of the queue (1 MiB) is still taken; what
+    // comes behind it is not, and ends the socket.
+    let large = 2 * 1024 * 1024;
+    for (name, messages, size, all) in [
+        ("greeted", 3, 5, "0    ,1    ,2    ,4001"),
+        ("large", 1, large, "0    ,4001"),
+        ("too-much", 3, large, "0    ,1009"),
+    ] {
+        let host = greeter(messages, size).await;
+        let url = format!("http://{address}/greeted?n={name}&host={host}");
+        let status = reqwest::get(url).await.unwrap().status();
+        assert_eq!(status, 200, "{name}");
+        assert_eq!(heard(&address, name).await, all, "{name}");
+    }
 }

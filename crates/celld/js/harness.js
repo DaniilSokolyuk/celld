@@ -728,6 +728,9 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   const socket = __makeSocket(id);
   socket._outbound = true;
   socket._polled = !scope;
+  // The host pushes the events of a cell's socket, and the peer can speak and
+  // leave before the caller accepts. A polled socket waits in its host queue.
+  if (scope) socket._beforeAccept = { messages: [], bytes: 0, close: null };
   socket.url = req.url;
   socket.readyState = WebSocket.READY_STATE_CONNECTING;
   __sockets.set(id, socket);
@@ -3029,6 +3032,10 @@ const __currentActorEvent = () => {
 const __currentActorScope = () => __currentActorEvent()?.scope ?? "";
 const __beginActorEvent = (scope) => {
   __rpcSignalRefresh();
+  // `__sockets` caches the host's socket registry. A socket leaves the cache
+  // when it leaves the registry, whichever path closed it; until then
+  // getWebSockets() may still list it.
+  for (const id of __ws_take_released()) __sockets.delete(id);
   const event = { scope, context: String(__io_context_id()) };
   __actorEventStack.push(event);
   return event;
@@ -10594,6 +10601,8 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     this._accepted = false;
     this._hibernatable = false;
     this._pending = [];
+    // What the peer of a `fetch()` upgrade said before `accept()`.
+    this._beforeAccept = null;
     // The other end of an in-isolate upgrade (a WebSocketPair served
     // over a same-script service binding); frames route to it
     // directly instead of through the host connection.
@@ -10689,7 +10698,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   _startPump() {
     if (this._pumping) return;
     this._pumping = true;
-    this._pump().catch(() => {});
+    this._pump().catch((error) => this._listenerFailed(error)).catch(() => {});
+  }
+  // A listener threw. As in workerd, that is the end of the socket: with nobody
+  // to ask for another frame, the host would hold the connection and a full
+  // queue for as long as the event lives.
+  _listenerFailed(error) {
+    __log("error", `WebSocket listener failed: ${error?.stack || error}`);
+    if (this.readyState === WebSocket.READY_STATE_CLOSED) return;
+    __ws_close(this._id, 1011, "WebSocket listener failed");
+    this._dispatchClose(1006, String(error), false);
   }
   // Drain the host queue for an isolate-polled socket. Each `__ws_next` is an
   // ordinary async op the request owns; a request that retires with the
@@ -10747,6 +10765,19 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   accept() {
     this._accepted = true;
+    const early = this._beforeAccept;
+    if (early && !early.taken) {
+      early.taken = true;
+      // The caller of an async opener installs its listeners in a later
+      // microtask, so yield a turn. Until then live events queue behind the
+      // early ones. The event stays for it: without this turn, nothing that
+      // the peer says would ever leave the queue.
+      __registerWaitUntil(__op_timer(__timer_alloc(), 0).then(() => {
+        this._beforeAccept = null;
+        for (const data of early.messages) this._dispatchMessage(data);
+        if (early.close) this._dispatchClose(...early.close);
+      }).catch((error) => this._listenerFailed(error)));
+    }
     // A pair used directly, without being returned through a 101 response,
     // still has to carry frames once both ends are accepted. celld only
     // linked a pair on the upgrade path, so such a pair queued forever.
@@ -10872,6 +10903,21 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   deserializeAttachment() { return this._attachment; }
   _dispatchMessage(data) {
+    const early = this._beforeAccept;
+    if (early) {
+      if (this.readyState === WebSocket.READY_STATE_CLOSING) return;
+      // The budget of the pull queue. As there, a message larger than the
+      // budget is taken when there is still room.
+      if (early.bytes >= 1024 * 1024) {
+        this.readyState = WebSocket.READY_STATE_CLOSING;
+        __ws_close(this._id, 1009, "WebSocket queue full before accept");
+        return;
+      }
+      early.bytes += 64 +
+        (typeof data === "string" ? 2 * data.length : data.byteLength);
+      early.messages.push(data);
+      return;
+    }
     if (this._binaryType === "blob" && data instanceof ArrayBuffer) {
       data = new Blob([data]);
     }
@@ -10881,8 +10927,13 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   _dispatchClose(code, reason, wasClean) {
     if (this.readyState === WebSocket.READY_STATE_CLOSED) return;
-    this.readyState = WebSocket.READY_STATE_CLOSED;
+    // The host is done with this id, whether or not somebody accepts.
     __sockets.delete(this._id);
+    if (this._beforeAccept) {
+      this._beforeAccept.close = [code, reason, wasClean];
+      return;
+    }
+    this.readyState = WebSocket.READY_STATE_CLOSED;
     // An abnormal closure fires `error` before `close`. Code written against
     // the standard onerror never ran otherwise, which matters most for an
     // outbound socket: its peer is a remote server that can simply vanish.

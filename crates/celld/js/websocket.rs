@@ -652,6 +652,7 @@ pub(super) fn op_ws_accept(
             )
         }
     };
+    let releases = ws_releases(scope);
     let replaced_regular_scope = {
         let registry = ws_registry();
         let mut registry = registry.lock().unwrap();
@@ -660,7 +661,7 @@ pub(super) fn op_ws_accept(
             .get(&id)
             .filter(|meta| !meta.hibernatable)
             .map(|meta| meta.scope.clone());
-        sockets
+        let meta = sockets
             .entry(id)
             .and_modify(|meta| {
                 meta.scope = cell.clone();
@@ -675,7 +676,11 @@ pub(super) fn op_ws_accept(
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet: None,
+                holders: Vec::new(),
             });
+        if let Some(releases) = &releases {
+            meta.hold(releases);
+        }
         replaced_regular_scope
     };
     if let Some(scope) = replaced_regular_scope {
@@ -694,24 +699,26 @@ pub(super) fn op_ws_accept_regular(
         .map(|n| n.value() as u64)
         .unwrap_or(0);
     let cell = args.get(1).to_rust_string_lossy(scope);
+    let releases = ws_releases(scope);
     let inserted = {
         let registry = ws_registry();
         let mut registry = registry.lock().unwrap();
         let sockets = &mut registry.metadata;
-        if let std::collections::hash_map::Entry::Vacant(entry) = sockets.entry(id) {
-            entry.insert(WsMeta {
-                scope: cell.clone(),
-                hibernatable: false,
-                tags: Vec::new(),
-                attachment: None,
-                pending: Vec::new(),
-                auto_response_at: None,
-                facet: None,
-            });
-            true
-        } else {
-            false
+        let inserted = !sockets.contains_key(&id);
+        let meta = sockets.entry(id).or_insert_with(|| WsMeta {
+            scope: cell.clone(),
+            hibernatable: false,
+            tags: Vec::new(),
+            attachment: None,
+            pending: Vec::new(),
+            auto_response_at: None,
+            facet: None,
+            holders: Vec::new(),
+        });
+        if let Some(releases) = &releases {
+            meta.hold(releases);
         }
+        inserted
     };
     if inserted {
         increment_regular_ws(&cell);
@@ -730,17 +737,23 @@ pub(super) fn op_ws_list(
     } else {
         Some(tag.to_rust_string_lossy(scope))
     };
+    // The harness caches a socket from every row it reads, so each listed
+    // socket is released to this isolate when the host unregisters it.
+    let releases = ws_releases(scope);
     let rows = ws_registry()
         .lock()
         .unwrap()
         .metadata
-        .iter()
+        .iter_mut()
         .filter(|(_, meta)| {
             meta.hibernatable
                 && meta.scope == cell
                 && tag.as_ref().is_none_or(|tag| meta.tags.contains(tag))
         })
         .map(|(id, meta)| {
+            if let Some(releases) = &releases {
+                meta.hold(releases);
+            }
             serde_json::json!({
                 "id": id,
                 "tags": meta.tags,
@@ -751,6 +764,29 @@ pub(super) fn op_ws_list(
     let json = serde_json::to_string(&rows).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
 }
+/// The sockets this isolate cached that the host has unregistered since the
+/// last call, so the harness can drop their objects and attachments.
+pub(super) fn op_ws_take_released(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let released = ws_releases(scope)
+        .map(|releases| releases.take())
+        .unwrap_or_default();
+    let ids: Vec<v8::Local<v8::Value>> = released
+        .into_iter()
+        .map(|id| v8::Number::new(scope, id as f64).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &ids).into());
+}
+
+fn ws_releases(scope: &mut v8::PinScope) -> Option<Arc<WsReleases>> {
+    scope
+        .get_slot::<Arc<ActorRuntimeState>>()
+        .map(|state| state.ws_releases.clone())
+}
+
 pub(super) fn op_ws_attachment_set(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
