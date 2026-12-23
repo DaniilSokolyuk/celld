@@ -48,6 +48,13 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
 - `exceeds release ceiling`: `/evict?release` of a dormant cell during a drain
   takes no place in it. One more record write at a time, no other effect.
 
+- `left the owner read in Inactive`: the last request for a cell is cancelled
+  while a restarted node still confirms that it owns the cell.
+
+In 198,000 seeds two more runs failed `liveness`, and the night reports such a
+run as `NEW`: two nodes that took the recovery of one log from each other
+(38500), and a node that kept shedding without relief (133631).
+
 ## What it cannot see
 
 The code between the core and the outside: real SQLite and LTX files, HTTP,

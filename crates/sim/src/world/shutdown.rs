@@ -144,7 +144,7 @@ impl World {
                     // Claim the drain token, for up to three quarters of the
                     // budget from the signal (`drain_token_wait_ms`).
                     let until = began + SHUTDOWN_DEADLINE_MS / 4 * 3;
-                    self.claim_token(node, until - self.t);
+                    self.claim_token(node, until.saturating_sub(self.t));
                 }
             }
             // `core_drained` for a handoff in `main.rs`.
