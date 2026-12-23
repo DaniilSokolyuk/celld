@@ -3533,6 +3533,9 @@ impl State {
                 );
             }
             Err(_) => {
+                // The database can hold a newer alarm, which the handler set.
+                // The entry of the old one does not cover that.
+                let covered = covered && observed.is_none_or(|(_, staged)| staged);
                 cell.alarm = Some(AlarmState::Armed {
                     at_ms,
                     generation,
