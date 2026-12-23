@@ -567,7 +567,8 @@ the last copy. A new process also stays unready while the log of a dead node
 is open and another live node follows it, usually for one lease lifetime; at
 `CELLD_READY_FLEET_GATE_MS` this reason ends with the error
 `ready_with_an_open_log`. And a node that stops first recovers the logs of
-dead nodes that it follows. If `CELLD_SHUTDOWN_TOTAL_MS` ends that, it logs
+dead nodes that it follows, also when a request that hangs keeps it from
+handing off its cells. If `CELLD_SHUTDOWN_TOTAL_MS` ends that, it logs
 the error `shutdown_leaves_the_last_copy` with the sessions: keep the disk
 of that node until another node has recovered them.
 
