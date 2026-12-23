@@ -63,11 +63,19 @@ impl World {
 
     /// The core is evicting `cell`: what it leaves behind must be safe to
     /// leave. No transport pins it, and its alarm has a wake entry.
-    pub(super) fn judge_eviction(&mut self, node: usize, cell: &str, epoch: Epoch) {
+    pub(super) fn judge_eviction(&mut self, node: usize, cell: &str) {
         let who = self.who(node);
         let pinned = self.pinned(node, cell);
-        let uncovered = self.alarm_uncovered(node, cell, epoch);
-        self.checker.evicting(self.t, &who, cell, pinned, uncovered);
+        self.checker.evicting(self.t, &who, cell, pinned);
+    }
+
+    /// The eviction of `cell` closes its database now. Until here the core
+    /// could take the cell back for an alarm that it learned of late.
+    pub(super) fn judge_evicted(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        if self.alarm_uncovered(node, cell, epoch) {
+            let who = self.who(node);
+            self.checker.evicted_uncovered(self.t, &who, cell);
+        }
     }
 
     /// Watched: the core is releasing `cell`'s owner record. This process

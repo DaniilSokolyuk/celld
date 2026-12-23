@@ -152,6 +152,7 @@ impl Core {
             | Event::NodeFenced
             | Event::ReleaseAll
             | Event::HoldAlarms { .. }
+            | Event::HeapsCondemned { .. }
             | Event::Rebalance { .. } => {}
         }
         asked

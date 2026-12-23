@@ -28,7 +28,7 @@ pub(super) struct Stop {
     pub(super) op: OpId,
     /// An eviction captures a snapshot before it publishes; a cleanup
     /// does not.
-    evict: bool,
+    pub(super) evict: bool,
     /// The device failed the database under a cleanup: no attempt can read
     /// it (`Faults::unreadable_cleanups`).
     unreadable: bool,

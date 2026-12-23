@@ -22,11 +22,6 @@ pub fn excused(config: &SimConfig, outcome: &Outcome) -> Result<(), String> {
             "stale-read" => clocks || resumed,
             // A resume claims nothing, so a peer can have taken the cell.
             "lost-write" | "late-ack" => config.fleet && resumed,
-            // A reset ends the runtime, but not the sockets that it held.
-            "evicted-pinned" => outcome.stats.sockets > 0,
-            // An alarm that is set outside a request, after the eviction asked
-            // for its proof.
-            "uncovered-alarm" => outcome.stats.background_alarms > 0,
             _ => false,
         };
         if !known {
@@ -36,17 +31,8 @@ pub fn excused(config: &SimConfig, outcome: &Outcome) -> Result<(), String> {
             ));
         }
     }
-    let Some(panic) = &outcome.panic else {
-        return Ok(());
-    };
-    // `/evict?release` of a dormant cell takes no place in the drain.
-    let released = panic.contains("exceeds release ceiling") && outcome.stats.releases > 0;
-    // The last request for a cell is cancelled while a restarted node still
-    // confirms that it owns the cell.
-    let cancelled =
-        panic.contains("left the owner read in Inactive") && outcome.stats.cancelled > 0;
-    match released || cancelled {
-        true => Ok(()),
-        false => Err(panic.clone()),
+    match &outcome.panic {
+        Some(panic) => Err(panic.clone()),
+        None => Ok(()),
     }
 }
