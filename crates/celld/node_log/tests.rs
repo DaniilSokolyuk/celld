@@ -918,6 +918,52 @@ fn a_leader_whose_followers_were_all_replaced_recruits_again() {
     });
 }
 
+/// How long ago the claim on the log of `n0` had its last heartbeat.
+async fn claim_age_ms(fleet: &Fleet) -> u64 {
+    let folded = read_record(&fleet.bucket, "n0").await.unwrap().unwrap();
+    crate::ownership_store::now_ms() - folded.record.claimed_ms.unwrap()
+}
+
+/// Give the log of `n0` to `claimant`, whose last heartbeat was `age_ms` ago.
+async fn claimed(fleet: &Fleet, claimant: &str, age_ms: u64) {
+    let (bytes, _) = fleet.bucket.get(&lease_key("n0")).await.unwrap().unwrap();
+    let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+    let log = lease.log.as_mut().unwrap();
+    log.state = "recovering".into();
+    log.claimant = Some(claimant.into());
+    log.claimed_ms = Some(crate::ownership_store::now_ms() - age_ms);
+    let body = serde_json::to_vec(&lease).unwrap();
+    fleet.bucket.put(&lease_key("n0"), body).await.unwrap();
+}
+
+/// The count of a silence outlasts a claim without a heartbeat. The node that
+/// counts keeps its claim, so no other node begins the count again.
+#[test]
+fn a_node_that_counts_a_silence_keeps_its_claim() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        let mut peer = fleet.manager("n2/g1");
+        peer.assumed_silence_ms = 0;
+        let other = fleet.manager("n3/g1");
+
+        claimed(&fleet, "n2", 20_000).await;
+        // Another node that finds the claim leaves its heartbeat alone.
+        other.recover("n0/g1").await.unwrap();
+        assert!(claim_age_ms(&fleet).await >= 20_000);
+        peer.recover("n0/g1").await.unwrap_err();
+        assert!(claim_age_ms(&fleet).await < 10_000);
+
+        // This wait does not end by a count: the follower lives, and another
+        // node may reach it. So the claim goes stale as before.
+        claimed(&fleet, "n2", 20_000).await;
+        fleet.expire("n1", u64::MAX / 2).await;
+        peer.recover("n0/g1").await.unwrap_err();
+        assert!(claim_age_ms(&fleet).await >= 20_000);
+    });
+}
+
 /// A leader that this follower cannot reach renews its lease, so it lives at
 /// that moment. When it does not renew again, it can have been killed, and its
 /// log needs this disk, although its lease is live for a while.
