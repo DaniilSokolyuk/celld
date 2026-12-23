@@ -2517,16 +2517,6 @@ impl LtxRepl {
         &self,
         options: ActivationOptions<'_>,
     ) -> anyhow::Result<ActivationResult> {
-        self.activate_with(options, true).await
-    }
-
-    /// `activate`, where `allow_paged` false always clones: a facet's
-    /// database is opened by a plain connection that has no fault-in VFS.
-    pub(crate) async fn activate_with(
-        &self,
-        options: ActivationOptions<'_>,
-        allow_paged: bool,
-    ) -> anyhow::Result<ActivationResult> {
         anyhow::ensure!(
             !self.stop.is_stopped(),
             "LTX replication stopped before activation started"
@@ -2677,7 +2667,7 @@ impl LtxRepl {
                 // cloned: the plan is over the chain's cached listings, so
                 // deciding costs no request.
                 let mut paged_plan = None;
-                if allow_paged && self.paged_restore.load(Ordering::Relaxed) {
+                if self.paged_restore.load(Ordering::Relaxed) {
                     let plan_started = asyncrt::mono_ms();
                     let plan = replica::calc_restore_plan(&chain, TXID(0))
                         .await
@@ -4273,8 +4263,15 @@ impl LtxRepl {
     }
 
     /// Prove the stopped database position durable, then close the replicator
-    /// while retaining the live database and WAL at their encoded path.
-    pub async fn close_for_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    /// while retaining the live database and WAL at their encoded path. Without
+    /// `resumes` it keeps no file, and the next process restores the cell at
+    /// another epoch.
+    pub async fn close_for_reload(
+        &self,
+        cell: &str,
+        epoch: u64,
+        resumes: bool,
+    ) -> anyhow::Result<()> {
         // Admission is already stopped, so this capture covers the exact
         // position that a clean reload preserves. Closing first can let the
         // next activation trust a local position that the bucket cannot
@@ -4285,7 +4282,7 @@ impl LtxRepl {
         // file in place (CelldPersistencePaged.tla, `BreakReloadKeepsPaged`).
         // Discard it after the proof, so the successor pages the complete
         // position in again from the bucket.
-        if self.paged_vfs_name(cell, epoch).is_some() {
+        if !resumes || self.paged_vfs_name(cell, epoch).is_some() {
             self.remove_local(cell, epoch, false);
             return Ok(());
         }

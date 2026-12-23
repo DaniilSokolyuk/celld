@@ -580,7 +580,7 @@ fn a_clean_reload_continues_from_the_file_that_stays() {
         node.write(1..=4);
         node.synced().await;
         node.fold().await;
-        node.ltx.close_for_reload(CELL, 1).await.unwrap();
+        node.ltx.close_for_reload(CELL, 1, true).await.unwrap();
         activate(&node.ltx, CELL, 1, false, true).await;
         let top = node.write(5..=6);
         node.synced().await;

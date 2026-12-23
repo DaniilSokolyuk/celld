@@ -52,7 +52,6 @@ impl Replication {
         &self,
         cell: &str,
         spec: &celld_logic::RestoreSpec,
-        allow_paged: bool,
     ) -> anyhow::Result<(PathBuf, bool, Option<String>)> {
         let options = ActivationOptions {
             cell,
@@ -62,7 +61,7 @@ impl Replication {
             resume_local: spec.resume_local,
             prior: spec.prior.clone(),
         };
-        let activated = self.ltx.activate_with(options, allow_paged).await?;
+        let activated = self.ltx.activate(options).await?;
         Ok((activated.path, activated.restored, activated.vfs))
     }
 
@@ -78,8 +77,13 @@ impl Replication {
         self.ltx.prune_local_cache(max_bytes)
     }
 
-    pub async fn close_for_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
-        self.ltx.close_for_reload(cell, epoch).await
+    pub async fn close_for_reload(
+        &self,
+        cell: &str,
+        epoch: u64,
+        resumes: bool,
+    ) -> anyhow::Result<()> {
+        self.ltx.close_for_reload(cell, epoch, resumes).await
     }
 
     pub fn local_cells(&self) -> Vec<celld_logic::LocalCell> {
