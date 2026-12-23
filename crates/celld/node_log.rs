@@ -301,7 +301,11 @@ const RECOVERY_UPLOAD_CONCURRENCY: usize = 32;
 /// session's age. The cost is one L0 object per cell for each window the
 /// cell has rows in, instead of one for the whole session; a session under
 /// the budget folds exactly as before.
+#[cfg(not(test))]
 const RECOVERY_GATHER_WINDOW_BYTES: u64 = 512 * 1024 * 1024;
+/// One bundle for each window, so that the unit tests cross windows.
+#[cfg(test)]
+const RECOVERY_GATHER_WINDOW_BYTES: u64 = 1;
 /// Per-cell coverage reads of the graceful seal and the uncovered-row scan
 /// stay below a small fleet's cell count, so a close does not fan out one
 /// listing per cell at once.
@@ -565,6 +569,22 @@ impl std::fmt::Display for UndecodableTail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("peer answered an undecodable tail")
     }
+}
+
+/// What `upload_gathered` did with the rows of a gather.
+#[derive(Default)]
+struct Uploaded {
+    count: usize,
+    stranded: Vec<Stranded>,
+}
+
+/// Rows of one cell epoch past a hole in its chain, which runs through
+/// `after`.
+struct Stranded {
+    cell: String,
+    epoch: u64,
+    after: u64,
+    rows: Vec<(u64, Vec<u8>)>,
 }
 
 pub(crate) struct FoldedRead {
@@ -4873,9 +4893,9 @@ impl NodeLogManager {
     /// Upload gathered rows into the per-cell layout: grouped per
     /// (cell, epoch), the rows that continue the bucket's chain
     /// (`LtxRepl::chain_rows`) merged into ONE L0 segment (per-row
-    /// fallback when they do not merge), and a hole past them settled by
-    /// `discard_past_hole`. Shared by recovery's
-    /// gather and `fold_cell`. Any failure propagates —
+    /// fallback when they do not merge). Rows past a hole in the chain are
+    /// handed back: only the caller knows whether its gather is complete.
+    /// Shared by recovery's gather and `fold_cell`. Any failure propagates —
     /// callers must not seal past an incomplete fold. A recovery passes
     /// its claim and its progress record, which carries the watermarks
     /// from one gather window to the next.
@@ -4883,9 +4903,9 @@ impl NodeLogManager {
         &self,
         gathered: BTreeMap<(String, u64, u64), Vec<u8>>,
         mut claim: Option<(&str, &mut ClaimBeat, &mut recovery_progress::Progress)>,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<Uploaded> {
         if gathered.is_empty() {
-            return Ok(0);
+            return Ok(Uploaded::default());
         }
         type CellRows = Vec<(u64, Vec<u8>)>;
         let mut groups: BTreeMap<(String, u64), CellRows> = BTreeMap::new();
@@ -4903,11 +4923,6 @@ impl NodeLogManager {
                 !rows.is_empty()
             });
         }
-        // The session whose rows these are: the dead leader in a recovery,
-        // this node when it folds its own tail.
-        let session = claim
-            .as_ref()
-            .map_or(self.session.as_str(), |(dead, _, _)| *dead);
         let uploads = groups.into_iter().map(|((cell, cell_epoch), rows)| {
             let ltx = self.ltx.clone();
             async move {
@@ -4916,12 +4931,14 @@ impl NodeLogManager {
                     through,
                     hole,
                 } = ltx.chain_rows(&cell, cell_epoch, rows).await?;
-                if let Some(hole) = hole {
-                    self.discard_past_hole(session, &cell, cell_epoch, &hole)
-                        .await?;
-                }
+                let stranded = hole.map(|hole| Stranded {
+                    cell: cell.clone(),
+                    epoch: cell_epoch,
+                    after: hole.after,
+                    rows: hole.rows,
+                });
                 if rows.is_empty() {
-                    return anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, 0_usize));
+                    return anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, 0_usize, stranded));
                 }
                 let uploaded = rows.len();
                 let puts: Vec<(u64, u64, Vec<u8>)> =
@@ -4964,64 +4981,159 @@ impl NodeLogManager {
                         }
                     }
                 }
-                anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, uploaded))
+                anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, uploaded, stranded))
             }
         });
-        let mut count = 0_usize;
+        let mut total = Uploaded::default();
         let mut uploads =
             futures_util::stream::iter(uploads).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
         while let Some(uploaded) = futures_util::StreamExt::next(&mut uploads).await {
-            let (cell, uploaded) = uploaded?;
-            count += uploaded;
+            let (cell, uploaded, stranded) = uploaded?;
+            total.count += uploaded;
+            total.stranded.extend(stranded);
             if let Some((dead, beat, progress)) = claim.as_mut() {
                 progress.completed(&self.bucket, cell).await;
                 self.beat_claim(dead, beat).await?;
             }
         }
-        Ok(count)
+        Ok(total)
     }
 
-    /// A gather of `session` holds rows of `cell` past a hole in its epoch's
-    /// chain, which no restore can ever apply. Acknowledged rows go missing
-    /// from a gather only through a loss that `session` recorded, so with such
-    /// a record the rows past the hole are discarded under it. Without one the
-    /// hole is a bug or a damaged fragment, and discarding could lose
-    /// acknowledged writes with no record: the upload fails instead, and the
-    /// recovery with it.
-    async fn discard_past_hole(
-        &self,
-        session: &str,
-        cell: &str,
-        epoch: u64,
-        hole: &crate::ltx_repl::Hole,
-    ) -> anyhow::Result<()> {
+    /// Did `session` record a loss, of a log epoch or of a bundle?
+    async fn loss_recorded(&self, session: &str) -> anyhow::Result<bool> {
         let (node, generation) = session.split_once('/').unwrap_or((session, ""));
-        let recorded = self
+        Ok(self
             .bucket
             .children(&format!("log/{node}/"))
             .await?
             .iter()
             .filter_map(|key| key.rsplit('/').next()?.strip_prefix(generation))
-            .any(|rest| rest.starts_with('.') && rest.ends_with(".loss.json"));
-        anyhow::ensure!(
-            recorded,
-            "recovery of {session}: {cell} e{epoch} has no row after t{} but {} from t{}, \
-             and {session} recorded no loss; refusing to discard them",
-            hole.after,
-            hole.discarded,
-            hole.next,
-        );
+            .any(|rest| rest.starts_with('.') && rest.ends_with(".loss.json")))
+    }
+
+    /// Set aside the rows of one stream that lie past a hole in its chain, so
+    /// that they hold back no other cell. No restore can apply them, and a
+    /// row past a hole, uploaded, would fail every restore of the stream.
+    /// The caller proves that its gather is complete: a source that it did
+    /// not read could still fill the hole.
+    ///
+    /// The bytes go to `log/<session>.hole-<id>.ltxb`, a bundle, and then a
+    /// loss record beside it names them. Both are durable before the caller
+    /// seals or opens anything, and they lie outside `log/<session>/`, whose
+    /// bundles a sealed session loses to GC, so no cleanup deletes them. The
+    /// id names the stream and its epoch, so a repeated or a racing pass
+    /// meets the same object. It adds the rows that the object lacks and
+    /// never removes one, because two passes can have read other followers.
+    async fn set_aside(&self, session: &str, stranded: &Stranded) -> anyhow::Result<()> {
+        use sha2::Digest as _;
+        let Stranded {
+            cell,
+            epoch,
+            after,
+            rows,
+        } = stranded;
+        let id = format!("{:x}", sha2::Sha256::digest(format!("{cell}\0{epoch}")));
+        let name = format!("log/{session}.hole-{}", &id[..16]);
+        let key = format!("{name}.ltxb");
+        let mut stored = false;
+        for _ in 0..5 {
+            let mut kept: BTreeMap<u64, Vec<u8>> = rows.iter().cloned().collect();
+            let current = self.bucket.get(&key).await?;
+            let token = match &current {
+                None => None,
+                Some((bytes, token)) => {
+                    let held = celld_ltx::bundle::decode_rows(bytes)
+                        .with_context(|| format!("read the kept rows {key}"))?;
+                    let held_count = held.len();
+                    for row in held {
+                        let payload = celld_ltx::bundle::slice(bytes, &row)
+                            .with_context(|| format!("read the kept rows {key}"))?;
+                        kept.insert(row.txid, payload.to_vec());
+                    }
+                    if kept.len() == held_count {
+                        stored = true;
+                        break;
+                    }
+                    Some(token.as_str())
+                }
+            };
+            let entries: Vec<_> = kept
+                .into_iter()
+                .map(|(txid, bytes)| celld_ltx::bundle::BundleEntry {
+                    cell: cell.clone(),
+                    cell_epoch: *epoch,
+                    txid,
+                    bytes,
+                })
+                .collect();
+            let body = celld_ltx::bundle::encode(&entries)?;
+            if self.bucket.put_cas(&key, body, token).await?.is_some() {
+                stored = true;
+                break;
+            }
+        }
+        anyhow::ensure!(stored, "the kept rows {key} lost every CAS race");
+
+        let next = rows.first().map_or(0, |(txid, _)| *txid);
+        let last = rows.last().map_or(0, |(txid, _)| *txid);
+        let facet = crate::engine_api::is_facet_cell(cell);
+        let cause = if facet {
+            "this stream is a facet; if the application deleted it, these are rows of the \
+             deleted facet and nothing is lost"
+        } else {
+            "this stream is not a facet, so acknowledged writes are missing"
+        };
+        let loss = serde_json::json!({
+            "leader": session,
+            "cell": cell,
+            "cell_epoch": epoch,
+            "chain_ends_at_txid": after,
+            "first_kept_txid": next,
+            "last_kept_txid": last,
+            "kept_rows": key,
+            "facet": facet,
+            "declared_at_ms": crate::ownership_store::now_ms(),
+            "declared_by": self.node,
+            "note": format!(
+                "no source holds the rows between chain_ends_at_txid and first_kept_txid, so \
+                 no restore can apply the rows from there on; kept_rows holds them; {cause}"
+            ),
+        });
+        self.create_loss_record(&format!("{name}.loss.json"), &loss)
+            .await?;
         tracing::error!(
             session,
             cell,
             epoch,
-            after = hole.after,
-            next = hole.next,
-            discarded = hole.discarded,
-            "recovered rows past a hole in the epoch's chain cannot be restored; \
-             discarding them under the session's recorded loss"
+            facet,
+            chain_ends_at_txid = after,
+            first_kept_txid = next,
+            last_kept_txid = last,
+            kept_rows = key,
+            "recovered rows lie past a hole in the stream's chain and cannot be restored; \
+             kept them aside. {cause}"
         );
         Ok(())
+    }
+
+    /// Create a permanent loss record, or keep the one that exists. True when
+    /// this call created it.
+    async fn create_loss_record(
+        &self,
+        key: &str,
+        loss: &serde_json::Value,
+    ) -> anyhow::Result<bool> {
+        let created = self
+            .bucket
+            .put_cas(key, serde_json::to_vec(loss)?, None)
+            .await?
+            .is_some();
+        // A refused create can also be a transient conflict.
+        anyhow::ensure!(
+            created || self.bucket.get(key).await?.is_some(),
+            "loss record {key} was refused but reads absent; retrying"
+        );
+        Ok(created)
     }
 
     /// Recover one dead SESSION's log: `dead` is `<node>/<generation>`.
@@ -5561,12 +5673,35 @@ impl NodeLogManager {
                 let loaded = progress
                     .as_mut()
                     .expect("the progress record is loaded before the first upload");
-                count += self
+                let uploaded = self
                     .upload_gathered(
                         std::mem::take(&mut gathered),
                         Some((dead, &mut beat, loaded)),
                     )
                     .await?;
+                count += uploaded.count;
+                for stranded in uploaded.stranded {
+                    if index + 1 < window_count {
+                        // A later window can still fill the hole.
+                        for (txid, bytes) in stranded.rows {
+                            gathered.insert((stranded.cell.clone(), stranded.epoch, txid), bytes);
+                        }
+                        continue;
+                    }
+                    // Every bundle was read. A witness holds every row that
+                    // the bucket does not; without one, each follower must
+                    // have a final fate, or its rows could fill the hole.
+                    anyhow::ensure!(
+                        complete_witnesses > 0 || inconclusive == 0,
+                        "node-log recovery for {dead}: {} e{} has no row after t{}, and \
+                         {inconclusive} member(s) undecided can still hold it",
+                        stranded.cell,
+                        stranded.epoch,
+                        stranded.after,
+                    );
+                    self.set_aside(dead, &stranded).await?;
+                    self.beat_claim(dead, &mut beat).await?;
+                }
                 upload_ms += mono_ms().saturating_sub(upload_started);
             }
             // The record is re-read for the token the beats moved.
@@ -7095,17 +7230,7 @@ impl NodeLogManager {
             "note": note,
         });
         let key = format!("log/{leader}.e{}.loss.json", record.epoch);
-        if self
-            .bucket
-            .put_cas(&key, serde_json::to_vec(&loss)?, None)
-            .await?
-            .is_none()
-        {
-            // A refused create can also be a transient conflict.
-            anyhow::ensure!(
-                self.bucket.get(&key).await?.is_some(),
-                "loss record {key} was refused but reads absent; retrying"
-            );
+        if !self.create_loss_record(&key, &loss).await? {
             return Ok(());
         }
         warn!(
@@ -7367,9 +7492,29 @@ impl NodeLogManager {
             return Ok(true);
         }
         let uploaded = self.upload_gathered(gathered, None).await?;
+        for stranded in &uploaded.stranded {
+            // This process is alive, so a hole can be a source that this pass
+            // did not see. Only a loss that the session recorded explains one,
+            // and only when no follower is undecided and no flush is out;
+            // otherwise the cell stays closed and the next restore tries again.
+            anyhow::ensure!(
+                undecided.is_empty()
+                    && !self.flush_in_flight.load(Ordering::SeqCst)
+                    && self.loss_recorded(&self.session).await?,
+                "fold of {cell} e{} has no row after t{} but {} from t{}, and {} recorded no \
+                 loss that explains it",
+                stranded.epoch,
+                stranded.after,
+                stranded.rows.len(),
+                stranded.rows.first().map_or(0, |(txid, _)| *txid),
+                self.session,
+            );
+            self.set_aside(&self.session, stranded).await?;
+        }
         info!(
             cell,
-            uploaded, "folded a quietly stranded tail before reactivation"
+            uploaded = uploaded.count,
+            "folded a quietly stranded tail before reactivation"
         );
         Ok(true)
     }

@@ -806,7 +806,7 @@ fn a_recovery_after_retention_continues_from_l1() {
                 let chain = other.chain_rows(CELL, node.epoch, tail[1..].to_vec()).await;
                 let chain = chain.unwrap();
                 let hole = chain.hole.expect("a missing row is a hole");
-                assert_eq!((hole.after, hole.next), (folded, folded + 2));
+                assert_eq!((hole.after, hole.rows[0].0), (folded, folded + 2));
                 assert!(chain.rows.is_empty());
             }
 
