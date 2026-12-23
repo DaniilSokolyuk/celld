@@ -505,8 +505,10 @@ reports 503 during a drain and before a joining node settles.
 
 celld shuts down gracefully on SIGTERM or SIGINT. The health path reports
 503, new public requests receive 503 with the connection closed, and
-accepted requests finish. The node hands its cells off in batches: it
-cancels running alarms (the successor retries them), proves the data
+accepted requests finish. So do the alarm and `scheduled` handlers that run
+already, in the same time, and no new one starts: an alarm that comes due now
+runs on the successor. The node then hands its cells off in batches: it
+cancels the alarms that still run (the successor retries them), proves the data
 durable, publishes a final snapshot, and releases each ownership record to
 a peer. The peer keeps the cell dormant until a request arrives. A
 database larger than the durability deadline can upload (80 MiB at the
@@ -526,6 +528,17 @@ Kubernetes `terminationGracePeriodSeconds`) above
 `CELLD_SHUTDOWN_TOTAL_MS`, or SIGKILL can interrupt the handoff. celld
 rejects the removed `CELLD_SHUTDOWN_DRAIN_MS` and
 `CELLD_DRAIN_TOKEN_WAIT_MS` at startup.
+
+Requests and alarms have 5/8 of `CELLD_SHUTDOWN_TOTAL_MS` to finish, 25
+seconds by default. What is left is for the handoff, so a node with many or
+large databases needs that part too. A cut alarm runs again from its start. To
+give a handler more time, raise the total to at least 8/5 of the time that the
+handler needs, and the stop grace above the total. A cron of two minutes needs
+`CELLD_SHUTDOWN_TOTAL_MS=200000` and `terminationGracePeriodSeconds: 210`. A
+stop takes that long only while a handler runs. A handler ends at
+`CELLD_HANDLER_BUDGET_S` in any case. The node does not wait for the alarm of a
+class with a container, because `@cloudflare/containers` sleeps in it for as
+long as the container runs.
 
 Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot

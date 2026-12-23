@@ -687,6 +687,9 @@ pub struct State {
     /// released, pumped at most `max_releases` at a time. Sticky -- a
     /// draining node never goes back to serving.
     draining: bool,
+    /// Set from the stop signal on: no alarm starts here any more. Holds the
+    /// classes whose running alarm the node does not wait for.
+    alarms_held: Option<BTreeSet<String>>,
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
@@ -887,6 +890,7 @@ impl State {
             config,
             fenced: false,
             draining: false,
+            alarms_held: None,
             #[cfg(celld_internal_tests)]
             drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
@@ -1112,6 +1116,20 @@ impl State {
             })
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Alarm handlers that a node which leaves waits for.
+    pub fn running_alarms(&self) -> usize {
+        self.cells
+            .iter()
+            .filter(|(id, cell)| {
+                matches!(cell.alarm, Some(AlarmState::Firing { .. }))
+                    && !self
+                        .alarms_held
+                        .as_ref()
+                        .is_some_and(|unwaited| unwaited.contains(class_of(id)))
+            })
+            .count()
     }
 
     /// Resident cells which have stopped admitting new local requests so the
@@ -3338,13 +3356,29 @@ impl State {
             return;
         }
         let epoch = match cell.phase {
-            // The drain has nominated this cell and is waiting for it to go
-            // idle. A handler started now would hold it `Firing` instead
-            // (the `@cloudflare/containers` class sleeps for minutes inside
-            // its alarm), which `begin_eviction` refuses until the deadline.
-            // The alarm stays armed and covered for the successor; the
-            // timer below keeps it live should the cell stay after all.
-            Phase::Resident { .. } if self.draining && cell.quiescing => {
+            // This node leaves. A handler started now would hold the cell
+            // `Firing` (the `@cloudflare/containers` class sleeps for minutes
+            // inside its alarm), which `begin_eviction` refuses until the
+            // deadline, and would be cut there. The alarm stays armed and
+            // covered for the successor; the timer below keeps it live should
+            // the cell stay after all. A cell that is not in memory waits for
+            // the drain, which gives its record away.
+            Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                if self.alarms_held.is_some() =>
+            {
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+            Phase::Dormant { .. } | Phase::Inactive
+                if self.alarms_held.is_some() && !self.draining =>
+            {
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
@@ -3818,7 +3852,7 @@ impl State {
         scope: WakeHintScope,
         effects: &mut Vec<Effect>,
     ) {
-        if self.draining {
+        if self.alarms_held.is_some() {
             return;
         }
         // An `Owned` hint is decided before the map is touched.
@@ -5386,8 +5420,7 @@ impl State {
     /// `:`, so the class is everything before the first one -- the same split
     /// the shell makes when it resolves a cell to its Worker config.
     fn swap_is_eager(&self, id: &str) -> bool {
-        let class = id.split_once(':').map_or(id, |(class, _)| class);
-        self.swap_eager_classes.contains(class)
+        self.swap_eager_classes.contains(class_of(id))
     }
 
     /// Whether a swap can stop this cell's runtime now without cutting work
@@ -5728,6 +5761,7 @@ impl State {
     /// bound exists to prevent, and trips the `validate` ceiling besides.
     fn release_all(&mut self, effects: &mut Vec<Effect>) {
         self.draining = true;
+        self.alarms_held.get_or_insert_default();
         self.pump_release(effects);
     }
 
@@ -7140,6 +7174,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::NodeFenced => state.fence_node(HaltReason::NodeLeaseExpired, &mut effects),
         Event::ReleaseAll => state.release_all(&mut effects),
+        Event::HoldAlarms { unwaited_classes } => {
+            state.alarms_held = Some(unwaited_classes.into_iter().collect());
+        }
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
     }
     state.pump_activations(&mut effects);
@@ -7150,6 +7187,11 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
     }
     state.arm_operation_deadlines(&mut effects);
     effects
+}
+
+/// The class of a cell: `<class>:<instance>`, where the instance can hold a `:`.
+fn class_of(id: &str) -> &str {
+    id.split_once(':').map_or(id, |(class, _)| class)
 }
 
 fn is_queue_broker(id: &str) -> bool {

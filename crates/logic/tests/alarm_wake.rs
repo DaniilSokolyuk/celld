@@ -395,3 +395,103 @@ fn a_due_alarm_of_a_cell_that_cannot_start_waits_a_minute() {
         starts
     )));
 }
+
+fn hold(unwaited: &[&str]) -> Event {
+    Event::HoldAlarms {
+        unwaited_classes: unwaited.iter().map(|class| class.to_string()).collect(),
+    }
+}
+
+fn fires(effects: &[Effect]) -> Option<(u64, u64)> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::FireAlarm { op, epoch, .. } => Some((*op, *epoch)),
+        _ => None,
+    })
+}
+
+/// A node that leaves lets a handler finish, and starts none.
+#[test]
+fn a_node_that_leaves_waits_for_the_alarm_that_runs_and_starts_no_other() {
+    let mut state = node();
+    let armed = settle(&mut state, observed(1_000, true), nothing);
+    let fired = settle(&mut state, due(alarm_timer(&armed), 1_000), nothing);
+    let (op, epoch) = fires(&fired).expect("the alarm fires");
+    settle(&mut state, hold(&[]), nothing);
+    assert_eq!(state.running_alarms(), 1);
+
+    // An operator that evicts the cell meanwhile is refused.
+    let evict = Event::Evict { cell: CELL.into() };
+    settle(&mut state, evict, nothing);
+    assert!(matches!(state.phase(CELL), Some(Phase::Resident { .. })));
+
+    let finished = Event::AlarmFinished {
+        op,
+        cell: CELL.into(),
+        epoch,
+        now_ms: WALL_MS + 2_000,
+        now_mono_ms: 2_010,
+        result: Ok((
+            AlarmSnapshot::without_wake(Some((WALL_MS + 3_000) as i64)),
+            true,
+            None,
+        )),
+    };
+    let armed = settle(&mut state, finished, nothing);
+    assert_eq!(state.running_alarms(), 0);
+    let effects = settle(&mut state, due(alarm_timer(&armed), 3_000), nothing);
+    assert_eq!(fires(&effects), None);
+    // Nor does the alarm that is due keep the cell from its successor.
+    settle(&mut state, Event::ReleaseAll, |effect| {
+        matches!(effect, Effect::EnsureDurable { .. })
+    });
+    let effects = settle(&mut state, due(alarm_timer(&effects), 3_100), nothing);
+    assert_eq!(fires(&effects), None);
+    assert!(matches!(
+        state.phase(CELL),
+        Some(Phase::EnsuringDurability { .. })
+    ));
+}
+
+#[test]
+fn a_node_that_leaves_wakes_no_cell_for_its_alarm() {
+    let mut state = node();
+    let armed = settle(&mut state, observed(HOUR_MS, true), nothing);
+    settle(&mut state, Event::Evict { cell: CELL.into() }, nothing);
+    settle(&mut state, hold(&[]), nothing);
+    let wakes = [
+        due(alarm_timer(&armed), HOUR_MS),
+        hint(WakeHintScope::Owned),
+        hint(WakeHintScope::Fleet),
+    ];
+    for wake in wakes {
+        let effects = settle(&mut state, wake, nothing);
+        assert!(!starts_activation(&effects), "{effects:?}");
+    }
+}
+
+/// The alarm of a container class sleeps for as long as the container runs.
+#[test]
+fn a_node_that_leaves_does_not_wait_for_a_class_it_is_told_not_to() {
+    let mut state = State::new("node", config());
+    let cell = "Sandbox:one:two";
+    let request = Event::RequestAt {
+        request: 1,
+        cell: cell.into(),
+        now_mono_ms: 1,
+    };
+    settle(&mut state, request, nothing);
+    let observed = Event::AlarmObserved {
+        cell: cell.into(),
+        alarm: AlarmSnapshot::without_wake(Some(WALL_MS as i64)),
+        covered: true,
+        now_ms: WALL_MS,
+        now_mono_ms: 10,
+    };
+    let armed = settle(&mut state, observed, nothing);
+    let fired = settle(&mut state, due(alarm_timer(&armed), 0), nothing);
+    assert!(fires(&fired).is_some());
+    settle(&mut state, hold(&["Other"]), nothing);
+    assert_eq!(state.running_alarms(), 1);
+    settle(&mut state, hold(&["Sandbox"]), nothing);
+    assert_eq!(state.running_alarms(), 0);
+}

@@ -906,8 +906,8 @@ async fn adopt_deployment(
     };
     let adopted = runtime.adopt(generation);
     // Tell the core, so resident cells move to the new generation at their
-    // safe points. The reserved cells move at once, ahead of the cron arm
-    // below, which must reach a cron cell already running the new schedule.
+    // safe points. The reserved cells move at once. A cron cell that is
+    // nominated answers the arm below only once it runs the new schedule.
     let _ = app.tx.send(Message::GenerationChanged {
         generation: adopted.id(),
         max_age_ms: celld::generation::max_age().as_millis() as u64,
@@ -4712,6 +4712,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             node.clone(),
             app.tx.clone(),
             tick_ms,
+            app.draining.clone(),
         ))
         .detach();
     }
@@ -5025,21 +5026,37 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     }
     let mut drain_token_hold: Option<celld::drain_token::Hold> = None;
     let handoff_started = if shutdown_mode == ShutdownMode::Handoff {
+        // An alarm that comes due now is the successor's. The handlers that
+        // run already finish in the same window as the admitted requests, and
+        // while they do, every cell they can call stays here.
+        let _ = app.tx.send(Message::HoldAlarms {
+            unwaited_classes: app
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.generation().container_classes())
+                .unwrap_or_default(),
+        });
         // Serialize donors: claim the fleet drain token beside the
         // admitted-request drain, so simultaneous stop signals hand off one
         // node at a time. A waiting donor keeps serving peers and refuses
         // new handoffs because it is already draining. The wait has its own
         // bound inside the task; the pre-drain deadline never covers it.
+        //
+        // The claim comes after the last alarm, which can take the whole
+        // window: another donor must not wait for the token through it. The
+        // wait still ends when it would have ended without an alarm.
         let drain_token: Arc<std::sync::Mutex<Option<celld::drain_token::Outcome>>> =
             Arc::new(std::sync::Mutex::new(None));
-        match &fleet_bucket {
+        let token_deadline = (shutdown_started
+            + std::time::Duration::from_millis(drain_token_wait_ms))
+        .min(handoff_deadline);
+        let claim_drain_token = || match &fleet_bucket {
             Some(bucket) if drain_token_wait_ms > 0 => {
                 let bucket = bucket.clone();
                 let slot = drain_token.clone();
                 let token_node = clean_reload_node.clone();
                 let baseline_ownership = ready_ownership.clone();
-                let wait = std::time::Duration::from_millis(drain_token_wait_ms)
-                    .min(handoff_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                let wait = token_deadline.saturating_duration_since(tokio::time::Instant::now());
                 tokio::spawn(async move {
                     let now_ms = celld::ownership_store::now_ms();
                     let restoration_baseline = match baseline_ownership {
@@ -5091,15 +5108,44 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 *drain_token.lock().expect("drain token slot") =
                     Some(celld::drain_token::Outcome::Disabled);
             }
-        }
+        };
         let pre_drain_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+        let mut alarms_drained = false;
+        let mut next_alarm_look = tokio::time::Instant::now();
         let mut pre_drain_tick = tokio::time::interval(std::time::Duration::from_millis(5));
         let mut admitted = None;
         let admitted_drained = loop {
             if admitted.is_none() && app.public_in_flight() == 0 {
                 admitted = Some(true);
             }
-            if let Some(admitted_drained) = admitted {
+            // Without the requests there is no handoff, so no token either.
+            if admitted == Some(false) && !alarms_drained {
+                break false;
+            }
+            let now = tokio::time::Instant::now();
+            if !alarms_drained && now >= next_alarm_look {
+                next_alarm_look = now + std::time::Duration::from_millis(50);
+                let status =
+                    tokio::time::timeout(std::time::Duration::from_millis(50), app.drain_status())
+                        .await
+                        .ok();
+                alarms_drained = status.is_some_and(|status| status.running_alarms == 0);
+                if !alarms_drained && now >= pre_drain_deadline {
+                    // The handoff below cuts them, and the successor starts
+                    // them again.
+                    alarms_drained = true;
+                    tracing::warn!(
+                        event = "shutdown_alarms_cut",
+                        running_alarms = status.map(|status| status.running_alarms),
+                        grace_ms = stall_window.as_millis(),
+                        "alarm handlers outlived the time that a stop gives them"
+                    );
+                }
+                if alarms_drained {
+                    claim_drain_token();
+                }
+            }
+            if let Some(admitted_drained) = admitted.filter(|_| alarms_drained) {
                 let token_ready = drain_token.lock().expect("drain token slot").is_some();
                 #[cfg(all(test, celld_internal_tests))]
                 let token_ready = token_ready && shutdown_accept_failure_recovered_for_test;

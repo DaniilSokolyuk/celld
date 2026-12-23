@@ -24,8 +24,10 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 const CONFIG: &str = r#"{
   "name":"cron", "main":"index.js", "no_bundle":true,
   "compatibility_date":"2026-01-01",
-  "durable_objects":{"bindings":[{"name":"LOG","class_name":"Log"}]},
-  "migrations":[{"tag":"v1","new_sqlite_classes":["Log"]}],
+  "durable_objects":{"bindings":[
+    {"name":"LOG","class_name":"Log"}, {"name":"JOB","class_name":"Job"}
+  ]},
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Log", "Job"]}],
   "triggers":{"crons":["* * * * *"]}
 }"#;
 
@@ -47,21 +49,38 @@ export class Log extends DurableObject {
 
 const log = (env) => env.LOG.get(env.LOG.idFromName("log"));
 
+// A cron and the alarm of an object do the same, each at its time.
+async function run(env, time) {
+  const lines = await log(env).note("start " + time);
+  if (lines.filter((line) => line.startsWith("start")).length <= LONG_RUNS) {
+    // Work that is never quiet: something ends in each millisecond.
+    const busy = setInterval(() => {}, 1);
+    await new Promise((resolve) => setTimeout(resolve, LONG_MS));
+    clearInterval(busy);
+  }
+  await log(env).note("end " + time);
+}
+
+export class Job extends DurableObject {
+  async arm() {
+    const time = Date.now() + 500;
+    await this.ctx.storage.put("time", time);
+    await this.ctx.storage.setAlarm(time);
+  }
+  async alarm() {
+    await run(this.env, await this.ctx.storage.get("time"));
+  }
+}
+
 export default {
   async fetch(request, env) {
     if (new URL(request.url).pathname === "/hold") await log(env).hold(15_000);
+    if (new URL(request.url).pathname === "/arm") await env.JOB.getByName("job").arm();
     return new Response((await log(env).note()).join());
   },
   async scheduled(controller, env) {
     console.log("the schedule runs");
-    const lines = await log(env).note("start " + controller.scheduledTime);
-    if (lines.filter((line) => line.startsWith("start")).length <= LONG_RUNS) {
-      // Work that is never quiet: something ends in each millisecond.
-      const busy = setInterval(() => {}, 1);
-      await new Promise((resolve) => setTimeout(resolve, LONG_MS));
-      clearInterval(busy);
-    }
-    await log(env).note("end " + controller.scheduledTime);
+    await run(env, controller.scheduledTime);
   },
 };
 "#;
@@ -312,36 +331,133 @@ fn a_cron_that_is_cut_three_times_gives_way_to_the_next_occurrence() {
     });
 }
 
-/// A stop cancels the run and hands the schedule over, however busy the handler
-/// is. The successor repeats the run.
+/// What starts the handler in the tests of a stop: the schedule, or the alarm
+/// of an object.
+#[derive(Clone, Copy)]
+enum Work {
+    Cron,
+    Alarm,
+}
+
+/// Two nodes, of which the first runs a handler of `long_ms`. It gets a stop
+/// two seconds after the start of the handler. Returns the time that the stop
+/// took, the time that the handler reports, the second node, and the directory.
+async fn stop_inside(
+    work: Work,
+    long_ms: u64,
+    total_ms: &str,
+) -> (Duration, u64, Node, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let without = CONFIG.replace(r#""* * * * *""#, "");
+    let config = match work {
+        Work::Cron => CONFIG,
+        Work::Alarm => &without,
+    };
+    deploy_with(root.path(), config, 1, long_ms).await;
+    let env = [
+        ("CELLD_TTL_MS", "8000"),
+        ("CELLD_WAKER_TICK_MS", "1000"),
+        ("CELLD_SHUTDOWN_TOTAL_MS", total_ms),
+    ];
+    let first = Node::start(root.path(), "first", &env).await;
+    let second = match work {
+        // The first node to arm the schedule keeps it.
+        Work::Cron => {
+            let started = Instant::now();
+            while first.log.lock().unwrap().matches(".cron:").count() == 0 {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Node::start(root.path(), "second", &env).await
+        }
+        Work::Alarm => {
+            assert_eq!(first.get("/arm").await.unwrap().0, 200);
+            Node::start(root.path(), "second", &env).await
+        }
+    };
+    let at = time(&second.lines(1, 90).await[0]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let log = first.log.clone();
+    let stopped = Instant::now();
+    first.stop().await;
+    let took = stopped.elapsed();
+    assert!(
+        !log.lock().unwrap().contains("shutdown_handoff"),
+        "{}",
+        log.lock().unwrap()
+    );
+    (took, at, second, root)
+}
+
+/// The runs of the handler for the time `at`.
+fn runs(lines: &[String], at: u64) -> Vec<&str> {
+    let of = lines.iter().filter(|line| time(line) == at);
+    of.map(|line| line.split_once(' ').unwrap().0).collect()
+}
+
+async fn a_stop_lets_it_finish(work: Work) {
+    // A window of 25 seconds, the default.
+    let (took, at, second, _root) = stop_inside(work, 10_000, "40000").await;
+    assert!(took > Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(12), "{took:?}");
+    assert_eq!(runs(&second.lines(2, 5).await, at), ["start", "end"]);
+    // The successor would have repeated it by now.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(runs(&second.lines(2, 5).await, at), ["start", "end"]);
+    if matches!(work, Work::Cron) {
+        // The next occurrence is the successor's.
+        let lines = second.lines(4, 75).await;
+        assert_eq!(time(&lines[2]), at + 60_000, "{lines:?}");
+    }
+}
+
 #[test]
-fn a_node_that_stops_inside_a_cron_does_not_wait_for_it() {
+fn a_stop_lets_a_cron_finish() {
+    run(a_stop_lets_it_finish(Work::Cron));
+}
+
+#[test]
+fn a_stop_lets_the_alarm_of_an_object_finish() {
+    run(a_stop_lets_it_finish(Work::Alarm));
+}
+
+/// Past the window the stop cuts the handler, however busy it is, and the
+/// successor repeats it.
+async fn a_stop_cuts_it(work: Work) {
+    // A window of 5 seconds.
+    let (took, at, second, _root) = stop_inside(work, 100_000, "8000").await;
+    assert!(took > Duration::from_secs(4), "{took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    let lines = second.lines(3, 45).await;
+    assert_eq!(runs(&lines[..3], at), ["start", "start", "end"]);
+}
+
+#[test]
+fn a_stop_cuts_a_cron_that_takes_too_long() {
+    run(a_stop_cuts_it(Work::Cron));
+}
+
+#[test]
+fn a_stop_cuts_the_alarm_of_an_object_that_takes_too_long() {
+    run(a_stop_cuts_it(Work::Alarm));
+}
+
+/// A new schedule waits for the run that goes on, and then applies.
+#[test]
+fn a_deployment_lets_a_cron_finish() {
     run(async {
         let root = tempfile::tempdir().unwrap();
-        deploy_with(root.path(), CONFIG, 1, 100_000).await;
-        let env = [("CELLD_TTL_MS", "8000"), ("CELLD_WAKER_TICK_MS", "1000")];
-        let first = Node::start(root.path(), "first", &env).await;
-        let at = time(&first.lines(1, 90).await[0]);
-        let second = Node::start(root.path(), "second", &env).await;
+        deploy_with(root.path(), CONFIG, 1, 10_000).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        let first = time(&node.lines(1, 90).await[0]);
+        let other = CONFIG.replace("* * * * *", "*/2 * * * *");
+        deploy_with(root.path(), &other, 0, 0).await;
 
-        let stopped = Instant::now();
-        let log = first.log.clone();
-        first.stop().await;
-        assert!(
-            stopped.elapsed() < Duration::from_secs(8),
-            "the stop took {:?}\n{}",
-            stopped.elapsed(),
-            log.lock().unwrap()
-        );
-        let lines = second.lines(3, 45).await;
-        assert_eq!(
-            lines[..3],
-            [
-                format!("start {at}"),
-                format!("start {at}"),
-                format!("end {at}")
-            ]
-        );
+        let lines = node.lines(3, 150).await;
+        assert_eq!(runs(&lines, first), ["start", "end"], "{lines:?}");
+        let next = time(&lines[2]);
+        assert!(next > first && next.is_multiple_of(120_000), "{lines:?}");
     });
 }
 
@@ -369,13 +485,17 @@ fn a_deployment_without_crons_ends_the_schedule() {
     });
 }
 
-/// A new schedule does not repeat a run of an expression that it dropped.
+/// A run that outlives the maximum age is cut, and a new schedule does not
+/// repeat it when it has dropped its expression.
 #[test]
 fn a_deployment_with_another_cron_does_not_repeat_the_old_one() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         deploy_with(root.path(), CONFIG, 1, 100_000).await;
-        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let env = [
+            ("CELLD_DEPLOY_POLL_S", "1"),
+            ("CELLD_DEPLOY_MAX_AGE_S", "3"),
+        ];
         let node = Node::start(root.path(), "node", &env).await;
         let first = time(&node.lines(1, 90).await[0]);
         let other = CONFIG.replace("* * * * *", "*/2 * * * *");
