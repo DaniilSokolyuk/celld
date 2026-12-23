@@ -354,27 +354,36 @@ on the internal listener of any node pauses the fleet.
 celld enables a memory-pressure threshold at 80% of the available memory by
 default. Set `CELLD_MAX_RSS_MB` to change the threshold, or set it to `0` to
 disable memory-pressure shedding. In a Linux cgroup, the threshold uses the
-greater of the allocator-adjusted RSS and the active cgroup working set. celld
-calculates the working set as `memory.current` less `inactive_file` from
-`memory.stat`, then it removes the measured allocator slack. This calculation
-includes active kernel charges that process RSS does not report, and it excludes
-file pages and allocator pages that celld cannot return by shedding a cell.
+greater of the allocator-adjusted RSS and the cgroup charge without file cache.
+celld calculates that charge as `memory.current` less `inactive_file`,
+`active_file` and `slab_reclaimable` from `memory.stat`, adds the pages that are
+not on the disk yet, then it removes the measured allocator slack. This calculation includes kernel
+charges that process RSS does not report, and it excludes file pages and
+allocator pages that celld cannot return by shedding a cell.
 Before each sample, celld returns the memory that the C allocator keeps after
 a cell stops, so a hibernated cell does not hold its storage cache in RSS. The
-`/state` route reports all four input measurements.
+`/state` route reports all five input measurements.
 
-A separate absolute cap applies to the complete cgroup charge at 95% of the
-available memory. celld uses the process RSS when it cannot read a cgroup
-charge. The cap protects the node when shedding cannot return a kernel charge.
-The node logs a warning when the cap applies. The cache of a database larger
-than the memory reaches the cap too: the node then sheds and opens no other
-cell, but it keeps its `memory_headroom`. The cap is a share of the
+A separate absolute cap applies to the cgroup charge at 95% of the available
+memory. It counts file cache only up to 16% of the memory, the reserve that the
+kernel needs to write and drop pages in time. The cache of a database larger
+than the memory therefore does not keep a node from opening other cells. What the
+charge without file cache grew by since the sample before counts once more. celld
+uses the process RSS when it cannot read a cgroup charge. The cap protects the node
+when shedding cannot return a kernel charge. The node logs a warning when the cap applies. The cap is a share of the
 available memory, not a share of the threshold. Therefore, a
 `CELLD_MAX_RSS_MB` value at or above 95% makes the cap the effective limit, and
 celld reports the decision at startup.
 `CELLD_MAX_RSS_MB=0` disables the threshold and the cap together. When celld
 cannot read the size of the available memory, it applies a cap of 125% of an
 explicit threshold.
+
+A node opens another cell only while a reserve stays free for the cells that are
+open: 48 MiB, at most a quarter of the memory, or what the use grew by since the
+sample before, when that is more. A cell that no sample shows yet counts 4 MiB.
+The reserve is no
+guarantee: a cell that is open already is not refused, and one large transaction can
+take more than that.
 
 Under pressure, celld durably replicates and fences the least-recently used
 idle cells, publishes them as unowned without resetting their epochs, and

@@ -482,7 +482,7 @@ pub struct LiveLoad {
     pub host_websockets: AtomicUsize,
     pub pressured: AtomicBool,
     /// What the last sample said (`PressureConfig::has_headroom`). A node can
-    /// have headroom and be pressured, when only file cache filled its cgroup.
+    /// have headroom and still be pressured, until its latch releases.
     pub memory_headroom: AtomicBool,
     /// Cells shed since this process started. Monotonic, and only ever read
     /// by a human or a diagnostic -- placement uses the levels, not the rate.

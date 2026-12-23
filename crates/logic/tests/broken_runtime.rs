@@ -29,6 +29,7 @@ fn wait(shell: &mut Shell, ms: u64) {
             cgroup_current_bytes: None,
             cgroup_unreclaimable_bytes: None,
             container_reserved_bytes: 0,
+            grown_bytes: 0,
         },
         now_mono_ms,
     });

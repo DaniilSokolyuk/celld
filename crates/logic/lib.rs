@@ -958,6 +958,10 @@ pub struct State {
     /// Whether the last load sample leaves room for a fleet handoff
     /// (`PressureConfig::has_headroom`). File cache alone can shed and leave it.
     memory_headroom: bool,
+    last_load: Option<pressure::Load>,
+    /// The cells that opened since the last load sample, and those that were
+    /// still on their way in when it was taken.
+    unseen_cells: usize,
     /// Which resource is holding the latch, for the effect the shell logs.
     shed_reason: Option<&'static str>,
 }
@@ -1027,6 +1031,8 @@ impl State {
             latches: pressure::Latches::default(),
             shedding: false,
             memory_headroom: false,
+            last_load: None,
+            unseen_cells: 0,
             shed_reason: None,
         }
     }
@@ -1886,7 +1892,16 @@ impl State {
         // then place again elsewhere. The only sampled fact that refuses
         // admission is genuine memory pressure, which a cell count
         // cannot see.
-        self.occupied_below(self.config.max_resident) && !self.shedding
+        self.occupied_below(self.config.max_resident)
+            && !self.shedding
+            && self.has_memory_for_a_cell()
+    }
+
+    /// Whether the memory has room for one more cell
+    /// (`PressureConfig::admits`). A node can lack it and shed nothing.
+    pub fn has_memory_for_a_cell(&self) -> bool {
+        self.last_load
+            .is_none_or(|load| self.config.pressure.admits(load, self.unseen_cells))
     }
 
     pub fn is_active(&self, id: &str) -> bool {
@@ -2387,6 +2402,7 @@ impl State {
                 .iter()
                 .all(|request| self.handoff_requests.contains(request));
         debug_assert!(self.has_capacity() || dormant);
+        self.unseen_cells += usize::from(!dormant);
         cell.waiting_for = None;
         let op = self.cell_op(id);
         match activation {
@@ -6838,6 +6854,9 @@ impl State {
     /// its target instead of oscillating around its ceiling.
     fn load_sampled(&mut self, load: pressure::Load, now_mono_ms: u64, effects: &mut Vec<Effect>) {
         self.memory_headroom = self.config.pressure.has_headroom(load);
+        let load = load.since(self.last_load);
+        self.last_load = Some(load);
+        self.unseen_cells = self.unweighed_cells();
         // Both latches are folded, and the reason names the more serious of the
         // two. The latches are state of their own: derived from the reason
         // instead, one crossing holds the node against the other's watermark.
@@ -6862,7 +6881,7 @@ impl State {
         // comparable, and they sit close enough to find each other flat by
         // coincidence.
         let metric = pressure::PressureConfig::walk_metric(latches);
-        let sample_bytes = load.metric_bytes(metric);
+        let sample_bytes = self.config.pressure.metric_bytes(load, metric);
         if self.shed_cut.is_some_and(|cut| cut.metric != metric) {
             self.shed_cut = None;
         }

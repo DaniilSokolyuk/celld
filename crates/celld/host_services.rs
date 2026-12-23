@@ -22,6 +22,24 @@ pub struct HostMetricsSample {
     pub fd_limit: u64,
 }
 
+impl HostMetricsSample {
+    /// What the pressure rules read of this sample.
+    pub(crate) fn load(&self, resident_cells: usize) -> celld_logic::pressure::Load {
+        celld_logic::pressure::Load {
+            resident_cells,
+            rss_bytes: self.rss_bytes,
+            in_use_bytes: self.in_use_bytes,
+            cgroup_working_set_bytes: self.cgroup_working_set_bytes,
+            cgroup_current_bytes: self.cgroup_current_bytes,
+            cgroup_unreclaimable_bytes: self.cgroup_unreclaimable_bytes,
+            // Containers run in sibling cgroups, so the sample omits their
+            // memory; add what they reserve on this node.
+            container_reserved_bytes: crate::container::reserved_memory_bytes(),
+            grown_bytes: 0,
+        }
+    }
+}
+
 enum MetricsBackend {
     Production(Mutex<ProcessLoadSampler>),
     #[cfg(celld_internal_tests)]

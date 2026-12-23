@@ -24,15 +24,16 @@ pub struct PressureConfig {
     /// An absolute ceiling on the cgroup charge, or process RSS when the
     /// process has no readable cgroup: 95% of the available memory.
     ///
-    /// `high_bytes` applies to allocator-adjusted RSS and to the active cgroup
-    /// working set after the same allocator adjustment. The adjustment lets a
-    /// node recover after a free, and the cgroup measurement includes active
+    /// `high_bytes` applies to allocator-adjusted RSS and to the cgroup charge
+    /// without file cache after the same allocator adjustment. The adjustment
+    /// lets a node recover after a free, and the cgroup measurement includes
     /// kernel charges outside RSS. Neither measurement includes every charge
     /// that the cgroup limit uses.
     ///
     /// This is the floor under that trade. A container reads
     /// `memory.current`, so kernel charges outside process RSS cannot hide
-    /// from it.
+    /// from it. Only the file cache above a reserve is left out
+    /// ([`PressureConfig::metric_bytes`]).
     ///
     /// It is a fixed share of the machine and is never derived from
     /// `high_bytes`. A first attempt placed it "at least 125% of the ceiling",
@@ -41,7 +42,25 @@ pub struct PressureConfig {
     /// floor did not exist in the configuration that ships. See
     /// [`PressureConfig::from_limits`].
     pub rss_hard_bytes: Option<u64>,
+    /// The memory the process can use. A new cell has to leave the reserve
+    /// free below it ([`PressureConfig::admits`]). `None` when it is not known
+    /// or pressure is off.
+    pub limit_bytes: Option<u64>,
 }
+
+/// What a node keeps free for the bursts of the cells it already has: a large
+/// statement, a restore, a full log buffer. A sample is a second old at worst,
+/// and a cell takes this much within one.
+const BURST_BYTES: u64 = 48 << 20;
+
+/// The smallest machine whose cache is left out. `None` leaves it out on every
+/// one. With a size here, a smaller machine counts its whole cache against the
+/// ceilings and keeps no reserve: beside a database larger than its memory it
+/// refuses every other cell, and so no burst of theirs can end it.
+const CACHE_LEFT_OUT_FROM_BYTES: Option<u64> = None;
+
+/// What a cell takes that no sample shows yet: its heap and its database.
+const NEW_CELL_BYTES: u64 = 4 << 20;
 
 /// Which ceilings are currently latched. Each one engages at its own ceiling
 /// and releases at its own low watermark, so one crossing can never hold the
@@ -65,10 +84,11 @@ pub struct Latches {
 /// may never move the complete cgroup charge at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
-    /// The greater of allocator-adjusted RSS and the allocator-adjusted active
-    /// cgroup working set. An eviction can return this memory.
+    /// The greater of allocator-adjusted RSS and the allocator-adjusted cgroup
+    /// charge without file cache. An eviction can return this memory.
     InUse,
-    /// The complete cgroup charge, with process RSS as a host fallback.
+    /// The cgroup charge without the file cache above the reserve, with process
+    /// RSS as a host fallback.
     Rss,
 }
 
@@ -84,15 +104,15 @@ pub struct Load {
     /// ordinary pressure fallback when no cgroup working set is readable.
     pub in_use_bytes: u64,
     /// The cgroup charge after inactive file pages from `memory.stat` are
-    /// removed. `None` outside a readable Linux memory cgroup.
+    /// removed. Read only where the charge without active ones is not known.
+    /// `None` outside a readable Linux memory cgroup.
     pub cgroup_working_set_bytes: Option<u64>,
     /// The complete `memory.current` charge. This is the number the cgroup
     /// limit constrains, including charges that process RSS does not contain.
     /// `None` outside a readable Linux memory cgroup.
     pub cgroup_current_bytes: Option<u64>,
-    /// `memory.current` without the file pages that the kernel can take back,
-    /// active ones too. Only the headroom reads it. `None` outside a readable
-    /// Linux memory cgroup.
+    /// `memory.current` without what the kernel can take back at once: clean file
+    /// pages, active ones too, and reclaimable slab. `None` outside a readable Linux memory cgroup.
     pub cgroup_unreclaimable_bytes: Option<u64>,
     /// Memory the node commits to its containers, outside this process.
     ///
@@ -104,41 +124,50 @@ pub struct Load {
     /// ordinary ceiling so the node stops taking cells before the machine
     /// fills, and the hard cap so the absolute limit sees the whole charge.
     pub container_reserved_bytes: u64,
+    /// How much [`Load::used_bytes`] grew since the sample before. The core
+    /// fills it in; whoever measures leaves it zero.
+    pub grown_bytes: u64,
 }
 
 impl Load {
-    /// The ordinary pressure measurement. A cgroup working set contains active
-    /// kernel charges that process RSS omits. Subtract the same measured
-    /// allocator slack from it, or retained pages would recreate the admission
-    /// wedge through the cgroup path. The process measurement remains the floor
-    /// because cgroup and RSS accounting can differ for shared pages.
-    pub fn memory_bytes(self) -> u64 {
-        self.in_use_with(self.cgroup_working_set_bytes)
+    /// This sample with its growth since `before`. The first one has none.
+    pub fn since(mut self, before: Option<Load>) -> Self {
+        self.grown_bytes = before.map_or(0, |before| {
+            self.used_bytes().saturating_sub(before.used_bytes())
+        });
+        self
     }
 
-    fn in_use_with(self, cgroup_bytes: Option<u64>) -> u64 {
+    /// The memory that the kernel cannot take back at once: the cgroup charge
+    /// without clean file cache and reclaimable slab, and what the containers
+    /// reserve. The pages that the allocator keeps count, because the kernel
+    /// counts them, so the sampler purges them before a node refuses for this.
+    ///
+    /// The idea is from ClickHouse (`src/Common/MemoryWorker.cpp`).
+    pub fn used_bytes(self) -> u64 {
+        (self.cgroup_unreclaimable_bytes)
+            .or(self.cgroup_current_bytes)
+            .unwrap_or(self.rss_bytes)
+            .saturating_add(self.container_reserved_bytes)
+    }
+
+    /// The ordinary pressure measurement. The cgroup charge contains kernel
+    /// charges that process RSS omits. It counts no file cache, active or not:
+    /// a database that is read twice is active cache, and no eviction of
+    /// another cell returns it. Subtract the same measured allocator slack from
+    /// it, or retained pages would recreate the admission wedge through the
+    /// cgroup path. The process measurement remains the floor because cgroup
+    /// and RSS accounting can differ for shared pages.
+    pub fn memory_bytes(self) -> u64 {
         let allocator_slack = self.rss_bytes.saturating_sub(self.in_use_bytes);
-        let cgroup_in_use = cgroup_bytes
+        let cgroup_in_use = self
+            .cgroup_unreclaimable_bytes
+            .or(self.cgroup_working_set_bytes)
             .unwrap_or_default()
             .saturating_sub(allocator_slack);
         self.in_use_bytes
             .max(cgroup_in_use)
             .saturating_add(self.container_reserved_bytes)
-    }
-
-    /// The hard pressure measurement. `memory.current` is authoritative when
-    /// present because the cgroup limit constrains it, not process RSS.
-    pub fn hard_bytes(self) -> u64 {
-        self.cgroup_current_bytes
-            .unwrap_or(self.rss_bytes)
-            .saturating_add(self.container_reserved_bytes)
-    }
-
-    pub fn metric_bytes(self, metric: Metric) -> u64 {
-        match metric {
-            Metric::InUse => self.memory_bytes(),
-            Metric::Rss => self.hard_bytes(),
-        }
     }
 }
 
@@ -146,9 +175,10 @@ impl Load {
 /// This is the ordinary case, and shedding relieves it.
 pub const SHED_MEMORY: &str = "memory";
 
-/// The latch engaged because the complete cgroup charge, or the RSS fallback,
-/// crossed the absolute cap. The string keeps its established telemetry name,
-/// but a Linux container decides it from `memory.current`.
+/// The latch engaged because the cgroup charge, or the RSS fallback, crossed
+/// the absolute cap, and file cache does not explain it. The string keeps its
+/// established telemetry name, but a Linux container decides it from
+/// `memory.current`.
 pub const SHED_RSS_HARD: &str = "rss-hard";
 
 impl PressureConfig {
@@ -194,7 +224,31 @@ impl PressureConfig {
         Self {
             high_bytes,
             rss_hard_bytes,
+            limit_bytes: high_bytes.and(total_memory_bytes.and_then(usable)),
         }
+    }
+
+    fn counts_cache(self) -> bool {
+        CACHE_LEFT_OUT_FROM_BYTES.is_some_and(|from| self.limit_bytes.is_some_and(|n| n < from))
+    }
+
+    /// Whether there is room for one more cell: what is used, the cells that no
+    /// sample shows yet, and a reserve stay below the limit. The reserve is a
+    /// fixed floor, or what the use grew by between the last two samples when
+    /// that is more: such a burst may go on.
+    ///
+    /// The latches ask whether the node has to give memory back. This asks
+    /// whether it may take more, before it comes to that, so it has no
+    /// hysteresis: the next sample answers anew.
+    pub fn admits(self, sample: Load, unseen_cells: usize) -> bool {
+        self.counts_cache()
+            || self.limit_bytes.is_none_or(|limit| {
+                // A machine smaller than four floors would never open a cell.
+                let reserve = BURST_BYTES.min(limit / 4).max(sample.grown_bytes);
+                let unseen = NEW_CELL_BYTES.saturating_mul(unseen_cells as u64);
+                let used = sample.used_bytes();
+                used.saturating_add(reserve).saturating_add(unseen) < limit
+            })
     }
 
     /// Does the ceiling sit at or above the absolute cap?
@@ -208,6 +262,44 @@ impl PressureConfig {
             (Some(high), Some(cap)) => high >= cap,
             _ => false,
         }
+    }
+
+    /// The measurement that `metric` names. Each latch, and the walk down
+    /// against it, reads this one number: two measures for one ceiling let the
+    /// latch hold on what the walk down does not see.
+    ///
+    /// The absolute cap reads `memory.current`, which the kernel limits, but
+    /// counts the file cache only up to a reserve of a sixth of the cap, 16% of
+    /// the memory. The cache of a database larger than the memory fills the
+    /// cgroup up to its limit and stays there, and the kernel takes it back
+    /// before it kills. Counted whole, it shut every other cell out for as long
+    /// as that database was open.
+    ///
+    /// The reserve is what the kernel needs to do that in time. A page that is
+    /// written has to reach the disk first, and a kill comes when too few clean
+    /// ones are left: measured with 90% of the limit in anonymous memory beside
+    /// a writer, and not with 85%. A full cgroup crosses the cap here from 79%.
+    ///
+    /// Without growth the result is never above `memory.current`. What the use
+    /// grew by since the sample before counts once more on top of it, because
+    /// it may grow as much again before the next one: cells that are open
+    /// already can fill the last fifth of a small container within a second.
+    pub fn metric_bytes(self, mut sample: Load, metric: Metric) -> u64 {
+        if self.counts_cache() {
+            sample.cgroup_unreclaimable_bytes = None;
+            sample.grown_bytes = 0;
+        }
+        if metric == Metric::InUse {
+            return sample.memory_bytes();
+        }
+        let charge = sample.cgroup_current_bytes.unwrap_or(sample.rss_bytes);
+        let without_cache = (sample.cgroup_unreclaimable_bytes)
+            .zip(self.rss_hard_bytes)
+            .map(|(kept, cap)| kept.saturating_add(cap / 6));
+        without_cache
+            .map_or(charge, |bytes| bytes.min(charge))
+            .saturating_add(sample.container_reserved_bytes)
+            .max(sample.used_bytes().saturating_add(sample.grown_bytes))
     }
 
     /// Fold a sample into the latches, and say why the node is shedding.
@@ -226,8 +318,16 @@ impl PressureConfig {
             ceiling.is_some_and(|c| sample >= c || (latched && sample > Self::low_watermark(c)))
         };
         let latches = Latches {
-            memory: over(self.high_bytes, s.memory_bytes(), was.memory),
-            rss_hard: over(self.rss_hard_bytes, s.hard_bytes(), was.rss_hard),
+            memory: over(
+                self.high_bytes,
+                self.metric_bytes(s, Metric::InUse),
+                was.memory,
+            ),
+            rss_hard: over(
+                self.rss_hard_bytes,
+                self.metric_bytes(s, Metric::Rss),
+                was.rss_hard,
+            ),
         };
         let reason = if latches.rss_hard {
             Some(SHED_RSS_HARD)
@@ -257,20 +357,14 @@ impl PressureConfig {
     ///
     /// File cache is no need for memory: it fills a cgroup up to its limit as
     /// soon as the databases are larger than that, and the kernel takes it back
-    /// before it kills anyone. So the headroom counts the rest only. The latches
-    /// still read the working set and the complete charge, and a node with
-    /// headroom can be shedding on cache alone.
+    /// before it kills anyone. So the headroom counts the rest only, without the
+    /// reserve of the absolute cap: the low watermark leaves more than that.
     pub fn has_headroom(self, sample: Load) -> bool {
         let below = |ceiling: Option<u64>, bytes: u64| {
             ceiling.is_none_or(|ceiling| bytes <= Self::low_watermark(ceiling))
         };
-        let Some(kept) = sample.cgroup_unreclaimable_bytes else {
-            return below(self.high_bytes, sample.memory_bytes())
-                && below(self.rss_hard_bytes, sample.hard_bytes());
-        };
-        let committed = kept.saturating_add(sample.container_reserved_bytes);
-        below(self.high_bytes, sample.in_use_with(Some(kept)))
-            && below(self.rss_hard_bytes, committed)
+        below(self.high_bytes, sample.memory_bytes())
+            && below(self.rss_hard_bytes, sample.used_bytes())
     }
 
     /// Where the walk down against `metric` has to get the sample to.

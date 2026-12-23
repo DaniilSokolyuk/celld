@@ -125,6 +125,7 @@ fn sample(state: &mut State, now_mono_ms: u64) -> Vec<String> {
                 cgroup_current_bytes: None,
                 cgroup_unreclaimable_bytes: None,
                 container_reserved_bytes: 0,
+                grown_bytes: 0,
             },
             now_mono_ms,
         },

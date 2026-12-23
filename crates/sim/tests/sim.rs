@@ -273,12 +273,7 @@ fn update(nodes: usize, memory: Memory) -> (u64, u64) {
             ..rollout
         };
         let outcome = run(seed, &config);
-        // A node that sheds on cache opens no other cell, so requests for one
-        // can fail for as long as the large database is open.
-        let unserved = ["liveness", "alarm-not-fired"];
-        let broken: Vec<_> = (outcome.violations.iter())
-            .filter(|v| !(memory.page_cache && unserved.contains(&v.kind)))
-            .collect();
+        let broken = &outcome.violations;
         assert!(broken.is_empty(), "seed {seed}: {broken:?}");
         assert_eq!(outcome.panic, None, "seed {seed}");
         assert_eq!(outcome.stats.fleet_losses, 0, "seed {seed}");

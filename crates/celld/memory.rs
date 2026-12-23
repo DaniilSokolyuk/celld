@@ -100,21 +100,30 @@ fn cgroup_memory_from_stat(current_bytes: u64, stat: &str, inactive_key: &str) -
     // that back too: at the limit it moves active pages to the inactive list
     // and drops them. Only a page that still has to reach the disk is not
     // free yet. Memory of a tmpfs is on neither list, so it stays charged.
-    let [active, dirty, writeback] = if inactive_key == "total_inactive_file" {
-        ["total_active_file", "total_dirty", "total_writeback"]
+    // Reclaimable slab is the cache of names and inodes of those files.
+    let [active, slab, dirty, writeback] = if inactive_key == "total_inactive_file" {
+        ["total_active_file", "", "total_dirty", "total_writeback"]
     } else {
-        ["active_file", "file_dirty", "file_writeback"]
+        [
+            "active_file",
+            "slab_reclaimable",
+            "file_dirty",
+            "file_writeback",
+        ]
     }
     .map(|key| memory_stat_value(stat, key).unwrap_or_default());
     CgroupMemory {
         current_bytes,
         working_set_bytes,
-        unreclaimable_bytes: working_set_bytes
-            .checked_sub(active)
-            .unwrap_or(working_set_bytes)
-            .saturating_add(dirty)
-            .saturating_add(writeback)
-            .min(working_set_bytes),
+        // A page that was just written is on the inactive list, so the dirty
+        // ones come off the whole cache and not off the active part.
+        unreclaimable_bytes: current_bytes
+            .checked_sub(
+                (inactive_file_bytes.saturating_add(active))
+                    .saturating_sub(dirty.saturating_add(writeback))
+                    .saturating_add(slab),
+            )
+            .unwrap_or(working_set_bytes),
     }
 }
 
@@ -551,7 +560,7 @@ mod tests {
                 "inactive_file 500\nfile_dirty 500\n",
                 "inactive_file",
                 500,
-                500,
+                1000,
             ),
             // cgroup v1 has the sums of the whole hierarchy.
             (
@@ -559,6 +568,13 @@ mod tests {
                 "total_inactive_file",
                 800,
                 240,
+            ),
+            // The names of many small files.
+            (
+                "slab_reclaimable 90\ninactive_file 200\n",
+                "inactive_file",
+                800,
+                710,
             ),
             // The two files are read one after the other.
             (

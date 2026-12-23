@@ -76,13 +76,13 @@ fn sample(resident_cells: usize, now_mono_ms: u64) -> Event {
         cgroup_current_bytes: None,
         cgroup_unreclaimable_bytes: None,
         container_reserved_bytes: 0,
+        grown_bytes: 0,
     };
     Event::LoadSampled { load, now_mono_ms }
 }
 
-#[test]
-fn a_cell_that_lands_after_the_cut_does_not_end_the_walk_down() {
-    let config = Config {
+fn config(pressure: PressureConfig) -> Config {
+    Config {
         max_resident: 8,
         max_activations: 8,
         max_evictions: 2,
@@ -96,12 +96,20 @@ fn a_cell_that_lands_after_the_cut_does_not_end_the_walk_down() {
         owner_log_recovery_attempts: 1,
         alarm_resident_ms: 60_000,
         idle_evict_ms: None,
-        pressure: PressureConfig {
+        pressure,
+    }
+}
+
+#[test]
+fn a_cell_that_lands_after_the_cut_does_not_end_the_walk_down() {
+    let mut state = State::new(
+        "n0",
+        config(PressureConfig {
             high_bytes: Some(1_000),
             rss_hard_bytes: None,
-        },
-    };
-    let mut state = State::new("n0", config);
+            limit_bytes: None,
+        }),
+    );
     send(&mut state, request(1, "a"), "c");
     send(&mut state, request(2, "b"), "c");
     let (claim, _) = send(&mut state, request(3, "c"), "c");
@@ -124,4 +132,40 @@ fn a_cell_that_lands_after_the_cut_does_not_end_the_walk_down() {
     // A cut that weighed every cell and gave nothing back is the end.
     let (_, evictions) = send(&mut state, sample(1, 30), "");
     assert_eq!(evictions, 0);
+}
+
+/// No sample shows a cell that opened after it, so a burst of new cells would
+/// pass a check of the memory alone, however many they are.
+#[test]
+fn cells_that_no_sample_shows_yet_count_against_the_memory() {
+    const MIB: u64 = 1 << 20;
+    let limits = PressureConfig::from_limits(Some(256 * MIB), None);
+    let mut state = State::new("n0", config(limits));
+    let sample = |used: u64, now_mono_ms| Event::LoadSampled {
+        load: Load {
+            resident_cells: 0,
+            rss_bytes: used * MIB,
+            in_use_bytes: used * MIB,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: None,
+            cgroup_unreclaimable_bytes: None,
+            container_reserved_bytes: 0,
+            grown_bytes: 0,
+        },
+        now_mono_ms,
+    };
+    send(&mut state, sample(199, 1), "");
+    for cell in 0..3 {
+        // The claim of the third stays out over the next sample.
+        send(&mut state, request(cell, &format!("c{cell}")), "c2");
+    }
+    assert_eq!(state.occupied(), 3);
+    assert!(!state.has_memory_for_a_cell());
+    assert!(!state.shedding());
+
+    // They cost nothing, and one of them is still not in the sample.
+    send(&mut state, sample(199, 1_000), "c2");
+    assert!(state.has_memory_for_a_cell());
+    send(&mut state, sample(204, 2_000), "c2");
+    assert!(!state.has_memory_for_a_cell());
 }
