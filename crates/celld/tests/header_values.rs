@@ -141,7 +141,12 @@ export default {
     if (url.pathname === "/other") return env.ROOM.getByName("другая").fetch(request);
     const room = env.ROOM.getByName("комната");
     if (url.pathname === "/rpc") return new Response(await room["имя"]("ж"));
-    return room.fetch(request);
+    if (url.pathname !== "/declined") return room.fetch(request);
+    const target = "http://" + url.searchParams.get("host");
+    const declined = await fetch(target, { headers: { Upgrade: "websocket" } });
+    return Response.json([
+      declined.status, declined.headers.get("x-back"), declined.headers.getSetCookie(),
+    ]);
   },
 };
 export class Room extends DurableObject {
@@ -242,6 +247,25 @@ async fn object_on_another_node_gets_every_header() {
     let other = head(&peer, b"GET /other HTTP/1.1\r\nHost: h\r\n\r\n").await;
     check("name".into(), other.contains(r#""другая"]"#), &other);
 
+    // A server that answers an upgrade with an ordinary response.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let answer = "HTTP/1.1 403 Forbidden\r\nX-Back: й\r\nSet-Cookie: a=й\r\n\
+                      Set-Cookie: b=2\r\nContent-Length: 0\r\n\r\n";
+        socket.write_all(answer.as_bytes()).await.unwrap();
+    });
+    let declined = get(&first, &format!("/declined?host={host}")).await;
+    check(
+        "declined upgrade".into(),
+        declined == r#"[403,"й",["a=й","b=2"]]"#,
+        &declined,
+    );
     drop(second);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
