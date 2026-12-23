@@ -15,7 +15,7 @@ use std::sync::Arc;
 use fastwebsockets::{Frame, OpCode, WebSocketError};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
-use crate::ws_memory::{WsAccount, WsLimit, WS_MESSAGE_MAX_BYTES};
+use crate::ws_memory::{Peer, WsAccount, WsLimit, WS_MESSAGE_MAX_BYTES};
 use crate::ws_registry::WsIn;
 
 /// A buffer up to this size is not worth an entry in the account.
@@ -30,7 +30,7 @@ pub enum WsRead {
 }
 
 pub struct WsMessageReader<R> {
-    stream: BufReader<R>,
+    stream: BufReader<Peer<R>>,
     account: Arc<WsAccount>,
     /// Answer a close here, and not after the application.
     auto_close: bool,
@@ -51,7 +51,7 @@ struct Header {
 impl<R: AsyncRead + Unpin> WsMessageReader<R> {
     pub fn new(stream: R, account: Arc<WsAccount>, auto_close: bool) -> Self {
         Self {
-            stream: BufReader::new(stream),
+            stream: BufReader::new(Peer::new(stream, account.clone())),
             account,
             auto_close,
             fragments: None,
@@ -139,7 +139,6 @@ impl<R: AsyncRead + Unpin> WsMessageReader<R> {
 
     async fn header(&mut self) -> Result<Header, WebSocketError> {
         let first = self.stream.read_u8().await?;
-        self.account.gave();
         if first & 0x70 != 0 {
             return Err(WebSocketError::ReservedBitsNotZero);
         }
@@ -194,7 +193,6 @@ impl<R: AsyncRead + Unpin> WsMessageReader<R> {
             if stream.read_buf(&mut self.buffer).await? == 0 {
                 return Err(WebSocketError::UnexpectedEOF);
             }
-            self.account.gave();
         }
         if let Some(mask) = header.mask {
             fastwebsockets::unmask(&mut self.buffer[start..], mask);
