@@ -679,6 +679,7 @@ struct ShedCut {
 }
 
 /// All authoritative coordination state for the first vertical slice.
+#[derive(Clone, Debug)]
 pub struct State {
     node: NodeId,
     config: Config,
