@@ -8,6 +8,7 @@
 //! socket proxied to the owning peer, and a socket the worker opened
 //! outbound — and they differ only in what sits on the far end.
 use super::*;
+use celld::ws_memory::Peer;
 
 /// Where the events of one socket go.
 ///
@@ -757,59 +758,9 @@ fn websocket_close_details(payload: &[u8]) -> (u16, String) {
 /// The reader needs it because auto-pong and auto-close hand their reply back to
 /// the caller once a socket is split. The writer needs it for the cell's own
 /// frames, and the close path needs it after both directions stop.
-type SocketWriter<S> =
-    std::sync::Arc<tokio::sync::Mutex<fastwebsockets::WebSocketWrite<PeerWrite<S>>>>;
-
-/// The write half of the transport. It reports that the peer took bytes, which
-/// tells a slow peer from one that is gone.
-struct PeerWrite<S> {
-    stream: tokio::io::WriteHalf<S>,
-    account: std::sync::Arc<celld::ws_memory::WsAccount>,
-}
-
-impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PeerWrite<S> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        data: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let written = std::pin::Pin::new(&mut self.stream).poll_write(cx, data);
-        if matches!(written, std::task::Poll::Ready(Ok(_))) {
-            self.account.took();
-        }
-        written
-    }
-
-    fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        data: &[std::io::IoSlice<'_>],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let written = std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, data);
-        if matches!(written, std::task::Poll::Ready(Ok(_))) {
-            self.account.took();
-        }
-        written
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
+type SocketWriter<S> = std::sync::Arc<
+    tokio::sync::Mutex<fastwebsockets::WebSocketWrite<Peer<tokio::io::WriteHalf<S>>>>,
+>;
 
 /// Close details: the code, the reason, and whether the close was clean.
 type CloseState = (u16, String, bool);
@@ -907,7 +858,7 @@ where
         let (read, stream) = tokio::io::split(stream);
         taken.set(Some(read));
         let account = account.clone();
-        (tokio::io::empty(), PeerWrite { stream, account })
+        (tokio::io::empty(), Peer::new(stream, account))
     });
     let read = taken.take().expect("a split gives both halves");
     let mut reader = WsMessageReader::new(read, account.clone(), auto_close);

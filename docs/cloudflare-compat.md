@@ -128,7 +128,7 @@ The `tail` and `email` handlers are unavailable.
   such limit.
 - All WebSockets of a node together hold at most a quarter of the memory at which
   the node sheds cells (`CELLD_MAX_RSS_MB`): 51 MiB in a container of 256 MiB.
-  Beyond it celld closes the socket whose peer did nothing for ten seconds, or
+  Beyond it celld closes the socket that waits for its peer for ten seconds, or
   else the one that holds the most, with 1013. A larger single message than this
   does not pass either.
 - The object or the Worker gets these codes in an unclean close. The log has one

@@ -11,7 +11,7 @@
 //! - The messages that wait for one client have at most 32 MiB: 1011. A single
 //!   message is taken whatever its size when nothing else waits.
 //! - All sockets together have a quarter of the memory of the node: 1013. A
-//!   socket goes whose peer has done nothing for ten seconds, or else the one
+//!   socket goes that waits for its peer for ten seconds, or else the one
 //!   that holds the most.
 //!
 //! A frame that waits for the output gate is not here yet. The gate gives it to
@@ -22,9 +22,12 @@
 //! ends its socket follows finitecomputer/celld. The total is ours.
 
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 use crate::asyncrt;
@@ -36,7 +39,7 @@ pub const WS_MESSAGE_MAX_BYTES: usize = 32 << 20;
 const QUEUE_MAX_BYTES: usize = 32 << 20;
 /// What a frame costs beside its payload, so that empty frames count.
 const FRAME_BYTES: usize = 64;
-/// A peer that took and gave nothing for this long is the first to go.
+/// A peer that this node waited for this long is the first to go.
 const STALLED_MS: u64 = 10_000;
 
 /// The limit that ended a socket.
@@ -87,14 +90,13 @@ impl WsLedger {
 
     /// The queue of the messages for the peer of the socket `id`.
     pub(crate) fn queue(self: &Arc<Self>, id: u64, scope: &str) -> (WsSender, WsReceiver) {
-        let now = asyncrt::mono_ms();
         let account = Arc::new(WsAccount {
             id,
             scope: scope.to_owned(),
             ledger: self.clone(),
             held: Mutex::default(),
-            took_at: AtomicU64::new(now),
-            gave_at: AtomicU64::new(now),
+            write_waits: AtomicU64::new(0),
+            read_waits: AtomicU64::new(0),
             queued: tokio::sync::Notify::new(),
             ended: CancellationToken::new(),
         });
@@ -167,9 +169,11 @@ pub struct WsAccount {
     scope: String,
     ledger: Arc<WsLedger>,
     held: Mutex<Held>,
-    /// When the peer last took and gave a byte.
-    took_at: AtomicU64,
-    gave_at: AtomicU64,
+    /// Since when the transport waits for the peer, and zero while it does not.
+    /// Only the transport knows: a frame can also wait for its writer, and a
+    /// message for the cell that takes it, and that is the work of this node.
+    write_waits: AtomicU64,
+    read_waits: AtomicU64,
     queued: tokio::sync::Notify,
     ended: CancellationToken,
 }
@@ -178,9 +182,12 @@ impl WsAccount {
     /// How good this socket is to end: a stalled one first, then the largest.
     fn claim(&self, now: u64) -> (bool, usize) {
         let held = self.held.lock().unwrap();
-        let since = |at: &AtomicU64| now.saturating_sub(at.load(Ordering::Relaxed));
-        let stalled = (held.waiting + held.writing > 0 && since(&self.took_at) > STALLED_MS)
-            || (held.reading > 0 && since(&self.gave_at) > STALLED_MS);
+        let stalled = |since: &AtomicU64| {
+            let since = since.load(Ordering::Relaxed);
+            since != 0 && now.saturating_sub(since) > STALLED_MS
+        };
+        let stalled = (held.writing > 0 && stalled(&self.write_waits))
+            || (held.reading > 0 && stalled(&self.read_waits));
         (stalled, held.bytes())
     }
 
@@ -227,14 +234,22 @@ impl WsAccount {
         }
     }
 
-    /// The peer took a byte.
-    pub fn took(&self) {
-        self.took_at.store(asyncrt::mono_ms(), Ordering::Relaxed);
+    /// Whether the transport waits for the peer to take what is on its way.
+    fn waits_to_write(&self, waits: bool) {
+        Self::waits(&self.write_waits, waits);
     }
 
-    /// The peer gave a byte.
-    pub fn gave(&self) {
-        self.gave_at.store(asyncrt::mono_ms(), Ordering::Relaxed);
+    /// Whether the transport waits for the peer to send more.
+    fn waits_to_read(&self, waits: bool) {
+        Self::waits(&self.read_waits, waits);
+    }
+
+    fn waits(since: &AtomicU64, waits: bool) {
+        if !waits {
+            since.store(0, Ordering::Relaxed);
+        } else if since.load(Ordering::Relaxed) == 0 {
+            since.store(asyncrt::mono_ms().max(1), Ordering::Relaxed);
+        }
     }
 
     /// The message from the peer holds `bytes` now. False when the socket is over.
@@ -268,10 +283,6 @@ impl WsAccount {
             // A close ends the queue itself, and keeps its own code.
             let full = !close && before > 0 && before + bytes > QUEUE_MAX_BYTES;
             if !full {
-                if before == 0 {
-                    // Nothing waited for this peer until now.
-                    self.took();
-                }
                 held.queue.push_back(out);
                 held.waiting += bytes;
                 self.ledger.held.fetch_add(bytes, Ordering::AcqRel);
@@ -379,5 +390,64 @@ impl Drop for WsReceiver {
             held.clear()
         };
         self.0.ledger.held.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// One half of the transport of a socket. It tells the account while it waits
+/// for the peer.
+pub struct Peer<T> {
+    stream: T,
+    account: Arc<WsAccount>,
+}
+
+impl<T> Peer<T> {
+    pub fn new(stream: T, account: Arc<WsAccount>) -> Self {
+        Self { stream, account }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Peer<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let read = Pin::new(&mut self.stream).poll_read(cx, buffer);
+        self.account.waits_to_read(read.is_pending());
+        read
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Peer<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write(cx, data);
+        self.account.waits_to_write(written.is_pending());
+        written
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, data);
+        self.account.waits_to_write(written.is_pending());
+        written
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
