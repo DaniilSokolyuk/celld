@@ -850,15 +850,32 @@ impl Store {
     }
 
     /// `try_hold_waker`: take or renew the waker role, `wake/waker.json`,
-    /// unless another node holds it unexpired.
-    pub fn try_hold_waker(&mut self, node: &str, now_ms: i64, ttl_ms: i64) -> bool {
+    /// unless another node holds it unexpired. With `from_the_dead` it is
+    /// `take_waker`: a holder without a valid node lease counts for nothing.
+    pub fn try_hold_waker(
+        &mut self,
+        node: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+        from_the_dead: bool,
+    ) -> bool {
         if let Some((holder, expires_ms)) = &self.waker {
-            if !waker_may_claim(holder == node, *expires_ms, now_ms) {
+            let dead = from_the_dead && !self.live_nodes(now_ms as u64).contains(holder);
+            if !dead && !waker_may_claim(holder == node, *expires_ms, now_ms) {
                 return false;
             }
         }
         self.waker = Some((node.to_string(), now_ms + ttl_ms));
         true
+    }
+
+    /// `release_waker`: give the role back, if it is this node's.
+    pub fn release_waker(&mut self, node: &str) {
+        if let Some((holder, expires_ms)) = &mut self.waker {
+            if holder == node {
+                *expires_ms = 0;
+            }
+        }
     }
 
     /// The nodes whose lease has not expired at `now_ms` (`live_nodes`).

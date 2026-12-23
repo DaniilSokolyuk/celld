@@ -336,6 +336,41 @@ fn an_alarm_rings_on_time_after_its_node_was_killed_with_the_waker_role() {
     });
 }
 
+/// Nobody tells the other node of a pair that its peer was killed. It knew so at
+/// its next scan, up to a minute later.
+#[test]
+fn an_alarm_of_a_killed_node_rings_on_its_peer_when_the_lease_has_ended() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        // As in production: no balancing, so the leases are sampled for the
+        // format of the bucket alone.
+        let env = [("CELLD_REBALANCE_INTERVAL_MS", "0")];
+        // A node scans when the leases it saw at its start can have ended, and
+        // before each minute, and cleans up a minute after its start. Started in
+        // the second half of a minute, it does none of it from the kill, one
+        // second into the next one, to the alarm.
+        let sleep_until = async |at_ms: u64| {
+            tokio::time::sleep(Duration::from_millis(at_ms.saturating_sub(now_ms()))).await;
+        };
+        let minute_ms = (now_ms() + 30_000).next_multiple_of(60_000);
+        sleep_until(minute_ms - 28_000).await;
+        let first = Node::start(root.path(), "first", &env).await;
+        let second = Node::start(root.path(), "second", &env).await;
+        assert!(now_ms() < minute_ms - 15_000, "the machine is too slow");
+        sleep_until(minute_ms + 1_000).await;
+        let at_ms = now_ms() + 25_000;
+        first.arm("alarm", at_ms).await;
+        first.kill().await;
+        assert_on_time("alarm", second.late("alarm", 90).await);
+
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let log = second.log.lock().unwrap();
+        let scans = log.matches("wake_scan_for_dead_peers").count();
+        assert_eq!(scans, 1, "{log}");
+    });
+}
+
 /// The node that looks for the alarms of the whole fleet, and until when.
 async fn waker(root: &Path) -> Option<(String, u64)> {
     let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
