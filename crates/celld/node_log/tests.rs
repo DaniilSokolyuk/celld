@@ -1577,11 +1577,9 @@ async fn slow_link(target: String, paces: Vec<Pace>) -> String {
                 let (mut from_client, mut to_client) = client.into_split();
                 let server = tokio::net::TcpStream::connect(target).await.unwrap();
                 let (mut from_server, mut to_server) = server.into_split();
-                let request = async {
-                    tokio::io::copy(&mut from_client, &mut to_server)
-                        .await
-                        .is_ok()
-                };
+                let request = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                });
                 let answer = async {
                     let mut answer = Vec::new();
                     from_server.read_to_end(&mut answer).await.unwrap();
@@ -1592,11 +1590,8 @@ async fn slow_link(target: String, paces: Vec<Pace>) -> String {
                         }
                     }
                 };
-                // The answer ends the exchange. The client can stay open.
-                tokio::select! {
-                    _ = answer => {}
-                    _ = async { request.await; std::future::pending::<()>().await } => {}
-                }
+                answer.await;
+                request.abort();
             });
         }
     });
