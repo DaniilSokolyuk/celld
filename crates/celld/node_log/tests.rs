@@ -34,6 +34,9 @@ impl LogTransport for Network {
                 "/peer/log/seal" => {
                     serde_json::to_vec(&store.seal(&serde_json::from_slice(&body)?).await?)?
                 }
+                "/peer/log/append" => {
+                    serde_json::to_vec(&store.append(decode_append(&body)?).await)?
+                }
                 "/peer/log/tail" => {
                     let request: TailWireReq = serde_json::from_slice(&body)?;
                     request.encode_response(&store.tail(&request.request).await?)?
@@ -795,7 +798,9 @@ impl Leader {
             lanes: Vec::new(),
             pipeline: 1,
             seq: 0.into(),
+            unconfirmed: Arc::default(),
             degraded: Arc::new(false.into()),
+            retired: false.into(),
             outstanding: Arc::new(0.into()),
             policy: manager.policy.clone(),
             stream: None,
@@ -1453,5 +1458,102 @@ fn a_record_that_is_over_is_not_read_again() {
         write("n1", &sealed, 1, false).await;
         pass().await;
         assert_eq!(log("n1").await.1, 0);
+    });
+}
+
+/// A bucket that refuses rows holds back a new epoch. The old one goes on, and
+/// the follower gets the batch it missed before the next, or it refuses that.
+/// An epoch that a fold has ended stays ended.
+#[test]
+fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
+    run(async {
+        let fleet = Fleet::new();
+        let follower = fleet.listen("n1", "disk", "n1:1");
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        let leader = Leader::lead(fleet, &["n1"]).await;
+        let (fleet, manager) = (&leader.fleet, &leader.manager);
+        let member = Member {
+            node: "n1".into(),
+            addr: "n1:1".into(),
+        };
+        let (lane, jobs) = tokio::sync::mpsc::unbounded_channel();
+        let tuning = LaneTuning {
+            hedge: HedgeMode::Fixed(0),
+            stream: None,
+            stream_transport: false,
+        };
+        let (transport, policy) = (fleet.transport.clone(), manager.policy.clone());
+        let (health, stop) = (manager.health.clone(), manager.task_stop.clone());
+        let lane_member = member.clone();
+        crate::asyncrt::spawn(async move {
+            member_lane(lane_member, transport, policy, health, tuning, jobs, stop).await
+        })
+        .detach();
+        let shipper = &FleetShipper {
+            node: "n0/g1".into(),
+            transport: fleet.transport.clone(),
+            live_log: manager.live_log.clone(),
+            record: leader.shipper.record.clone(),
+            activated: Arc::new(true.into()),
+            epoch: 1,
+            members: vec![member],
+            lanes: vec![lane],
+            pipeline: 1,
+            seq: 0.into(),
+            unconfirmed: Arc::default(),
+            degraded: Arc::new(false.into()),
+            retired: false.into(),
+            outstanding: Arc::new(0.into()),
+            policy: manager.policy.clone(),
+            stream: None,
+        };
+        let ship = |txid| {
+            let entry = ShipEntry {
+                cell: "c".into(),
+                epoch: 1,
+                txid,
+                bytes: row(txid, txid),
+            };
+            let round = shipper.ship_batch(vec![entry], 0);
+            async move { round.await.last_seq() }
+        };
+        let live = BTreeSet::from([("n1".to_string(), "n1:1".to_string())]);
+        let resume = |live: BTreeSet<(String, String)>| async move {
+            // The bucket has taken nothing for long.
+            *manager.epoch_blocked_since.lock().unwrap() = Some(0);
+            let transition = manager.live_log.lock().await;
+            manager.resume_blocked_epoch(shipper, &live, &transition);
+            shipper.is_active()
+        };
+        crate::asyncrt::sleep(std::time::Duration::from_millis(RESUME_AFTER_MS)).await;
+
+        assert_eq!(ship(1).await, Some(1));
+        let listening = fleet.network.0.lock().unwrap().remove("n1:1").unwrap();
+        assert_eq!(ship(2).await, None);
+        assert!(!shipper.is_active());
+        // The follower is not there yet.
+        assert!(!resume(BTreeSet::new()).await);
+
+        fleet
+            .network
+            .0
+            .lock()
+            .unwrap()
+            .insert("n1:1".into(), listening);
+        assert!(resume(live.clone()).await);
+        assert_eq!(ship(3).await, Some(3));
+        let leader_name = "n0/g1".to_string();
+        let tail = follower
+            .tail(&TailReq {
+                leader: leader_name,
+            })
+            .await;
+        let tail = tail.unwrap();
+        assert!(tail.range.complete);
+        let txids: Vec<u64> = tail.entries.iter().map(|entry| entry.txid).collect();
+        assert_eq!(txids, [1, 2, 3]);
+
+        shipper.retire("a fold declared a loss");
+        assert!(!resume(live.clone()).await);
     });
 }
