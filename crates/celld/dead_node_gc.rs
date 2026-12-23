@@ -114,7 +114,7 @@ impl DeadNodeGc {
         tick_ms: u64,
     ) -> Option<BTreeSet<String>> {
         let lease_ttl_ms = tick_ms.saturating_mul(3).min(i64::MAX as u64);
-        if !crate::wake::try_hold_waker(
+        if !crate::wake::take_waker(
             bucket,
             node,
             crate::ownership_store::now_ms() as i64,
@@ -457,6 +457,20 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
             Ok(Retired::Deleted)
         }
         None => Ok(Retired::NotYet),
+    }
+}
+
+/// Whether `node` has no valid lease. One that cannot be read says nothing.
+pub(crate) async fn lease_is_dead(bucket: &Bucket, node: &str, now_ms: u64) -> bool {
+    match read_node(bucket, &format!("nodes/{node}.json")).await {
+        Ok(Some((record, _))) => celld_logic::dead_node_reconciliation::node_record_is_dead(
+            node,
+            &record.node,
+            record.expires_ms,
+            now_ms,
+        ),
+        Ok(None) => true,
+        Err(_) => false,
     }
 }
 

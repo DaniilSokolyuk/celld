@@ -66,6 +66,10 @@ const CONNECTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_se
 /// Their requests are refused without any work, so only a client that opened a
 /// connection and sent nothing takes this long.
 const LAST_REFUSAL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long a stop waits at its end for the waker role to be given back and for
+/// a peer to hear of it. Both began while the rest of the stop went on, so only a
+/// store or a peer that does not answer takes this long. The role expires then.
+const WAKE_FAREWELL_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Retry a failed shutdown accept quickly enough to keep peer and health
 /// traffic available, then reduce repeated error work while the listener is
@@ -2721,6 +2725,9 @@ async fn internal_handoff(request: Request<Incoming>, app: AppHandle) -> HttpRep
                 .await;
         }
     }
+    if matches!(attempt, Ok(HandoffAttempt::Accepted(_))) {
+        app.wake_scans.cell_adopted.notify_one();
+    }
     let (status, result) = match attempt {
         Ok(HandoffAttempt::Accepted(owner)) if owner.epoch > request.released_epoch => (
             StatusCode::OK,
@@ -2757,6 +2764,38 @@ async fn internal_handoff(request: Request<Incoming>, app: AppHandle) -> HttpRep
             "encode handoff response",
         )),
     }
+}
+
+/// A peer that stops asks this node to look now for the alarms that it leaves
+/// behind (`wake::tell_a_peer`).
+async fn internal_peer_left(request: Request<Incoming>, app: AppHandle) -> HttpReply {
+    let (parts, body) = request.into_parts();
+    let body = match collect_limited_body(body, MAX_PEER_CONTROL_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => return peer_response(body_read_error("peer left", error)),
+    };
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path().to_string(), ToString::to_string);
+    if let Err(error) = app.peer_auth.verify(
+        &parts.method,
+        &path_and_query,
+        &parts.headers,
+        &body,
+        app.peer_auth.source(),
+    ) {
+        return peer_response(response(error.status(), error.message()));
+    }
+    // The peer asks another node then.
+    if app.is_draining() {
+        return peer_response(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"draining\":true}",
+        ));
+    }
+    app.wake_scans.peer_left.notify_one();
+    peer_response(response(StatusCode::OK, "{\"ok\":true}"))
 }
 
 /// The log tier's follower endpoints (crate::node_log): append fsyncs
@@ -2947,6 +2986,7 @@ async fn handle_internal(
     let result = match path.as_str() {
         "/peer/probe" => internal_probe(request, app).await,
         "/peer/handoff" => internal_handoff(request, app).await,
+        celld::wake::PEER_LEFT_PATH => internal_peer_left(request, app).await,
         _ if path.starts_with("/peer/log/") => internal_log(request, app, path.clone()).await,
         "/state" => response(StatusCode::OK, app.snapshot().await),
         "/reload" if request.method() != hyper::Method::POST => {
@@ -4386,6 +4426,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         public_in_flight: Arc::new(AtomicUsize::new(0)),
         drain_pins,
+        wake_scans: Arc::default(),
         trust_forwarded_headers: settings.trust_forwarded_headers,
         max_outbound_websockets: celld::env_vars::positive_or(
             "CELLD_MAX_OUTBOUND_WEBSOCKETS",
@@ -4833,6 +4874,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         });
     }
 
+    let mut wake_scans = None;
     if let Some((client, ownership)) = wake_scan {
         let authority_wait_seconds = if clean_reload_candidate { 60 } else { 10 };
         let deadline = Instant::now() + std::time::Duration::from_secs(authority_wait_seconds);
@@ -4847,10 +4889,30 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // due while nothing was watching. It probes like the elected waker
         // does, so a rolling restart does not send every node the whole
         // fleet's due set once each.
+        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
         let boot_ms = now_ms();
+        let first_scan_ms = celld_logic::wake::next_scan_ms(&node, boot_ms as i64, tick_ms as i64);
         let live = celld::dead_node_gc::live_nodes(&client, boot_ms).await;
-        let due = celld::wake::due_scan(&client, boot_ms as i64).await;
-        for (cell, entry_ms) in celld::wake::elected_due(&ownership, &node, &live, due).await {
+        // The node in whose place this one starts can have been killed a moment
+        // ago. Its lease is valid still, so this scan leaves its cells alone, and
+        // the first periodic one comes when that lease has ended.
+        let leases_end_ms = if live.iter().any(|other| *other != node) {
+            boot_ms.saturating_add(lease_ttl_ms_from_environment() + 1_000) as i64
+        } else {
+            i64::MAX
+        };
+        let due =
+            celld::wake::due_scan(&client, celld_logic::wake::scan_horizon_ms(first_scan_ms)).await;
+        let due = celld::wake::elected_due(
+            &ownership,
+            &node,
+            &live,
+            due,
+            boot_ms as i64,
+            &mut Default::default(),
+        )
+        .await;
+        for (cell, entry_ms) in due {
             let _ = app.tx.send(Message::WakeHint {
                 cell,
                 entry_ms,
@@ -4882,16 +4944,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // hint for a cell this node already serves is ignored, and one for a
         // cell with a live owner elsewhere resolves to that owner rather
         // than stealing it.
-        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
-        celld::asyncrt::spawn(celld::wake::run_periodic(
+        let scans = celld::asyncrt::spawn(celld::wake::run_periodic(
             client,
-            ownership,
+            ownership.clone(),
             node.clone(),
             app.tx.clone(),
-            tick_ms,
+            celld::wake::ScanTimes {
+                tick_ms,
+                first_ms: first_scan_ms.min(leases_end_ms),
+            },
+            app.wake_scans.clone(),
             app.draining.clone(),
-        ))
-        .detach();
+        ));
+        wake_scans = Some((scans, ownership));
     }
 
     // Arm the schedule, then watch the pointer. Adoption arms it again, so
@@ -5707,6 +5772,17 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     if let Some(keeper) = keeper {
         keeper.abort();
     }
+    // The scans ended at the signal, and gave the waker role back. The cells
+    // are gone now too, so a peer can look for the alarms that are nobody's.
+    let wake_farewell = wake_scans.map(|(scans, ownership)| {
+        let (app, node) = (app.clone(), clean_reload_node.clone());
+        tokio::spawn(async move {
+            let _ = scans.await;
+            if shutdown_mode == ShutdownMode::Handoff {
+                celld::wake::tell_a_peer(&ownership, &app.peer_http, &app.peer_auth, &node).await;
+            }
+        })
+    });
     match &*last_copies.lock().unwrap() {
         Some(sessions) if sessions.is_empty() => {}
         sessions => tracing::error!(
@@ -5946,6 +6022,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         shutdown_accept_failure_test_active,
         "local durability shutdown finished",
     );
+    if let Some(farewell) = wake_farewell {
+        before_process_deadline(
+            process_deadline,
+            tokio::time::timeout(WAKE_FAREWELL_GRACE, farewell),
+        )
+        .await;
+    }
     // From here a new connection is refused by the kernel, which says as plainly
     // as our own refusal that nothing ran.
     let _ = stop_accepting_tx.send(true);

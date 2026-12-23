@@ -1389,6 +1389,8 @@ pub struct AppHandle {
     pub public_in_flight: Arc<AtomicUsize>,
     /// Shell-side phases joined to the decision core's exact eviction pins.
     pub drain_pins: DrainPinRegistry,
+    /// What peers ask of this node's wake scan.
+    pub wake_scans: Arc<crate::wake::ScanRequests>,
     /// The log tier's follower store: this node holds peers' log fragments
     /// whatever its own durability posture. `None` without a bucket.
     pub follower: Option<Arc<crate::node_log::FollowerStore>>,
