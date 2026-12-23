@@ -537,3 +537,56 @@ fn a_node_that_starts_without_the_store_waits_for_it() {
         assert_eq!(node.get("/0?put=a").await.unwrap().0, 200);
     });
 }
+
+/// A whole fleet stops when its app falls asleep. Each node releases its cells
+/// in the bucket, and then nobody is there to take them.
+#[test]
+fn a_fleet_that_stops_together_does_not_wait_for_a_successor() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            // The default bound, whose wait without progress is 25 seconds.
+            ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+            // Fewer than the cells: a batch that waits holds back the rest.
+            ("CELLD_RELEASES", "8"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        second.wait_for("fleet acks enabled").await;
+        for cell in 0..2 * CELLS {
+            let node = if cell < CELLS { &first } else { &second };
+            let reply = node.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+
+        let began = Instant::now();
+        let (one, two) = tokio::join!(first.stop(), second.stop());
+        let both = began.elapsed();
+        for log in [&one, &two] {
+            assert!(!log.contains("shutdown_handoff_stalled"), "{both:?}\n{log}");
+        }
+        assert!(both < Duration::from_secs(12), "{both:?}");
+
+        // A node that is alone has nobody to wait for either.
+        let third = start("third").await;
+        for cell in 0..2 * CELLS {
+            third.assert_rows(cell, "a").await;
+        }
+        let began = Instant::now();
+        let log = third.stop().await;
+        let alone = began.elapsed();
+        assert!(
+            !log.contains("shutdown_handoff_stalled"),
+            "{alone:?}\n{log}"
+        );
+        assert!(alone < Duration::from_secs(8), "{alone:?}");
+
+        let fourth = start("fourth").await;
+        for cell in 0..2 * CELLS {
+            fourth.assert_rows(cell, "a").await;
+        }
+        println!("two nodes stopped within {both:?}, the one alone within {alone:?}");
+    });
+}
