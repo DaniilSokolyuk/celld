@@ -5202,6 +5202,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             None
         }
     };
+    let last_copies_kept =
+        || (last_copies.lock().unwrap().as_ref()).is_some_and(|open| open.is_empty());
     let mut drain_token_hold: Option<celld::drain_token::Hold> = None;
     let handoff_started = if shutdown_mode == ShutdownMode::Handoff {
         // An alarm that comes due now is the successor's. The handlers that
@@ -5472,12 +5474,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // Progress extends the stall deadline, but never the complete process
     // deadline. A deadline-cut cell keeps its durable owner record and follows
     // the same lease-expiry recovery path as an abrupt process loss.
-    let mut stall_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+    //
+    // Without a handoff the loop hands off no cell. It serves the recovery of
+    // the last copies alone, and ends with it.
+    let mut stall_deadline = if handoff_started {
+        (tokio::time::Instant::now() + stall_window).min(handoff_deadline)
+    } else {
+        handoff_deadline
+    };
     let mut handed_off = 0;
     let mut process_deadline_fired = false;
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
     let mut containers_reaped = false;
-    let drained = if shutdown_mode == ShutdownMode::Handoff && !handoff_started {
+    let drained = if !handoff_started && last_copies_kept() {
         false
     } else {
         loop {
@@ -5540,11 +5549,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 ShutdownMode::Handoff => core_drained,
                 ShutdownMode::Preserve => shell_drained && core_drained,
             };
-            if completely_drained {
-                let settled =
-                    (last_copies.lock().unwrap().as_ref()).is_some_and(|open| open.is_empty());
-                if settled {
-                    break true;
+            if completely_drained || !handoff_started {
+                if last_copies_kept() {
+                    break handoff_started;
                 }
                 // Nothing here can stall: a lease ends and a recovery does its
                 // work within the bound, or the bound ends the wait.
@@ -5568,7 +5575,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             celld::asyncrt::select! {
                 _ = tokio::time::sleep_until(stall_deadline) => {
                     process_deadline_fired = tokio::time::Instant::now() >= handoff_deadline;
-                    break completely_drained;
+                    break handoff_started && completely_drained;
                 },
                 _ = handoff.tick() => {}
                 connection = shutdown_connection_rx.recv() => {
