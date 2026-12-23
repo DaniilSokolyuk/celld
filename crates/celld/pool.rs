@@ -776,15 +776,17 @@ impl Pool {
     /// which is the whole reason `celld_logic::isolate::retire` exists —
     /// and, until this existed, the reason it was dead code hiding a leak.
     ///
-    /// Retire at most one isolate. Stateless pools use this paced maintenance
-    /// so a quiet interval does not discard every warm compiled Worker.
-    pub fn reap(&self) {
+    /// Retire at most one isolate, and keep the last one. Stateless pools use
+    /// this paced maintenance so a quiet interval does not discard every warm
+    /// compiled Worker. A node that sheds needs the heap more than the next
+    /// request needs a warm start, so it gives the last one back too.
+    pub fn reap(&self, shedding: bool) {
         // Maintenance runs on a Tokio worker. Skip this pass when a blocking
         // cell start is compiling an isolate instead of blocking the worker.
         let Ok(_maintenance) = self.maintenance.try_write() else {
             return;
         };
-        self.retire_one();
+        self.retire_one(usize::from(!shedding));
         self.free_retired();
     }
 
@@ -820,7 +822,7 @@ impl Pool {
             );
             return;
         };
-        while self.retire_one() {}
+        while self.retire_one(0) {}
         self.free_retired();
     }
 
@@ -851,8 +853,8 @@ impl Pool {
             .all(|slot| slot.worker.try_lock().is_ok_and(|worker| worker.is_none()))
     }
 
-    fn retire_one(&self) -> bool {
-        let Some(id) = celld_logic::isolate::retire(&self.load()) else {
+    fn retire_one(&self, keep_live: usize) -> bool {
+        let Some(id) = celld_logic::isolate::retire(&self.load(), keep_live) else {
             return false;
         };
         let slot = self.get(id);
@@ -980,5 +982,58 @@ mod turn_scheduler_tests {
                 .now_or_never()
                 .is_some());
         }
+    }
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+
+    fn worker() -> Result<js::Worker> {
+        js::Worker::load_config(Arc::new(js::WorkerConfig::new(js::WorkerConfigOptions {
+            src: "export default { fetch() { return new Response('ok'); } };".into(),
+            script_name: "reap".into(),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            vars: Vec::new(),
+            node: String::new(),
+            modules: Vec::new(),
+            compat: js::Compat::default(),
+        })))
+    }
+
+    #[test]
+    fn a_quiet_pool_keeps_its_last_isolate_until_the_node_needs_the_memory() {
+        let runtime = crate::asyncrt::unit_test_runtime();
+        crate::runtime::init_engine();
+        runtime.block_on(async {
+            let limits = PoolLimits {
+                grow_at: 2,
+                shrink_under: 1,
+                max_stateless: 4,
+                max_requests: None,
+                max_cells: 32,
+            };
+            let pool = Pool::new(
+                limits,
+                std::time::Duration::from_millis(10),
+                Box::new(worker),
+            );
+            pool.warm().expect("the first isolate");
+            pool.warm().expect("the second isolate");
+            assert_eq!(pool.live(), 2);
+            for _ in 0..3 {
+                pool.reap(false);
+                assert_eq!(pool.live(), 1);
+            }
+            pool.reap(true);
+            assert_eq!(pool.live(), 0);
+        });
     }
 }
