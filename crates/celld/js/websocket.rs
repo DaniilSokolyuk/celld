@@ -255,6 +255,9 @@ pub(super) fn op_ws_send(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
+    if ws_is_over(id) {
+        return;
+    }
     let data = args.get(1).to_rust_string_lossy(scope);
     ws_emit(&event_context(scope), id, WsOut::Text(data));
 }
@@ -268,6 +271,9 @@ pub(super) fn op_ws_send_binary(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
+    if ws_is_over(id) {
+        return;
+    }
     let data = view_bytes(args.get(1)).unwrap_or_default();
     ws_emit(&event_context(scope), id, WsOut::Binary(data));
 }

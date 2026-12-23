@@ -120,6 +120,19 @@ The `tail` and `email` handlers are unavailable.
   socket with 1009.
 - An exception in a listener of an isolate-polled socket ends the socket, as in
   workerd. The peer gets 1011, and the socket fires `error` and `close`.
+- A message from a peer has at most 32 MiB, in one frame or in many, as on
+  Cloudflare. A larger one closes the socket with 1009.
+- `send()` does not wait for the peer. The messages that wait for one peer have
+  at most 32 MiB; beyond it celld drops them and closes the socket with 1011. A
+  single message is taken whatever its size when no other waits. workerd has no
+  such limit.
+- All WebSockets of a node together hold at most a quarter of the memory at which
+  the node sheds cells (`CELLD_MAX_RSS_MB`): 51 MiB in a container of 256 MiB.
+  Beyond it celld closes the socket that waits for its peer for ten seconds, or
+  else the one that holds the most, with 1013. A larger single message than this
+  does not pass either.
+- The object or the Worker gets these codes in an unclean close. The log has one
+  line, `closed a WebSocket at a memory limit`, with the code and the cell.
 - `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,
   as workerd does.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect

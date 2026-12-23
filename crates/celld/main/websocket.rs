@@ -8,6 +8,7 @@
 //! socket proxied to the owning peer, and a socket the worker opened
 //! outbound — and they differ only in what sits on the far end.
 use super::*;
+use celld::ws_memory::Peer;
 
 /// Where the events of one socket go.
 ///
@@ -446,6 +447,13 @@ impl OutboundWebSocketSink {
         }
     }
 
+    fn scope(&self) -> &str {
+        match self {
+            Self::Cell { socket, .. } => socket.scope(),
+            Self::Isolate(_) => "",
+        }
+    }
+
     /// Register the socket before any event of it can be dispatched. A
     /// facet's socket takes its record in the same insertion, so the
     /// registry never holds it under the facet's scope without the route.
@@ -489,8 +497,17 @@ async fn local_websocket_pipe(
     // fetch handler still runs, and the caller can send the moment it
     // accepts.
     let socket = SocketRoute::of(&target);
-    let (caller_tx, mut from_caller) = mpsc::unbounded_channel();
-    let (cell_tx, mut from_cell) = mpsc::unbounded_channel();
+    let (caller_tx, mut from_caller) = celld::js::ws_queue(id, &target.scope);
+    let (cell_tx, mut from_cell) = celld::js::ws_queue(target.id, &target.scope);
+    // An end can wait for the other while its own queue fills.
+    let accounts = [from_caller.account().clone(), from_cell.account().clone()];
+    let limit = || accounts.iter().find_map(|account| account.limit());
+    let ended = || async {
+        celld::asyncrt::select! {
+            () = accounts[0].ended() => {}
+            () = accounts[1].ended() => {}
+        }
+    };
     celld::js::ws_register(id, caller_tx);
     celld::js::ws_register(target.id, cell_tx);
     let _ = reply.send(Ok(celld::js::OutboundWsOpen {
@@ -501,48 +518,54 @@ async fn local_websocket_pipe(
     // entry here: the isolate that sent it has already told the cell's own
     // handler, and telling it again would be a second `webSocketClose`.
     let mut caller_close: Option<(u16, String)> = None;
-    loop {
-        celld::asyncrt::select! {
-            frame = from_caller.recv() => match frame {
-                Some(celld::js::WsOut::Text(text)) => {
-                    if let Err(error) = dispatch_ws_message(
-                        &app, &socket, target.id, celld::js::WsIn::Text(text),
-                    ).await {
+    let carry = async {
+        loop {
+            celld::asyncrt::select! {
+                frame = from_caller.recv() => {
+                    let data = match frame {
+                        // The caller's request retired and took its socket with it.
+                        None => break,
+                        Some(celld::js::WsOut::Close(code, reason)) => {
+                            caller_close = Some((code, reason));
+                            break;
+                        }
+                        Some(celld::js::WsOut::Text(text)) => celld::js::WsIn::Text(text),
+                        Some(celld::js::WsOut::Binary(bytes)) => celld::js::WsIn::Binary(bytes),
+                    };
+                    if let Err(error) = dispatch_ws_message(&app, &socket, target.id, data).await {
                         tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
                         break;
                     }
                 }
-                Some(celld::js::WsOut::Binary(bytes)) => {
-                    if let Err(error) = dispatch_ws_message(
-                        &app, &socket, target.id, celld::js::WsIn::Binary(bytes),
-                    ).await {
-                        tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
+                frame = from_cell.recv() => {
+                    let data = match frame {
+                        None => break,
+                        // The limit below has its own answer for both ends.
+                        Some(celld::js::WsOut::Close(..)) if limit().is_some() => break,
+                        Some(celld::js::WsOut::Close(code, reason)) => {
+                            let _ = pull.send_close(code, reason, true);
+                            break;
+                        }
+                        Some(celld::js::WsOut::Text(text)) => celld::js::WsPull::Text(text),
+                        Some(celld::js::WsOut::Binary(bytes)) => celld::js::WsPull::Binary(bytes),
+                    };
+                    if pull.send(data).await.is_err() {
                         break;
                     }
                 }
-                Some(celld::js::WsOut::Close(code, reason)) => {
-                    caller_close = Some((code, reason));
-                    break;
-                }
-                // The caller's request retired and took its socket with it.
-                None => break,
-            },
-            frame = from_cell.recv() => match frame {
-                Some(celld::js::WsOut::Text(text)) => {
-                    if pull.send(celld::js::WsPull::Text(text)).await.is_err() { break; }
-                }
-                Some(celld::js::WsOut::Binary(bytes)) => {
-                    if pull.send(celld::js::WsPull::Binary(bytes)).await.is_err() { break; }
-                }
-                Some(celld::js::WsOut::Close(code, reason)) => {
-                    let _ = pull.send_close(code, reason, true);
-                    break;
-                }
-                None => break,
-            },
+            }
         }
+    };
+    celld::asyncrt::select! {
+        () = carry => {}
+        () = ended() => {}
     }
-    if let Some((code, reason)) = caller_close {
+    if let Some(limit) = limit() {
+        // The caller first: the close handler of the cell can wait for it.
+        let _ = pull.send_close(limit.code(), limit.reason().into(), false);
+        let reason = limit.reason().to_string();
+        let _ = dispatch_ws_closed(&app, &socket, target.id, limit.code(), reason, false).await;
+    } else if let Some((code, reason)) = caller_close {
         // The caller hears its own close, as from a socket over the network.
         let _ = pull.send_close(code, reason.clone(), true);
         let _ = dispatch_ws_closed(&app, &socket, target.id, code, reason, true).await;
@@ -668,7 +691,7 @@ pub(crate) async fn outbound_websocket_task(
         return Ok(());
     }
 
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, mut outputs) = celld::js::ws_queue(id, sink.scope());
     sink.register(id);
     celld::js::ws_register(id, outbound);
     if let Err(error) = sink
@@ -698,7 +721,7 @@ pub(crate) async fn outbound_websocket_task(
     // replies on the same socket, so nothing about that changes here.
     let (close, _writer) = {
         let sink = &sink;
-        pump_cell_socket(socket, &mut outputs, true, move |data| {
+        pump_cell_socket(socket, true, &mut outputs, true, move |data| {
             sink.message(id, data)
         })
         .await
@@ -735,8 +758,9 @@ fn websocket_close_details(payload: &[u8]) -> (u16, String) {
 /// The reader needs it because auto-pong and auto-close hand their reply back to
 /// the caller once a socket is split. The writer needs it for the cell's own
 /// frames, and the close path needs it after both directions stop.
-type SocketWriter<S> =
-    std::sync::Arc<tokio::sync::Mutex<fastwebsockets::WebSocketWrite<tokio::io::WriteHalf<S>>>>;
+type SocketWriter<S> = std::sync::Arc<
+    tokio::sync::Mutex<fastwebsockets::WebSocketWrite<Peer<tokio::io::WriteHalf<S>>>>,
+>;
 
 /// Close details: the code, the reason, and whether the close was clean.
 type CloseState = (u16, String, bool);
@@ -798,9 +822,12 @@ async fn echo_websocket_close<S>(
 /// instead of being dropped, because dropping it can leave a partial frame on
 /// the socket.
 ///
-/// The caller sets `auto_close` and `auto_pong` on the socket before the pump
-/// runs, and the pump keeps that choice: an automatic reply is written on the
-/// same socket, exactly as the unsplit collector wrote it.
+/// A ping is answered here, and with `auto_close` a close too, on the same
+/// socket. Without it the caller answers, after the application.
+///
+/// A limit of [`celld::ws_memory`] ends the pump: the peer gets the close that
+/// says so instead of what waited for it. The frame on its way goes first, but a
+/// peer that takes nothing does not hold the pump.
 ///
 /// `outbound_close_is_clean` reports a close that the application sends as the
 /// close state of the socket. The local path leaves that false, because it
@@ -811,7 +838,8 @@ async fn echo_websocket_close<S>(
 /// that follow.
 async fn pump_cell_socket<S, F, Fut>(
     socket: fastwebsockets::WebSocket<S>,
-    outputs: &mut mpsc::UnboundedReceiver<celld::js::WsOut>,
+    auto_close: bool,
+    outputs: &mut celld::js::WsReceiver,
     outbound_close_is_clean: bool,
     mut inbound: F,
 ) -> (PumpClose, SocketWriter<S>)
@@ -820,10 +848,20 @@ where
     F: FnMut(celld::js::WsIn) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    use fastwebsockets::{FragmentCollectorRead, Frame as WsFrame, OpCode, Payload};
+    use celld::ws_message::{WsMessageReader, WsRead};
 
-    let (reader, writer) = socket.split(tokio::io::split);
-    let mut reader = FragmentCollectorRead::new(reader);
+    let account = outputs.account().clone();
+    // The library writes, and a reader of our own reads. Nobody read from this
+    // socket yet, so its half of the library holds no bytes.
+    let taken = std::cell::Cell::new(None);
+    let (_, writer) = socket.split(|stream| {
+        let (read, stream) = tokio::io::split(stream);
+        taken.set(Some(read));
+        let account = account.clone();
+        (tokio::io::empty(), Peer::new(stream, account))
+    });
+    let read = taken.take().expect("a split gives both halves");
+    let mut reader = WsMessageReader::new(read, account.clone(), auto_close);
     let writer: SocketWriter<S> = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
 
     let mut close = PumpClose {
@@ -832,48 +870,42 @@ where
     };
     let (stop_writer, mut stopped) = tokio::sync::oneshot::channel::<()>();
     {
-        let obligated_writer = writer.clone();
-        let mut obligated = move |frame: WsFrame<'_>| {
-            let writer = obligated_writer.clone();
-            // The reply borrows the reader's buffer, and the write outlives the
-            // callback, so the payload is copied out. The reader builds a pong
-            // or a close echo unmasked, and `write_frame` masks it if the role
-            // needs it, exactly as the unsplit collector did.
-            let reply = WsFrame::new(
-                frame.fin,
-                frame.opcode,
-                None,
-                Payload::Owned(frame.payload.to_vec()),
-            );
-            async move { writer.lock().await.write_frame(reply).await }
-        };
-
         let read = async {
-            loop {
-                let Ok(frame) = reader.read_frame(&mut obligated).await else {
-                    return None;
+            let result = {
+                let messages = async {
+                    loop {
+                        let writer = &writer;
+                        let reply =
+                            |frame| async move { writer.lock().await.write_frame(frame).await };
+                        match reader.read(reply).await {
+                            Ok(WsRead::Message(data)) => {
+                                if inbound(data).await.is_err() {
+                                    return None;
+                                }
+                            }
+                            Ok(WsRead::Close(payload)) => {
+                                let (code, reason) = websocket_close_details(&payload);
+                                return Some(PumpClose {
+                                    state: (code, reason, true),
+                                    initiator: CloseInitiator::Peer,
+                                });
+                            }
+                            Err(_) => return None,
+                        }
+                    }
                 };
-                let delivered = match frame.opcode {
-                    OpCode::Text => {
-                        inbound(celld::js::WsIn::Text(
-                            String::from_utf8_lossy(&frame.payload).into_owned(),
-                        ))
-                        .await
-                    }
-                    OpCode::Binary => {
-                        inbound(celld::js::WsIn::Binary(frame.payload.to_vec())).await
-                    }
-                    OpCode::Close => {
-                        let (code, reason) = websocket_close_details(&frame.payload);
-                        return Some(PumpClose {
-                            state: (code, reason, true),
-                            initiator: CloseInitiator::Peer,
-                        });
-                    }
-                    _ => Ok(()),
-                };
-                if delivered.is_err() {
-                    return None;
+                celld::asyncrt::select_biased! {
+                    "a socket at a limit is over, whatever its reader found";
+                    () = account.ended() => None,
+                    result = messages => Some(result),
+                }
+            };
+            match result {
+                Some(result) if account.limit().is_none() => result,
+                _ => {
+                    // The peer can still send. The writer has the close for it.
+                    reader.discard().await;
+                    None
                 }
             }
         };
@@ -912,14 +944,29 @@ where
                 // Stop the writer between frames rather than dropping it, so a
                 // frame it started reaches the socket whole.
                 let _ = stop_writer.send(());
-                let _ = write.await;
+                celld::asyncrt::select! {
+                    _ = &mut write => {}
+                    () = account.abandoned() => {}
+                }
             }
             result = &mut write => {
                 if let Some(details) = result { close = details; }
+                if account.limit().is_some() {
+                    // Let the close arrive before the connection goes.
+                    let linger = std::time::Duration::from_secs(1);
+                    let _ = celld::asyncrt::timeout(linger, &mut read).await;
+                }
                 // The read is dropped here. That is safe only because the pump
                 // is over and the socket is never read again.
             }
+            () = account.abandoned() => {}
         }
+    }
+    if let Some(limit) = account.limit() {
+        close = PumpClose {
+            state: (limit.code(), limit.reason().to_string(), false),
+            initiator: CloseInitiator::Application,
+        };
     }
     (close, writer)
 }
@@ -932,16 +979,15 @@ where
 /// and this task carries each client frame through that operation's queue.
 async fn worker_websocket_task<S>(
     worker: celld::js::WorkerWebSocket,
-    mut socket: fastwebsockets::WebSocket<S>,
+    socket: fastwebsockets::WebSocket<S>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    socket.set_auto_close(false);
     let id = worker.id();
     let inbound = worker.inbound();
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, mut outputs) = celld::js::ws_queue(id, "");
     celld::js::ws_register(id, outbound);
-    let (close, writer) = pump_cell_socket(socket, &mut outputs, true, move |data| {
+    let (close, writer) = pump_cell_socket(socket, false, &mut outputs, true, move |data| {
         let inbound = inbound.clone();
         async move {
             inbound
@@ -962,13 +1008,12 @@ async fn worker_websocket_task<S>(
 pub(super) async fn websocket_task<S>(
     app: AppHandle,
     target: celld::js::WsTarget,
-    mut socket: fastwebsockets::WebSocket<S>,
+    socket: fastwebsockets::WebSocket<S>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    socket.set_auto_close(false);
     let route = SocketRoute::of(&target);
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, mut outputs) = celld::js::ws_queue(target.id, &target.scope);
     celld::js::ws_register(target.id, outbound);
     // A close the cell sends does not become the close state here: the echo
     // below decides what the peer observes, so the pump must not claim the
@@ -977,7 +1022,7 @@ pub(super) async fn websocket_task<S>(
         let app = &app;
         let route = &route;
         let id = target.id;
-        pump_cell_socket(socket, &mut outputs, false, move |data| {
+        pump_cell_socket(socket, false, &mut outputs, false, move |data| {
             dispatch_ws_message(app, route, id, data)
         })
         .await
@@ -1036,7 +1081,7 @@ pub(super) async fn websocket_task<S>(
         }
     }
     let mut handler_sent_close = false;
-    while let Ok(output) = outputs.try_recv() {
+    while let Some(output) = outputs.try_recv() {
         handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));
         if !write_ws_out(&writer, output).await {
             break;
