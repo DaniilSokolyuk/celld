@@ -383,10 +383,25 @@ unless the session has already recorded a loss.
 ### Epoch-chain restore
 
 A restore chains the epoch prefixes that contain LTX data, from the newest down
-to an epoch that opened with a whole-database snapshot. An epoch that paged in
-continues its predecessor from the cut it paged from, and a predecessor that
-does not end exactly at that cut is not part of the chain. A legacy
-`e<epoch>.seal.json` object does not limit the chain.
+to an epoch that opened with a whole-database snapshot. Such a snapshot opens an
+epoch when the database is new or has at most 4 MiB. Every other epoch continues
+its predecessor from the cut where it was paged in, downloaded, or left on the
+disk, and a predecessor that does not end exactly at that cut is not part of the
+chain. A legacy `e<epoch>.seal.json` object does not limit the chain.
+
+A cell that is evicted leaves its database on the disk, and its next epoch on
+the same node opens that file. For a database of more than 4 MiB celld does so
+only if the process that closed the file proved that it is the end of the chain:
+the last capture saw every commit, the cell's prefix holds every transaction,
+SQLite moved the whole WAL into the file, and the file has not changed since.
+celld deletes a larger file without that proof, for example one from before a
+restart or one of a facet, and reads the bucket.
+
+Each epoch that continues makes the chain longer. When a cell stops and its chain
+has 8 epochs, more than 128 objects, or more than twice the bytes of the
+database, the node merges the chain into one snapshot under the last epoch. It
+reads the objects from the bucket and works on the disk, one cell at a time. If
+that fails, the chain stays as it is and the next stop tries again.
 
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a

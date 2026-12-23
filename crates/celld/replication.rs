@@ -225,6 +225,9 @@ fn is_snapshot(path: &std::path::Path) -> bool {
 pub(crate) struct PreservedCache {
     filesystem: Arc<dyn celld_ltx::FileSystem>,
     entries: std::collections::BTreeMap<PathBuf, celld_logic::cache::CacheEntry>,
+    /// Where the chain of a snapshot ends, for those whose close proved it. Only
+    /// this process knows it: see [`crate::chain_end`].
+    ends: std::collections::BTreeMap<PathBuf, crate::chain_end::ChainEnd>,
     bytes: u64,
     /// Prunes served since the index was last rebuilt from the filesystem.
     /// `None` until the first adoption or while a failed mutation requires a
@@ -245,6 +248,7 @@ impl PreservedCache {
         Self {
             filesystem,
             entries: std::collections::BTreeMap::new(),
+            ends: std::collections::BTreeMap::new(),
             bytes: 0,
             since_resync: None,
         }
@@ -255,7 +259,12 @@ impl PreservedCache {
     /// The size and mtime are read from the file rather than assumed: `rename`
     /// carries the original modification time, so stamping "now" here would
     /// quietly reorder the LRU against what the filesystem actually holds.
-    pub(crate) fn insert(&mut self, path: PathBuf) -> std::io::Result<()> {
+    pub(crate) fn insert(
+        &mut self,
+        path: PathBuf,
+        end: Option<crate::chain_end::ChainEnd>,
+    ) -> std::io::Result<()> {
+        self.ends.remove(&path);
         let meta = match self.filesystem.metadata(&path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -278,6 +287,9 @@ impl PreservedCache {
             last_used_ms: meta.modified_unix_millis,
             bytes: meta.len,
         };
+        if let Some(end) = end {
+            self.ends.insert(path.clone(), end);
+        }
         if let Some(previous) = self.entries.insert(path, entry) {
             self.bytes = self.bytes.saturating_sub(previous.bytes);
         }
@@ -287,9 +299,20 @@ impl PreservedCache {
 
     /// Drop a snapshot that has been consumed or deleted.
     pub(crate) fn forget(&mut self, path: &std::path::Path) {
+        self.ends.remove(path);
         if let Some(entry) = self.entries.remove(path) {
             self.bytes = self.bytes.saturating_sub(entry.bytes);
         }
+    }
+
+    /// Where the chain of a snapshot ends. `None` when no close of this process
+    /// proved it, or when the file is not the one that this close left.
+    pub(crate) fn end(&self, path: &std::path::Path) -> Option<crate::chain_end::ChainEnd> {
+        let end = self.ends.get(path)?;
+        let entry = self.entries.get(path)?;
+        let now = self.filesystem.metadata(path).ok()?;
+        (now.len == entry.bytes && now.modified_unix_millis == entry.last_used_ms)
+            .then(|| end.clone())
     }
 
     /// Bring the cache under `max_bytes`, returning (kept, evicted, bytes).
@@ -456,6 +479,10 @@ impl PreservedCache {
                 entries.insert(path, entry);
             }
         }
+        // A file that is not the one the close left has lost its proof.
+        let known = &self.entries;
+        self.ends
+            .retain(|path, _| entries.contains_key(path) && entries.get(path) == known.get(path));
         self.entries = entries;
         self.bytes = bytes;
         self.since_resync = Some(0);

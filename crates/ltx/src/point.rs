@@ -13,11 +13,28 @@ use crate::ltx::{FileInfo, HEADER_FLAG_NO_CHECKSUM};
 use crate::{LtxHost, TXID};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// One read from the store, and how many are under way together.
-const CHUNK: u64 = 4 << 20;
-const READS: usize = 8;
+/// Where a merge keeps its two scratch files, and how it reads the store.
+pub struct Scratch {
+    /// `None` is the directory of the system.
+    pub directory: Option<PathBuf>,
+    /// Reads under way together, and the size of each. They are in memory.
+    pub reads: usize,
+    pub read_bytes: u64,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            directory: None,
+            reads: 8,
+            read_bytes: 4 << 20,
+        }
+    }
+}
+
 /// The buffer of each input of the merge. A plan can have thousands of them.
 const INPUT_BUFFER: usize = 8 << 10;
 
@@ -30,6 +47,18 @@ pub async fn snapshot_at<C: ReplicaClient>(
     max: TXID,
     timestamp: i64,
     host: &LtxHost,
+) -> Result<HostFile> {
+    snapshot_with(client, plan, max, timestamp, host, &Scratch::default()).await
+}
+
+/// [`snapshot_at`] with its own scratch files and reads.
+pub async fn snapshot_with<C: ReplicaClient>(
+    client: &C,
+    plan: &[FileInfo],
+    max: TXID,
+    timestamp: i64,
+    host: &LtxHost,
+    scratch_in: &Scratch,
 ) -> Result<HostFile> {
     let first = plan.first().ok_or(Error::TxNotAvailable)?;
     if first.min_txid != TXID(1) || plan.iter().any(|file| file.max_txid > max) {
@@ -44,14 +73,17 @@ pub async fn snapshot_at<C: ReplicaClient>(
         end += size;
         let mut offset = 0;
         while offset < size {
-            let len = (size - offset).min(CHUNK);
+            let len = (size - offset).min(scratch_in.read_bytes.max(1));
             chunks.push((file, offset, len));
             offset += len;
         }
     }
 
-    let mut spool = scratch(host).await?;
-    let mut reads = stream::iter(chunks)
+    let mut spool = scratch(host, scratch_in).await?;
+    // A Vec first: a closure in the state of this future would make it higher-ranked
+    // over the borrow of the plan, and then no task can own it.
+    let reads: Vec<_> = chunks
+        .into_iter()
         .map(|(file, offset, len)| async move {
             let bytes = client
                 .read_range(file.level, file.min_txid, file.max_txid, offset, len)
@@ -61,7 +93,8 @@ pub async fn snapshot_at<C: ReplicaClient>(
             }
             Ok(bytes)
         })
-        .buffered(READS);
+        .collect();
+    let mut reads = stream::iter(reads).buffered(scratch_in.reads.max(1));
     while let Some(bytes) = reads.try_next().await? {
         spool = on_host(host, move || {
             spool.write_all(&bytes)?;
@@ -70,7 +103,7 @@ pub async fn snapshot_at<C: ReplicaClient>(
         .await?;
     }
 
-    let output = scratch(host).await?;
+    let output = scratch(host, scratch_in).await?;
     on_host(host, move || {
         let spool = Arc::new(Mutex::new(spool));
         let readers = inputs
@@ -92,9 +125,12 @@ pub async fn snapshot_at<C: ReplicaClient>(
     .await
 }
 
-async fn scratch(host: &LtxHost) -> Result<HostFile> {
-    let filesystem = host.filesystem();
-    on_host(host, move || Ok(filesystem.temporary_file(None)?)).await
+async fn scratch(host: &LtxHost, scratch: &Scratch) -> Result<HostFile> {
+    let (filesystem, directory) = (host.filesystem(), scratch.directory.clone());
+    on_host(host, move || {
+        Ok(filesystem.temporary_file(directory.as_deref())?)
+    })
+    .await
 }
 
 async fn on_host<T: Send + 'static>(

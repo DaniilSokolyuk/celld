@@ -26,6 +26,7 @@ use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Duration;
 
+use crate::chain_end::{self, Below, Chain as BucketChain, ChainEnd, ChainSize};
 use anyhow::anyhow;
 use celld_ltx::client::epochs::EpochChain;
 use celld_ltx::object_store::ObjectStore;
@@ -953,6 +954,12 @@ struct Cell {
     /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
     ready: Notify,
     compaction: Option<CellCompaction>,
+    /// The chain that this epoch goes on with. The objects that this epoch uploads are
+    /// counted in `uploaded`.
+    below: Below,
+    uploaded: [AtomicU64; 2],
+    /// The handoff snapshot is in the bucket: the chain begins and ends with it.
+    handed_off_whole: AtomicBool,
     #[cfg(all(test, celld_internal_tests))]
     sync_credit_pause: Mutex<Option<Arc<SyncCreditPauseForWorld>>>,
     #[cfg(all(test, celld_internal_tests))]
@@ -1031,6 +1038,12 @@ fn continued(base: u64, rows: &[(u64, Vec<u8>)]) -> usize {
 /// coverage is published first: a concurrent stop reads the bucket credit
 /// before coverage, and the reverse order can invent an undrained tail in a
 /// bucket-only session with no log record, which makes its next restore fail.
+/// Count objects of this epoch that a restore can have to read.
+fn count_uploads(handle: &Cell, objects: u64, bytes: u64) {
+    handle.uploaded[0].fetch_add(objects, Ordering::Relaxed);
+    handle.uploaded[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
 fn credit_percell_upload(handle: &Cell, txid: u64) {
     handle.percell_txid.fetch_max(txid, Ordering::SeqCst);
     handle.durable_txid.fetch_max(txid, Ordering::SeqCst);
@@ -1392,6 +1405,11 @@ pub struct LtxRepl {
     /// prune answers without walking the data directory. See
     /// [`crate::replication::PreservedCache`].
     preserved: Mutex<crate::replication::PreservedCache>,
+    /// The size of a database, in bytes, up to which an epoch may open with the
+    /// whole of it, and a handoff uploads it ([`crate::chain_end`]).
+    whole_image_bytes: AtomicU64,
+    /// One new base at a time.
+    rebases: Arc<Semaphore>,
     /// Woken when a gate ticket arrives, so the ship loop group-commits
     /// without polling.
     dirty_ship: Arc<Notify>,
@@ -1731,6 +1749,8 @@ impl LtxRepl {
             snapshot_budget_bytes: AtomicU64::new(
                 durability_timeout_ms.saturating_mul(SNAPSHOT_BYTES_PER_MS),
             ),
+            whole_image_bytes: AtomicU64::new(chain_end::WHOLE_IMAGE_BYTES),
+            rebases: Arc::new(Semaphore::new(1)),
             covered_by_cell: Mutex::new(BTreeMap::new()),
             retired_marks: Mutex::new(BTreeMap::new()),
             epoch_gc_grace_ms: config.epoch_gc_grace_ms,
@@ -2456,15 +2476,25 @@ impl LtxRepl {
     /// prefix. `cells/<cell>/ltx/e<epoch>` matches [`Self::db_path`]'s remote
     /// twin so the same coordinates address local and replica state.
     fn client_for(&self, cell: &str, epoch: u64) -> ObjectStoreClient {
+        self.clients_of(cell)(epoch)
+    }
+
+    /// The client of each epoch of one cell, for work that outlives this borrow.
+    fn clients_of(&self, cell: &str) -> chain_end::EpochClient {
         let mut config = node_config(
             &self.bucket,
             self.endpoint.as_deref(),
             &self.region,
             self.credentials.as_ref(),
         );
-        config.path = format!("{}cells/{cell}/ltx/e{epoch}", self.prefix);
         config.timestamp_metadata_key = self.timestamp_metadata_key;
-        ObjectStoreClient::with_store(config, self.store.clone())
+        let base = format!("{}cells/{cell}/ltx", self.prefix);
+        let store = self.store.clone();
+        Arc::new(move |epoch| {
+            let mut config = config.clone();
+            config.path = format!("{base}/e{epoch}");
+            ObjectStoreClient::with_store(config, store.clone())
+        })
     }
 
     /// Highest epoch under `cells/<cell>/ltx/` that holds any LTX — the newest
@@ -2599,6 +2629,26 @@ impl LtxRepl {
         let local_snapshot = (!fresh && !resume_local)
             .then(|| previous.and_then(first_present))
             .flatten();
+        // A large copy is of use only if it is known to be the end of the chain. The
+        // epoch would else open with the whole database in its first write.
+        let whole_image_bytes = self.whole_image_bytes.load(Ordering::Relaxed);
+        let local_snapshot = local_snapshot.and_then(|path| {
+            let bytes = self.ltx_host.metadata(&path).map_or(0, |file| file.len);
+            if bytes <= whole_image_bytes {
+                return Some((path, None));
+            }
+            let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
+            if let Some(end) = preserved.end(&path) {
+                return Some((path, Some(end)));
+            }
+            info!(
+                cell,
+                epoch, bytes, "a local snapshot of an unknown state; reading the bucket"
+            );
+            preserved.forget(&path);
+            let _ = self.ltx_host.remove_file(&path);
+            None
+        });
 
         // Sample before a restore can replace the path. A non-certified live
         // database can contain rows which a crash or self-fence staged but did
@@ -2611,6 +2661,7 @@ impl LtxRepl {
         // A paged activation continues its chain from the cut: (last txid of
         // the chain, page count at the cut, newest epoch of the chain).
         let mut continuation: Option<(TXID, u32, u64)> = None;
+        let mut below = Below::Nothing;
         // A facet activates on first use, so the root can leave this node before
         // its facet folds a tail of its own. The next owner recovers no node log
         // for a released record, and would open the facet without the rows. Fold
@@ -2637,13 +2688,18 @@ impl LtxRepl {
                 dst.display()
             );
             info!(cell, epoch, "resumed clean local replica");
-        } else if let Some(snapshot) = local_snapshot {
+        } else if let Some((snapshot, end)) = local_snapshot {
+            let continued = end.is_some();
+            if let Some(end) = end {
+                continuation = Some((TXID(end.txid.0 + 1), end.commit, epoch - 1));
+                below = Below::Chain(end.chain);
+            }
             self.ltx_host.rename(&snapshot, &dst)?;
             self.preserved
                 .lock()
                 .expect("preserved cache poisoned")
                 .forget(&snapshot);
-            info!(cell, epoch, "reused local eviction snapshot");
+            info!(cell, epoch, continued, "reused local eviction snapshot");
             restored = true;
         } else if !fresh {
             // Restore the newest durable epoch's full contiguous chain. The
@@ -2738,6 +2794,11 @@ impl LtxRepl {
                     // snapshot in a lower epoch would outrank its chain
                     // (CelldPersistencePaged.tla, `BreakNoMarker`).
                     continuation = Some((TXID(chain.max_txid().0 + 1), map.commit, from));
+                    below = Below::Chain(BucketChain::new(ChainSize {
+                        epochs: spans.len() as u64,
+                        objects: plan.len() as u64,
+                        bytes: plan.iter().map(|info| info.size.max(0) as u64).sum(),
+                    }));
                     let reader = celld_ltx::paged::EpochChainReader::new(readers);
                     let source = celld_ltx::paged::PageSource::new(map, Box::new(reader));
                     let name = celld_ltx::paged_vfs::next_registration_name();
@@ -2803,6 +2864,18 @@ impl LtxRepl {
                         paged: false,
                         levels,
                     });
+                    // A small database opens the epoch with the whole of it. A larger
+                    // one goes on after the state that the restore wrote.
+                    let bytes = self.ltx_host.metadata(&dst)?.len;
+                    if bytes > whole_image_bytes && stats.plan.end == chain.max_txid() {
+                        let commit = database_pages(&self.ltx_host, &dst)?;
+                        continuation = Some((TXID(stats.plan.end.0 + 1), commit, from));
+                        below = Below::Chain(BucketChain::new(ChainSize {
+                            epochs: spans.len() as u64,
+                            objects: stats.plan.objects as u64,
+                            bytes: stats.plan.bytes,
+                        }));
+                    }
                     info!(cell, from, to = epoch, "restored remote replica");
                     restored = true;
                 }
@@ -2915,6 +2988,9 @@ impl LtxRepl {
                 })
             });
         let handle = Arc::new(Cell {
+            below,
+            uploaded: Default::default(),
+            handed_off_whole: AtomicBool::new(false),
             snapshot_declined: AtomicBool::new(false),
             snapshot_failed: AtomicBool::new(false),
             paged_vfs: paged_vfs_name.clone(),
@@ -3689,6 +3765,7 @@ impl LtxRepl {
                 // A failed snapshot does not credit: the L0 fallback reads
                 // `durable_txid` to choose which rows to upload.
                 credit_percell_upload(&handle, snapshot.max_txid.0);
+                handle.handed_off_whole.store(true, Ordering::Relaxed);
                 artifact = Some(EvictionRestoreArtifact::Snapshot);
             } else {
                 handle.snapshot_declined.store(true, Ordering::Relaxed);
@@ -3713,6 +3790,7 @@ impl LtxRepl {
                 {
                     return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
                 }
+                self.capture_the_end(cell, epoch, &handle, deadline).await;
                 if !self.epoch_replicated(cell, epoch).await {
                     return Err(anyhow!(
                         "no replica objects for {cell} epoch {epoch}; refusing to evict state the bucket cannot restore"
@@ -3744,10 +3822,46 @@ impl LtxRepl {
         Ok(artifact)
     }
 
+    fn handle(&self, cell: &str, epoch: u64) -> Option<CellHandle> {
+        let cells = self.cells.lock().unwrap();
+        cells.get(&(cell.to_string(), epoch)).cloned()
+    }
+
+    /// Capture what the last pass itself wrote, so that the next epoch can go on from
+    /// the file. A pass that fails or that writes again costs only that: the rows are
+    /// durable already, and the next epoch reads the bucket.
+    async fn capture_the_end(&self, cell: &str, epoch: u64, handle: &CellHandle, deadline: u64) {
+        for _ in 0..2 {
+            let handle = handle.clone();
+            let captured = asyncrt::blocking(move || {
+                let mut replica = handle.replica.lock().unwrap();
+                let Some(db) = replica.as_mut().and_then(Replica::db_mut) else {
+                    return true;
+                };
+                matches!(db.captured_to_the_end(), Ok(Some(_)))
+            })
+            .await
+            .unwrap_or(true);
+            let left = deadline.saturating_sub(asyncrt::mono_ms());
+            if captured || left == 0 {
+                return;
+            }
+            let _ = self
+                .sync_wait(cell, epoch, Duration::from_millis(left))
+                .await;
+        }
+    }
+
     async fn final_durability_barrier(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         let barrier_started_mono_ms = asyncrt::mono_ms();
         match self.sync_wait(cell, epoch, Duration::from_secs(10)).await {
-            SyncWait::Durable => {}
+            SyncWait::Durable => {
+                let handle = self.handle(cell, epoch);
+                if let Some(handle) = handle {
+                    let deadline = barrier_started_mono_ms.saturating_add(10_000);
+                    self.capture_the_end(cell, epoch, &handle, deadline).await;
+                }
+            }
             SyncWait::Unsupported => {
                 return Err(anyhow!(
                     "final durability is unsupported for {cell} epoch {epoch}"
@@ -3909,13 +4023,79 @@ impl LtxRepl {
         {
             hydration.cancelled.store(true, Ordering::SeqCst);
         }
-        let (staged, close_result) =
-            removed.map_or((None, Ok(())), |handle| close_replica_staged(&handle));
+        let (closed, close_result) = match &removed {
+            Some(handle) => close_replica_staged(handle),
+            None => (Closed::default(), Ok(())),
+        };
+        let chain = removed.as_ref().and_then(|handle| closed.chain(handle));
+        let chain = chain.map(|(through, size)| (through, BucketChain::new(size)));
         if let Some(name) = paged_vfs {
             let _ = celld_ltx::paged_vfs::unregister_paged_vfs(&name);
         }
-        self.finish_remove_local(cell, epoch, preserve_local, close_result);
-        staged
+        // The handler of a facet writes through a connection of its own, which can
+        // outlive this stop, so its file is never taken for the end of the chain.
+        let bytes = self.ltx_host.metadata(&self.db_path(cell, epoch));
+        let bytes = bytes.map_or(0, |file| file.len);
+        let end = closed
+            .end(chain.as_ref(), bytes)
+            .filter(|_| !cell.contains('/'));
+        self.finish_remove_local(cell, epoch, preserve_local, close_result, end);
+        if let Some((through, chain)) = chain {
+            if chain.size().too_long(closed.database_bytes) {
+                self.rebase(cell, (epoch, through), chain);
+            }
+        }
+        closed.staged
+    }
+
+    /// Make a new base for the chain of a cell that has just stopped. A failure keeps
+    /// the chain as it is, and the next stop tries again.
+    fn rebase(&self, cell: &str, at: (u64, TXID), chain: BucketChain) {
+        let (store, prefix, cell) = (self.store.clone(), self.prefix.clone(), cell.to_string());
+        let (host, directory) = (self.ltx_host.clone(), self.watch.clone());
+        let (turn, stop) = (self.rebases.clone(), self.tasks.stop_token());
+        let client = self.clients_of(&cell);
+        let started = asyncrt::mono_ms();
+        self.tasks.spawn_owned("ltx_rebase", async move {
+            let work = async {
+                let _turn = turn.acquire_owned().await?;
+                let store = store.as_ref();
+                chain_end::rebase(store, &prefix, &cell, at, client, host, directory).await
+            };
+            let done = asyncrt::select! {
+                () = stop.stopped() => return,
+                done = work => done,
+            };
+            let elapsed_ms = asyncrt::mono_ms().saturating_sub(started);
+            let (epoch, through) = (at.0, at.1 .0);
+            let ChainSize {
+                epochs,
+                objects,
+                bytes: chain_bytes,
+            } = chain.size();
+            if let Ok(bytes) = &done {
+                chain.has_new_base(*bytes);
+            }
+            match done {
+                Ok(bytes) => info!(
+                    event = "ltx_rebase",
+                    cell,
+                    epoch,
+                    through,
+                    epochs,
+                    objects,
+                    chain_bytes,
+                    bytes,
+                    elapsed_ms,
+                    "the chain of a stopped cell has a new base"
+                ),
+                Err(error) => warn!(
+                    event = "ltx_rebase",
+                    cell, epoch, epochs, objects, chain_bytes, elapsed_ms, %error,
+                    "no new base for the chain of a stopped cell; the next stop tries again"
+                ),
+            }
+        });
     }
 
     /// Move an active handle out only after its undrained-tail marker is
@@ -3980,6 +4160,7 @@ impl LtxRepl {
         epoch: u64,
         preserve_local: bool,
         close_result: anyhow::Result<()>,
+        end: Option<ChainEnd>,
     ) {
         let preserve_local = match close_result {
             Ok(()) => preserve_local,
@@ -3998,6 +4179,21 @@ impl LtxRepl {
             }
         };
         let db = self.db_path(cell, epoch);
+        // The last connection moves the WAL into the file and removes it. A WAL that is
+        // still there holds rows that the file does not have.
+        let mut wal = db.clone().into_os_string();
+        wal.push("-wal");
+        let whole = !self
+            .ltx_host
+            .metadata(&PathBuf::from(wal))
+            .is_ok_and(|wal| wal.len > 0);
+        if preserve_local && !whole {
+            warn!(
+                cell,
+                epoch, "the closed database left a WAL; discarding local snapshot"
+            );
+        }
+        let preserve_local = preserve_local && whole;
         if preserve_local {
             let preserved = db.with_extension("evicted");
             if let Err(error) = self.ltx_host.rename(&db, &preserved) {
@@ -4007,7 +4203,7 @@ impl LtxRepl {
                     .preserved
                     .lock()
                     .expect("preserved cache poisoned")
-                    .insert(preserved)
+                    .insert(preserved, end)
                 {
                     warn!(cell, epoch, %error, "index preserved local snapshot failed");
                 }
@@ -4074,8 +4270,13 @@ impl LtxRepl {
         // cannot carry at a conservative store rate is not attempted, so a
         // whale does not allocate and time out on its whole image at every
         // retry; the L0 chain is its restore artifact, as for a paged cell.
-        let budget = usize::try_from(self.snapshot_budget_bytes.load(Ordering::Relaxed))
-            .unwrap_or(usize::MAX);
+        // A larger one than an image that costs next to nothing hands off through its
+        // chain as well: the image was in memory whole, at every sleep of the cell.
+        let budget = self
+            .snapshot_budget_bytes
+            .load(Ordering::Relaxed)
+            .min(self.whole_image_bytes.load(Ordering::Relaxed));
+        let budget = usize::try_from(budget).unwrap_or(usize::MAX);
         let snapshot = asyncrt::blocking(move || -> anyhow::Result<Option<HandoffSnapshot>> {
             let mut replica_slot = snapshot_handle.replica.lock().unwrap();
             let replica = replica_slot
@@ -4599,6 +4800,7 @@ async fn upload_drain_window(
         .iter()
         .map(|(_, _, bytes)| bytes.len())
         .sum::<usize>();
+    count_uploads(handle, uploads.len() as u64, bytes as u64);
     drop(uploads);
     crate::memory::large_buffers_freed(2 * bytes);
     Ok(())
@@ -4900,6 +5102,7 @@ async fn compact_cell(
             ..
         })) => {
             let info = output.info;
+            count_uploads(&handle, 1, info.size.max(0) as u64);
             compaction
                 .compacted_txid
                 .store(info.max_txid.0, Ordering::SeqCst);
@@ -6121,6 +6324,61 @@ fn close_replica_for_reload(handle: &CellHandle, cell: &str, epoch: u64) -> anyh
 /// renamed or retained for another process. An upload or a compaction can keep
 /// the `Cell` alive after registry removal, but none can keep the database once
 /// this function takes it through the same mutex used by every capture.
+/// The pages of a closed database file, by its own header.
+fn database_pages(host: &LtxHost, path: &Path) -> anyhow::Result<u32> {
+    let bytes = host.metadata(path)?.len;
+    let header = host.open(path)?.read_exact_at(16, 2)?;
+    // 1 stands for 65536 (https://www.sqlite.org/fileformat.html#page_size).
+    let page = match u16::from_be_bytes([header[0], header[1]]) {
+        1 => 65536,
+        size => u64::from(size),
+    };
+    anyhow::ensure!(
+        page > 0 && bytes % page == 0,
+        "{} has {bytes} bytes in pages of {page}",
+        path.display()
+    );
+    Ok(u32::try_from(bytes / page)?)
+}
+
+/// What a close leaves.
+#[derive(Clone, Copy, Debug, Default)]
+struct Closed {
+    /// The last transaction that a capture staged.
+    staged: Option<u64>,
+    /// The state of the file, if no commit came after the last capture.
+    file: Option<(TXID, u32)>,
+    page_size: u32,
+    database_bytes: u64,
+}
+
+impl Closed {
+    /// The end of the chain in the bucket and its size, if the per-cell prefix holds
+    /// every transaction that a capture staged, and not only a bundle or a follower.
+    fn chain(&self, handle: &Cell) -> Option<(TXID, ChainSize)> {
+        let staged = self.staged.filter(|txid| *txid > 0)?;
+        let [objects, bytes] = [0, 1].map(|n| handle.uploaded[n].load(Ordering::Relaxed));
+        let chain = match handle.handed_off_whole.load(Ordering::Relaxed) {
+            true => ChainSize::NEW,
+            false => handle.below.size().with(objects, bytes),
+        };
+        (percell_coverage(handle) == staged).then_some((TXID(staged), chain))
+    }
+
+    /// What the next epoch needs to go on from the closed file, which must have
+    /// `bytes` bytes.
+    fn end(&self, chain: Option<&(TXID, BucketChain)>, bytes: u64) -> Option<ChainEnd> {
+        let (txid, commit) = self.file?;
+        let (_, chain) = chain.filter(|(end, _)| *end == txid)?;
+        let whole = bytes == u64::from(commit) * u64::from(self.page_size);
+        whole.then_some(ChainEnd {
+            txid,
+            commit,
+            chain: chain.clone(),
+        })
+    }
+}
+
 fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
     close_replica_staged(handle).1
 }
@@ -6130,14 +6388,23 @@ fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
 /// replica mutex that the close takes the database from, so no capture can
 /// ship a later position from this handle. A failed close still returns the
 /// position, because no capture can reach the database after the take.
-fn close_replica_staged(handle: &CellHandle) -> (Option<u64>, anyhow::Result<()>) {
+fn close_replica_staged(handle: &CellHandle) -> (Closed, anyhow::Result<()>) {
     cancel_compaction(handle);
     let replica = handle.replica.lock().unwrap().take();
     let Some(mut db) = replica.and_then(Replica::into_db) else {
-        return (None, Ok(()));
+        return (Closed::default(), Ok(()));
     };
     let staged = db.pos().ok().map(|pos| pos.txid.0);
-    (staged, db.close().map_err(|error| anyhow!(error)))
+    let page_size = db.page_size();
+    let database_bytes = db.database_size().unwrap_or(0);
+    let (file, closed) = db.close_at_the_end();
+    let close = Closed {
+        staged,
+        file,
+        page_size,
+        database_bytes,
+    };
+    (close, closed.map_err(|error| anyhow!(error)))
 }
 
 impl Drop for LtxRepl {

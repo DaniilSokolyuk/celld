@@ -852,6 +852,37 @@ impl Db {
         Ok(pages as u64 * u64::from(self.page_size))
     }
 
+    /// The last captured transaction and the pages of the database after it, if the
+    /// next [`Self::sync`] would find no commit past that capture. Then the main file
+    /// is that state as soon as SQLite has moved the WAL into it. A checkpoint can end
+    /// in a write to a control table that only the next sync captures, so ask, and do
+    /// not assume it. Frames of a transaction that was rolled back are no commit.
+    pub fn captured_to_the_end(&mut self) -> Result<Option<(TXID, u32)>> {
+        let end = self.end_of_capture()?;
+        Ok(end.map(|(txid, info)| (txid, info.prev_commit)))
+    }
+
+    fn end_of_capture(&mut self) -> Result<Option<(TXID, SyncInfo)>> {
+        let txid = self.pos()?.txid;
+        if txid == TXID(0) {
+            return Ok(None);
+        }
+        // `verify` consumes this for the sync that follows it, and none does here.
+        let synced_to_wal_end = self.synced_to_wal_end;
+        let info = self.verify();
+        self.synced_to_wal_end = synced_to_wal_end;
+        let info = info?;
+        if info.snapshotting {
+            return Ok(None);
+        }
+        let page_size = self.page_size;
+        let file = self.wal_file.as_mut().expect("`verify` read the WAL");
+        if commit_after(file, &info, page_size)? {
+            return Ok(None);
+        }
+        Ok(Some((txid, info)))
+    }
+
     /// The size of the main database file in bytes, 0 if absent.
     fn db_file_size(&self) -> Result<i64> {
         match self.host.metadata(&self.path) {
@@ -1386,93 +1417,8 @@ impl Db {
     /// reads at most one prior window past the valid end. The returned byte
     /// count includes that discarded probe for an honest I/O ledger.
     fn read_valid_wal_image(&mut self, info: &SyncInfo, start: usize) -> Result<(WalImage, usize)> {
-        let frame_size = self.page_size as usize + WAL_FRAME_HEADER_SIZE;
-        let offset = info.offset;
-        let salt1 = info.salt1;
-        let salt2 = info.salt2;
-        Ok(self.with_wal_file(|file| {
-            let file_len = file.file_len()? as usize;
-            if file_len < WAL_HEADER_SIZE || start < WAL_HEADER_SIZE || start >= file_len {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            }
-            let complete_end =
-                WAL_HEADER_SIZE + ((file_len - WAL_HEADER_SIZE) / frame_size) * frame_size;
-            if start >= complete_end || !(start - WAL_HEADER_SIZE).is_multiple_of(frame_size) {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            }
-
-            let tail_base = if start == WAL_HEADER_SIZE { 0 } else { start };
-            let mut bytes = file.read_exact_at(0, WAL_HEADER_SIZE)?;
-            let mut read_bytes = bytes.len();
-            let mut cursor = start;
-            let mut target_frames = 1_usize;
-            loop {
-                let target_end = start
-                    .saturating_add(target_frames.saturating_mul(frame_size))
-                    .min(complete_end);
-                if target_end > cursor {
-                    let chunk = file.read_exact_at(cursor as u64, target_end - cursor)?;
-                    read_bytes += chunk.len();
-                    bytes.extend_from_slice(&chunk);
-                    cursor = target_end;
-                }
-
-                let valid_end = {
-                    let parsed = if offset == WAL_HEADER_SIZE as i64 {
-                        WalReader::new(&bytes)
-                    } else if tail_base == 0 {
-                        WalReader::new_with_offset(&bytes, offset, salt1, salt2)
-                    } else {
-                        WalReader::new_with_offset_over_tail(
-                            &bytes,
-                            tail_base as i64,
-                            offset,
-                            salt1,
-                            salt2,
-                        )
-                    };
-                    let mut reader = parsed.map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                    })?;
-                    reader.page_map().map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                    })?;
-                    if reader.offset() == 0 {
-                        WAL_HEADER_SIZE
-                    } else {
-                        reader.offset() as usize + frame_size
-                    }
-                };
-
-                if valid_end < cursor {
-                    let keep = if tail_base == 0 {
-                        valid_end
-                    } else {
-                        WAL_HEADER_SIZE + valid_end.saturating_sub(tail_base)
-                    };
-                    bytes.truncate(keep);
-                    return Ok((
-                        WalImage {
-                            bytes,
-                            tail_base,
-                            file_len,
-                        },
-                        read_bytes,
-                    ));
-                }
-                if cursor == complete_end {
-                    return Ok((
-                        WalImage {
-                            bytes,
-                            tail_base,
-                            file_len,
-                        },
-                        read_bytes,
-                    ));
-                }
-                target_frames = target_frames.saturating_mul(2);
-            }
-        })?)
+        let page_size = self.page_size;
+        Ok(self.with_wal_file(|file| read_valid_frames(file, info, start, page_size))?)
     }
 
     /// Copies pending bytes from the real WAL into a new L0 LTX file.
@@ -2221,9 +2167,144 @@ impl Db {
         // The connection is dropped here, closing it.
         Ok(())
     }
+
+    /// [`Self::close`], and [`Self::captured_to_the_end`] of the file that it leaves.
+    /// `None` also when another connection committed while this one closed, or still
+    /// has the database open.
+    pub fn close_at_the_end(self) -> (Option<(TXID, u32)>, Result<()>) {
+        self.close_at_the_end_with_hook(|| ())
+    }
+
+    fn close_at_the_end_with_hook(
+        mut self,
+        between: impl FnOnce(),
+    ) -> (Option<(TXID, u32)>, Result<()>) {
+        let end = self.end_of_capture().ok().flatten();
+        between();
+        // The last connection moves the WAL into the file and removes it, with what
+        // came after the look above. An open file can be read after that, and nobody
+        // writes to it any more, so this look decides.
+        let (wal, page_size) = (self.wal_file.take(), self.page_size);
+        let (host, path) = (self.host.clone(), self.wal_path());
+        let closed = self.close();
+        let end = end.zip(wal).and_then(|((txid, info), mut wal)| {
+            let moved = host.metadata(&path).map_or(true, |wal| wal.len == 0);
+            let whole = moved && matches!(commit_after(&mut wal, &info, page_size), Ok(false));
+            whole.then_some((txid, info.prev_commit))
+        });
+        (end, closed)
+    }
 }
 
 // ── free functions ─────────────────────────────────────────────────────────
+
+/// [`Db::read_valid_wal_image`] on an open file.
+fn read_valid_frames(
+    file: &mut crate::HostFile,
+    info: &SyncInfo,
+    start: usize,
+    page_size: u32,
+) -> std::io::Result<(WalImage, usize)> {
+    let frame_size = page_size as usize + WAL_FRAME_HEADER_SIZE;
+    let (offset, salt1, salt2) = (info.offset, info.salt1, info.salt2);
+    let file_len = file.file_len()? as usize;
+    if file_len < WAL_HEADER_SIZE || start < WAL_HEADER_SIZE || start >= file_len {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    }
+    let complete_end = WAL_HEADER_SIZE + ((file_len - WAL_HEADER_SIZE) / frame_size) * frame_size;
+    if start >= complete_end || !(start - WAL_HEADER_SIZE).is_multiple_of(frame_size) {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    }
+
+    let tail_base = if start == WAL_HEADER_SIZE { 0 } else { start };
+    let mut bytes = file.read_exact_at(0, WAL_HEADER_SIZE)?;
+    let mut read_bytes = bytes.len();
+    let mut cursor = start;
+    let mut target_frames = 1_usize;
+    loop {
+        let target_end = start
+            .saturating_add(target_frames.saturating_mul(frame_size))
+            .min(complete_end);
+        if target_end > cursor {
+            let chunk = file.read_exact_at(cursor as u64, target_end - cursor)?;
+            read_bytes += chunk.len();
+            bytes.extend_from_slice(&chunk);
+            cursor = target_end;
+        }
+
+        let valid_end = {
+            let parsed = if offset == WAL_HEADER_SIZE as i64 {
+                WalReader::new(&bytes)
+            } else if tail_base == 0 {
+                WalReader::new_with_offset(&bytes, offset, salt1, salt2)
+            } else {
+                WalReader::new_with_offset_over_tail(&bytes, tail_base as i64, offset, salt1, salt2)
+            };
+            let mut reader = parsed.map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+            reader.page_map().map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+            if reader.offset() == 0 {
+                WAL_HEADER_SIZE
+            } else {
+                reader.offset() as usize + frame_size
+            }
+        };
+
+        if valid_end < cursor {
+            let keep = if tail_base == 0 {
+                valid_end
+            } else {
+                WAL_HEADER_SIZE + valid_end.saturating_sub(tail_base)
+            };
+            bytes.truncate(keep);
+            return Ok((
+                WalImage {
+                    bytes,
+                    tail_base,
+                    file_len,
+                },
+                read_bytes,
+            ));
+        }
+        if cursor == complete_end {
+            return Ok((
+                WalImage {
+                    bytes,
+                    tail_base,
+                    file_len,
+                },
+                read_bytes,
+            ));
+        }
+        target_frames = target_frames.saturating_mul(2);
+    }
+}
+
+/// Is there a commit in the WAL past the capture that ended at `info`? A WAL that
+/// started over since then holds one, too.
+fn commit_after(file: &mut crate::HostFile, info: &SyncInfo, page_size: u32) -> Result<bool> {
+    let header = file.read_exact_at(0, WAL_HEADER_SIZE)?;
+    if (be_u32(&header[16..]), be_u32(&header[20..])) != (info.salt1, info.salt2) {
+        return Ok(true);
+    }
+    let first = WAL_HEADER_SIZE as i64;
+    let frame = page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
+    let start = match info.offset <= first + frame {
+        true => first,
+        false => info.offset - frame,
+    };
+    let (wal, _) = read_valid_frames(file, info, start as usize, page_size)?;
+    let mut frames = match info.offset == first {
+        true => WalReader::new(&wal.bytes),
+        false => wal.reader_at(info.offset, info.salt1, info.salt2),
+    }
+    .map_err(Error::from)?;
+    let (_, _, commit) = frames.page_map().map_err(Error::from)?;
+    Ok(commit != 0)
+}
 
 /// Returns the size of the WAL for a given page size & count, in i64 math to
 /// avoid u32 overflow with large page sizes. Ported from `calcWALSize`
@@ -2436,6 +2517,15 @@ fn be_u32(b: &[u8]) -> u32 {
 
 #[doc(hidden)]
 pub mod internal {
+    /// [`super::Db::close_at_the_end`] with `between` where another connection can
+    /// still commit.
+    pub fn close_at_the_end_with_hook(
+        db: super::Db,
+        between: impl FnOnce(),
+    ) -> Option<(crate::TXID, u32)> {
+        db.close_at_the_end_with_hook(between).0
+    }
+
     /// Returns active lookaside slots while SQLite compiles a statement on
     /// each connection owned by the managed database.
     pub fn lookaside_used_while_preparing(db: &super::Db) -> super::Result<(i32, i32)> {

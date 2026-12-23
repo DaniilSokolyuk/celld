@@ -27,6 +27,10 @@ struct Store {
     refuse_l0: AtomicU64,
     /// The L0 uploads so far, refused ones too.
     l0_puts: AtomicU64,
+    /// The reads of LTX objects and the listings of them.
+    object_reads: AtomicU64,
+    /// Snapshots of a whole database.
+    bases: AtomicU64,
     held: Notify,
     release: Notify,
 }
@@ -38,6 +42,12 @@ impl std::fmt::Display for Store {
 }
 
 impl Store {
+    fn count_read(&self, key: &str) {
+        if key.contains("/ltx/e") {
+            self.object_reads.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     /// Count an L0 upload, and refuse it when the test asked for that.
     fn count_l0(&self, location: &ObjPath) -> object_store::Result<()> {
         if !location.to_string().contains("/0000/") {
@@ -69,6 +79,9 @@ impl ObjectStore for Store {
                 source: "refused".into(),
             });
         }
+        if key.contains("/0009/") {
+            self.bases.fetch_add(1, Ordering::SeqCst);
+        }
         self.count_l0(location)?;
         if key.contains("/0000/") && self.hold_l0.swap(false, Ordering::SeqCst) {
             self.held.notify_one();
@@ -82,6 +95,9 @@ impl ObjectStore for Store {
         location: &ObjPath,
         options: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        if location.to_string().contains("/0009/") {
+            self.bases.fetch_add(1, Ordering::SeqCst);
+        }
         self.count_l0(location)?;
         if location.to_string().contains("/0000/") && self.hold_l0.swap(false, Ordering::SeqCst) {
             self.held.notify_one();
@@ -95,6 +111,7 @@ impl ObjectStore for Store {
         location: &ObjPath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        self.count_read(location.as_ref());
         self.inner.get_opts(location, options).await
     }
 
@@ -106,6 +123,7 @@ impl ObjectStore for Store {
         &self,
         prefix: Option<&ObjPath>,
     ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.count_read(prefix.map_or("", |prefix| prefix.as_ref()));
         self.inner.list(prefix)
     }
 
@@ -1062,3 +1080,6 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         assert_eq!(handle.capture_seq.load(Ordering::SeqCst), ticket);
     });
 }
+
+#[path = "sleep_tests.rs"]
+mod sleep_tests;
