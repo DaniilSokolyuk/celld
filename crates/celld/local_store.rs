@@ -15,6 +15,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream};
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
+use futures_util::TryStreamExt as _;
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::path::Path;
 use object_store::{
@@ -22,6 +23,7 @@ use object_store::{
     ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions,
     PutPayload, PutResult,
 };
+use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OptionalExtension as _, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -35,6 +37,19 @@ const STORE: &str = "celld development store";
 #[derive(Clone, Debug)]
 pub(crate) struct LocalStore {
     database: PathBuf,
+    /// A connection that stays open while the store does. Each call opens the
+    /// file for itself. SQLite deletes the write-ahead log with the last
+    /// connection that closes, and that races an open in another process: a
+    /// committed write is lost, or the file ends up malformed. The held
+    /// connection takes no lock that a call waits for.
+    held: Arc<Mutex<Option<Held>>>,
+}
+
+#[derive(Debug)]
+struct Held {
+    /// The device and the inode of the file.
+    file: (u64, u64),
+    _connection: Connection,
 }
 
 #[derive(Debug)]
@@ -57,8 +72,11 @@ struct StoredAttribute {
 impl LocalStore {
     pub(crate) fn open(database: impl AsRef<FsPath>) -> object_store::Result<Self> {
         let database = database.as_ref().to_path_buf();
-        let store = Self { database };
-        let connection = store.connect()?;
+        let store = Self {
+            database,
+            held: Arc::default(),
+        };
+        let connection = store.open_file()?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(db_error)?;
@@ -78,13 +96,48 @@ impl LocalStore {
                  INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);",
             )
             .map_err(db_error)?;
+        store.hold()?;
         Ok(store)
     }
 
     fn connect(&self) -> object_store::Result<Connection> {
+        self.hold()?;
+        self.open_file()
+    }
+
+    fn open_file(&self) -> object_store::Result<Connection> {
         let connection = Connection::open(&self.database).map_err(db_error)?;
         configure_connection(&connection)?;
         Ok(connection)
+    }
+
+    /// Hold the file that has the name now. A call always opens by name, so it
+    /// sees a file that was put in the place of the old one, and this follows.
+    fn hold(&self) -> object_store::Result<()> {
+        let file = self.file()?;
+        let mut held = self.held.lock().unwrap();
+        if held.as_ref().is_some_and(|held| held.file == file) {
+            return Ok(());
+        }
+        let connection = self.open_file()?;
+        // A connection counts as open for the others after its first read.
+        connection
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+            .map_err(db_error)?;
+        *held = Some(Held {
+            file,
+            _connection: connection,
+        });
+        Ok(())
+    }
+
+    // Never open the file but through SQLite: closing any descriptor of it
+    // drops the locks that this process has on it.
+    #[allow(clippy::disallowed_methods)] // An operator-owned host path.
+    fn file(&self) -> object_store::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let file = std::fs::metadata(&self.database).map_err(db_error)?;
+        Ok((file.dev(), file.ino()))
     }
 
     fn read(&self, key: &str) -> object_store::Result<StoredObject> {
@@ -109,7 +162,16 @@ impl LocalStore {
             .ok_or_else(|| not_found(key))
     }
 
-    fn metadata(&self) -> object_store::Result<Vec<StoredObject>> {
+    /// Every object without its body, read off the runtime's threads: a busy
+    /// store can take the whole busy timeout.
+    async fn metadata(&self) -> object_store::Result<Vec<StoredObject>> {
+        let store = self.clone();
+        crate::asyncrt::blocking(move || store.metadata_sync())
+            .await
+            .map_err(db_error)?
+    }
+
+    fn metadata_sync(&self) -> object_store::Result<Vec<StoredObject>> {
         let connection = self.connect()?;
         let mut statement = connection
             .prepare(
@@ -215,6 +277,11 @@ fn configure_connection(connection: &Connection) -> object_store::Result<()> {
     connection
         .pragma_update(None, "synchronous", "FULL")
         .map_err(db_error)?;
+    // A connection to a file that was replaced must not delete the log of the
+    // new one, which has the same name.
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(db_error)?;
     connection
         .busy_timeout(Duration::from_secs(30))
         .map_err(db_error)
@@ -302,30 +369,27 @@ impl ObjectStore for LocalStore {
         // listing here masked a discard that deleted serving code on S3
         // while every hermetic test stayed green.
         let prefix = prefix.cloned().unwrap_or_default();
-        let want: &str = prefix.as_ref();
-        let result = self.metadata().and_then(|objects| {
-            objects
-                .into_iter()
-                .map(|object| object_meta(&object))
-                .filter(|meta| {
-                    meta.as_ref().map_or(true, |meta| {
-                        let location: &str = meta.location.as_ref();
-                        location.starts_with(want)
-                    })
+        let store = self.clone();
+        let objects = async move {
+            let want: &str = prefix.as_ref();
+            let objects = store.metadata().await?;
+            let metas = objects.iter().map(object_meta).filter(|meta| {
+                meta.as_ref().map_or(true, |meta| {
+                    let location: &str = meta.location.as_ref();
+                    location.starts_with(want)
                 })
-                .collect::<object_store::Result<Vec<_>>>()
-        });
-        match result {
-            Ok(objects) => stream::iter(objects.into_iter().map(Ok)).boxed(),
-            Err(error) => stream::once(async move { Err(error) }).boxed(),
-        }
+            });
+            let metas = metas.collect::<object_store::Result<Vec<_>>>()?;
+            Ok::<_, Error>(stream::iter(metas.into_iter().map(Ok)))
+        };
+        stream::once(objects).try_flatten().boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         let prefix = prefix.cloned().unwrap_or_default();
         let mut common_prefixes = BTreeSet::new();
         let mut objects = Vec::new();
-        for object in self.metadata()? {
+        for object in self.metadata().await? {
             let location = stored_location(&object.key)?;
             let Some(mut remainder) = location.prefix_match(&prefix) else {
                 continue;
@@ -376,7 +440,7 @@ impl PaginatedListStore for LocalStore {
         let delimiter = options.delimiter.as_deref();
         let limit = options.max_keys.unwrap_or(usize::MAX);
         let mut entries: Vec<(String, Option<Path>, Option<ObjectMeta>)> = Vec::new();
-        for object in self.metadata()? {
+        for object in self.metadata().await? {
             let Some(remainder) = object.key.strip_prefix(prefix) else {
                 continue;
             };
