@@ -44,6 +44,8 @@ fn start(html_handling: &str) -> (Node, u16, tempfile::TempDir) {
         ("public/index.html", "home"),
         ("public/about.html", "about"),
         ("public/docs/index.html", "docs"),
+        ("public/both.html", "the page both"),
+        ("public/both/index.html", "the directory both"),
         ("public/404.html", "nothing here"),
         ("public/_headers", "/docs/\n  X-Page: docs\n"),
         ("public/_redirects", "/old/ /docs/ 301\n"),
@@ -135,4 +137,22 @@ fn a_trailing_slash_names_a_directory_page() {
     for path in ["/about", "/about/", "/docs", "/docs/", "/docs.html"] {
         assert_eq!(answer(port, path), page("404", "nothing here"), "{path}");
     }
+}
+
+/// Two pages can have one address in a mode. The other then keeps its own name:
+/// a redirect would show the wrong page, and nothing would show the right one.
+#[test]
+fn a_page_without_an_address_keeps_its_name() {
+    let page = |body: &str| ("200".to_string(), String::new(), body.to_string());
+    let moved = |to: &str| ("307".to_string(), to.to_string(), String::new());
+
+    let (_node, port, _project) = start("force-trailing-slash");
+    assert_eq!(answer(port, "/both/"), page("the directory both"));
+    assert_eq!(answer(port, "/both.html"), page("the page both"));
+    assert_eq!(answer(port, "/both"), moved("/both/"));
+
+    let (_node, port, _project) = start("drop-trailing-slash");
+    assert_eq!(answer(port, "/both"), page("the page both"));
+    assert_eq!(answer(port, "/both/index.html"), page("the directory both"));
+    assert_eq!(answer(port, "/both/"), moved("/both"));
 }
