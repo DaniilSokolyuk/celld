@@ -2832,6 +2832,10 @@ impl Actor {
     }
 
     /// Stores a host sample for `/state` and the node lease.
+    pub fn pressure(&self) -> celld_logic::pressure::PressureConfig {
+        self.state.pressure()
+    }
+
     pub fn store_load_sample(&self, sample: crate::host_services::HostMetricsSample) {
         // Bucket mode shares this Arc with bucket.live(), so this also seeds the lease.
         self.live_load.store_sample(sample);

@@ -251,6 +251,17 @@ impl PressureConfig {
             })
     }
 
+    /// Whether this sample refuses a cell or evicts one. The sampler asks
+    /// before it hands the sample on: free pages of the allocator are no reason
+    /// for either, so it purges them first and measures again.
+    pub fn closes(self, sample: Load, shedding: bool) -> bool {
+        let was = Latches {
+            memory: shedding,
+            rss_hard: shedding,
+        };
+        !self.admits(sample, 0) || self.classify(sample, was).1.is_some()
+    }
+
     /// Does the ceiling sit at or above the absolute cap?
     ///
     /// Then the cap is the effective limit and the node decides on its complete

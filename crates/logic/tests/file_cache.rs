@@ -102,6 +102,7 @@ fn a_cell_opens_beside_a_database_larger_than_the_memory() {
     for (total, rest, full) in [(256, 110, 208), (512, 110, 464), (1024, 130, 976)] {
         let (config, sample) = pod(total, rest);
         assert!(config.admits(sample, 0), "{total}");
+        assert!(!config.closes(sample, false), "{total}");
         // The reserve for the cells that are open already stays free.
         assert!(config.admits(pod(total, full - 1).1, 0), "{total}");
         assert!(!config.admits(pod(total, full).1, 0), "{total}");
@@ -127,4 +128,15 @@ fn a_burst_counts_once_more_before_the_next_sample() {
     // The latch holds down to its own line, like after every crossing.
     assert_eq!(config.classify(calm, latches).1, Some(SHED_RSS_HARD));
     assert_eq!(config.classify(pod(256, 150).1, latches).1, None);
+}
+
+#[test]
+fn the_sampler_acts_on_a_sample_only_when_it_closes_the_node() {
+    let (config, calm) = pod(256, 110);
+    assert!(!config.closes(calm, false));
+    assert!(config.closes(pod(256, 208).1, false));
+    // A node that sheds already goes on until its lower line.
+    let between = pod(256, 170).1;
+    assert!(!config.closes(between, false));
+    assert!(config.closes(between, true));
 }

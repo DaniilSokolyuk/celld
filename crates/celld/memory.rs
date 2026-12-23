@@ -450,6 +450,28 @@ fn give_back_after(bytes: u64, window: u64) {
     }
 }
 
+/// Give the free pages of the allocator back before they close a node to new
+/// cells or evict one. It walks every arena, so it runs on a blocking thread,
+/// and only when enough would return.
+/// Returns what the allocator kept.
+pub fn purge_if_retained() -> Option<u64> {
+    const WORTH_A_PURGE: u64 = 4 << 20;
+    tikv_jemalloc_ctl::epoch::advance().ok()?;
+    // Unlike `allocator_slack_bytes`, without metadata and the holes in pages
+    // that are in use: no purge returns those. 4096 is `MALLCTL_ARENAS_ALL`.
+    let control = |name: &[u8]| {
+        // SAFETY: each of these is a `size_t`, and the names end with a zero.
+        unsafe { tikv_jemalloc_ctl::raw::read::<usize>(name) }.unwrap_or_default() as u64
+    };
+    let kept = (control(b"stats.arenas.4096.pdirty\0") + control(b"stats.arenas.4096.pmuzzy\0"))
+        .saturating_mul(control(b"arenas.page\0"));
+    if kept < WORTH_A_PURGE {
+        return None;
+    }
+    purge_allocator();
+    Some(kept)
+}
+
 fn purge_allocator() {
     // 4096 is `MALLCTL_ARENAS_ALL`.
     let name = c"arena.4096.purge";
@@ -533,6 +555,8 @@ mod tests {
         give_back_after(freed, freed / 16);
         let kept = allocator_slack_bytes();
         assert!(kept < freed / 8, "{kept}");
+        // Nothing is left that a purge before a decision would return.
+        assert!(purge_if_retained().is_none_or(|kept| kept < freed / 8));
         for buffer in buffers.iter().skip(1).step_by(2) {
             // SAFETY: these are the buffers that were not freed above.
             unsafe { tikv_jemallocator::Jemalloc.dealloc(*buffer, layout) };

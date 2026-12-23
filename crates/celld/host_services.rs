@@ -202,6 +202,43 @@ impl HostServices {
         }
     }
 
+    /// A sample for the core, which refuses and evicts cells by it. If this one
+    /// would do either, the free pages of the allocator go back first and the
+    /// second measurement counts. `before` is the sample that the core had last.
+    /// It blocks.
+    pub fn sample_to_decide(
+        &self,
+        pressure: celld_logic::pressure::PressureConfig,
+        before: Option<HostMetricsSample>,
+    ) -> HostMetricsSample {
+        let sample = self.sample_metrics();
+        let shedding = (self.node_load())
+            .is_some_and(|load| load.pressured.load(std::sync::atomic::Ordering::Relaxed));
+        let load = sample.load(0).since(before.map(|before| before.load(0)));
+        if !pressure.closes(load, shedding) {
+            return sample;
+        }
+        let Some(kept_bytes) = crate::memory::purge_if_retained() else {
+            return sample;
+        };
+        let memory = crate::memory::sample();
+        tracing::debug!(
+            event = "allocator_purged",
+            kept_bytes,
+            used_before = load.used_bytes(),
+            rss_bytes = memory.rss_bytes,
+            "gave the free pages of the allocator back before a decision on memory"
+        );
+        HostMetricsSample {
+            rss_bytes: memory.rss_bytes,
+            in_use_bytes: memory.in_use_bytes,
+            cgroup_working_set_bytes: memory.cgroup_working_set_bytes,
+            cgroup_current_bytes: memory.cgroup_current_bytes,
+            cgroup_unreclaimable_bytes: memory.cgroup_unreclaimable_bytes,
+            ..sample
+        }
+    }
+
     #[cfg(celld_internal_tests)]
     pub fn set_scripted_metrics(&self, sample: HostMetricsSample) {
         let MetricsBackend::Scripted(current) = &self.metrics else {

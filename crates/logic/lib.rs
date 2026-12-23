@@ -1897,6 +1897,10 @@ impl State {
             && self.has_memory_for_a_cell()
     }
 
+    pub fn pressure(&self) -> pressure::PressureConfig {
+        self.config.pressure
+    }
+
     /// Whether the memory has room for one more cell
     /// (`PressureConfig::admits`). A node can lack it and shed nothing.
     pub fn has_memory_for_a_cell(&self) -> bool {
