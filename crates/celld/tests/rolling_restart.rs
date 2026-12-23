@@ -1343,6 +1343,48 @@ fn a_node_that_does_not_answer_is_no_follower() {
     });
 }
 
+/// A request to a cell of a node that is silent for longer than a signature
+/// between nodes is valid. The node reads it when it goes on, and answers it.
+#[test]
+fn a_request_outlasts_the_silence_of_the_owner() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_TTL_MS", "300000"),
+            ("CELLD_OPERATION_DEADLINE_MS", "300000"),
+            ("CELLD_LOG_EVICT_BUDGET_MS", "120000"),
+            ("CELLD_LOG_EVICT_BACKSTOP_MS", "120000"),
+        ];
+        let owner = Node::start_with(root.path(), "owner", &env).await;
+        assert_eq!(owner.get("/0?put=a").await.unwrap().0, 200);
+        let node = Node::start_with(root.path(), "node", &env).await;
+        let pid = owner.child.id().unwrap().to_string();
+        let signal = |how: &'static str| {
+            let done = Command::new("kill").args([how, &pid]).status();
+            async move { assert!(done.await.unwrap().success()) }
+        };
+
+        signal("-STOP").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // The first is small, and the second crosses the nodes as a stream.
+        let calls = [0, 2 << 20].map(|bytes| {
+            let url = format!("http://{}/0?put=b", node.address);
+            client.post(url).body(vec![0; bytes]).send()
+        });
+        let calls = tokio::spawn(futures_util::future::join_all(calls));
+        tokio::time::sleep(Duration::from_secs(33)).await;
+        assert!(!calls.is_finished());
+        signal("-CONT").await;
+        for reply in calls.await.unwrap() {
+            let reply = reply.unwrap();
+            let status = reply.status();
+            assert_eq!(status, 200, "{}", reply.text().await.unwrap());
+        }
+        owner.assert_rows(0, "a,b,b").await;
+    });
+}
+
 /// Write to every cell through `leader` while the bucket takes no rows, so
 /// that each write is in the log of `leader` and on its follower alone. The
 /// bucket is no proof here, so only a success is a promise.
