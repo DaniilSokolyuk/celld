@@ -643,6 +643,9 @@ pub enum CellJob {
         scheduled_ms: i64,
         /// Which alarm to run, and who owns the bookkeeping.
         claim: AlarmDispatch,
+        /// Told once the event has answered, its claim is closed, and the host
+        /// knows where the alarm stands. The work it left can still go on.
+        settled: Option<tokio::sync::oneshot::Sender<()>>,
         /// Replies with (next alarm, the handler's write delta). The delta is
         /// sampled inside the turn — cell storage must never be reached from
         /// the shell — and the shell uses it to prove the consuming commit
@@ -3107,10 +3110,6 @@ impl TailReportState {
 
 impl Answer {
     /// Send an error, whichever shape the caller is waiting for.
-    fn fail(self, error: anyhow::Error) {
-        let _ = self.fail_with_arm_gates(error, Vec::new());
-    }
-
     fn fail_with_arm_gates(
         self,
         error: anyhow::Error,
@@ -5597,6 +5596,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             scope,
             scheduled_ms,
             claim,
+            settled: _,
             reply,
         } => begin_alarm(
             tc,
@@ -5845,7 +5845,12 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 // What the handler gave to `waitUntil` before it threw runs to
                 // its end, as in workerd: an error reporter sends its report
                 // there and then throws the error again.
-                let background = end_event_context(tc).ok().flatten();
+                // An object whose storage failed is reset, and its work with it.
+                let background = end_event_context(tc).ok().flatten().filter(|_| {
+                    (entry.scope.as_deref())
+                        .and_then(storage::sql_critical_error)
+                        .is_none()
+                });
                 entry.background = background.map(|promise| v8::Global::new(tc, promise));
                 if entry.background.is_none() {
                     entry.context.seal_wait_until();
