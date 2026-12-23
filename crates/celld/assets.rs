@@ -1039,15 +1039,23 @@ fn route(index: &AssetIndex, path: &str, include_not_found: bool) -> Route {
     }
 
     if html != "none" {
-        if let Some((asset_path, entry)) = html_asset(entries, path) {
+        for (asset_path, entry) in html_assets(entries, path) {
             let canonical = canonical_html_path(&asset_path, html);
-            if path != canonical {
+            if path == canonical {
+                return asset_route(&asset_path, entry, StatusCode::OK);
+            }
+            // Another file can have the address of this page: `/about` is the
+            // file `about` or `about.html`, and only one of `docs.html` and
+            // `docs/index.html` gets `/docs/`. The page then has its own name.
+            if serves(entries, &canonical, &asset_path) {
                 return Route::Redirect {
                     location: canonical,
                     status: StatusCode::TEMPORARY_REDIRECT,
                 };
             }
-            return asset_route(&asset_path, entry, StatusCode::OK);
+            if path == asset_path {
+                return asset_route(&asset_path, entry, StatusCode::OK);
+            }
         }
     } else if let Some(entry) = entries.get(path) {
         return asset_route(path, entry, StatusCode::OK);
@@ -1085,10 +1093,23 @@ fn asset_route(path: &str, entry: &AssetEntry, status: StatusCode) -> Route {
     }
 }
 
-fn html_asset<'a>(
+/// Whether the page at the address `canonical` is `asset_path`.
+fn serves(
+    entries: &std::collections::BTreeMap<String, AssetEntry>,
+    canonical: &str,
+    asset_path: &str,
+) -> bool {
+    !entries.contains_key(canonical)
+        && html_assets(entries, canonical)
+            .next()
+            .is_some_and(|(page, _)| page == asset_path)
+}
+
+/// The pages that `path` can mean, the first choice first.
+fn html_assets<'a>(
     entries: &'a std::collections::BTreeMap<String, AssetEntry>,
     path: &str,
-) -> Option<(String, &'a AssetEntry)> {
+) -> impl Iterator<Item = (String, &'a AssetEntry)> {
     let mut candidates = Vec::with_capacity(3);
     // The other name of a page also leads to it: `/docs.html` to
     // `docs/index.html`, and `/about/index` to `about.html`.
@@ -1112,7 +1133,7 @@ fn html_asset<'a>(
     }
     candidates
         .into_iter()
-        .find_map(|candidate| entries.get(&candidate).map(|entry| (candidate, entry)))
+        .filter_map(move |candidate| entries.get(&candidate).map(|entry| (candidate, entry)))
 }
 
 fn canonical_html_path(asset_path: &str, html_handling: &str) -> String {
