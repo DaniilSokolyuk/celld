@@ -6081,7 +6081,7 @@ impl Worker {
                 register_class(scope, cn, cls)?;
             }
             inject_namespace_keys(scope, script_name, do_classes)?;
-            inject_crons(scope, &config.crons)?;
+            inject_crons(scope, script_name, &config.crons)?;
             inject_workflows(scope, script_name, &config.workflow_bindings)?;
             inject_containers(scope, &config.containers)?;
             inject_kv_limits(scope)?;

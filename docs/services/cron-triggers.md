@@ -58,8 +58,13 @@ occurrence. Move long work into a [queue](queues.md) or a
 A handler that throws retries after 4 seconds, and the delay doubles after each
 further failure. celld gives up after six failures, or at the next occurrence,
 which never waits for a retry, so a schedule faster than the
-backoff never retries. `controller.noRetry()` stops the retries. An
-ownership move loses a pending retry.
+backoff never retries. `controller.noRetry()` stops the retries.
+
+A run can also be cut: by the handler budget (`CELLD_HANDLER_BUDGET_S`, default
+300 seconds), a new deployment, or the end of its node. celld then runs it
+again for the same `controller.scheduledTime`, so make the handler idempotent.
+It gives the occurrence up after three cuts. A deployment that drops an
+expression also ends its retries.
 
 After downtime, celld runs one missed occurrence and skips the rest. Read the
 interval from `controller.scheduledTime` to catch up in application code.

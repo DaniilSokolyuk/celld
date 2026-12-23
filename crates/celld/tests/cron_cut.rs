@@ -35,6 +35,9 @@ const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
 export class Log extends DurableObject {
+  hold(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
   note(line) {
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS log (line TEXT)");
     if (line) this.ctx.storage.sql.exec("INSERT INTO log VALUES (?)", line);
@@ -46,9 +49,11 @@ const log = (env) => env.LOG.get(env.LOG.idFromName("log"));
 
 export default {
   async fetch(request, env) {
+    if (new URL(request.url).pathname === "/hold") await log(env).hold(15_000);
     return new Response((await log(env).note()).join());
   },
   async scheduled(controller, env) {
+    console.log("the schedule runs");
     const lines = await log(env).note("start " + controller.scheduledTime);
     if (lines.filter((line) => line.startsWith("start")).length <= LONG_RUNS) {
       // Work that is never quiet: something ends in each millisecond.
@@ -337,5 +342,113 @@ fn a_node_that_stops_inside_a_cron_does_not_wait_for_it() {
                 format!("end {at}")
             ]
         );
+    });
+}
+
+/// A deployment without the schedule ends it, also for a run that goes on.
+#[test]
+fn a_deployment_without_crons_ends_the_schedule() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy_with(root.path(), CONFIG, 1, 10_000).await;
+        let env = [
+            ("CELLD_DEPLOY_POLL_S", "1"),
+            ("CELLD_WAKER_TICK_MS", "1000"),
+        ];
+        let node = Node::start(root.path(), "node", &env).await;
+        let first = time(&node.lines(1, 90).await[0]);
+        let without = CONFIG.replace(r#""* * * * *""#, "");
+        deploy_with(root.path(), &without, 0, 0).await;
+
+        // Past the next occurrence, and the one after it.
+        tokio::time::sleep(Duration::from_secs(125)).await;
+        let lines = node.lines(1, 5).await;
+        assert!(lines.iter().all(|line| time(line) == first), "{lines:?}");
+        let log = node.log.lock().unwrap().clone();
+        assert!(!log.contains("runtime start failed"), "{log}");
+    });
+}
+
+/// A new schedule does not repeat a run of an expression that it dropped.
+#[test]
+fn a_deployment_with_another_cron_does_not_repeat_the_old_one() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy_with(root.path(), CONFIG, 1, 100_000).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        let first = time(&node.lines(1, 90).await[0]);
+        let other = CONFIG.replace("* * * * *", "*/2 * * * *");
+        deploy_with(root.path(), &other, 0, 0).await;
+
+        let lines = node.lines(3, 150).await;
+        let next = time(&lines[1]);
+        assert!(next > first && next.is_multiple_of(120_000), "{lines:?}");
+        assert_eq!(
+            lines[..3],
+            [
+                format!("start {first}"),
+                format!("start {next}"),
+                format!("end {next}")
+            ]
+        );
+    });
+}
+
+/// The schedule belongs to the script. Its cell under the old name must not
+/// run the handler beside the new one.
+#[test]
+fn a_renamed_script_runs_a_cron_once() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy_with(root.path(), CONFIG, 0, 0).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        node.lines(2, 90).await;
+        let renamed = CONFIG.replace(r#""name":"cron""#, r#""name":"other""#);
+        deploy_with(root.path(), &renamed, 0, 0).await;
+
+        // The object of the new script has a log of its own.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let lines = node.lines(2, 90).await;
+        let at = time(&lines[0]);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let lines = node.lines(2, 5).await;
+        let runs = lines.iter().filter(|line| time(line) == at).count();
+        assert_eq!(runs, 2, "{lines:?}");
+    });
+}
+
+/// Nothing else arms a schedule that is new, so a node that cannot reach the
+/// cell at first has to go on.
+#[test]
+fn a_new_schedule_is_armed_however_long_the_node_is_full() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let without = CONFIG.replace(r#""* * * * *""#, "");
+        deploy_with(root.path(), &without, 0, 0).await;
+        let env = [
+            ("CELLD_DEPLOY_POLL_S", "1"),
+            ("CELLD_MAX_RESIDENT_CELLS", "1"),
+            ("CELLD_OPERATION_DEADLINE_MS", "500"),
+        ];
+        let node = Node::start(root.path(), "node", &env).await;
+        let full = async {
+            assert_eq!(node.get("/hold").await.unwrap().0, 200);
+        };
+        let deployed = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            deploy(root.path()).await;
+        };
+        tokio::join!(full, deployed);
+        let started = Instant::now();
+        while !node.log.lock().unwrap().contains("the schedule runs") {
+            assert!(
+                started.elapsed() < Duration::from_secs(100),
+                "{}",
+                node.log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     });
 }
