@@ -496,6 +496,7 @@ fn a_wake_whose_marker_is_refused_leaves_the_rows_to_the_next_wake() {
                 prior: None,
             };
             assert!(node.ltx.activate(options).await.is_err());
+            assert!(!node.ltx.db_path(CELL, 2).parent().unwrap().exists());
             node.epoch = 2;
             if arrives {
                 node.late_marker(2, end + 1, 1).await;
@@ -592,6 +593,36 @@ fn a_cell_that_wakes_does_not_fold_the_rows_of_the_epochs_before() {
         assert_eq!(waiting_txids(compaction, row), 2);
         compaction.compacted_txid.store(row, Ordering::SeqCst);
         assert_eq!(waiting_txids(compaction, row + 3), 3);
+    });
+}
+
+/// The files of an epoch that goes on do not say where it begins. The process that opens
+/// them again would fold from transaction 1 and fail each time.
+#[test]
+fn a_clean_reload_leaves_an_epoch_that_goes_on_to_the_bucket() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        for value in 4..7 {
+            node.write(value..=value);
+            node.sleep().await;
+            assert!(node.wake().await);
+        }
+        node.write(7..=9);
+        let image = node.image();
+        node.ltx
+            .close_for_reload(CELL, node.epoch, true)
+            .await
+            .unwrap();
+        assert!(!node.ltx.db_path(CELL, node.epoch).exists());
+        let mut node = node.restarted();
+        assert!(!node.wake().await);
+        assert_eq!(node.image(), image);
+        let end = node.write(10..=12);
+        node.synced().await;
+        assert_eq!(node.fold().await, CompactionOutcome::Advanced);
+        assert_eq!(node.local(), [end]);
+        assert_eq!(node.handle().below.size().epochs, 5);
+        assert_eq!(node.chain().await.0.len(), 5);
     });
 }
 

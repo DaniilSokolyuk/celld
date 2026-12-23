@@ -2940,10 +2940,17 @@ impl LtxRepl {
         .map_err(|error| anyhow!("open managed db {}: {error}", dst.display()))?;
         let client = SharedObjectStoreClient(Arc::new(self.client_for(cell, epoch)));
         if let Some((txid, bytes)) = marker {
-            client
-                .write_ltx_file(0, txid, txid, &bytes)
-                .await
-                .map_err(|error| anyhow!("upload the epoch marker for {cell} e{epoch}: {error}"))?;
+            let written = client.write_ltx_file(0, txid, txid, &bytes).await;
+            if let Err(error) = written {
+                // The upload can still arrive, so the epoch may not begin in another
+                // way. The next activation has an epoch of its own, and reads the
+                // bucket. Nothing would remove these files.
+                drop(db);
+                let _ = self.ltx_host.remove_dir_all(dst.parent().unwrap());
+                return Err(anyhow!(
+                    "upload the epoch marker for {cell} e{epoch}: {error}"
+                ));
+            }
             self.note_covered(cell, epoch, txid.0);
         }
         if let Some(covered) = remote_seed {
@@ -4509,7 +4516,14 @@ impl LtxRepl {
         // file in place (CelldPersistencePaged.tla, `BreakReloadKeepsPaged`).
         // Discard it after the proof, so the successor pages the complete
         // position in again from the bucket.
-        if !resumes || self.paged_vfs_name(cell, epoch).is_some() {
+        //
+        // An epoch that goes on with a chain is discarded as well. Its files do not say
+        // where it begins, so the next process would fold it and count its chain from
+        // transaction 1.
+        let continues = self
+            .handle(cell, epoch)
+            .is_some_and(|handle| matches!(handle.below, Below::Chain(_)));
+        if !resumes || continues || self.paged_vfs_name(cell, epoch).is_some() {
             self.remove_local(cell, epoch, false);
             return Ok(());
         }
