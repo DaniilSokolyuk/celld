@@ -435,6 +435,11 @@ struct Cell {
     /// which was already admitted finishes on this runtime.
     quiescing: bool,
     requests: BTreeSet<RequestId>,
+    /// The peers that refused the placement of this cell that is under way. A
+    /// fresh load sample can make a peer worth a try for other cells, but it
+    /// must not start this search again: a full fleet then refuses the cell
+    /// for ever, and this node never makes room for it.
+    capacity_refusals: BTreeSet<NodeId>,
     websockets: BTreeMap<WebSocketId, WebSocketKind>,
     waiting_for: Option<Activation>,
     waiting_activation: Option<ColdStart>,
@@ -639,6 +644,7 @@ impl Default for Cell {
             owner_log_recovery_attempts: 0,
             quiescing: false,
             requests: BTreeSet::new(),
+            capacity_refusals: BTreeSet::new(),
             websockets: BTreeMap::new(),
             waiting_for: None,
             waiting_activation: None,
@@ -2057,6 +2063,10 @@ impl State {
         result: Result<Route, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
+        // A forward at epoch zero only tries a peer, which can still refuse.
+        if !matches!(result, Ok(Route::Remote { epoch: 0, .. })) {
+            cell.capacity_refusals.clear();
+        }
         for request in std::mem::take(&mut cell.requests) {
             self.request_cells.remove(&request);
             if result == Ok(Route::Local) {
@@ -4466,6 +4476,7 @@ impl State {
                     && peer.sampled_ms != 0
                     && !peer.pressured
                     && !peer.draining
+                    && !cell.capacity_refusals.contains(&peer.node)
                     && self
                         .capacity_rejections
                         .get(&peer.node)
@@ -4529,6 +4540,9 @@ impl State {
                 effects,
             );
         } else {
+            // Every peer has refused or has no room. If the wait here ends
+            // without a slot, the next search can ask them again.
+            cell.capacity_refusals.clear();
             self.activate_or_wait(
                 &id,
                 &mut cell,
@@ -6900,6 +6914,9 @@ impl State {
         let Some(cell) = self.cells.get_mut(id) else {
             return;
         };
+        if rejected_sample.is_some() {
+            cell.capacity_refusals.insert(node.to_string());
+        }
         if matches!(
             &cell.phase,
             Phase::Remote {

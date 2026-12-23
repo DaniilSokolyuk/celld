@@ -53,6 +53,29 @@ fn calm_fleet_serves_every_request_and_breaks_nothing() {
 }
 
 #[test]
+fn a_full_fleet_makes_room_for_a_new_cell() {
+    // Two slots for three cells, and a refusal that takes longer than the
+    // interval of the load samples. Each new sample sent the placement back to
+    // the peer that had just refused it, so the third cell was refused for
+    // ever and no idle resident ever left for it.
+    let config = SimConfig {
+        nodes: 2,
+        cells: 3,
+        max_resident: 1,
+        max_activations: 1,
+        store_latency_ms: (300, 300),
+        alarm_probability: 0.0,
+        websocket_probability: 0.0,
+        effect_probability: 0.0,
+        worker_probability: 0.0,
+        operator: Operator::default(),
+        ..SimConfig::calm()
+    };
+    let outcome = run(0, &config);
+    assert!(outcome.passed(), "{:?}", outcome.violations);
+}
+
+#[test]
 fn crashes_and_pauses_lose_no_acknowledged_write() {
     // Processes die, some with their disks, or stall past their leases, and
     // other nodes take their cells over and restore them from the bucket.
