@@ -36,6 +36,8 @@ pub struct Shell {
     pub inbox: Vec<Effect>,
     owners: BTreeMap<CellId, Epoch>,
     next_request: RequestId,
+    /// The V8 heap that the next runtime starts in.
+    pub heap: Option<isolate::HeapId>,
     /// The monotonic and wall clock, in milliseconds, advanced per event.
     pub now: u64,
 }
@@ -53,6 +55,7 @@ impl Shell {
             inbox: Vec::new(),
             owners: BTreeMap::new(),
             next_request: 1,
+            heap: None,
             now: 1_000_000,
         }
     }
@@ -199,7 +202,7 @@ impl Shell {
                 },
                 Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
                     op,
-                    isolate: None,
+                    isolate: self.heap,
                     generation: self.state.current_generation(),
                     result: Ok(()),
                 },

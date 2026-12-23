@@ -22,6 +22,15 @@ impl From<RuntimeManager> for CellHost {
 }
 
 impl CellHost {
+    /// The condemned V8 heaps that still hold a cell (`Event::HeapsCondemned`).
+    pub(crate) fn condemned_heaps(&self) -> Vec<celld_logic::isolate::HeapId> {
+        match self {
+            Self::Engine(runtime) => runtime.condemned_heaps(),
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(_) => Vec::new(),
+        }
+    }
+
     pub(crate) async fn fetch_cell(
         &self,
         cell: String,

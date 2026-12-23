@@ -223,6 +223,8 @@ pub struct Slot {
     // toward the collection boundary. Residency drop retires both counts.
     adopted_cells: AtomicUsize,
     retiring: AtomicBool,
+    /// Retired by [`Slot::condemn`], so its cells have to move.
+    condemned: AtomicBool,
     #[cfg(celld_internal_tests)]
     turn_observations: Mutex<Vec<String>>,
 }
@@ -356,6 +358,7 @@ impl Slot {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
+            condemned: AtomicBool::new(false),
             #[cfg(celld_internal_tests)]
             turn_observations: Mutex::new(Vec::new()),
         })
@@ -388,6 +391,7 @@ impl Slot {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
+            condemned: AtomicBool::new(false),
             turn_observations: Mutex::new(Vec::new()),
         })
     }
@@ -449,14 +453,15 @@ impl Slot {
     /// every start would otherwise hold one dead heap per failure until the
     /// next tick, and a Python heap is tens of megabytes.
     ///
-    /// A cell pool has no task on the bell. A condemned cell isolate still
-    /// takes no new cell, and frees when its cells leave, as retirement
-    /// always has; Python Workers cannot declare cells.
+    /// A cell pool has no task on the bell. A condemned cell isolate takes no
+    /// new cell, the core moves the cells that it has (`condemned_heaps`), and
+    /// the next maintenance pass after the last of them frees it.
     pub(crate) fn condemn(&self, reason: &str) -> bool {
         let Some(reclaim) = &self.reclaim else {
             return false;
         };
-        if !self.retiring.swap(true, Ordering::Relaxed) {
+        self.retiring.store(true, Ordering::Relaxed);
+        if !self.condemned.swap(true, Ordering::Relaxed) {
             tracing::warn!(isolate = %self.heap_id, slot = self.id, reason, "isolate condemned");
         }
         reclaim.notify_one();
@@ -658,6 +663,7 @@ impl Pool {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
+            condemned: AtomicBool::new(false),
             #[cfg(celld_internal_tests)]
             turn_observations: Mutex::new(Vec::new()),
         });
@@ -880,6 +886,19 @@ impl Pool {
                 tracing::info!(isolate = %slot.heap_id, slot = slot.id, "isolate freed");
             }
         }
+    }
+
+    /// The condemned isolates that still house a cell.
+    pub(crate) fn condemned_heaps(&self) -> Vec<HeapId> {
+        self.slots
+            .read()
+            .expect("pool poisoned")
+            .iter()
+            .filter(|slot| {
+                slot.condemned.load(Ordering::Relaxed) && slot.cells.load(Ordering::Relaxed) > 0
+            })
+            .map(|slot| slot.heap_id)
+            .collect()
     }
 
     /// Return the current live-isolate count.

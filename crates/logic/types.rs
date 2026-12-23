@@ -878,6 +878,15 @@ pub enum Event {
         load: pressure::Load,
         now_mono_ms: u64,
     },
+    /// These V8 heaps stay over their limit, or their guest cannot run any
+    /// more. They take no new cell, and every resident cell in one moves to
+    /// another heap at once: what it runs there fails anyway. The shell sends
+    /// this with every load sample while such a heap holds a cell, so a cell
+    /// whose start was on its way into one moves on a later report.
+    HeapsCondemned {
+        heaps: Vec<crate::isolate::HeapId>,
+        now_mono_ms: u64,
+    },
     /// Retire an exact cached remote route after a dispatch failure which is
     /// known not to have executed the request. Newer route generations are
     /// unaffected by delayed failure reports.
