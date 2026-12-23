@@ -26,8 +26,8 @@ use crate::NodeId;
 /// them, and the env overrides exist so it can.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvictionPolicy {
-    /// The absolute tail budget: a follower slower than this is suspect
-    /// regardless of its sibling.
+    /// The absolute tail budget: a follower faster than this is never
+    /// suspect, however fast its sibling is.
     pub budget_ms: u64,
     /// The relative signal: suspect when the windowed median exceeds this
     /// multiple of the sibling's windowed median.
@@ -247,17 +247,20 @@ impl FollowerHealth {
             health.suspect_since = None;
             return (Verdict::Healthy, detail);
         }
-        // A lone survivor has no relative signal, and the absolute budget
+        // A lone follower has no relative signal, and the absolute budget
         // alone was tuned as a floor under the sibling comparison, not as
         // a verdict by itself: judging the last member against it is the
         // cascade that empties an ensemble (the churn run's sixth eviction).
-        if sibling_median.is_none() && siblings.iter().any(|s| s.as_str() != member) {
+        // In a pair the only follower is always alone, and nobody can take
+        // its place: an eviction leaves the writes to the bucket, which is
+        // slower or does not answer at all, and then recruits the same
+        // follower again. One that hangs still meets the backstop above.
+        let Some(sibling_median) = sibling_median else {
             health.suspect_since = None;
             return (Verdict::Healthy, detail);
-        }
+        };
         let threshold = sibling_median
-            .map(|median| median.saturating_mul(policy.sibling_factor))
-            .unwrap_or(0)
+            .saturating_mul(policy.sibling_factor)
             .max(policy.budget_ms);
         detail.threshold_ms = threshold;
         if own_median <= threshold {

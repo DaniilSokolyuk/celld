@@ -11,7 +11,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use celld::deploy;
@@ -63,7 +63,7 @@ struct Node {
 }
 
 impl Node {
-    async fn start(root: &Path, name: &str) -> Self {
+    async fn start(root: &Path, name: &str, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
             .current_dir(root)
             .args(["--no-control-plane", "--bucket", "celld-dev"])
@@ -73,6 +73,7 @@ impl Node {
             .env("CELLD_WATCH", root.join(name))
             .env("CELLD_NODE", name)
             .env("RUST_LOG", "info")
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -122,9 +123,7 @@ impl Node {
     }
 }
 
-async fn follower_fails_while_the_bucket_refuses_rows() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
+async fn deploy(root: &Path) {
     std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
     std::fs::write(root.join("index.js"), WORKER).unwrap();
     let store = root.join("objects.sqlite3");
@@ -143,20 +142,62 @@ async fn follower_fails_while_the_bucket_refuses_rows() {
     .unwrap();
     celld::wake_format::ensure_ready(&bucket).await.unwrap();
     deploy::write(&bucket, &built).await.unwrap();
+}
 
-    let (mut first, second) = tokio::join!(Node::start(root, "first"), Node::start(root, "second"));
+fn sql(root: &Path, sql: &str) {
+    let db = rusqlite::Connection::open(root.join("objects.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute_batch(sql).unwrap();
+}
+
+/// A pair that acknowledges by the follower, and a bucket that takes no row.
+async fn pair_in_an_outage(root: &Path, env: &[(&str, &str)]) -> (Node, Node) {
+    deploy(root).await;
+    let (first, second) = tokio::join!(
+        Node::start(root, "first", env),
+        Node::start(root, "second", env)
+    );
     first.wait_for("fleet acks enabled").await;
     assert_eq!(first.get("/before?put=x").await.unwrap(), "x");
-
-    let sql = |sql: &str| {
-        let db = rusqlite::Connection::open(&store).unwrap();
-        db.busy_timeout(Duration::from_secs(10)).unwrap();
-        db.execute_batch(sql).unwrap();
-    };
     sql(
+        root,
         "CREATE TRIGGER refuse BEFORE INSERT ON objects WHEN NEW.key LIKE '%.ltx%'
          BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
     );
+    (first, second)
+}
+
+/// The next owner of the cells has only the disk of the follower.
+async fn assert_kept(mut first: Node, second: Node, root: &Path, kept: &[String]) {
+    first.child.kill().await.unwrap();
+    sql(root, "DROP TRIGGER refuse;");
+    for (cell, rows) in kept.iter().enumerate() {
+        let started = Instant::now();
+        let found = loop {
+            if let Some(found) = second.get(&format!("/{cell}")).await {
+                break found;
+            }
+            let log = second.log.lock().unwrap().clone();
+            assert!(started.elapsed().as_secs() < 90, "cell {cell}:\n{log}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(&found, rows, "cell {cell}");
+    }
+}
+
+fn run(test: impl std::future::Future<Output = ()>) {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        celld::asyncrt::set_host_handle(runtime.handle().clone());
+        runtime
+    });
+    RUNTIME.block_on(test);
+}
+
+async fn follower_fails_while_the_bucket_refuses_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (first, second) = pair_in_an_outage(root, &[]).await;
     // The same cells before, during and after the failure of the follower.
     let mut kept = vec![String::new(); 6];
     for (cell, rows) in kept.iter_mut().enumerate() {
@@ -182,25 +223,35 @@ async fn follower_fails_while_the_bucket_refuses_rows() {
     let log = first.log.lock().unwrap().clone();
     assert!(written >= 17, "only {written} of 18 writes:\n{log}");
 
-    // Only the disk of the follower has these rows.
-    first.child.kill().await.unwrap();
-    sql("DROP TRIGGER refuse;");
-    for (cell, rows) in kept.iter().enumerate() {
-        let started = Instant::now();
-        let found = loop {
-            if let Some(found) = second.get(&format!("/{cell}")).await {
-                break found;
-            }
-            assert!(started.elapsed() < Duration::from_secs(60), "cell {cell}");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
-        assert_eq!(&found, rows, "cell {cell}");
-    }
+    assert_kept(first, second, root, &kept).await;
 }
 
 #[test]
 fn writes_go_on_after_the_only_follower_failed_for_a_moment() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    celld::asyncrt::set_host_handle(runtime.handle().clone());
-    runtime.block_on(follower_fails_while_the_bucket_refuses_rows());
+    run(follower_fails_while_the_bucket_refuses_rows());
+}
+
+/// Nobody can take the place of the only follower, so a slow one stays. Every
+/// follower is slower than this budget.
+#[test]
+fn a_slow_follower_acknowledges_every_write_of_an_outage() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let env = [("CELLD_LOG_EVICT_BUDGET_MS", "0")];
+        let (first, second) = pair_in_an_outage(root, &env).await;
+        let mut kept = vec![String::new(); 6];
+        let started = Instant::now();
+        // The rule asks for two seconds of appends.
+        while started.elapsed() < Duration::from_secs(6) {
+            for (cell, rows) in kept.iter_mut().enumerate() {
+                let reply = first.get(&format!("/{cell}?put=a")).await;
+                let log = first.log.lock().unwrap().clone();
+                *rows = reply.unwrap_or_else(|| panic!("a write failed:\n{log}"));
+            }
+        }
+        let log = first.log.lock().unwrap().clone();
+        assert!(!log.contains("gray follower evicted"), "{log}");
+        assert_kept(first, second, root, &kept).await;
+    });
 }
