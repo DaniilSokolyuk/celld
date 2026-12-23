@@ -1230,3 +1230,80 @@ fn a_fold_opens_no_cell_over_an_unexplained_hole() {
         assert_eq!(leader.fleet.restorable("c").await, Ok(2));
     });
 }
+
+/// A node whose disk goes with it leaves a record per start, for good. What is
+/// over is read once: the same ETag is the same content.
+#[test]
+fn a_record_that_is_over_is_not_read_again() {
+    run(async {
+        let fleet = Fleet::new();
+        for node in ["n0", "n1"] {
+            fleet
+                .dead_lease(&format!("{node}/g1"), &format!("{node}:1"), &[])
+                .await;
+        }
+        let open = NodeLogWire {
+            state: "open".into(),
+            epoch: 1,
+            ensemble: Vec::new(),
+            tiered: 0,
+            may_have_fleet_acks: false,
+            claimant: None,
+            claimed_ms: None,
+        };
+        // Other content under the same ETag is what no store does: whoever
+        // reads the record acts on it.
+        let write = async |node: &str, log: &NodeLogWire, expires_ms: u64, same_etag: bool| {
+            let (bytes, _) = fleet.bucket.get(&lease_key(node)).await.unwrap().unwrap();
+            let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+            (lease.log, lease.expires_ms) = (Some(log.clone()), expires_ms);
+            let body = serde_json::to_vec(&lease).unwrap();
+            if same_etag {
+                let db = rusqlite::Connection::open(fleet.disk("bucket.sqlite")).unwrap();
+                let sql = "UPDATE objects SET body = ?1 WHERE key = ?2";
+                assert_eq!(db.execute(sql, (body, lease_key(node))).unwrap(), 1);
+            } else {
+                fleet.bucket.put(&lease_key(node), body).await.unwrap();
+            }
+        };
+        let log = async |node: &str| {
+            let (bytes, _) = fleet.bucket.get(&lease_key(node)).await.unwrap().unwrap();
+            let lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+            (lease.log.unwrap().state, lease.expires_ms)
+        };
+        write("n0", &open, 1, false).await;
+        let peer = fleet.manager("n2/g1");
+        for _ in 0..3 {
+            peer.sweep_dead_leaders().await.unwrap();
+        }
+        assert_eq!(log("n0").await.0, "sealed");
+        write("n0", &open, 1, true).await;
+        peer.sweep_dead_leaders().await.unwrap();
+        assert_eq!(log("n0").await.0, "open", "it was read again");
+        // A new process of the same node writes the record anew.
+        write("n0", &open, 1, false).await;
+        peer.sweep_dead_leaders().await.unwrap();
+        assert_eq!(log("n0").await.0, "sealed");
+
+        let sealed = NodeLogWire {
+            state: "sealed".into(),
+            ..open.clone()
+        };
+        write("n1", &sealed, 1, false).await;
+        let mut gc = crate::dead_node_gc::DeadNodeGc::default();
+        let mut pass = async || {
+            gc.run_elected_pass(&fleet.bucket, "n2", 1_000)
+                .await
+                .unwrap();
+        };
+        pass().await;
+        assert_eq!(log("n1").await, ("sealed".into(), 0), "the tombstone");
+        pass().await;
+        write("n1", &sealed, 1, true).await;
+        pass().await;
+        assert_eq!(log("n1").await.1, 1, "it was read again");
+        write("n1", &sealed, 1, false).await;
+        pass().await;
+        assert_eq!(log("n1").await.1, 0);
+    });
+}

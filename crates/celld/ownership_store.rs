@@ -328,7 +328,11 @@ pub(crate) struct AmbientLoadSample {
 /// a slow renewal would have refreshed.
 const CAPACITY_RECORD_RECENCY_FLOOR_MS: u64 = 60_000;
 
-fn capacity_record_is_recent(last_modified_secs: i64, now_ms: u64, lease_ttl_ms: u64) -> bool {
+pub(crate) fn capacity_record_is_recent(
+    last_modified_secs: i64,
+    now_ms: u64,
+    lease_ttl_ms: u64,
+) -> bool {
     let window_ms = lease_ttl_ms
         .saturating_mul(3)
         .max(CAPACITY_RECORD_RECENCY_FLOOR_MS);
