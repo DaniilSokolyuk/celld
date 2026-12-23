@@ -12,14 +12,14 @@ use std::hash::Hasher as _;
 const FREE_BYTES: u64 = 512 << 20;
 
 /// What all recoveries of this node may have on its disk together.
-pub(super) struct Budget {
+pub(crate) struct Budget {
     used: std::sync::atomic::AtomicU64,
-    pub(super) limit: u64,
-    pub(super) free: u64,
+    pub(crate) limit: u64,
+    pub(crate) free: u64,
 }
 
 impl Budget {
-    pub(super) fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         // Startup reports a value that is not a number.
         let megabytes = crate::env_vars::with_default("CELLD_RECOVERY_SCRATCH_MB", 2048_usize);
         Self {
@@ -32,6 +32,19 @@ impl Budget {
     #[cfg(test)]
     pub(super) fn used(&self) -> u64 {
         self.used.load(Ordering::SeqCst)
+    }
+
+    /// Room for `bytes`, until the answer is dropped.
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        bytes: u64,
+        directory: &Path,
+    ) -> std::io::Result<Reserved> {
+        self.take(bytes, 0, directory)?;
+        Ok(Reserved {
+            budget: self.clone(),
+            bytes,
+        })
     }
 
     pub(super) fn take(&self, bytes: u64, spare: u64, directory: &Path) -> std::io::Result<()> {
@@ -52,6 +65,17 @@ impl Budget {
         };
         self.used.fetch_sub(bytes, Ordering::SeqCst);
         result
+    }
+}
+
+pub(crate) struct Reserved {
+    budget: Arc<Budget>,
+    bytes: u64,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 

@@ -52,7 +52,17 @@ impl<C: ReplicaClient> EpochChain<C> {
     /// links. A marker from before markers named it keeps the rule of the
     /// cut alone. An epoch without objects contributes nothing; no chain at
     /// all is `TxNotAvailable`.
-    pub async fn build(mut epochs: Vec<(u64, C)>) -> Result<Self> {
+    ///
+    /// An epoch can also hold one file with the transactions of the epochs before it,
+    /// down to some cut. Then the epoch continues the one that the header of this file
+    /// names, and those between them are not read.
+    pub async fn build(epochs: Vec<(u64, C)>) -> Result<Self> {
+        Self::build_until(epochs, TXID(u64::MAX)).await
+    }
+
+    /// The chain as it was after `last` of the newest epoch. A file that joins `last` to
+    /// a later transaction came later, and what it joined is still there.
+    pub async fn build_until(mut epochs: Vec<(u64, C)>, last: TXID) -> Result<Self> {
         let mut spans: Vec<Span<C>> = Vec::new();
         // The epoch the last span continued, when its marker names one.
         let mut source = None;
@@ -61,6 +71,11 @@ impl<C: ReplicaClient> EpochChain<C> {
                 continue;
             }
             let mut levels = list_levels(&client).await?;
+            if spans.is_empty() {
+                for files in &mut levels {
+                    files.retain(|f| f.max_txid <= last);
+                }
+            }
             if let Some(above) = spans.last() {
                 // Clip to the txids before the continuation's first, then
                 // the link must end at the cut.
@@ -77,7 +92,7 @@ impl<C: ReplicaClient> EpochChain<C> {
             };
             source = match lo {
                 TXID(1) => None,
-                _ => marker_source(&client, &levels[0], lo).await?,
+                _ => source_of(&client, &levels, lo).await?,
             };
             spans.push(Span {
                 epoch,
@@ -121,17 +136,26 @@ impl<C: ReplicaClient> EpochChain<C> {
     }
 }
 
-/// The epoch that a continuation's marker names, `None` when it names none.
-/// The marker is the level-0 object at the epoch's first txid alone.
-async fn marker_source<C: ReplicaClient>(
+/// The epoch that the first file of a continuation names, `None` when it names none.
+/// That is the marker, the level-0 object at the epoch's first txid alone, or a file
+/// that joined the epochs before this one.
+async fn source_of<C: ReplicaClient>(
     client: &C,
-    level0: &[FileInfo],
+    levels: &[Vec<FileInfo>],
     lo: TXID,
 ) -> Result<Option<u64>> {
-    if !level0.iter().any(|f| f.min_txid == lo && f.max_txid == lo) {
+    let first = |files: &[FileInfo]| files.iter().filter(|f| f.min_txid == lo).cloned().last();
+    let marker = levels[0]
+        .iter()
+        .find(|f| (f.min_txid, f.max_txid) == (lo, lo));
+    let joined = || levels[1..].iter().rev().find_map(|files| first(files));
+    let Some(file) = marker.cloned().or_else(joined) else {
         return Ok(None);
-    }
-    let header = client.read_range(0, lo, lo, 0, HEADER_SIZE as u64).await?;
+    };
+    let len = HEADER_SIZE as u64;
+    let header = client
+        .read_range(file.level, file.min_txid, file.max_txid, 0, len)
+        .await?;
     let source = Header::parse(&header)?.node_id;
     Ok((source != 0).then_some(source))
 }

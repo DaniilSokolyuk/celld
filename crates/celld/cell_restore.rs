@@ -133,11 +133,14 @@ pub async fn restore_with(
         )
     };
     let epochs = crate::ltx_repl::list_epochs(store.store.as_ref(), &store.prefix, scope).await?;
-    let chain = |upto: u64| {
+    let chain = |upto: u64, last: u64| {
         let below = epochs.iter().filter(|e| **e <= upto);
-        EpochChain::build(below.map(|e| (*e, client(*e))).collect())
+        let below = below.map(|e| (*e, client(*e))).collect();
+        EpochChain::build_until(below, TXID(last))
     };
-    let whole = chain(u64::MAX).await.context("read the cell's history")?;
+    let whole = chain(u64::MAX, u64::MAX)
+        .await
+        .context("read the cell's history")?;
     let last = whole.spans().last().map_or(0, |(epoch, _)| *epoch);
     let before = Point {
         epoch: last,
@@ -155,7 +158,7 @@ pub async fn restore_with(
             to.epoch
         )
     };
-    let history = chain(to.epoch).await.map_err(|_| no_point())?;
+    let history = chain(to.epoch, to.txid).await.map_err(|_| no_point())?;
     ensure!(
         history.spans().last().map(|(epoch, _)| *epoch) == Some(to.epoch),
         no_point()

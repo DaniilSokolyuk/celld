@@ -61,7 +61,26 @@ pub async fn snapshot_with<C: ReplicaClient>(
     scratch_in: &Scratch,
 ) -> Result<HostFile> {
     let first = plan.first().ok_or(Error::TxNotAvailable)?;
-    if first.min_txid != TXID(1) || plan.iter().any(|file| file.max_txid > max) {
+    if first.min_txid != TXID(1) {
+        return Err(Error::TxNotAvailable);
+    }
+    merge(client, plan, max, timestamp, 0, host, scratch_in).await
+}
+
+/// Merges `files`, which follow each other, into one file of their transactions up to
+/// `max`. `source` is the epoch that they continue, 0 if they begin with a snapshot. The
+/// file says so in its header, as the marker of an epoch does.
+pub async fn merge<C: ReplicaClient>(
+    client: &C,
+    files: &[FileInfo],
+    max: TXID,
+    timestamp: i64,
+    source: u64,
+    host: &LtxHost,
+    scratch_in: &Scratch,
+) -> Result<HostFile> {
+    let plan = files;
+    if plan.is_empty() || plan.iter().any(|file| file.max_txid > max) {
         return Err(Error::TxNotAvailable);
     }
     let mut chunks = Vec::new();
@@ -115,6 +134,7 @@ pub async fn snapshot_with<C: ReplicaClient>(
             .collect();
         let mut merge = Compactor::new(BufWriter::with_capacity(1 << 20, Sink(output)), readers);
         merge.header_flags = HEADER_FLAG_NO_CHECKSUM;
+        merge.source = source;
         merge.compact_as(max, timestamp)?;
         let output = merge
             .into_writer()

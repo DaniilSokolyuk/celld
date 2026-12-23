@@ -36,8 +36,13 @@ struct Store {
     object_reads: AtomicU64,
     /// Snapshots of a whole database.
     bases: AtomicU64,
+    /// The bytes of the objects that join epochs, and of these snapshots.
+    folded_bytes: AtomicU64,
+    /// Hold the next of these objects until `release`, and then store it, also when
+    /// nobody waits for the upload any more.
+    hold_fold: AtomicBool,
     held: Notify,
-    release: Notify,
+    release: Arc<Notify>,
 }
 
 impl std::fmt::Display for Store {
@@ -82,6 +87,8 @@ impl Default for Store {
             l0_puts: Default::default(),
             object_reads: Default::default(),
             bases: Default::default(),
+            folded_bytes: Default::default(),
+            hold_fold: Default::default(),
             held: Default::default(),
             release: Default::default(),
         }
@@ -136,6 +143,14 @@ impl ObjectStore for Store {
         }
         if key.contains("/0009/") {
             self.bases.fetch_add(1, Ordering::SeqCst);
+        }
+        if key.contains("/0008/") || key.contains("/0009/") {
+            let bytes = payload.content_length() as u64;
+            self.folded_bytes.fetch_add(bytes, Ordering::SeqCst);
+            if self.hold_fold.swap(false, Ordering::SeqCst) {
+                self.held.notify_one();
+                self.release.notified().await;
+            }
         }
         self.count_l0(location)?;
         if key.contains("/0000/") && self.hold_l0.swap(false, Ordering::SeqCst) {

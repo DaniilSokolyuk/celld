@@ -55,7 +55,7 @@ mod own_disk;
 mod recovery_fold;
 mod recovery_progress;
 mod recovery_spool;
-mod scratch;
+pub(crate) mod scratch;
 mod tail_reader;
 #[cfg(test)]
 mod tests;

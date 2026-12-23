@@ -223,6 +223,42 @@ fn a_point_inside_a_paged_epoch() {
 /// A cell that nobody wrote for longer than the grace is restored. The epoch
 /// from before is old, and it is superseded only now: it stays for the grace,
 /// because a restore to it is what undoes the restore.
+/// After many visits the last epochs, or the whole chain, become one object. Every
+/// transaction inside it is still in the bucket on its own, and a point.
+#[test]
+fn a_point_inside_epochs_that_became_one_object() {
+    RUNTIME.block_on(async {
+        let fleet = Fleet::new();
+        let node = fleet.node("a", true);
+        visit(&node, 1, &["a1"]).await;
+        for epoch in 2..=8 {
+            visit(&node, epoch, &[&format!("a{epoch}"), &format!("b{epoch}")]).await;
+        }
+        let joined = || {
+            let names = fleet.names(8);
+            names.iter().any(|(min, _)| *min == 1)
+        };
+        for _ in 0..500 {
+            if joined() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(joined(), "{:?}", fleet.names(8));
+        // The first row of the last visit, before the second one.
+        let (marker, _) = *fleet.names(8).iter().find(|(min, _)| *min > 1).unwrap();
+        fleet.free(8).await;
+        let to = Point {
+            epoch: 8,
+            txid: marker,
+        };
+        let back = restore(&fleet.bucket, CELL, to).await.unwrap();
+        assert_eq!(back.now.epoch, 9);
+        let rows = fleet.rows(&node).await;
+        assert!(rows.ends_with("a7 b7"), "{rows}");
+    });
+}
+
 #[test]
 fn epoch_gc_keeps_the_point_before_a_restore_for_the_grace() {
     RUNTIME.block_on(async {

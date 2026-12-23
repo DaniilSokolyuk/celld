@@ -399,9 +399,14 @@ restart or one of a facet, and reads the bucket.
 
 Each epoch that continues makes the chain longer. When a cell stops and its chain
 has 8 epochs, more than 128 objects, or more than twice the bytes of the
-database, the node merges the chain into one snapshot under the last epoch. It
-reads the objects from the bucket and works on the disk, one cell at a time. If
-that fails, the chain stays as it is and the next stop tries again.
+database, the node joins the last epochs into one object under the newest of
+them, which names the epoch that it continues. How far back it goes depends on
+what was written and not on how often the cell slept: the whole-database snapshot
+is made again only when half of its size was written since, or when it is small.
+The node reads the objects from the bucket and works on the disk, for one cell at a
+time, within a limit of `CELLD_RECOVERY_SCRATCH_MB`. If that fails, the chain stays
+as it is and the next stop tries again. The objects that were joined stay, so each
+of their transactions is still a point for `celld cell restore`.
 
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
