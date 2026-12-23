@@ -1042,20 +1042,21 @@ pub(super) async fn websocket_task<S>(
 /// set in kj's `acceptWebSocket`: it forces the three handshake fields, drops
 /// the obsolete or request-only fields, and drops `Sec-WebSocket-Extensions`.
 fn forwards_worker_websocket_header(name: &str) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "upgrade"
-            | "sec-websocket-accept"
-            | "keep-alive"
-            | "te"
-            | "trailer"
-            | "content-length"
-            | "transfer-encoding"
-            | "sec-websocket-key"
-            | "sec-websocket-version"
-            | "sec-websocket-extensions"
-    )
+    !is_peer_mark(name)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "connection"
+                | "upgrade"
+                | "sec-websocket-accept"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "content-length"
+                | "transfer-encoding"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "sec-websocket-extensions"
+        )
 }
 
 pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> HttpReply {
