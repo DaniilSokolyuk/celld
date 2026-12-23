@@ -544,7 +544,8 @@ long as the container runs.
 
 Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot
-claim the token within its wait proceeds without it.
+claim the token within its wait proceeds without it. The donor releases the
+token when its last cell is gone, before it waits for the logs of dead nodes.
 
 A peer answers the offer of a cell when it has claimed the ownership record. A
 node that stops waits 5 seconds for that answer and asks twice. Then it leaves
