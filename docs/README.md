@@ -809,7 +809,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_LTX_PAGED_MIN_MB` | The chain size, in MiB, from which a restore pages (default: 256; `0` pages every chain) |
 | `CELLD_LTX_HYDRATE_MBPS` | The background fill rate of a paged cell, in MiB per second, one cell at a time per node (default: 16; `0` keeps the cell sparse) |
 | `CELLD_LTX_DURABILITY_TIMEOUT_SECS` | The budget for one durability proof, and for the final snapshot of a handoff (default: 10). A queued write waits at most six budgets. A slow store can need more |
-| `CELLD_TOKIO_THREADS` | Host Tokio worker threads (default: the CPU count). The `host_runtime` log event at startup reports `worker_count` |
+| `CELLD_TOKIO_THREADS` | Host Tokio worker threads that run JavaScript and SQL (default: the CPU count). The node has one more, which runs neither, so a long statement does not delay the health check, new connections or the calls of the other nodes. The `host_runtime` log event at startup reports `worker_count` |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The proxy for `fetch()`, outbound WebSockets, and `cloudflare:sockets`, read once per process. The URL can contain `user:password@`. A value that is not a valid proxy URL stops startup; an empty value means no proxy. Requests between nodes also use the proxy, so `NO_PROXY` must cover the hosts in `CELLD_ADVERTISE`. Bucket requests do too, unless `NO_PROXY` covers the storage host. A `NO_PROXY` entry is a name, an IP address, or a CIDR range, without a port. A socket identifies its kind to the proxy in the `X-Celld-Socket` header. See [TCP sockets](cloudflare-compat.md#tcp-sockets) |
 | `RUST_LOG` | The runtime log filter |
 
