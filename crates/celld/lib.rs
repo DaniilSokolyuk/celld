@@ -13,6 +13,7 @@ mod tokio_select;
 #[doc(hidden)]
 pub use tokio_select::__asyncrt_select_support;
 
+pub mod accept_backoff;
 pub mod actor;
 #[cfg(all(test, celld_internal_tests))]
 mod conformance_core_loop_tests {
