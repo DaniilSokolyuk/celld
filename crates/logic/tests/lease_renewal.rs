@@ -1,5 +1,6 @@
 //! A renewal whose readback fails keeps the lease until its real expiry.
 
+use celld_logic::log_tier::LogState;
 use celld_logic::pressure::PressureConfig;
 use celld_logic::{
     on_event, CasGuard, Config, Effect, Event, Failure, HaltReason, LeaseCasOutcome,
@@ -277,5 +278,203 @@ fn a_renewal_that_lands_after_a_suspension_does_not_revive_the_lease() {
                 ..
             }
         )));
+    }
+}
+
+fn write_done_with(
+    state: &mut State,
+    op: OpId,
+    at: u64,
+    result: Result<LeaseCasOutcome, Failure>,
+    stamp: Option<LogState>,
+) -> Vec<Effect> {
+    step(
+        state,
+        Event::NodeLeaseCasCompleted {
+            op,
+            now_ms: WALL_MS + at,
+            now_mono_ms: at,
+            result,
+            stamped_log_state: stamp,
+        },
+    )
+}
+
+fn halted(effects: &[Effect]) -> Option<HaltReason> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::Halt { reason, .. } => Some(*reason),
+        _ => None,
+    })
+}
+
+/// A write that got no answer in time, and the record it carried.
+struct Unanswered {
+    op: OpId,
+    record: NodeLeaseRecord,
+}
+
+/// The first renewal carries an open log and gets no answer. The readback comes
+/// before the store applies it. Then the node closes its log, and the next
+/// renewal carries that. `at` is when this one is on its way.
+fn overtaken() -> (State, Unanswered, OpId, u64) {
+    let (mut state, timer, at) = leased();
+    let effects = fire(&mut state, timer, at);
+    let (op, _, record) = write(&effects);
+    let first = Unanswered {
+        op,
+        record: NodeLeaseRecord {
+            etag: "e2".into(),
+            log_state: Some(LogState::Open),
+            ..record
+        },
+    };
+    let failed = Err(Failure::Ambiguous);
+    let effects = write_done_with(&mut state, op, at + 2_500, failed, Some(LogState::Open));
+    let (op, _) = read(&effects);
+    let before = NodeLeaseRecord {
+        etag: "e1".into(),
+        log_state: None,
+        expires_ms: EXPIRES_MS,
+        ..first.record.clone()
+    };
+    let effects = read_done(&mut state, op, at + 2_600, Ok(Some(before)));
+    assert!(state.node_authoritative());
+    let (timer, at) = renewal(&effects);
+    let effects = fire(&mut state, timer, at);
+    let (op, guard, _) = write(&effects);
+    assert_eq!(guard, CasGuard::Match("e1".into()));
+    (state, first, op, at)
+}
+
+/// The store applied the first renewal after the readback. The record is older
+/// than the last write and carries the log of its own time, but nobody else can
+/// have written it.
+#[test]
+fn a_record_that_the_node_wrote_before_its_last_one_is_its_own() {
+    let (mut state, first, op, at) = overtaken();
+    let rejected = Ok(LeaseCasOutcome::Rejected);
+    let effects = write_done_with(&mut state, op, at, rejected, Some(LogState::Sealed));
+    let (op, _) = read(&effects);
+    let effects = read_done(&mut state, op, at, Ok(Some(first.record)));
+    assert_eq!(halted(&effects), None);
+    assert!(state.node_authoritative());
+
+    // The bucket still lacks the closed log, so the node writes at once.
+    let (timer, next) = renewal(&effects);
+    assert!(next <= at + 1, "{next} after {at}");
+    let effects = fire(&mut state, timer, at + 1);
+    assert_eq!(write(&effects).1, CasGuard::Match("e2".into()));
+}
+
+/// The answer of the first renewal comes after all, while the second is on its
+/// way. It proves the lease without a read. The second lost to it.
+#[test]
+fn an_answer_that_comes_late_still_counts() {
+    let (mut state, first, second, at) = overtaken();
+    let effects = write_done_with(
+        &mut state,
+        first.op,
+        at + 10,
+        applied("e2"),
+        Some(LogState::Open),
+    );
+    assert_eq!(halted(&effects), None);
+    let (timer, next) = renewal(&effects);
+    assert!(next <= at + 10, "the closed log is not in the bucket yet");
+    let rejected = Ok(LeaseCasOutcome::Rejected);
+    let late = write_done_with(&mut state, second, at + 20, rejected, None);
+    assert!(late.is_empty(), "{late:?}");
+    let effects = fire(&mut state, timer, at + 30);
+    assert_eq!(write(&effects).1, CasGuard::Match("e2".into()));
+    // The authority is that of the first renewal, and no more.
+    let held_until = first.record.expires_ms - WALL_MS;
+    assert!(held_until > TTL_MS);
+    assert!(state.node_authoritative());
+}
+
+/// The readbacks are as slow as the writes. After a rejection the old guard can
+/// only lose again, so the node does not spend its last seconds on it.
+#[test]
+fn a_node_that_lost_to_itself_reads_until_it_knows() {
+    let (mut state, first, op, at) = overtaken();
+    let rejected = Ok(LeaseCasOutcome::Rejected);
+    let effects = write_done_with(&mut state, op, at, rejected, Some(LogState::Open));
+    let (op, _) = read(&effects);
+    let failed_at = at + 1_000;
+    let effects = read_done(&mut state, op, failed_at, Err(Failure::Definite));
+    let (timer, again) = renewal(&effects);
+    assert!(again <= failed_at + 100, "{again} after {failed_at}");
+    let effects = fire(&mut state, timer, again);
+    let (op, authority) = read(&effects);
+    assert_eq!(authority, Some(EXPIRES_MS));
+    let effects = read_done(&mut state, op, again, Ok(Some(first.record)));
+    assert_eq!(halted(&effects), None);
+    assert!(state.node_authoritative());
+}
+
+/// What a peer makes of the record of a node ends that node, also when the
+/// record it changed was a late one.
+#[test]
+fn a_record_that_a_peer_changed_is_not_the_nodes_own() {
+    let changes: [fn(&mut NodeLeaseRecord); 4] = [
+        |record| record.log_state = Some(LogState::Recovering),
+        |record| record.log_state = Some(LogState::Sealed),
+        |record| record.generation = "later".into(),
+        |record| record.expires_ms += 1,
+    ];
+    for change in changes {
+        let (mut state, first, op, at) = overtaken();
+        let rejected = Ok(LeaseCasOutcome::Rejected);
+        let effects = write_done_with(&mut state, op, at, rejected, Some(LogState::Open));
+        let (op, _) = read(&effects);
+        let mut record = first.record;
+        record.etag = "e3".into();
+        change(&mut record);
+        let effects = read_done(&mut state, op, at, Ok(Some(record)));
+        assert_eq!(halted(&effects), Some(HaltReason::NodeLeaseMismatch));
+        assert!(!state.node_authoritative());
+    }
+}
+
+/// A late record says nothing about the time between the end of the old lease
+/// and its own arrival. A peer can have taken the cells then.
+#[test]
+fn a_late_renewal_does_not_bridge_the_end_of_the_lease() {
+    for answered in [false, true] {
+        let (mut state, first, op, at) = overtaken();
+        // The machine slept, so the monotonic clock says nothing.
+        let (now_ms, now_mono_ms) = (EXPIRES_MS, at + 10);
+        assert!(first.record.expires_ms > now_ms);
+        let effects = if answered {
+            step(
+                &mut state,
+                Event::NodeLeaseCasCompleted {
+                    op: first.op,
+                    now_ms,
+                    now_mono_ms,
+                    result: applied("e2"),
+                    stamped_log_state: Some(LogState::Open),
+                },
+            )
+        } else {
+            let rejected = Ok(LeaseCasOutcome::Rejected);
+            let effects = write_done_with(&mut state, op, at, rejected, Some(LogState::Open));
+            let (op, _) = read(&effects);
+            step(
+                &mut state,
+                Event::SelfNodeLeaseRead {
+                    op,
+                    now_ms,
+                    now_mono_ms,
+                    result: Ok(Some(first.record)),
+                },
+            )
+        };
+        assert_eq!(
+            halted(&effects),
+            Some(HaltReason::NodeLeaseExpired),
+            "answered: {answered}"
+        );
+        assert!(!state.node_authoritative());
     }
 }

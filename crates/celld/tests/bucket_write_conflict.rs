@@ -208,7 +208,7 @@ async fn renew(bucket: Bucket, expires_ms: u64) -> Result<LeaseCasOutcome, Lease
             CasGuard::Match("\"old\"".into()),
             &record,
             Some(expires_ms),
-            &mut None,
+            &Default::default(),
         )
         .await
 }

@@ -607,6 +607,23 @@ struct HeldNodeLease {
     last_ok_mono_ms: u64,
     last_attempt_mono_ms: u64,
     timer_generation: u64,
+    /// The renewals of this lease that may have landed. The store can apply a
+    /// write long after its caller gave up, but only one of them: each expects
+    /// the same ETag.
+    attempts: Vec<LeaseAttempt>,
+    /// A renewal was rejected, so the record has another ETag than this one. The
+    /// next attempt can only lose as well, until a read finds the new one.
+    must_read: bool,
+}
+
+/// A renewal without a proof that it applied, or that it never will.
+#[derive(Clone, Debug)]
+struct LeaseAttempt {
+    op: OpId,
+    /// The record as the shell wrote it.
+    record: NodeLeaseRecord,
+    /// The monotonic instant `record.expires_ms` was computed from.
+    anchor_mono_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -630,6 +647,12 @@ struct PendingNodeLease {
     /// This initial CAS replaces the exact live generation certified by the
     /// clean local shutdown. Renewals never set this bit.
     resume_local: bool,
+}
+
+impl HeldNodeLease {
+    fn attempt_that_wrote(&self, record: &NodeLeaseRecord) -> Option<&LeaseAttempt> {
+        (self.attempts.iter()).find(|attempt| same_node_lease(record, &attempt.record))
+    }
 }
 
 impl PendingNodeLease {
@@ -2633,6 +2656,8 @@ impl State {
             last_ok_mono_ms: anchor_mono_ms,
             last_attempt_mono_ms: anchor_mono_ms,
             timer_generation: generation,
+            attempts: Vec::new(),
+            must_read: false,
         });
         if resume_local {
             self.resuming = true;
@@ -2670,7 +2695,11 @@ impl State {
             let authority_deadline = prior.last_ok_mono_ms.saturating_add(prior.spec.ttl_ms);
             let remaining = authority_deadline.saturating_sub(now_mono_ms);
             let cadence = (prior.spec.ttl_ms / 3).max(1);
-            if cadence <= remaining / 2 {
+            if prior.must_read {
+                // Nothing else can preserve the authority, and the read that
+                // failed took its time already.
+                (remaining / 4).clamp(1, 100)
+            } else if cadence <= remaining / 2 {
                 cadence
             } else {
                 (remaining / 4).max(1)
@@ -2746,68 +2775,29 @@ impl State {
             {
                 let mut prior = pending.prior.expect("checked above");
                 prior.record.etag = record.etag;
+                prior.must_read = false;
                 self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
             }
             Ok(Some(record))
-                if pending.prior.as_ref().is_some_and(|prior| {
-                    record.node == pending.desired.node
-                        && record.addr == pending.desired.addr
-                        && record.peer_protocol == pending.desired.peer_protocol
-                        && record.generation == pending.desired.generation
-                        && record.log_state == pending.desired.log_state
-                        && record.expires_ms > prior.record.expires_ms
-                        && record.expires_ms <= pending.desired.expires_ms
-                }) =>
+                if pending
+                    .prior
+                    .as_ref()
+                    .is_some_and(|prior| prior.attempt_that_wrote(&record).is_some()) =>
             {
-                // Our own zombie: every identity field ours, including the
-                // folded log state a peer's recovery stamp would have
-                // changed, and only the expiry moved — no further than an
-                // attempt of ours could have written. An earlier ambiguous
-                // renewal landed after its readback missed it (#482). Adopt
-                // the record. Bound the adopted monotonic anchor by both the
-                // expiry delta and the expiry observed at this readback. A
-                // wall-clock step between the write attempts is present in
-                // one bound but not the other, so taking the earlier anchor
-                // prevents that step from becoming local lease authority.
-                let mut prior = pending.prior.expect("checked above");
-                let delta = record.expires_ms.saturating_sub(prior.record.expires_ms);
-                let delta_anchor = prior.last_ok_mono_ms.saturating_add(delta);
-                let observed_remaining = record.expires_ms.saturating_sub(now_ms);
-                if observed_remaining == 0 {
-                    self.fence_node(HaltReason::NodeLeaseExpired, effects);
-                    return;
-                }
-                // The anchor names the deadline as `anchor + ttl_ms`, so it
-                // cannot name a translated expiry that falls less than one
-                // TTL after the monotonic epoch. A large forward step early
-                // in uptime produces exactly that. Saturating the anchor to
-                // zero there would read as a full TTL of authority — past
-                // the published deadline, and overlapping a successor — so
-                // an unrepresentable deadline fences instead.
-                let Some(observed_anchor) = now_mono_ms
-                    .saturating_add(observed_remaining)
-                    .checked_sub(prior.spec.ttl_ms)
-                else {
-                    self.fence_node(HaltReason::NodeLeaseExpired, effects);
-                    return;
-                };
-                prior.last_ok_mono_ms = delta_anchor.min(observed_anchor);
-                prior.record = record;
-                // An adoption happens only after an ambiguous attempt, its
-                // readback, a cadence wait, a rejection, and a second
-                // readback have eaten most of the TTL, so the adopted
-                // headroom is always thin. The 2026-08-28T07:43Z field
-                // fence landed one millisecond past an adopted expiry with
-                // the cadence-scheduled renewal 54 ms from completion.
-                // Renew NOW, on the nudge lane.
-                self.nudge_pending = true;
-                effects.push(Effect::ScheduleTimer {
-                    timer: Timer::NodeLeaseFence {
-                        generation: prior.timer_generation,
-                    },
-                    at_mono_ms: prior.last_ok_mono_ms.saturating_add(prior.spec.ttl_ms),
-                });
-                self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
+                // An earlier renewal of ours landed after its readback missed it
+                // (#482). The whole record has to be one that this process
+                // wrote, with the log state of that write: a peer that recovers
+                // the log changes that state.
+                let prior = pending.prior.expect("checked above");
+                let attempt = prior.attempt_that_wrote(&record).expect("checked above");
+                let attempt = attempt.clone();
+                self.adopt_late_renewal(
+                    prior,
+                    attempt,
+                    record.etag,
+                    (now_ms, now_mono_ms),
+                    effects,
+                );
             }
             Ok(None) if pending.prior.is_some() => {
                 // The record vanished after this process held it. Report the
@@ -2816,13 +2806,8 @@ impl State {
                 self.fence_node(HaltReason::NodeLeaseMissing, effects);
             }
             Ok(Some(_)) if pending.prior.is_some() => {
-                // Every record that this process can safely retain or adopt
-                // matched an earlier arm, so authority is lost. The record is
-                // NOT proof of a foreign writer: an ambiguous renewal of this
-                // process can land late, carrying the folded log stamp it was
-                // serialized with, after OwnLog published a newer one. The
-                // zombie arm above compares that stamp, so it misses, and the
-                // record arrives here self-authored. Report the observation.
+                // Every record that this process wrote matched an earlier arm,
+                // so another one wrote this, and authority is lost.
                 self.fence_node(HaltReason::NodeLeaseMismatch, effects);
             }
             Ok(_) if pending.readback_only => {
@@ -2865,10 +2850,82 @@ impl State {
         }
     }
 
+    /// The store answers a renewal after its caller gave up on it. When the write
+    /// applied, that is the proof that a readback looks for.
+    fn late_node_lease_answer(
+        &mut self,
+        op: OpId,
+        result: Result<LeaseCasOutcome, Failure>,
+        now: (u64, u64),
+        effects: &mut Vec<Effect>,
+    ) {
+        let Ok(LeaseCasOutcome::Applied { etag }) = result else {
+            return;
+        };
+        let prior = match &self.node_authority {
+            NodeAuthority::Held(held) => Some(held),
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
+                pending.prior.as_ref()
+            }
+            _ => None,
+        };
+        // A lease that was renewed since has no such attempt any more.
+        let Some((prior, attempt)) = prior.and_then(|prior| {
+            let attempt = prior.attempts.iter().find(|attempt| attempt.op == op)?;
+            Some((prior.clone(), attempt.clone()))
+        }) else {
+            return;
+        };
+        self.adopt_late_renewal(prior, attempt, etag, now, effects);
+    }
+
+    /// Go on with a renewal that landed late. Whatever is on its way expects the
+    /// ETag before it and can only lose.
+    ///
+    /// The authority is that of this renewal, from the instant it was computed at.
+    /// It continues that of the lease before it only if this one is not over yet
+    /// (`complete_node_lease_write`): the late record does not say when it landed.
+    fn adopt_late_renewal(
+        &mut self,
+        prior: HeldNodeLease,
+        attempt: LeaseAttempt,
+        etag: String,
+        (now_ms, now_mono_ms): (u64, u64),
+        effects: &mut Vec<Effect>,
+    ) {
+        // The wall clock can have been stepped since the attempt, and peers go by
+        // it. An anchor before the start of the monotonic clock has no number, so
+        // the node ends then.
+        let remaining = attempt.record.expires_ms.saturating_sub(now_ms);
+        let Some(by_the_wall) = now_mono_ms
+            .saturating_add(remaining)
+            .checked_sub(prior.spec.ttl_ms)
+        else {
+            self.fence_node(HaltReason::NodeLeaseExpired, effects);
+            return;
+        };
+        // This record is older than what the node wanted to say last, and much of
+        // its time is over.
+        self.nudge_pending = true;
+        let record = NodeLeaseRecord {
+            etag,
+            ..attempt.record.clone()
+        };
+        let pending = PendingNodeLease {
+            spec: prior.spec.clone(),
+            desired: attempt.record,
+            prior: Some(prior),
+            readback_only: false,
+            anchor_mono_ms: attempt.anchor_mono_ms.min(by_the_wall),
+            resume_local: false,
+        };
+        self.complete_node_lease_write(pending, record, (now_ms, now_mono_ms), effects);
+    }
+
     fn node_lease_cas_completed(
         &mut self,
         op: OpId,
-        (now_ms, now_mono_ms): (u64, u64),
+        now: (u64, u64),
         result: Result<LeaseCasOutcome, Failure>,
         stamped_log_state: Option<crate::log_tier::LogState>,
         effects: &mut Vec<Effect>,
@@ -2880,6 +2937,7 @@ impl State {
         } = authority
         else {
             self.node_authority = authority;
+            self.late_node_lease_answer(op, result, now, effects);
             return;
         };
         if current != op {
@@ -2887,7 +2945,26 @@ impl State {
                 op: current,
                 pending,
             };
+            self.late_node_lease_answer(op, result, now, effects);
             return;
+        }
+        let mut pending = pending;
+        let unproven = !matches!(
+            result,
+            Ok(LeaseCasOutcome::Applied { .. }) | Err(Failure::Definite)
+        );
+        if let Some(prior) = pending.prior.as_mut().filter(|_| unproven) {
+            // A rejected write can have landed too: the client repeats a request
+            // whose answer it lost, and the repetition loses to the first one.
+            prior.must_read = result.is_ok();
+            prior.attempts.push(LeaseAttempt {
+                op,
+                record: NodeLeaseRecord {
+                    log_state: stamped_log_state,
+                    ..pending.desired.clone()
+                },
+                anchor_mono_ms: pending.anchor_mono_ms,
+            });
         }
         match result {
             Ok(LeaseCasOutcome::Applied { etag }) => {
@@ -2899,7 +2976,7 @@ impl State {
                 // readback compares the bucket's truth against a stale
                 // belief and self-fences a healthy node.
                 record.log_state = stamped_log_state;
-                self.complete_node_lease_write(pending, record, (now_ms, now_mono_ms), effects);
+                self.complete_node_lease_write(pending, record, now, effects);
             }
             Ok(LeaseCasOutcome::Rejected) => {
                 // A rejected renewal is NOT proof of usurpation: an earlier
@@ -2912,7 +2989,6 @@ impl State {
                 // the same reason the ambiguous arm does.
                 let read = self.op();
                 let authority_expires_ms = pending.authority_expires_ms();
-                let mut pending = pending;
                 pending.desired.log_state = stamped_log_state;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
                 effects.push(Effect::ReadSelfNodeLease {
@@ -2923,7 +2999,6 @@ impl State {
             Err(Failure::Ambiguous) => {
                 let read = self.op();
                 let authority_expires_ms = pending.authority_expires_ms();
-                let mut pending = pending;
                 pending.readback_only = true;
                 // The readback compares against what the shell actually
                 // serialized into this attempt, never the core's
@@ -2937,7 +3012,7 @@ impl State {
             }
             Err(Failure::Definite) => {
                 if let Some(prior) = pending.prior {
-                    self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
+                    self.resume_node_lease_after_failure(prior, now.1, effects);
                 } else {
                     self.fail_initial_node_lease(pending.spec, effects);
                 }
@@ -3205,18 +3280,26 @@ impl State {
                     etag: String::new(),
                 };
                 let guard = CasGuard::Match(prior.record.etag.clone());
-                self.begin_node_lease_write(
-                    PendingNodeLease {
-                        spec,
-                        desired,
-                        prior: Some(prior),
-                        readback_only: false,
-                        anchor_mono_ms: now_mono_ms,
-                        resume_local: false,
-                    },
-                    guard,
-                    effects,
-                );
+                let must_read = prior.must_read;
+                let pending = PendingNodeLease {
+                    spec,
+                    desired,
+                    prior: Some(prior),
+                    readback_only: false,
+                    anchor_mono_ms: now_mono_ms,
+                    resume_local: false,
+                };
+                if must_read {
+                    let op = self.op();
+                    let authority_expires_ms = pending.authority_expires_ms();
+                    self.node_authority = NodeAuthority::Reading { op, pending };
+                    effects.push(Effect::ReadSelfNodeLease {
+                        op,
+                        authority_expires_ms,
+                    });
+                } else {
+                    self.begin_node_lease_write(pending, guard, effects);
+                }
             }
             Timer::CellAlarm { .. } => unreachable!("cell timers returned above"),
             _ => {}

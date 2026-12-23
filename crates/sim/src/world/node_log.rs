@@ -90,6 +90,9 @@ use activation::Activation;
 pub(super) use asks::Asks;
 use asks::ASK_PAUSE_MS;
 
+/// How long a stop waits for the lease write that seals its log.
+const CLOSE_LOG_MS: u64 = 10_000;
+
 /// How often the bundle loop flushes to the bucket (`CELLD_LOG_FLUSH_MS`).
 const FLUSH_MS: u64 = 2_000;
 /// Followers per session.
@@ -102,6 +105,17 @@ const PEER_MS: (u64, u64) = (1, 5);
 fn append_deadline_ms() -> u64 {
     EvictionPolicy::default().backstop_ms + 100
 }
+
+/// How far the stop of a process is with its log.
+#[derive(Clone, Copy)]
+struct Closing {
+    /// The process waits no longer than this, for the bucket to hold every
+    /// row, and then again for the lease write.
+    until: u64,
+    /// Its lease writes carry `Sealed`.
+    sealing: bool,
+}
+
 /// The log a process leads.
 pub(super) struct Log {
     session: String,
@@ -110,6 +124,10 @@ pub(super) struct Log {
     epoch: u64,
     /// A lease write carrying `Open` landed: fleet proofs may begin.
     open: bool,
+    /// The process stops.
+    closing: Option<Closing>,
+    /// A lease write carrying `Sealed` landed.
+    closed: bool,
     posture: Posture,
     /// The longest database of each cell epoch each follower confirmed.
     confirmed: BTreeMap<(usize, String, Epoch), usize>,
@@ -386,10 +404,23 @@ impl World {
         joined.entry(session).or_default();
     }
 
-    /// A lease write carrying `Open` applied: the log is open, an
+    /// A lease write carrying the log applied: the log is open or closed, an
     /// activation it carried applies, and the core hears of the write.
     fn lease_applied(&mut self, node: usize, event: Event, acks: Option<u64>) {
-        self.log_opened(node);
+        let sealed = matches!(
+            event,
+            Event::NodeLeaseCasCompleted {
+                stamped_log_state: Some(LogState::Sealed),
+                ..
+            }
+        );
+        if sealed {
+            if let Some(log) = self.machines[node].proc_mut().log.as_mut() {
+                log.closed = true;
+            }
+        } else {
+            self.log_opened(node);
+        }
         if let Some(log_epoch) = acks {
             self.activated(node, log_epoch);
         }
@@ -488,6 +519,8 @@ impl World {
             floor: BTreeMap::new(),
             bundling: false,
             activation: Activation::Idle,
+            closing: None,
+            closed: false,
             health: FollowerHealth::default(),
             sent: BTreeMap::new(),
             suspect_self: false,
@@ -544,7 +577,7 @@ impl World {
         let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
             return;
         };
-        if log.open {
+        if log.open || log.closing.is_some() {
             return;
         }
         log.open = true;
@@ -865,15 +898,34 @@ impl World {
         }
     }
 
-    /// A process exits gracefully. If the per-cell layout holds everything
-    /// its log shipped and its bundles carried, and no tail waits for a
-    /// fold, it seals its own log, and its successor has nothing to
-    /// recover. A bundle does not count (`graceful_seal_allowed`).
-    pub(super) fn seal_own_log(&mut self, node: usize) {
-        let p = self.machines[node].proc();
-        let Some(log) = p.log.as_ref() else {
-            return;
+    /// A process exits gracefully (`close_gracefully`). No follower
+    /// acknowledges a write for it from here on. Once the per-cell layout
+    /// holds everything its log shipped and its bundles carried, and no tail
+    /// waits for a fold, it seals its own log, and its successor has nothing
+    /// to recover. A bundle does not count (`graceful_seal_allowed`). The seal
+    /// is in the next lease write that applies (`OwnLog::write`).
+    ///
+    /// Returns whether the process can exit: the log is sealed, or the time
+    /// for that is over.
+    pub(super) fn close_log(&mut self, node: usize) -> bool {
+        self.degrade(node, "graceful shutdown");
+        let (now, until) = (self.t, self.t + CLOSE_LOG_MS);
+        let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
+            return true;
         };
+        log.open = false;
+        let closing = *log.closing.get_or_insert(Closing {
+            until,
+            sealing: false,
+        });
+        if log.closed || now >= closing.until {
+            return true;
+        }
+        if closing.sealing {
+            return false;
+        }
+        let p = self.machines[node].proc();
+        let log = p.log.as_ref().expect("checked");
         let covered = |(cell, epoch): &(String, Epoch), len: usize| {
             self.store.percell_len(cell, *epoch) >= len
         };
@@ -882,8 +934,26 @@ impl World {
             && log.shipped.iter().all(|(key, len)| covered(key, *len))
             && bundles.iter().all(|(key, rows)| covered(key, rows.len()));
         if flushed {
-            let (name, session) = (self.machines[node].name.clone(), log.session.clone());
-            self.store.seal_log(&name, &session);
+            let log = self.machines[node].proc_mut().log.as_mut();
+            log.expect("checked").closing = Some(Closing {
+                until,
+                sealing: true,
+            });
+            let nudge = Event::NudgeNodeLease {
+                now_ms: 0,
+                now_mono_ms: 0,
+            };
+            self.deliver(node, 1, nudge);
         }
+        false
+    }
+
+    /// The log state that a lease write of this process carries now.
+    pub(super) fn log_stamp(&self, node: usize) -> Option<LogState> {
+        let log = self.machines[node].proc().log.as_ref()?;
+        Some(match log.closing {
+            Some(Closing { sealing: true, .. }) => LogState::Sealed,
+            _ => LogState::Open,
+        })
     }
 }
