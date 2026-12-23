@@ -1822,6 +1822,31 @@ fn a_pod_that_stops_during_its_start_keeps_to_the_bound_of_a_stop() {
     });
 }
 
+/// The disk does not tell which logs it holds. That is not a disk without one, so
+/// the pod looks again until the bound of a stop.
+#[test]
+fn a_pod_that_stops_during_its_start_does_not_take_a_failed_look_for_an_empty_disk() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (store, second, _) = dead_leader(root, &POD).await;
+        second.kill().await;
+        store.go_away();
+        // Every read of a link to itself fails.
+        let logs = root.join("second/peerlog");
+        std::fs::rename(&logs, root.join("second/away")).unwrap();
+        std::os::unix::fs::symlink("peerlog", &logs).unwrap();
+        let env = [("CELLD_BUCKET_WAIT_S", "60")];
+        let (child, log) = Node::spawn(root, "second", &env);
+        logged_within(&log, "awaiting_bucket", 30).await;
+        let (log, took) = stop_starting_pod(root, "second", child, &log).await;
+        assert!(took > Duration::from_secs(7), "{took:?}: {log}");
+        assert!(took < Duration::from_secs(12), "{took:?}: {log}");
+        let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
+        assert!(line.is_some_and(|line| line.contains("looked")), "{log}");
+    });
+}
+
 /// The leader lives and has its rows, so a pod that starts again beside it can
 /// leave at once.
 #[test]

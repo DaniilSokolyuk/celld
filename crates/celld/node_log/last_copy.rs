@@ -113,21 +113,24 @@ impl NodeLogManager {
         self.unanswered.0.lock().unwrap().clear();
         loop {
             let sessions = self.last_copies(&store).await;
-            *open.lock().unwrap() = Some(sessions);
+            *open.lock().unwrap() = sessions
+                .inspect_err(|error| warn!(%error, "cannot look for the logs on this disk"))
+                .ok();
             crate::asyncrt::sleep(LOOK_AGAIN).await;
         }
     }
 
     /// Recover the logs that need this node, and return when none does.
     pub async fn last_copies_are_safe(self: Arc<Self>, store: Arc<FollowerStore>) {
-        while !self.last_copies(&store).await.is_empty() {
+        while !matches!(self.last_copies(&store).await, Ok(open) if open.is_empty()) {
             crate::asyncrt::sleep(LOOK_AGAIN).await;
         }
     }
 
-    /// The followed sessions that this node cannot leave yet.
-    pub(super) async fn last_copies(&self, store: &FollowerStore) -> Vec<String> {
-        futures_util::stream::iter(store.followed_sessions())
+    /// The followed sessions that this node cannot leave yet. An error says that
+    /// the disk did not tell.
+    pub(super) async fn last_copies(&self, store: &FollowerStore) -> std::io::Result<Vec<String>> {
+        let open = futures_util::stream::iter(store.followed_sessions()?)
             .map(|session| async move {
                 let needed = self.last_copy(store, &session).await;
                 needed.then_some(session)
@@ -135,7 +138,8 @@ impl NodeLogManager {
             .buffer_unordered(READ_CONCURRENCY)
             .filter_map(|session| async move { session })
             .collect()
-            .await
+            .await;
+        Ok(open)
     }
 
     async fn last_copy(&self, store: &FollowerStore, session: &str) -> bool {
