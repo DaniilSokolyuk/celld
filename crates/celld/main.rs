@@ -427,7 +427,19 @@ impl std::fmt::Display for StalePeerRoute {
 
 impl std::error::Error for StalePeerRoute {}
 
+/// What a peer said with a refusal, for an error message.
+fn refusal_text(body: &[u8]) -> String {
+    const MOST: usize = 1024;
+    let said = String::from_utf8_lossy(&body[..body.len().min(MOST)]);
+    match said.trim() {
+        "" => String::new(),
+        said => format!(": {said}"),
+    }
+}
+
 /// Preserve the owner's durability verdict and handler failure in a peer reply.
+/// The handler ran before its output gate, so the caller must not take this for
+/// a call that did nothing.
 fn peer_gate_failure(verdict: RequestError, handler: Option<&anyhow::Error>) -> HttpReply {
     let detail = match handler {
         Some(handler) => format!("; the handler failed: {handler:#}"),
@@ -435,7 +447,9 @@ fn peer_gate_failure(verdict: RequestError, handler: Option<&anyhow::Error>) -> 
     };
     peer_response(response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!("durability unproven: {verdict:?}{detail}"),
+        format!(
+            "durability unproven: {verdict:?}; the call ran, and whether its writes are kept is not known{detail}"
+        ),
     ))
 }
 
@@ -1543,15 +1557,15 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 {
                     return Err(anyhow::Error::new(celld::js::CellOverloaded));
                 }
-                anyhow::ensure!(
-                    response.status().is_success(),
-                    "remote RPC failed with {}",
-                    response.status()
-                );
-                let body = response
-                    .into_body()
-                    .collect()
-                    .await
+                let status = response.status();
+                let body = response.into_body().collect().await;
+                if !status.is_success() {
+                    // The owner says why, and that is the only word the caller
+                    // gets on whether its call ran.
+                    let said = body.map(|body| body.to_bytes()).unwrap_or_default();
+                    anyhow::bail!("remote RPC failed with {status}{}", refusal_text(&said));
+                }
+                let body = body
                     .map_err(|error| anyhow::anyhow!("remote RPC body: {error}"))?
                     .to_bytes();
                 return Ok(if expects_structured_response {
