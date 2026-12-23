@@ -429,8 +429,13 @@ pub(super) fn inject_namespace_keys(
 /// developer wrote them. The reserved cron cell reads them at each activation,
 /// so a schedule change arrives with the deployment and needs no migration of
 /// an alarm the previous deployment armed. Absent `triggers.crons`, the list
-/// is empty and the cron cell retires itself.
-pub(super) fn inject_crons(scope: &mut v8::PinScope, crons: &[String]) -> Result<()> {
+/// is empty and the cron cell retires itself. So does the cell of a script that
+/// has another name now: `__cell.cronScope` names the one cell that they are for.
+pub(super) fn inject_crons(
+    scope: &mut v8::PinScope,
+    script_name: &str,
+    crons: &[String],
+) -> Result<()> {
     let cell = cell_state(scope)?;
     let list = v8::Array::new(scope, crons.len() as i32);
     for (index, cron) in crons.iter().enumerate() {
@@ -439,6 +444,10 @@ pub(super) fn inject_crons(scope: &mut v8::PinScope, crons: &[String]) -> Result
     }
     let key = v8::String::new(scope, "crons").unwrap();
     cell.set(scope, key.into(), list.into());
+    let key = v8::String::new(scope, "cronScope").unwrap();
+    let cron_scope =
+        v8::String::new(scope, &celld_logic::cron::reserved_cell(script_name)).unwrap();
+    cell.set(scope, key.into(), cron_scope.into());
     Ok(())
 }
 

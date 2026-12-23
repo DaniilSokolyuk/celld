@@ -6001,10 +6001,10 @@ __celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
 // How often a run of one occurrence can be cut and start again.
 const CRON_CUTS = 2;
 // The reserved cron cell. It is not a user class: celld registers it under
-// `.cron` for every deployment that declares `triggers.crons`, and one cell
-// per script carries that script's whole schedule. Ownership CAS on that one
-// name is what makes a cron trigger fire once per fleet rather than once per
-// node -- the same arbiter an alarm already relies on, with nothing added.
+// `.cron` for every deployment, and one cell per script carries that script's
+// whole schedule. Ownership CAS on that one name is what makes a cron trigger
+// fire once per fleet rather than once per node -- the same arbiter an alarm
+// already relies on, with nothing added.
 //
 // The schedule itself is never stored here. `__cell.crons` comes from the
 // deployment the cell is running under, so changing a cron expression takes
@@ -6012,6 +6012,7 @@ const CRON_CUTS = 2;
 class CelldCronSchedule {
   constructor(state) {
     this._state = state;
+    this._crons = state._scope === __cell.cronScope ? __cell.crons || [] : [];
     // Failures within one occurrence. Held in memory on purpose: losing the
     // count to an eviction only makes the next retry sooner, and every retry
     // is capped at the next occurrence anyway, so it need not be durable.
@@ -6059,7 +6060,7 @@ class CelldCronSchedule {
     }
   }
   async _run(info) {
-    const crons = __cell.crons || [];
+    const crons = this._crons;
     // A record with a deadline of its own belongs to the wake of that deadline
     // alone. One without was left by a run that never ended, and its wake comes
     // at a backoff instant or again at the occurrence. A later occurrence has
@@ -6133,7 +6134,7 @@ class CelldCronSchedule {
   // arming, `failed` holds the expressions of it still owed, and `retried`
   // says the deadline just handled was a backoff rather than an occurrence.
   async _arm(occurrence, failed, retried, cuts = 0) {
-    const crons = __cell.crons || [];
+    const crons = this._crons;
     // The count is failures within one occurrence, so a fresh occurrence
     // starts at one however the last one ended. Carrying it across would
     // spend `alarm_retry`'s ceiling once and leave every later occurrence

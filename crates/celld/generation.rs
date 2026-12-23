@@ -462,12 +462,13 @@ impl Generation {
     }
 
     /// The reserved cell carrying this deployment's cron schedule, or `None`
-    /// when the deployment declares no `triggers.crons`. Derived from the
-    /// registered class rather than plumbed separately, so it cannot
-    /// disagree with what `start_cell` will accept.
+    /// when the deployment declares no `triggers.crons`. The class is
+    /// registered in that case too: the alarm that an earlier deployment armed
+    /// still wakes the cell, which then retires itself.
     pub fn cron_cell(&self) -> Option<String> {
         self.cell_configs
             .get(celld_logic::cron::RESERVED_CLASS)
+            .filter(|config| !config.crons.is_empty())
             .map(|config| celld_logic::cron::reserved_cell(&config.script_name))
     }
 
@@ -729,7 +730,7 @@ impl Generation {
             }
             // Cron is runtime-supplied, not a manifest class. Its alarm calls
             // the primary script's scheduled handler with that script's bindings.
-            if !config.crons.is_empty() {
+            if is_primary {
                 cell_configs.insert(celld_logic::cron::RESERVED_CLASS.to_string(), config);
             }
         }
