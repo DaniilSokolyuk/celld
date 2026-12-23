@@ -4,7 +4,9 @@
 //!
 //! - The role is `wake/waker.json`, a lease whose holder renews it each tick
 //!   (`try_hold_waker`). Correctness never depends on it: two holders only
-//!   hint the same cells twice, and none only delays a hint.
+//!   hint the same cells twice, and none only delays a hint. A process that is
+//!   told to stop ends both loops and gives the role back, and a due scan takes
+//!   it from a holder whose node lease has ended (`take_waker`).
 //! - The due scan lists the entries that come due before the next one has run
 //!   (`scan_horizon_ms`). A process that holds the role reads the node leases
 //!   and each due cell's owner record, and hints the cells a live owner will
@@ -49,6 +51,8 @@ pub(super) enum Pass {
 pub(super) enum WakerReq {
     /// `try_hold_waker`.
     Hold { pass: Pass },
+    /// `release_waker`.
+    Release,
     /// The node leases, read by the role's holder: who is live.
     Leases { pass: Pass },
     /// `due_scan`.
@@ -126,6 +130,10 @@ impl World {
     pub(super) fn waker_work(&mut self, node: usize, work: WakerWork) {
         match work {
             WakerWork::Tick => {
+                let p = self.machines[node].proc_mut();
+                if p.shutdown.is_some() {
+                    return self.waker_call(node, WakerReq::Release);
+                }
                 self.work(node, WAKE_TICK_MS, Work::Waker(WakerWork::Tick));
                 let p = self.machines[node].proc_mut();
                 if !p.state.node_authoritative() {
@@ -271,8 +279,19 @@ impl World {
         let work = match req {
             WakerReq::Hold { pass } => {
                 let ttl_ms = 3 * WAKE_TICK_MS as i64;
-                let elected = self.store.try_hold_waker(&me, now_ms as i64, ttl_ms);
+                // The loops of a process that stops are gone. A renewal that is
+                // still on its way is conditional, and the release after it
+                // reads what it wrote.
+                let stops = (self.machines[node].proc.as_ref())
+                    .is_some_and(|process| process.shutdown.is_some());
+                let from_the_dead = matches!(pass, Pass::Scan);
+                let elected = !stops
+                    && (self.store).try_hold_waker(&me, now_ms as i64, ttl_ms, from_the_dead);
                 WakerWork::Held { pass, elected }
+            }
+            WakerReq::Release => {
+                self.store.release_waker(&me);
+                return Work::Nothing;
             }
             WakerReq::Leases { pass } => WakerWork::Live {
                 pass,
@@ -377,7 +396,9 @@ impl World {
                 delete: Vec::new(),
                 refresh: None,
             },
-            WakerReq::Delete { .. } | WakerReq::DeleteRetired { .. } => return Work::Nothing,
+            WakerReq::Release | WakerReq::Delete { .. } | WakerReq::DeleteRetired { .. } => {
+                return Work::Nothing
+            }
         };
         Work::Waker(work)
     }

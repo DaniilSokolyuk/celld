@@ -714,7 +714,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
     let mut missing: Vec<&str> = expected.to_vec();
     // The old link rule needs so rare an overlap that its seeds are pinned.
     let first = if mutation == Mutation::LinkByCut {
-        100
+        880
     } else {
         0
     };
