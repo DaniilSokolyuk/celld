@@ -404,9 +404,17 @@ them, which names the epoch that it continues. How far back it goes depends on
 what was written and not on how often the cell slept: the whole-database snapshot
 is made again only when half of its size was written since, or when it is small.
 The node reads the objects from the bucket and works on the disk, for one cell at a
-time, within a limit of `CELLD_RECOVERY_SCRATCH_MB`. If that fails, the chain stays
-as it is and the next stop tries again. The objects that were joined stay, so each
-of their transactions is still a point for `celld cell restore`.
+time, within `CELLD_RECOVERY_SCRATCH_MB`, of which a quarter stays free for recoveries.
+Without room for the snapshot it joins only the epochs above it, and without any
+room it joins up to 4 MiB of them in memory. If that fails, the chain stays as it
+is and the next stop tries again. A facet joins its epochs while it opens, and never
+makes the snapshot again: a facet that is not open can be deleted, and an upload that
+arrived later would bring it back. One such upload remains: the last rows of a facet
+that its owner sent before it stopped, and that the store carries out only after
+another node has deleted the facet. A facet made again under that name can then find
+them. The objects that were joined stay until
+[epoch GC](#epoch-gc) deletes them, so each of their transactions is still a point for
+`celld cell restore`.
 
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a

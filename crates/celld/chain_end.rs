@@ -10,15 +10,21 @@
 //! process alone. A file that an earlier process left has none.
 //!
 //! Each epoch that goes on makes the chain longer. When it is too long, its last epochs
-//! become one object, made from those in the bucket ([`prepare`]), after the cell has
-//! stopped and outside of every request.
+//! become one object, made from those in the bucket ([`Listed::fold`]), after the cell
+//! has stopped and outside of every request. A facet can be deleted, by another node too,
+//! and an object that arrives after that would bring it back or break it. So nothing is
+//! uploaded for a facet that is not open: it makes its chain shorter while it opens.
 
 use crate::node_log::scratch::{Budget, Reserved};
 use anyhow::{anyhow, ensure};
 use celld_ltx::client::epochs::EpochChain;
+use celld_ltx::host::MemoryFile;
 use celld_ltx::object_store::ObjectStore;
-use celld_ltx::{replica, HostFile, LtxHost, ObjectStoreClient, ReplicaClient as _, TXID};
-use std::path::Path;
+use celld_ltx::paged::EpochChainReader;
+use celld_ltx::{
+    replica, FileInfo, HostFile, LtxHost, ObjectStoreClient, ReplicaClient as _, TXID,
+};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 /// The size of a database, in bytes, up to which its image is one cheap object. A
@@ -138,11 +144,8 @@ impl Below {
 /// How to make the client of one epoch of one cell.
 pub(crate) type EpochClient = Arc<dyn Fn(u64) -> ObjectStoreClient + Send + Sync>;
 
-/// Reads from the store that a fold has under way, and the size of each. A node makes
-/// one fold at a time, so this is all the memory that one of any size takes, beside the
-/// parts of its upload.
-const READS: usize = 4;
-const READ_BYTES: u64 = 2 << 20;
+/// What a fold holds in memory when the disk has no room for it.
+const MEMORY_BYTES: u64 = 4 << 20;
 
 /// From which epoch of a chain a fold begins, given the objects and the bytes of each,
 /// the oldest first. All bytes from there on are written again, so what was written
@@ -175,130 +178,193 @@ fn fold_from(epochs: &[ChainSize], database: u64, small: u64, base: bool) -> usi
     from
 }
 
-/// The chain of a cell that stopped, for a fold.
-pub(crate) struct Stopped {
-    pub prefix: String,
-    pub cell: String,
-    pub epoch: u64,
-    pub through: TXID,
+/// Where a fold puts its object until the upload.
+pub(crate) struct Room {
+    pub host: LtxHost,
+    pub directory: PathBuf,
+    pub budget: Arc<Budget>,
+}
+
+impl Room {
+    /// The bytes of the inputs are at least those of the object.
+    fn take(&self, bytes: u64) -> std::io::Result<(HostFile, Option<Reserved>)> {
+        let reserved = self.budget.reserve(bytes, &self.directory)?;
+        let files = self.host.filesystem();
+        Ok((files.temporary_file(Some(&self.directory))?, Some(reserved)))
+    }
+}
+
+/// A chain in the bucket, as a restore reads it.
+pub(crate) struct Listed {
+    chain: EpochChain<ObjectStoreClient>,
+    plan: Vec<FileInfo>,
+    /// The objects and the bytes of each epoch.
+    epochs: Vec<ChainSize>,
+}
+
+fn whole(epochs: &[ChainSize]) -> ChainSize {
+    let sum = |sum: ChainSize, size: &ChainSize| sum.with(size.objects, size.bytes);
+    ChainSize {
+        epochs: epochs.len() as u64,
+        ..epochs.iter().fold(ChainSize::default(), sum)
+    }
+}
+
+/// How a fold is made.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rule {
     /// The bytes of the database, and of one whose image costs nothing.
     pub database: u64,
     pub small: u64,
+    /// The base may join, which uploads the whole database.
+    pub base: bool,
 }
 
-/// One object that joins the last epochs of a chain, on the disk.
+impl Listed {
+    pub(crate) fn new(chain: EpochChain<ObjectStoreClient>, plan: Vec<FileInfo>) -> Self {
+        // The files of an epoch never reach into the next one.
+        let spans = chain.spans();
+        let mut epochs = vec![ChainSize::default(); spans.len()];
+        for file in &plan {
+            let span = spans.iter().rposition(|(_, lo)| *lo <= file.min_txid);
+            let size = &mut epochs[span.unwrap_or(0)];
+            *size = size.with(1, file.size.max(0) as u64);
+        }
+        Self {
+            chain,
+            plan,
+            epochs,
+        }
+    }
+
+    /// The chain that ends with `through` in `epoch`.
+    pub(crate) async fn read(
+        store: &dyn ObjectStore,
+        prefix: &str,
+        cell: &str,
+        (epoch, through): (u64, TXID),
+        client: &EpochClient,
+    ) -> anyhow::Result<Self> {
+        let epochs = crate::ltx_repl::list_epochs(store, prefix, cell).await?;
+        let below = epochs.into_iter().filter(|listed| *listed <= epoch);
+        let chain = EpochChain::build(below.map(|e| (e, client(e))).collect()).await?;
+        let newest = chain.spans().last().map(|(newest, _)| *newest);
+        ensure!(
+            newest == Some(epoch) && chain.max_txid() == through,
+            "the chain ends with t{} and not with t{} of e{epoch}",
+            chain.max_txid().0,
+            through.0,
+        );
+        let plan = replica::calc_restore_plan(&chain, through).await?;
+        ensure!(
+            plan.last().is_some_and(|file| file.max_txid == through),
+            "no plan reaches t{} of e{epoch}",
+            through.0,
+        );
+        Ok(Self::new(chain, plan))
+    }
+
+    pub(crate) fn size(&self) -> ChainSize {
+        whole(&self.epochs)
+    }
+
+    /// Joins the last epochs of the chain into one object, or all of it into a snapshot,
+    /// the object that a handoff would leave. Every object it reads is final, and the new
+    /// one says what they say, so an owner that opened the cell since then does not
+    /// notice. It changes nothing in the bucket. `None` when the chain is short, or when
+    /// there is no room for what would make it shorter.
+    pub(crate) async fn fold(
+        &self,
+        rule: Rule,
+        client: &EpochClient,
+        room: &Room,
+    ) -> anyhow::Result<Option<Fold>> {
+        let size = self.size();
+        if !size.too_long(rule.database) {
+            return Ok(None);
+        }
+        let bytes = |from: usize| whole(&self.epochs[from..]).bytes;
+        let from = |base| fold_from(&self.epochs, rule.database, rule.small, base);
+        let mut chosen = (from(rule.base), None);
+        chosen.1 = room.take(bytes(chosen.0)).ok();
+        if chosen.1.is_none() {
+            // Without the base the chain gets no fewer bytes, but fewer epochs and
+            // objects, and these need little room.
+            if size.epochs < MAX_EPOCHS && size.objects <= MAX_OBJECTS {
+                return Ok(None);
+            }
+            let mut without = from(false);
+            let mut file = room.take(bytes(without)).ok();
+            if file.is_none() {
+                while without + 1 < self.epochs.len() && bytes(without) > MEMORY_BYTES {
+                    without += 1;
+                }
+                if bytes(without) <= MEMORY_BYTES {
+                    file = Some((HostFile::from_io(MemoryFile::default()), None));
+                }
+            }
+            chosen = (without, file);
+        }
+        let (from, Some((output, reserved))) = chosen else {
+            return Ok(None);
+        };
+        let spans = self.chain.spans();
+        let first = spans[from].1;
+        let joined = self.plan.iter().filter(|file| file.min_txid >= first);
+        let files: Vec<_> = joined.cloned().collect();
+        if files.len() < 2 {
+            return Ok(None);
+        }
+        let (level, source) = match from {
+            0 => (replica::SNAPSHOT_LEVEL, 0),
+            _ => (FOLD_LEVEL, spans[from - 1].0),
+        };
+        let mut readers = Vec::new();
+        for (epoch, lo) in &spans[from..] {
+            readers.push((*lo, client(*epoch).blocking_range_reader().await?));
+        }
+        let reader = EpochChainReader::new(readers);
+        let now = crate::asyncrt::wall_ms();
+        let last = files[files.len() - 1].max_txid;
+        let joined = crate::asyncrt::blocking(move || {
+            celld_ltx::point::join(&reader, &files, now, source, output)
+        });
+        let object = joined.await.map_err(|error| anyhow!("join: {error}"))??;
+        Ok(Some(Fold {
+            object,
+            level,
+            range: (first, last),
+            below: whole(&self.epochs[..from]),
+            epochs: spans.len() - from,
+            host: room.host.clone(),
+            _reserved: reserved,
+        }))
+    }
+}
+
+/// One object that joins the last epochs of a chain, not in the bucket yet.
 pub(crate) struct Fold {
     object: HostFile,
     level: i32,
-    first: TXID,
+    range: (TXID, TXID),
     /// The chain below the object.
     below: ChainSize,
     /// The epochs that it joins.
     pub epochs: usize,
-    _room: Reserved,
-}
-
-pub(crate) enum Prepared {
-    /// Another fold was quicker.
-    Short(ChainSize),
-    Fold(Fold),
-}
-
-/// Joins the last epochs of the chain into one object, or all of it into a snapshot, the
-/// object that a handoff would leave. Every object it reads is final, and the new one
-/// says what they say, so an owner that opened the cell since then does not notice. It
-/// changes nothing in the bucket, so it can be dropped at any time.
-pub(crate) async fn prepare(
-    store: &dyn ObjectStore,
-    stopped: &Stopped,
-    client: &EpochClient,
-    host: &LtxHost,
-    directory: &Path,
-    budget: &Arc<Budget>,
-) -> anyhow::Result<Prepared> {
-    let (epoch, through) = (stopped.epoch, stopped.through);
-    let epochs = crate::ltx_repl::list_epochs(store, &stopped.prefix, &stopped.cell).await?;
-    let below = epochs.into_iter().filter(|listed| *listed <= epoch);
-    let chain = EpochChain::build(below.map(|e| (e, client(e))).collect()).await?;
-    let spans = chain.spans();
-    ensure!(
-        spans.last().map(|(newest, _)| *newest) == Some(epoch) && chain.max_txid() == through,
-        "the chain ends with t{} and not with t{} of e{epoch}",
-        chain.max_txid().0,
-        through.0,
-    );
-    let plan = replica::calc_restore_plan(&chain, through).await?;
-    ensure!(
-        plan.last().is_some_and(|file| file.max_txid == through),
-        "no plan reaches t{} of e{epoch}",
-        through.0,
-    );
-    // The files of each epoch, which never reach into the next one.
-    let mut sizes = vec![ChainSize::default(); spans.len()];
-    for file in &plan {
-        let span = spans.iter().rposition(|(_, lo)| *lo <= file.min_txid);
-        let size = &mut sizes[span.unwrap_or(0)];
-        *size = size.with(1, file.size.max(0) as u64);
-    }
-    let whole = |sizes: &[ChainSize]| {
-        let sum = |sum: ChainSize, size: &ChainSize| sum.with(size.objects, size.bytes);
-        ChainSize {
-            epochs: sizes.len() as u64,
-            ..sizes.iter().fold(ChainSize::default(), sum)
-        }
-    };
-    let size = whole(&sizes);
-    if !size.too_long(stopped.database) {
-        return Ok(Prepared::Short(size));
-    }
-    // The inputs and the output are on the disk together.
-    let room = |from: usize| budget.reserve(2 * whole(&sizes[from..]).bytes, directory);
-    let from = |base| fold_from(&sizes, stopped.database, stopped.small, base);
-    let (from, room) = match (from(true), room(from(true))) {
-        (from, Ok(room)) => (from, room),
-        // Without the base the chain gets fewer epochs and objects, but no fewer bytes.
-        (0, Err(_)) if size.epochs >= MAX_EPOCHS || size.objects > MAX_OBJECTS => {
-            (from(false), room(from(false))?)
-        }
-        (_, Err(error)) => return Err(error.into()),
-    };
-    let first = spans[from].1;
-    let joined = plan.iter().filter(|file| file.min_txid >= first);
-    let files: Vec<_> = joined.cloned().collect();
-    let scratch = celld_ltx::point::Scratch {
-        directory: Some(directory.to_path_buf()),
-        reads: READS,
-        read_bytes: READ_BYTES,
-    };
-    let now = crate::asyncrt::wall_ms();
-    let (level, source) = match from {
-        0 => (replica::SNAPSHOT_LEVEL, 0),
-        _ => (FOLD_LEVEL, spans[from - 1].0),
-    };
-    let object =
-        celld_ltx::point::merge(&chain, &files, through, now, source, host, &scratch).await?;
-    Ok(Prepared::Fold(Fold {
-        object,
-        level,
-        first,
-        below: whole(&sizes[..from]),
-        epochs: spans.len() - from,
-        _room: room,
-    }))
+    host: LtxHost,
+    _reserved: Option<Reserved>,
 }
 
 impl Fold {
-    /// Puts the object under the last epoch, and returns its bytes and the chain with it.
-    /// A request that nobody waits for can still reach the bucket, so a deletion of the
-    /// cell has to wait for this one.
+    /// Puts the object under the epoch of `client`: the last one that it joins, or one
+    /// after it. Returns its bytes and the chain that ends with it.
     pub(crate) async fn publish(
         self,
         client: ObjectStoreClient,
-        through: TXID,
-        host: LtxHost,
     ) -> anyhow::Result<(u64, ChainSize)> {
+        let (first, last) = self.range;
         let written = client
-            .write_ltx_file_from_file(self.level, self.first, through, self.object, host)
+            .write_ltx_file_from_file(self.level, first, last, self.object, self.host)
             .await
             .map_err(|error| anyhow!("upload the fold: {error}"))?;
         let bytes = written.size.max(0) as u64;

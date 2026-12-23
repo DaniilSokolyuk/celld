@@ -664,43 +664,55 @@ fn bases_only(node: &Node) {
     small.store(100 << 10, Ordering::Relaxed);
 }
 
-/// A facet is deleted while a fold of its chain uploads. An object that arrives after
-/// the deletion would bring its rows back.
+const FACET: &str = "Room:a/facets/f";
+
+/// A facet that is not open uploads nothing. Another node can have its root by then and
+/// delete it, and an object that arrives later would bring it back, or break it when the
+/// epoch that it continues is gone.
 #[test]
-fn a_deleted_facet_does_not_come_back_with_a_late_fold() {
+fn a_facet_makes_its_chain_shorter_only_while_it_opens() {
     run(async {
-        for whole in [false, true] {
-            let mut node = Node::start_for_sleep_as("Room:a/facets/f").await;
-            if whole {
-                bases_only(&node);
-            }
-            node.store.hold_fold.store(true, Ordering::SeqCst);
-            let mut value = 4;
-            while node.ltx.chain_folds.lock().unwrap().is_empty() {
+        for paged in [false, true] {
+            let mut node = Node::start_for_sleep_as(FACET).await;
+            let mut longest = 0;
+            for value in 4..34 {
                 node.write(value..=value);
-                value += 1;
-                let evicted = node.ltx.evict(&node.cell, node.epoch, false, None).await;
+                let image = node.image();
+                let evicted = node.ltx.evict(FACET, node.epoch, false, None).await;
                 evicted.unwrap();
-                node.wake().await;
-                assert!(value < 30, "no fold");
+                assert!(node.ltx.chain_folds.lock().unwrap().is_empty());
+                if paged {
+                    node = node.elsewhere(true);
+                }
+                let objects = node.store.object_puts.load(Ordering::SeqCst);
+                asyncrt::sleep(Duration::from_millis(5)).await;
+                assert_eq!(node.store.object_puts.load(Ordering::SeqCst), objects);
+                node.wake_as(true).await;
+                assert_eq!(node.vfs.is_some(), paged);
+                assert_eq!(node.image(), image);
+                let (epochs, _) = node.chain().await;
+                longest = longest.max(epochs.len());
+                assert_eq!(node.handle().below.size().epochs, epochs.len() as u64);
+                assert!(
+                    node.captured_bytes() < SMALL_IMAGE,
+                    "the first write is small"
+                );
             }
-            node.store.held.notified().await;
-            node.ltx.delete_local(&node.cell, node.epoch);
-            let (ltx, cell) = (node.ltx.clone(), node.cell.clone());
-            let deleted = Arc::new(AtomicBool::new(false));
-            let done = deleted.clone();
-            let deletion = asyncrt::spawn(async move {
-                let result = ltx.delete_streams(&cell).await;
-                done.store(true, Ordering::SeqCst);
-                result
-            });
-            asyncrt::sleep(Duration::from_millis(100)).await;
-            assert!(!deleted.load(Ordering::SeqCst), "it waits for the upload");
-            node.store.release.notify_one();
-            deletion.await.unwrap().unwrap();
-            node.folded().await;
+            assert!((5..=8).contains(&longest), "paged {paged}: {longest}");
+            assert_eq!(node.store.bases.load(Ordering::SeqCst), 0);
+            assert_eq!(node.restored().await.values, values(33));
+
+            // The next owner deletes it, and nobody has an upload under way.
+            node.ltx
+                .evict(FACET, node.epoch, false, None)
+                .await
+                .unwrap();
+            let mut other = node.elsewhere(paged);
+            other.wake_as(true).await;
+            other.ltx.delete_local(FACET, other.epoch);
+            other.ltx.delete_streams(FACET).await.unwrap();
             let left: Vec<_> = node.store.inner.list(None).try_collect().await.unwrap();
-            assert_eq!(left.len(), 0, "whole {whole}: {left:?}");
+            assert_eq!(left.len(), 0, "{left:?}");
         }
     });
 }
@@ -837,27 +849,29 @@ fn a_clean_reload_leaves_an_epoch_that_goes_on_to_the_bucket() {
     });
 }
 
-/// A new base has the plan and the output on the disk of the cells. Without the room for
-/// that the base stays, and only the rows since become one object.
+/// The object of a fold is on the disk of the cells until it is uploaded. Without room
+/// for a new base the base stays, and without any room the small epochs are joined in
+/// memory: how often a cell slept never makes its chain long.
 #[test]
-fn a_disk_without_room_gets_no_new_base() {
+fn a_disk_without_room_makes_no_chain_long() {
     run(async {
-        for (room, folds) in [(100 << 10, [1, 0]), (0, [0, 0])] {
+        for room in [100 << 10, 0] {
             let mut node = Node::start_for_sleep().await;
             let mut disk = crate::node_log::scratch::Budget::from_env();
             (disk.limit, disk.free) = (room, 0);
-            Arc::get_mut(&mut node.ltx).unwrap().fold_disk = Arc::new(disk);
+            Arc::get_mut(&mut node.ltx).unwrap().scratch_budget = Arc::new(disk);
             bases_only(&node);
-            for value in 4..14 {
+            for value in 4..44 {
                 node.write(value..=value);
                 node.sleep().await;
                 node.folded().await;
+                assert!(node.chain().await.0.len() <= 8, "{room} bytes of room");
                 assert!(node.wake().await);
             }
-            let top = celld_ltx::replica::SNAPSHOT_LEVEL;
-            let made = [node.objects_at(top - 1).await, node.objects_at(top).await];
-            assert_eq!(made, folds, "{room} bytes of room");
-            assert_eq!(node.restored().await.values, values(13));
+            assert!(node.folds().await > 2);
+            assert_eq!(node.store.bases.load(Ordering::SeqCst), 0);
+            node.sleep().await;
+            assert_eq!(node.restored().await.values, values(43));
         }
     });
 }

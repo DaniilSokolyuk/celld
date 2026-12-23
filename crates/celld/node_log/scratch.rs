@@ -11,7 +11,8 @@ use std::hash::Hasher as _;
 /// appends of the followed logs need it meanwhile.
 const FREE_BYTES: u64 = 512 << 20;
 
-/// What all recoveries of this node may have on its disk together.
+/// What all recoveries of this node, and the folds of its chains, may have on its disk
+/// together.
 pub(crate) struct Budget {
     used: std::sync::atomic::AtomicU64,
     pub(crate) limit: u64,
@@ -34,13 +35,14 @@ impl Budget {
         self.used.load(Ordering::SeqCst)
     }
 
-    /// Room for `bytes`, until the answer is dropped.
+    /// Room for `bytes` of a fold of a chain, until the answer is dropped. A dead log
+    /// is more urgent, so a quarter of the limit stays free for the recoveries.
     pub(crate) fn reserve(
         self: &Arc<Self>,
         bytes: u64,
         directory: &Path,
     ) -> std::io::Result<Reserved> {
-        self.take(bytes, 0, directory)?;
+        self.take(bytes, self.limit / 4, directory)?;
         Ok(Reserved {
             budget: self.clone(),
             bytes,

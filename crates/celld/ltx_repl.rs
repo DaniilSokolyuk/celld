@@ -1476,9 +1476,10 @@ pub struct LtxRepl {
     whole_image_bytes: AtomicU64,
     /// One fold of a chain at a time.
     fold_turn: Arc<Semaphore>,
-    fold_disk: Arc<crate::node_log::scratch::Budget>,
-    /// The fold that waits or runs, by cell. A deletion of the cell ends it.
-    chain_folds: Arc<Mutex<BTreeMap<String, PendingFold>>>,
+    /// The cells whose fold waits or runs.
+    chain_folds: Arc<Mutex<BTreeSet<String>>>,
+    /// Scratch files on the disk of the cells: of these folds, and of the recoveries.
+    pub(crate) scratch_budget: Arc<crate::node_log::scratch::Budget>,
     /// Woken when a gate ticket arrives, so the ship loop group-commits
     /// without polling.
     dirty_ship: Arc<Notify>,
@@ -1820,7 +1821,7 @@ impl LtxRepl {
             )),
             whole_image_bytes: AtomicU64::new(chain_end::WHOLE_IMAGE_BYTES),
             fold_turn: Arc::new(Semaphore::new(1)),
-            fold_disk: Arc::new(crate::node_log::scratch::Budget::from_env()),
+            scratch_budget: Arc::new(crate::node_log::scratch::Budget::from_env()),
             chain_folds: Arc::default(),
             covered_by_cell: Mutex::new(BTreeMap::new()),
             retired_marks: Mutex::new(BTreeMap::new()),
@@ -2808,6 +2809,7 @@ impl LtxRepl {
                 // opening with a whole-database snapshot. A smaller chain is
                 // cloned: the plan is over the chain's cached listings, so
                 // deciding costs no request.
+                let mut joinable = None;
                 let mut paged_plan = None;
                 if self.paged_restore.load(Ordering::Relaxed) {
                     let plan_started = asyncrt::mono_ms();
@@ -2875,6 +2877,7 @@ impl LtxRepl {
                         objects: plan.len() as u64,
                         bytes: plan.iter().map(|info| info.size.max(0) as u64).sum(),
                     }));
+                    joinable = Some(plan.clone());
                     let reader = celld_ltx::paged::EpochChainReader::new(readers);
                     let source = celld_ltx::paged::PageSource::new(map, Box::new(reader));
                     let name = celld_ltx::paged_vfs::next_registration_name();
@@ -2951,9 +2954,17 @@ impl LtxRepl {
                             objects: stats.plan.objects as u64,
                             bytes: stats.plan.bytes,
                         }));
+                        if is_facet(cell) {
+                            let plan = replica::calc_restore_plan(&chain, TXID(0)).await?;
+                            joinable = Some(plan);
+                        }
                     }
                     info!(cell, from, to = epoch, "restored remote replica");
                     restored = true;
+                }
+                if let Some(plan) = joinable.filter(|_| is_facet(cell)) {
+                    let size = self.fold_opening(cell, epoch, chain, &plan).await;
+                    below = Below::Chain(BucketChain::new(size));
                 }
             }
         }
@@ -3972,7 +3983,6 @@ impl LtxRepl {
         use celld_ltx::object_store::path::Path as ObjPath;
         use futures_util::StreamExt as _;
         use futures_util::TryStreamExt as _;
-        self.end_folds(cell).await;
         self.forget_deleted_tails(cell);
         let base = ObjPath::from(format!("{}cells/{cell}", self.prefix));
         let locations: Vec<_> = self
@@ -4124,86 +4134,71 @@ impl LtxRepl {
         let bytes = bytes.map_or(0, |file| file.len);
         let end = closed
             .end(chain.as_ref(), bytes)
-            .filter(|_| !cell.contains('/'));
+            .filter(|_| !is_facet(cell));
         self.finish_remove_local(cell, epoch, preserve_local, close_result, end);
         if let Some((through, chain)) = chain {
-            if fold && chain.size().too_long(closed.database_bytes) {
+            if fold && !is_facet(cell) && chain.size().too_long(closed.database_bytes) {
                 self.fold_chain(cell, (epoch, through), closed.database_bytes, chain);
             }
         }
         closed.staged
     }
 
+    fn fold_room(&self) -> chain_end::Room {
+        chain_end::Room {
+            host: self.ltx_host.clone(),
+            directory: self.watch.clone(),
+            budget: self.scratch_budget.clone(),
+        }
+    }
+
     /// Make the chain of a cell that has just stopped shorter. A failure keeps it as it
     /// is, and the next stop tries again.
     fn fold_chain(&self, cell: &str, at: (u64, TXID), database: u64, chain: BucketChain) {
-        let pending = PendingFold {
-            cancelled: StopToken::new(),
-            ended: StopToken::new(),
-        };
-        {
-            let mut folds = self.chain_folds.lock().unwrap();
-            // The one before keeps its turn. The chain is shorter after it, and the next
-            // stop looks again.
-            if folds.contains_key(cell) {
-                return;
-            }
-            folds.insert(cell.to_string(), pending.clone());
+        // A fold that waits keeps its turn. The chain is shorter after it, and the next
+        // stop looks again.
+        if !self.chain_folds.lock().unwrap().insert(cell.to_string()) {
+            return;
         }
         let running = RunningFold {
             all: self.chain_folds.clone(),
             cell: cell.to_string(),
-            pending: pending.clone(),
         };
-        let stopped = chain_end::Stopped {
-            prefix: self.prefix.clone(),
-            cell: cell.to_string(),
-            epoch: at.0,
-            through: at.1,
+        let rule = chain_end::Rule {
             database,
             small: self.whole_image_bytes.load(Ordering::Relaxed),
+            base: true,
         };
-        let (store, client) = (self.store.clone(), self.clients_of(cell));
-        let (host, directory) = (self.ltx_host.clone(), self.watch.clone());
-        let (turn, disk) = (self.fold_turn.clone(), self.fold_disk.clone());
+        let (store, prefix, client) = (
+            self.store.clone(),
+            self.prefix.clone(),
+            self.clients_of(cell),
+        );
+        let (turn, room) = (self.fold_turn.clone(), self.fold_room());
         let stop = self.tasks.stop_token();
         self.tasks.spawn_owned("ltx_chain_fold", async move {
-            let _running = running;
+            let cell = running.cell.as_str();
             let started = asyncrt::mono_ms();
             let work = async {
-                let turn = turn.acquire_owned().await?;
+                let _turn = turn.acquire_owned().await?;
                 let store = store.as_ref();
-                let fold =
-                    chain_end::prepare(store, &stopped, &client, &host, &directory, &disk).await?;
-                anyhow::Ok((turn, fold))
+                let listed = chain_end::Listed::read(store, &prefix, cell, at, &client).await?;
+                let Some(fold) = listed.fold(rule, &client, &room).await? else {
+                    return Ok((0, 0, listed.size()));
+                };
+                let joined = fold.epochs;
+                let (bytes, size) = fold.publish(client(at.0)).await?;
+                anyhow::Ok((joined, bytes, size))
             };
-            let prepared = asyncrt::select! {
+            let done = asyncrt::select! {
                 () = stop.stopped() => return,
-                () = pending.cancelled.stopped() => return,
-                prepared = work => prepared,
-            };
-            let mut joined = 0;
-            let done = match prepared {
-                Ok((_, chain_end::Prepared::Short(size))) => Ok((0, size)),
-                Ok((_turn, chain_end::Prepared::Fold(fold))) => {
-                    // From here on a deletion waits.
-                    if pending.cancelled.is_stopped() {
-                        return;
-                    }
-                    joined = fold.epochs;
-                    let publish = fold.publish(client(stopped.epoch), stopped.through, host);
-                    asyncrt::select! {
-                        () = stop.stopped() => return,
-                        done = publish => done,
-                    }
-                }
-                Err(error) => Err(error),
+                done = work => done,
             };
             let elapsed_ms = asyncrt::mono_ms().saturating_sub(started);
-            let (cell, epoch, through) = (stopped.cell, stopped.epoch, stopped.through.0);
+            let (epoch, through) = (at.0, at.1 .0);
             let before = chain.size();
             match done {
-                Ok((bytes, size)) => {
+                Ok((joined, bytes, size)) => {
                     chain.is_folded(size);
                     info!(
                         event = "ltx_chain_fold",
@@ -4235,22 +4230,62 @@ impl LtxRepl {
         });
     }
 
-    /// End the folds of a stream and of every stream below it. One that uploads already
-    /// is waited for: its object could else arrive after the deletion.
-    async fn end_folds(&self, cell: &str) {
-        let below = format!("{cell}/");
-        let folds: Vec<PendingFold> = {
-            let all = self.chain_folds.lock().unwrap();
-            all.iter()
-                .filter(|(stream, _)| *stream == cell || stream.starts_with(&below))
-                .map(|(_, fold)| fold.clone())
-                .collect()
-        };
-        for fold in &folds {
-            fold.cancelled.request_stop();
+    /// Make the chain shorter that `epoch` of a facet is about to continue, under that
+    /// epoch. Its root is here and waits, so a deletion comes later. The base stays: a
+    /// request waits, and without it the chain has no more than twice the pages of the
+    /// database. A failure keeps the chain as it is.
+    async fn fold_opening(
+        &self,
+        cell: &str,
+        epoch: u64,
+        chain: EpochChain<ObjectStoreClient>,
+        plan: &[celld_ltx::FileInfo],
+    ) -> ChainSize {
+        let listed = chain_end::Listed::new(chain, plan.to_vec());
+        let size = listed.size();
+        if !size.too_long(u64::MAX) {
+            return size;
         }
-        for fold in folds {
-            fold.ended.stopped().await;
+        let rule = chain_end::Rule {
+            database: u64::MAX,
+            small: 0,
+            base: false,
+        };
+        let started = asyncrt::mono_ms();
+        let work = async {
+            let client = self.clients_of(cell);
+            match listed.fold(rule, &client, &self.fold_room()).await? {
+                Some(fold) => Ok(Some(fold.publish(client(epoch)).await?)),
+                None => anyhow::Ok(None),
+            }
+        };
+        let elapsed_ms = || asyncrt::mono_ms().saturating_sub(started);
+        match work.await {
+            Ok(Some((bytes, folded))) => {
+                info!(
+                    event = "ltx_chain_fold",
+                    cell,
+                    epoch,
+                    epochs = size.epochs,
+                    objects = size.objects,
+                    chain_bytes = size.bytes,
+                    bytes,
+                    epochs_left = folded.epochs,
+                    elapsed_ms = elapsed_ms(),
+                    "joined the last epochs of the chain that a facet continues"
+                );
+                // The object is in the epoch that opens, which `Below` counts.
+                ChainSize {
+                    epochs: folded.epochs - 1,
+                    ..folded
+                }
+            }
+            Ok(None) => size,
+            Err(error) => {
+                warn!(event = "ltx_chain_fold", cell, epoch, elapsed_ms = elapsed_ms(), %error,
+                    "the chain that a facet continues stays long");
+                size
+            }
         }
     }
 
@@ -6519,24 +6554,20 @@ fn database_pages(host: &LtxHost, path: &Path) -> anyhow::Result<u32> {
     Ok(u32::try_from(bytes / page)?)
 }
 
-/// A fold of a chain that waits or runs.
-#[derive(Clone)]
-struct PendingFold {
-    cancelled: StopToken,
-    ended: StopToken,
+/// The stream of a facet nests under that of its root.
+fn is_facet(cell: &str) -> bool {
+    cell.contains('/')
 }
 
 /// Ends the entry of a fold with its task, whatever ends that.
 struct RunningFold {
-    all: Arc<Mutex<BTreeMap<String, PendingFold>>>,
+    all: Arc<Mutex<BTreeSet<String>>>,
     cell: String,
-    pending: PendingFold,
 }
 
 impl Drop for RunningFold {
     fn drop(&mut self) {
         self.all.lock().unwrap().remove(&self.cell);
-        self.pending.ended.request_stop();
     }
 }
 

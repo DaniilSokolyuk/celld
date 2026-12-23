@@ -144,7 +144,7 @@ async fn source_of<C: ReplicaClient>(
     levels: &[Vec<FileInfo>],
     lo: TXID,
 ) -> Result<Option<u64>> {
-    let first = |files: &[FileInfo]| files.iter().filter(|f| f.min_txid == lo).cloned().last();
+    let first = |files: &[FileInfo]| files.iter().rfind(|f| f.min_txid == lo).cloned();
     let marker = levels[0]
         .iter()
         .find(|f| (f.min_txid, f.max_txid) == (lo, lo));
