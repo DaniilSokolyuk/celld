@@ -58,6 +58,9 @@ use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
 
 #[cfg(test)]
+#[path = "facet_tail_tests.rs"]
+mod facet_tail_tests;
+#[cfg(test)]
 #[path = "l0_retention_tests.rs"]
 mod l0_retention_tests;
 
@@ -2488,6 +2491,25 @@ impl LtxRepl {
         // A paged activation continues its chain from the cut: (last txid of
         // the chain, page count at the cut, newest epoch of the chain).
         let mut continuation: Option<(TXID, u32, u64)> = None;
+        // A facet activates on first use, so the root can leave this node before
+        // its facet folds a tail of its own. The next owner recovers no node log
+        // for a released record, and would open the facet without the rows. Fold
+        // the tails below the stream while this activation holds the authority,
+        // also when a local snapshot spares the restore.
+        if !fresh && !resume_local {
+            let below = format!("{cell}/");
+            let nested: Vec<String> = {
+                let tails = self.dirty_tails.lock().unwrap();
+                tails
+                    .keys()
+                    .filter(|stream| stream.starts_with(&below))
+                    .cloned()
+                    .collect()
+            };
+            for stream in nested {
+                self.fold_dirty_tail(&stream).await?;
+            }
+        }
         if resume_local {
             anyhow::ensure!(
                 is_file(&dst),
@@ -2522,17 +2544,7 @@ impl LtxRepl {
             // listing has never seen. Failing the activation on a failed
             // fold is deliberate: restoring past it would serve a
             // truncated database as read-write (#473).
-            if self.dirty_tails.lock().unwrap().contains_key(cell) {
-                let sink = registered_durability(&self.registration)
-                    .map(|targets| targets.manager.clone())
-                    .ok_or_else(|| {
-                        anyhow!("{cell} has an un-drained bundle tail and no bundle sink")
-                    })?;
-                sink.fold_cell(cell)
-                    .await
-                    .map_err(|error| anyhow!("fold bundle tail for {cell}: {error}"))?;
-                self.dirty_tails.lock().unwrap().remove(cell);
-            }
+            self.fold_dirty_tail(cell).await?;
             let remote_started_mono_ms = asyncrt::mono_ms();
             let source_lookup_started_mono_ms = asyncrt::mono_ms();
             let chain = self.epoch_chain(cell, epoch).await?;
@@ -2905,6 +2917,22 @@ impl LtxRepl {
             restored,
             vfs: paged_vfs_name,
         })
+    }
+
+    /// Move the acknowledged tail that an earlier epoch of `stream` left in the
+    /// node log into the stream's own prefix.
+    async fn fold_dirty_tail(&self, stream: &str) -> anyhow::Result<()> {
+        if !self.dirty_tails.lock().unwrap().contains_key(stream) {
+            return Ok(());
+        }
+        let sink = registered_durability(&self.registration)
+            .map(|targets| targets.manager.clone())
+            .ok_or_else(|| anyhow!("{stream} has an un-drained bundle tail and no bundle sink"))?;
+        sink.fold_cell(stream)
+            .await
+            .map_err(|error| anyhow!("fold bundle tail for {stream}: {error}"))?;
+        self.dirty_tails.lock().unwrap().remove(stream);
+        Ok(())
     }
 
     /// The paged VFS name of a resident activation, when its restore paged.
