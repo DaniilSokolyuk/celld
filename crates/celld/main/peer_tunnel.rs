@@ -21,6 +21,8 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -160,6 +162,44 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
     peer_response(reply)
 }
 
+/// The calls of peers whose answers have not been written. A tunnel is no longer
+/// one of the connections that a stopping node waits for.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
+
+struct Answering;
+
+impl Answering {
+    fn start() -> Self {
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+
+    /// The call lasts until the connection has taken the whole answer.
+    fn until_written(self, reply: HttpReply) -> HttpReply {
+        reply.map(|body| {
+            // Unlike `map_frame`, this keeps the length of the body.
+            body.map_err(move |error| {
+                let _answering = &self;
+                error
+            })
+            .boxed_unsync()
+        })
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        ANSWERING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wait until no peer waits for an answer of this node.
+pub(crate) async fn answers_gone() {
+    while ANSWERING.load(Ordering::SeqCst) > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// One inner request, one call: parse the app request hyper already framed,
 /// dispatch it exactly as the enveloped path did, and let the reply stream
 /// back as an ordinary HTTP response. The connection serves calls until the
@@ -167,7 +207,8 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
 async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
     let service = service_fn(move |mut inner: Request<Incoming>| {
         let app = app.clone();
-        async move {
+        let answering = Answering::start();
+        let call = async move {
             let Some(scope) = inner
                 .headers()
                 .get(SCOPE_HEADER)
@@ -296,7 +337,8 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 answer.headers_mut().append(name, value);
             }
             Ok(peer_response(answer))
-        }
+        };
+        async move { call.await.map(|reply| answering.until_written(reply)) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .serve_connection(upgraded, service)
@@ -581,7 +623,8 @@ pub(crate) const METHOD_HEADER: &str = "x-cells-rpc-method";
 async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
     let service = service_fn(move |inner: Request<Incoming>| {
         let app = app.clone();
-        async move {
+        let answering = Answering::start();
+        let call = async move {
             let Some(scope) = inner
                 .headers()
                 .get(SCOPE_HEADER)
@@ -624,7 +667,8 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             };
             let reply = dispatch_forwarded_rpc(app, scope, name, method, args).await;
             Ok(reply)
-        }
+        };
+        async move { call.await.map(|reply| answering.until_written(reply)) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .serve_connection(upgraded, service)

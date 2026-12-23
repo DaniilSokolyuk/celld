@@ -426,6 +426,13 @@ struct Held {
     channel: Channel,
 }
 
+impl Held {
+    /// The handler has ended, and only its answer waits.
+    fn is_answer(&self) -> bool {
+        self.channel == Channel::Response
+    }
+}
+
 /// One reason that a quiescing cell cannot enter its handoff yet.
 ///
 /// This is a read-only management projection. The core remains the authority
@@ -6182,13 +6189,34 @@ impl State {
         self.pump_release(effects);
     }
 
-    /// Fail every unacknowledged output held on `id` without discarding the
-    /// runtime. A shutdown handoff has already quiesced the cell, and its
-    /// mandatory final durability proof follows before ownership release. The
-    /// caller therefore learns that its write was not acknowledged, while the
-    /// handoff can still prove and preserve that write for a later retry.
+    /// The requests to `id` whose handler has answered and whose answer waits
+    /// for a proof of what it reveals.
+    fn answers_held(&self, id: &str) -> BTreeSet<RequestId> {
+        self.barriers
+            .values()
+            .filter(|barrier| barrier.cell == id)
+            .flat_map(|barrier| {
+                let owner = match &barrier.owner {
+                    GateOwner::Output(held) => Some(held),
+                    GateOwner::Alarm { .. } => None,
+                };
+                owner.into_iter().chain(&barrier.followers)
+            })
+            .filter(|held| held.is_answer())
+            .map(|held| held.request)
+            .collect()
+    }
+
+    /// Fail every output held on `id` that a running handler waits for, without
+    /// discarding the runtime. The handoff cuts those handlers.
+    ///
+    /// An answer stays. Its write has run, and the handoff preserves it, so an
+    /// error would make the client write it again. The proof that it waits for
+    /// is on its way, and the final proof of the cell follows it. The cell takes
+    /// no new requests, so no further answer can join, and a proof that fails or
+    /// is late ends the wait as at any other time.
     fn cancel_cell_outputs(&mut self, id: &str, effects: &mut Vec<Effect>) {
-        let outputs: Vec<OpId> = self
+        let gates: Vec<OpId> = self
             .barriers
             .iter()
             .filter(|(_, barrier)| {
@@ -6196,16 +6224,23 @@ impl State {
             })
             .map(|(op, _)| *op)
             .collect();
-        for op in outputs {
-            let Some(gate) = self.barriers.remove(&op) else {
+        for op in gates {
+            let Some(mut gate) = self.barriers.remove(&op) else {
                 continue;
             };
             let GateOwner::Output(owner) = gate.owner else {
                 unreachable!("only output gates were selected")
             };
-            self.release_held(owner, Err(RequestError::DurabilityUnproven), effects);
-            for follower in gate.followers {
-                self.release_held(follower, Err(RequestError::DurabilityUnproven), effects);
+            let (mut answers, cut): (Vec<Held>, Vec<Held>) = std::iter::once(owner)
+                .chain(std::mem::take(&mut gate.followers))
+                .partition(Held::is_answer);
+            if !answers.is_empty() {
+                gate.owner = GateOwner::Output(answers.remove(0));
+                gate.followers = answers;
+                self.barriers.insert(op, gate);
+            }
+            for held in cut {
+                self.release_held(held, Err(RequestError::DurabilityUnproven), effects);
             }
         }
     }
@@ -6324,10 +6359,12 @@ impl State {
             if !matches!(self.phase(&id), Some(Phase::Resident { .. })) {
                 continue;
             }
+            let answered = self.answers_held(&id);
             let requests = self
                 .active_requests
                 .iter()
-                .filter_map(|(request, cell)| (cell == &id).then_some(*request))
+                .filter(|(request, cell)| *cell == &id && !answered.contains(request))
+                .map(|(request, _)| *request)
                 .collect();
             let cell = self.cells.get_mut(&id).expect("resident cell listed above");
             let alarm = match cell.alarm {

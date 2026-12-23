@@ -471,6 +471,10 @@ pub enum Message {
     /// The process has been told to stop. Its lease says so from now on, also
     /// while it still waits for its turn to hand its cells away.
     Leaving,
+    /// The handoff has given up on the cells that are left. Their answers that
+    /// still wait for a proof are told so, or the caller sees the connection
+    /// break and cannot know that its request ran.
+    HandoffGaveUp,
     /// Stop new internal routing while a clean same-node reload drains. The
     /// request shell has already stopped admission; this closes wake and
     /// service paths that do not pass through the HTTP gate.
@@ -2983,6 +2987,16 @@ impl Actor {
 
     fn handle_message(&mut self, message: Message, out: &mut StepOutput) {
         match message {
+            Message::HandoffGaveUp => {
+                let held = std::mem::take(&mut self.gated_responses);
+                for (key, reply) in held {
+                    if key.channel == Channel::Response {
+                        let _ = reply.send(Err(RequestError::DurabilityUnproven));
+                    } else {
+                        self.gated_responses.insert(key, reply);
+                    }
+                }
+            }
             Message::BeginPreserve => {
                 self.preserving = true;
                 self.drive(Event::BeginPreserve, out);

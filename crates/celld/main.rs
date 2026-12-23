@@ -5954,6 +5954,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     if let Some(keeper) = keeper {
         keeper.abort();
     }
+    if handoff_started && !drained && shutdown_mode == ShutdownMode::Handoff {
+        let _ = app.tx.send(Message::HandoffGaveUp);
+    }
     // The scans ended at the signal, and gave the waker role back. The cells
     // are gone now too, so a peer can look for the alarms that are nobody's.
     let wake_farewell = wake_scans.map(|(scans, ownership)| {
@@ -6099,6 +6102,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         while drain_connections.next().await.is_some() {}
         while connections.next().await.is_some() {}
         while websockets.next().await.is_some() {}
+        peer_tunnel::answers_gone().await;
     };
     flush_shutdown_connections(
         process_deadline,
