@@ -3272,6 +3272,23 @@ impl State {
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
             }
         }
+        // Work that outlived its request can set an alarm after the eviction
+        // asked for its proof, and the report of that alarm comes after the
+        // proof. No wake entry names the alarm yet, so the cell goes on as it
+        // does for a request. A drain has nowhere to put it back.
+        if let Phase::Cleaning {
+            op,
+            cause: StopCause::Evict { .. },
+            ..
+        } = cell.phase
+        {
+            if at_ms.is_some() && !covered && !self.draining {
+                effects.push(Effect::AbandonEvictionStop {
+                    op,
+                    cell: id.to_string(),
+                });
+            }
+        }
         // Runtime observations can arrive before `AlarmFinished`. The alarm
         // handler removes its row before its consuming write is durable, so a
         // direct `None` must not replace `Firing` and delete the wake entry.
@@ -3984,10 +4001,13 @@ impl State {
         cell.requests.remove(&request);
         // A clean-generation resume is node demand, not caller demand. If a
         // joined caller cancels, keep that resume queued so readiness can
-        // still observe its terminal outcome.
+        // still observe its terminal outcome. The startup read of a cell that
+        // still confirms is node demand too: without it the confirmation never
+        // ends, and the node never publishes how many cells it owns.
         if cell.requests.is_empty()
             && !cell.alarm_wake
             && !cell.resume_demand
+            && !cell.confirming
             && cell.phase == Phase::WaitingActivation
         {
             let start = cell.waiting_activation.take();
@@ -4003,6 +4023,7 @@ impl State {
         } else if cell.requests.is_empty()
             && !cell.alarm_wake
             && !cell.resume_demand
+            && !cell.confirming
             && cell.phase == Phase::WaitingCapacity
         {
             let activation = cell.waiting_for.take();
@@ -5853,6 +5874,10 @@ impl State {
                 // the bucket.
                 if cell.is_some_and(Cell::keeps_record) {
                     return refuse(EvictRefusal::CellTransitioning);
+                }
+                // The drain releases this cell in its turn.
+                if self.draining && self.handoffs_in_flight() >= self.config.max_releases {
+                    return refuse(EvictRefusal::ConcurrencyLimit);
                 }
                 let epoch = *epoch;
                 self.release_dormant(id, epoch, false, effects);

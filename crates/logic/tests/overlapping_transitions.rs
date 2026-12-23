@@ -475,3 +475,104 @@ fn a_full_node_gives_up_a_cell_whose_alarm_is_near() {
         Some(Phase::Resident { .. })
     ));
 }
+
+#[test]
+fn a_cancelled_request_does_not_end_the_confirmation_of_its_cell() {
+    let config = Config {
+        max_activations: 1,
+        ..config()
+    };
+    let mut shell = Shell::leased(config);
+    shell.local_cells(&[("a", 3), ("b", 4)]);
+    // The read of "b" waits for the permit of "a", and a caller joins it.
+    let request = 100;
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::RequestAt {
+        request,
+        cell: "b".into(),
+        now_mono_ms,
+    });
+
+    shell.send(Event::Cancel { request });
+
+    assert!(!shell.state.ownership_confirmed());
+    shell.settle();
+    assert!(shell.state.ownership_confirmed());
+}
+
+#[test]
+fn a_release_during_a_drain_counts_against_the_release_bound() {
+    let config = Config {
+        max_releases: 1,
+        max_evictions: 1,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        ..config()
+    };
+    let mut shell = Shell::new(config);
+    for cell in ["a", "b"] {
+        let request = shell.request(cell);
+        shell.finish(request);
+        shell.send(Event::Evict { cell: cell.into() });
+        shell.finish_eviction(cell);
+        assert!(matches!(
+            shell.state.phase(cell),
+            Some(Phase::Dormant { .. })
+        ));
+    }
+    shell.send(Event::ReleaseAll);
+    assert_eq!(shell.state.handoffs_in_flight(), 1);
+
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::EvictRequested {
+        request: 100,
+        cell: "b".into(),
+        release: true,
+        now_mono_ms,
+    });
+
+    assert_eq!(shell.state.handoffs_in_flight(), 1);
+}
+
+/// Work that outlived its request sets an alarm, and its report comes after
+/// the proof of the eviction. No wake entry names the alarm yet.
+#[test]
+fn an_alarm_that_no_entry_covers_takes_the_cell_back_from_its_eviction() {
+    let mut shell = Shell::new(config());
+    let request = shell.request("a");
+    shell.finish(request);
+    shell.send(Event::Evict { cell: "a".into() });
+    let proof = shell.expect("an eviction proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Ok(()),
+    });
+    let stop = shell.expect("the eviction stop", |effect| match effect {
+        Effect::StopRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+
+    let now = shell.tick(1);
+    let observed = |covered| Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: wake::AlarmSnapshot::without_wake(Some(now as i64 + 5_000)),
+        covered,
+        now_ms: now,
+        now_mono_ms: now,
+    };
+    shell.send(observed(false));
+
+    let abandoned = shell.expect("the eviction to be abandoned", |effect| match effect {
+        Effect::AbandonEvictionStop { op, .. } => Some(*op),
+        _ => None,
+    });
+    assert_eq!(abandoned, stop);
+    shell.send(Event::RuntimeStopCancelled { op: stop });
+    shell.settle();
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Resident { .. })
+    ));
+}
