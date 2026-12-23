@@ -260,6 +260,20 @@ pub fn pressure_config_from_environment() -> anyhow::Result<celld_logic::pressur
     Ok(config)
 }
 
+/// What the WebSockets of this node may hold together: a quarter of the memory
+/// at which the node begins to shed cells. The rest is for the isolates and
+/// SQLite, which an idle node of 256 MiB needs already.
+pub(crate) fn socket_memory_bytes() -> usize {
+    let total = total_memory_bytes();
+    // Startup reports a value that is not a number.
+    let explicit = crate::env_vars::optional::<u64>("CELLD_MAX_RSS_MB").unwrap_or(None);
+    let ceiling =
+        |explicit| celld_logic::pressure::PressureConfig::from_limits(total, explicit).high_bytes;
+    // Zero turns the shedding off, not the limit of the sockets.
+    let ceiling = ceiling(explicit).or_else(|| ceiling(None));
+    (ceiling.unwrap_or(1 << 30) / 4) as usize
+}
+
 pub fn local_cache_max_bytes_from_environment() -> anyhow::Result<Option<u64>> {
     let bytes = crate::env_vars::with_default(
         "CELLD_LOCAL_CACHE_MAX_BYTES",
