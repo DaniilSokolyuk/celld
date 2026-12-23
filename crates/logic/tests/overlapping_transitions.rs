@@ -499,3 +499,36 @@ fn a_cancelled_request_does_not_end_the_confirmation_of_its_cell() {
     shell.settle();
     assert!(shell.state.ownership_confirmed());
 }
+
+#[test]
+fn a_release_during_a_drain_counts_against_the_release_bound() {
+    let config = Config {
+        max_releases: 1,
+        max_evictions: 1,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        ..config()
+    };
+    let mut shell = Shell::new(config);
+    for cell in ["a", "b"] {
+        let request = shell.request(cell);
+        shell.finish(request);
+        shell.send(Event::Evict { cell: cell.into() });
+        shell.finish_eviction(cell);
+        assert!(matches!(
+            shell.state.phase(cell),
+            Some(Phase::Dormant { .. })
+        ));
+    }
+    shell.send(Event::ReleaseAll);
+    assert_eq!(shell.state.handoffs_in_flight(), 1);
+
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::EvictRequested {
+        request: 100,
+        cell: "b".into(),
+        release: true,
+        now_mono_ms,
+    });
+
+    assert_eq!(shell.state.handoffs_in_flight(), 1);
+}
