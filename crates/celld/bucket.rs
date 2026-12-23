@@ -33,11 +33,13 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 use object_store::aws::AmazonS3Builder;
+use object_store::aws::AmazonS3ConfigKey;
 use object_store::aws::S3ConditionalPut;
 use object_store::azure::authority_hosts;
 use object_store::azure::AzureConfigKey;
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::gcp::GoogleCloudStorageBuilder;
+use object_store::gcp::GoogleConfigKey;
 use object_store::list::PaginatedListOptions;
 use object_store::list::PaginatedListStore;
 use object_store::path::Path;
@@ -45,6 +47,7 @@ use object_store::path::PathPart;
 use object_store::Attribute;
 use object_store::Attributes;
 use object_store::ClientOptions;
+use object_store::CredentialProvider;
 use object_store::Error;
 use object_store::GetOptions;
 use object_store::GetRange;
@@ -200,6 +203,8 @@ pub struct Bucket {
     /// to. Call sites keep forming unprefixed keys; this type is the one
     /// place that knows where in the bucket a fleet lives.
     pub prefix: String,
+    /// Fetches the credentials alone. `None` where a request needs none.
+    credentials: Option<CredentialCheck>,
 }
 
 /// One page of [`Bucket::common_prefixes_page`].
@@ -330,7 +335,44 @@ pub fn cas_write_did_not_commit(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Whether a failed listing says nothing about the bucket: a failed
+/// Asks whoever issues the credentials of a bucket, and not the bucket.
+type CredentialCheck = Arc<dyn Fn() -> BoxFuture<'static, object_store::Result<()>> + Send + Sync>;
+
+/// The parts of a [`Bucket`] that depend on its backend: `store`, `paginated`,
+/// `cas_store` and `credentials`.
+type Clients = (
+    Arc<dyn ObjectStore>,
+    Arc<dyn PaginatedListStore>,
+    Arc<dyn ObjectStore>,
+    Option<CredentialCheck>,
+);
+
+fn credential_check<C: Send + Sync + 'static>(
+    unsigned: Option<String>,
+    provider: &Arc<dyn CredentialProvider<Credential = C>>,
+) -> Option<CredentialCheck> {
+    if unsigned.is_some_and(|unsigned| unsigned == "true") {
+        return None;
+    }
+    let provider = provider.clone();
+    Some(Arc::new(move || {
+        let provider = provider.clone();
+        Box::pin(async move { provider.get_credential().await.map(|_| ()) })
+    }))
+}
+
+/// Marks an error of the service that issues the credentials of a node with a
+/// cloud role. The bucket was not asked.
+#[derive(Debug)]
+struct NoCredentials;
+
+impl std::fmt::Display for NoCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("fetch the credentials for the bucket")
+    }
+}
+
+/// Whether a failed [`Bucket::validate`] says nothing about the bucket: a failed
 /// connection, a timeout, a 5xx or a request to slow down. A redirect or any
 /// other 4xx is an answer, which a later try does not change: a rejected
 /// credential, a missing bucket, a wrong region.
@@ -339,7 +381,14 @@ pub fn cas_write_did_not_commit(error: &anyhow::Error) -> bool {
 /// status, and keeps its HTTP error type private. The status is only in the
 /// text of the innermost error. A text that this does not know counts as no
 /// answer, so a node waits once more and never exits by mistake.
+///
+/// An error of the service that issues the credentials is no answer of the
+/// bucket either, whatever its status. A metadata service can answer 404 or 403
+/// for a while when a machine or a pod has just got its role.
 pub(crate) fn is_no_answer(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<NoCredentials>().is_some() {
+        return true;
+    }
     if !matches!(error.downcast_ref::<Error>(), Some(Error::Generic { .. })) {
         return false;
     }
@@ -666,6 +715,7 @@ impl Bucket {
             backend: StorageBackend::S3,
             name: "telemetry-test".to_string(),
             prefix,
+            credentials: None,
         }
     }
 
@@ -686,6 +736,7 @@ impl Bucket {
             backend,
             name,
             prefix,
+            credentials: None,
         }
     }
 
@@ -739,6 +790,7 @@ impl Bucket {
             backend: StorageBackend::Local,
             name: database.display().to_string(),
             prefix: String::new(),
+            credentials: None,
         })
     }
 
@@ -807,11 +859,7 @@ impl Bucket {
             retry_timeout: Duration::from_secs(30),
             ..RetryConfig::default()
         };
-        let (store, paginated, cas_store): (
-            Arc<dyn ObjectStore>,
-            Arc<dyn PaginatedListStore>,
-            Arc<dyn ObjectStore>,
-        ) = match backend {
+        let (store, paginated, cas_store, credentials): Clients = match backend {
             StorageBackend::S3 => {
                 // An endpoint can also arrive through the environment:
                 // `AmazonS3Builder::from_env` reads the AWS SDK's standard
@@ -848,11 +896,14 @@ impl Bucket {
                     }
                 }
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let unsigned = builder.get_config_value(&AmazonS3ConfigKey::SkipSignature);
                 let client = Arc::new(builder.build().context("build s3 client")?);
+                let credentials = credential_check(unsigned, client.credentials());
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build s3 cas client")?),
+                    credentials,
                 )
             }
             StorageBackend::Gcs => {
@@ -878,11 +929,14 @@ impl Bucket {
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let unsigned = builder.get_config_value(&GoogleConfigKey::SkipSignature);
                 let client = Arc::new(builder.build().context("build gcs client")?);
+                let credentials = credential_check(unsigned, client.credentials());
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build gcs cas client")?),
+                    credentials,
                 )
             }
             StorageBackend::Azure => {
@@ -907,11 +961,14 @@ impl Bucket {
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let unsigned = builder.get_config_value(&AzureConfigKey::SkipSignature);
                 let client = Arc::new(builder.build().context("build azure client")?);
+                let credentials = credential_check(unsigned, client.credentials());
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build azure cas client")?),
+                    credentials,
                 )
             }
             StorageBackend::Local => {
@@ -925,6 +982,7 @@ impl Bucket {
             backend,
             name: bucket.to_string(),
             prefix,
+            credentials,
         })
     }
 
@@ -1715,7 +1773,16 @@ impl Bucket {
     /// The head_bucket replacement: prove the bucket is reachable and the
     /// credential is accepted with one list page. Scoped to the prefix, so
     /// a credential scoped to it validates too.
+    ///
+    /// The credentials come first, as a step of their own. `object_store` wraps
+    /// a failure to fetch them exactly as it wraps an answer of the bucket. The
+    /// client keeps them, so this is no second request.
     pub async fn validate(&self) -> anyhow::Result<()> {
+        if let Some(fetch) = &self.credentials {
+            fetch()
+                .await
+                .map_err(|error| anyhow!(error).context(NoCredentials))?;
+        }
         let scope = (!self.prefix.is_empty()).then(|| Path::from(self.prefix.as_str()));
         match self.store.list(scope.as_ref()).next().await {
             None | Some(Ok(_)) => Ok(()),
