@@ -475,3 +475,27 @@ fn a_full_node_gives_up_a_cell_whose_alarm_is_near() {
         Some(Phase::Resident { .. })
     ));
 }
+
+#[test]
+fn a_cancelled_request_does_not_end_the_confirmation_of_its_cell() {
+    let config = Config {
+        max_activations: 1,
+        ..config()
+    };
+    let mut shell = Shell::leased(config);
+    shell.local_cells(&[("a", 3), ("b", 4)]);
+    // The read of "b" waits for the permit of "a", and a caller joins it.
+    let request = 100;
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::RequestAt {
+        request,
+        cell: "b".into(),
+        now_mono_ms,
+    });
+
+    shell.send(Event::Cancel { request });
+
+    assert!(!shell.state.ownership_confirmed());
+    shell.settle();
+    assert!(shell.state.ownership_confirmed());
+}
