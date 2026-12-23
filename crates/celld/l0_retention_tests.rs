@@ -322,6 +322,29 @@ fn values(through: i64) -> Vec<i64> {
     (1..=through).collect()
 }
 
+/// The rows of a cell go to the followers and to the bucket as they are captured.
+/// Each checkpoint of the WAL once added an image of the whole database, up to
+/// eight times the rows of a small one, and the cells of a busy node sent theirs in
+/// the same second. That second killed a small pod.
+#[test]
+fn a_steady_writer_ships_its_rows_and_not_its_database() {
+    run(async {
+        let node = Node::start(CELL).await;
+        node.sql("CREATE TABLE blobs (value BLOB);");
+        for _ in 0..800 {
+            node.sql("INSERT INTO blobs VALUES (randomblob(4000));");
+            node.capture();
+        }
+        let meta = Db::meta_path_for_path(node.ltx.db_path(CELL, 1));
+        let files = std::fs::read_dir(celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0));
+        let shipped: u64 = files
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(shipped < 3 * 800 * 4000, "{shipped} bytes for 3200000");
+    });
+}
+
 #[test]
 fn a_fold_deletes_what_it_covers_and_the_cell_goes_on() {
     run(async {

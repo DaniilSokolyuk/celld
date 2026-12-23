@@ -175,11 +175,10 @@ struct SyncInfo {
     reason: String,
 }
 
-/// Databases larger than this many pages (4 MiB at 4 KiB) must outgrow
-/// themselves in the WAL before a TRUNCATE checkpoint, since the checkpoint
-/// ends in a boundary image of the whole database. Smaller ones keep the
-/// absolute `truncate_page_n` threshold.
-const RELATIVE_TRUNCATE_PAGES: u32 = 1024;
+/// A TRUNCATE checkpoint ends in a boundary image of the whole database, so it is
+/// the last resort for a WAL that no PASSIVE checkpoint could restart. The WAL has
+/// to outgrow this many pages (4 MiB at 4 KiB) and the database itself.
+const MIN_TRUNCATE_PAGES: u32 = 1024;
 
 /// A SQLite database managed for replication.
 ///
@@ -1827,21 +1826,17 @@ impl Db {
 
         // Priority 1: emergency TRUNCATE (blocking) on the *original* logical
         // size. A truncate ends in a boundary image of the whole database
-        // (see `checkpoint`). For a small database that image is the cheap
-        // price the threshold was tuned for, so below `RELATIVE_TRUNCATE_PAGES`
-        // the threshold is absolute, as upstream's. Above it the WAL must also
-        // have grown past the database before a truncate: the image then costs
-        // at most what the WAL it replaces did, and the chain stays within 2x
-        // of the writes. A fixed threshold made a 1MB-row whale pay a
-        // database-sized capture every write, and its chain grew as the
-        // square of its size.
+        // (see `checkpoint`), which is read into memory, shipped to the
+        // followers and uploaded. The WAL must therefore have grown past the
+        // database: the image then costs at most what the WAL it replaces did,
+        // and the chain stays within 2x of the writes. A fixed threshold made
+        // every write of a large database pay an image, and the cells of a node
+        // that fill their WALs at one pace pay theirs in the same second.
+        // Below, a PASSIVE checkpoint restarts the WAL without an image.
         if self.truncate_page_n > 0 {
-            let relative = if self.last_db_pages > RELATIVE_TRUNCATE_PAGES {
-                self.last_db_pages
-            } else {
-                0
-            };
-            let threshold = self.truncate_page_n.max(relative);
+            let threshold = (self.truncate_page_n)
+                .max(MIN_TRUNCATE_PAGES)
+                .max(self.last_db_pages);
             if orig_wal_size >= calc_wal_size(self.page_size, threshold) {
                 return self.checkpoint(CheckpointMode::Truncate);
             }

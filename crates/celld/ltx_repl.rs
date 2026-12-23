@@ -662,7 +662,7 @@ pub(crate) struct LtxConfig {
     /// The chain size, in bytes, from which a restore pages instead of
     /// cloning (`CELLD_LTX_PAGED_MIN_MB`).
     pub(crate) paged_min_bytes: u64,
-    /// The TRUNCATE checkpoint threshold of a non-Queue cell, 0 to disable
+    /// The checkpoint threshold of a non-Queue cell, 0 for the one of `Db` and no
     /// truncation (`CELLD_LTX_TRUNCATE_PAGES`).
     pub(crate) truncate_pages: u32,
 }
@@ -1096,16 +1096,11 @@ const SNAPSHOT_BYTES_PER_MS: u64 = 8 * 1024;
 /// can raise it via `CELLD_LTX_DURABILITY_TIMEOUT_SECS`.
 const DEFAULT_DURABILITY_TIMEOUT_SECS: u64 = 10;
 
-/// The TRUNCATE checkpoint threshold, in pages. Chosen from a measured
-/// threshold curve (2026-08-26): the read per sync is flat from 64 to 128
-/// pages (~68 KB against ~2.4 MB untruncated) and 128 pays half the
-/// boundary snapshots of 64, while 256 and above let the stale-tail reads
-/// back in. A 512 KB WAL cap keeps every capture's read small for the price
-/// of one boundary snapshot of the database per checkpoint cycle — which is
-/// only a small-cell price: the Db also requires the WAL to outgrow the
-/// database before it truncates, so a whale pays that image once per
-/// database's worth of writes, not once per 512 KB (its chain grew as the
-/// square of its size on the 2026-09-02 fleet before that bound).
+/// The size of the WAL, in pages, at which it starts over. A PASSIVE checkpoint
+/// does that, and only what was written leaves the node. When a reader keeps it
+/// from that, a TRUNCATE checkpoint follows once the WAL has outgrown 4 MiB and the
+/// database (`Db::checkpoint_if_needed`), because it adds an image of the whole
+/// database. 128 pages keep the WAL of a cell at about 512 KiB.
 const DEFAULT_TRUNCATE_PAGES: u32 = 128;
 
 /// The chain size from which a restore pages, in MiB. A clone of this much
@@ -1441,14 +1436,9 @@ pub struct LtxRepl {
     /// turning it on is the operator's decision, not a side effect of an
     /// upgrade.
     epoch_gc_grace_ms: Option<u64>,
-    /// The cell's TRUNCATE checkpoint threshold. Passive checkpoints never
-    /// shrink the WAL FILE, so after every periodic restart the capture's
-    /// tail read spans the stale high-water region — ~350 KB per sync on
-    /// the fleet ledger at the upstream threshold. `DEFAULT_TRUNCATE_PAGES`
-    /// unless `CELLD_LTX_TRUNCATE_PAGES` overrides it; 0 disables
-    /// truncation (the upstream behavior). Queue cells always disable it
-    /// because each truncate boundary emits a full image of their unbounded
-    /// backlog.
+    /// The cell's checkpoint threshold: `DEFAULT_TRUNCATE_PAGES` unless
+    /// `CELLD_LTX_TRUNCATE_PAGES` overrides it. 0 leaves the threshold of `Db`, 1000
+    /// pages, and disables truncation. Queue cells always have that.
     truncate_pages: Option<u32>,
 }
 
@@ -2366,12 +2356,8 @@ impl LtxRepl {
             .split_once(':')
             .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS);
         if queue {
-            // A Queue database grows with its backlog. A fixed WAL threshold
-            // therefore turns every TRUNCATE boundary into an allocation and
-            // LTX object proportional to every undelivered message (#472).
-            // PASSIVE checkpoints still backfill the database, and the sparse
-            // capture path reads the live tail without retaining the stale WAL
-            // region, so Queue cells do not need that small-cell tradeoff.
+            // A Queue database grows with its backlog, and a truncation would
+            // add an image of every undelivered message (#472).
             Some(0)
         } else {
             self.truncate_pages
@@ -2771,6 +2757,9 @@ impl LtxRepl {
             let mut db = open_db(ltx_host)?;
             if let Some(pages) = truncate_pages {
                 db.truncate_page_n = pages;
+                if pages > 0 {
+                    db.min_checkpoint_page_n = db.min_checkpoint_page_n.min(pages);
+                }
             }
             let marker = match continuation {
                 Some((txid, commit, from)) => {
