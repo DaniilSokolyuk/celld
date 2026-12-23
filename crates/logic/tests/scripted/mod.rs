@@ -92,6 +92,7 @@ impl Shell {
         });
         shell.send(Event::NodeLeaseCasCompleted {
             op,
+            now_ms: now,
             now_mono_ms: now,
             result: Ok(LeaseCasOutcome::Applied { etag: "e".into() }),
             stamped_log_state: None,

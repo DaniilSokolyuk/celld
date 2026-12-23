@@ -2459,19 +2459,24 @@ impl State {
         &mut self,
         pending: PendingNodeLease,
         record: NodeLeaseRecord,
-        now_mono_ms: u64,
+        (now_ms, now_mono_ms): (u64, u64),
         effects: &mut Vec<Effect>,
     ) {
         // The record just published expires at `anchor + ttl`. A round trip
         // that outlived that window landed a lease which is already dead to
         // every peer reading the bucket, so this process must not act on it.
-        let expired = now_mono_ms.saturating_sub(pending.anchor_mono_ms) >= pending.spec.ttl_ms;
+        // The wall clock counts too: the monotonic one stands still while the
+        // machine is suspended, and peers judge the published expiry.
+        let expired = now_ms >= record.expires_ms
+            || now_mono_ms.saturating_sub(pending.anchor_mono_ms) >= pending.spec.ttl_ms;
         match &pending.prior {
             // A renewal only preserves authority if it lands while the PRIOR
             // lease is still valid. Losing that continuity means peers were
             // already entitled to seize this node's cells.
             Some(prior) => {
-                if expired || now_mono_ms.saturating_sub(prior.last_ok_mono_ms) >= prior.spec.ttl_ms
+                if expired
+                    || now_ms >= prior.record.expires_ms
+                    || now_mono_ms.saturating_sub(prior.last_ok_mono_ms) >= prior.spec.ttl_ms
                 {
                     self.fence_node(HaltReason::NodeLeaseExpired, effects);
                     return;
@@ -2647,7 +2652,7 @@ impl State {
                 }
             }
             Ok(Some(record)) if same_node_lease(&record, &pending.desired) => {
-                self.complete_node_lease_write(pending, record, now_mono_ms, effects);
+                self.complete_node_lease_write(pending, record, (now_ms, now_mono_ms), effects);
             }
             Ok(Some(record))
                 if pending
@@ -2779,7 +2784,7 @@ impl State {
     fn node_lease_cas_completed(
         &mut self,
         op: OpId,
-        now_mono_ms: u64,
+        (now_ms, now_mono_ms): (u64, u64),
         result: Result<LeaseCasOutcome, Failure>,
         stamped_log_state: Option<crate::log_tier::LogState>,
         effects: &mut Vec<Effect>,
@@ -2810,7 +2815,7 @@ impl State {
                 // readback compares the bucket's truth against a stale
                 // belief and self-fences a healthy node.
                 record.log_state = stamped_log_state;
-                self.complete_node_lease_write(pending, record, now_mono_ms, effects);
+                self.complete_node_lease_write(pending, record, (now_ms, now_mono_ms), effects);
             }
             Ok(LeaseCasOutcome::Rejected) => {
                 // A rejected renewal is NOT proof of usurpation: an earlier
@@ -6943,6 +6948,7 @@ fn event_now_ms(event: &Event) -> Option<u64> {
     match event {
         Event::StartNodeLease { now_ms, .. }
         | Event::SelfNodeLeaseRead { now_ms, .. }
+        | Event::NodeLeaseCasCompleted { now_ms, .. }
         | Event::OwnerRead { now_ms, .. }
         | Event::NodeLeaseRead { now_ms, .. }
         | Event::TimerFired { now_ms, .. }
@@ -7018,12 +7024,17 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         } => state.read_self_node_lease(op, now_ms, now_mono_ms, result, &mut effects),
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms,
             now_mono_ms,
             result,
             stamped_log_state,
-        } => {
-            state.node_lease_cas_completed(op, now_mono_ms, result, stamped_log_state, &mut effects)
-        }
+        } => state.node_lease_cas_completed(
+            op,
+            (now_ms, now_mono_ms),
+            result,
+            stamped_log_state,
+            &mut effects,
+        ),
         Event::LocalCellsRead { result } => state.local_cells_read(result, &mut effects),
         Event::TimerFired {
             timer,
