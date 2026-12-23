@@ -507,6 +507,42 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
     });
 }
 
+/// A supervisor, or a probe that is shorter than the grace, kills a node while
+/// it waits for a follower that is gone for good. The next start must go on
+/// with the wait, or the node never runs again.
+#[test]
+fn a_node_that_is_killed_while_it_waits_for_a_follower_starts_in_the_end() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
+        let record = serde_json::json!({
+            "node": "node", "addr": "127.0.0.1:1", "expires_ms": 1,
+            "ownership_index_generation": "g1",
+            "log": { "state": "open", "epoch": 1, "ensemble": ["gone"],
+                     "tiered": 0, "active": true },
+        });
+        let record = serde_json::to_vec(&record).unwrap();
+        bucket.put("nodes/node.json", record).await.unwrap();
+
+        // The shortest grace, 20 seconds, needs a lease under 7.
+        let env = [("CELLD_TTL_MS", "5000")];
+        for start in 1.. {
+            let (mut child, log) = Node::spawn(root.path(), "node", &env);
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            child.kill().await.unwrap();
+            let log = log.lock().unwrap().clone();
+            if log.contains("celld listening on ") {
+                assert!(start > 2, "the node did not wait: {log}");
+                break;
+            }
+            assert!(log.contains("1 member(s) undecided"), "{log}");
+            assert!(start < 8, "{log}");
+        }
+        assert_eq!(store.count("%log/node/g1.e1.loss.json"), 1);
+    });
+}
+
 /// Every time a cell comes to memory it opens an epoch, and its owner deletes
 /// the old ones while the cell stays there. Under bundles its own epoch is not
 /// listed before a fold, so the first look cannot delete. A visit of a minute
