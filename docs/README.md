@@ -673,7 +673,16 @@ cell; an ordinary eviction keeps it. The command merges the history up to the
 point into one snapshot and writes it as an epoch of its own, above every other,
 with which the next owner starts. It deletes nothing: the command prints the
 point before the restore, and a restore to that point undoes it, for as long as
-epoch GC keeps those objects.
+epoch GC keeps those objects: at least `CELLD_LTX_RETENTION_SECS` from the
+restore. If the node of the cell is gone or has restarted, send the cell a
+request first, and then evict it from the node that opened it.
+
+Only the database of the object itself goes back. Its facets have databases of
+their own, whose transactions the bucket cannot match to one of the object, so
+the command refuses a cell with facets. `--root-only` restores such an object
+and leaves its facets as they are. A facet that was deleted after the point does
+not come back. A KV value above 1 MiB is an object beside the database of its
+namespace, and one that was replaced or deleted after the point can be gone.
 
 If the cell is opened while the command works, the command fails and says
 whether anything changed. If the command stops half way, the cell opens as it
