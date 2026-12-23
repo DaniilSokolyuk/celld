@@ -3356,7 +3356,8 @@ impl State {
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
                 epoch
             }
-            Phase::Fenced => {
+            // The node that owns the cell now fires its alarm.
+            Phase::Fenced | Phase::Remote { .. } => {
                 cell.alarm = None;
                 self.cells.insert(id.to_string(), cell);
                 return;
