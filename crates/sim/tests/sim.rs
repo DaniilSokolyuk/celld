@@ -1,5 +1,5 @@
 use celld_sim::known::excused;
-use celld_sim::{run, Faults, Mutation, Operator, Outcome, SimConfig};
+use celld_sim::{run, Faults, Memory, Mutation, Operator, Outcome, SimConfig};
 
 /// How many runs the long tests make at once.
 const THREADS: usize = 4;
@@ -236,6 +236,60 @@ fn a_rolling_update_of_pods_without_a_disk_loses_nothing() {
     assert!(replaced > 60, "only {replaced} pods were replaced");
     assert!(acked > 5_000, "only {acked} writes were acknowledged");
     assert!(proofs > 500, "only {proofs} proofs came from the fleet");
+}
+
+/// A rolling update of `nodes` pods, one old pod away before its new one
+/// starts. Returns the pods replaced and the longest wait at a readiness gate.
+fn update(nodes: usize, memory: Memory) -> (u64, u64) {
+    let (mut replaced, mut longest) = (0, 0);
+    for seed in 0..12 {
+        let rollout = SimConfig::rollout(seed);
+        let config = SimConfig {
+            nodes,
+            memory: Some(memory),
+            operator: Operator {
+                surge: false,
+                pod_start_ms: (500, 3_000),
+                ..rollout.operator.clone()
+            },
+            ..rollout
+        };
+        let outcome = run(seed, &config);
+        // A node that sheds on cache opens no other cell, so requests for one
+        // can fail for as long as the large database is open.
+        let unserved = ["liveness", "alarm-not-fired"];
+        let broken: Vec<_> = (outcome.violations.iter())
+            .filter(|v| !(memory.page_cache && unserved.contains(&v.kind)))
+            .collect();
+        assert!(broken.is_empty(), "seed {seed}: {broken:?}");
+        assert_eq!(outcome.panic, None, "seed {seed}");
+        assert_eq!(outcome.stats.fleet_losses, 0, "seed {seed}");
+        replaced += outcome.stats.replaced;
+        longest = longest.max(outcome.stats.longest_gate_ms);
+    }
+    (replaced, longest)
+}
+
+#[test]
+fn a_new_pod_does_not_wait_for_the_page_cache_of_its_neighbours() {
+    let memory = Memory {
+        page_cache: true,
+        ..Memory::with_room(8)
+    };
+    for nodes in [2, 3, 5] {
+        let (replaced, longest) = update(nodes, memory);
+        assert!(longest < 30_000, "{nodes} nodes: waited {longest} ms");
+        assert!(replaced > 60, "{nodes} nodes: only {replaced} replaced");
+    }
+}
+
+#[test]
+fn a_new_pod_of_a_pair_does_not_wait_for_a_full_neighbour() {
+    for room in [1, 3] {
+        let (replaced, longest) = update(2, Memory::with_room(room));
+        assert!(longest < 30_000, "room {room}: waited {longest} ms");
+        assert!(replaced > 60, "room {room}: only {replaced} replaced");
+    }
 }
 
 #[test]

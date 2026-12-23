@@ -16,6 +16,7 @@ pub struct Sample {
     pub in_use_bytes: u64,
     pub cgroup_working_set_bytes: Option<u64>,
     pub cgroup_current_bytes: Option<u64>,
+    pub cgroup_unreclaimable_bytes: Option<u64>,
 }
 
 /// The resident set size and the memory a cell holds, together.
@@ -27,6 +28,7 @@ pub fn sample() -> Sample {
         in_use_bytes: rss_bytes.saturating_sub(allocator_slack_bytes()),
         cgroup_working_set_bytes: cgroup.map(|memory| memory.working_set_bytes),
         cgroup_current_bytes: cgroup.map(|memory| memory.current_bytes),
+        cgroup_unreclaimable_bytes: cgroup.map(|memory| memory.unreclaimable_bytes),
     }
 }
 
@@ -34,6 +36,7 @@ pub fn sample() -> Sample {
 struct CgroupMemory {
     current_bytes: u64,
     working_set_bytes: u64,
+    unreclaimable_bytes: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -68,7 +71,7 @@ fn cgroup_memory() -> Option<CgroupMemory> {
     None
 }
 
-#[cfg(any(target_os = "linux", all(test, celld_internal_tests)))]
+#[cfg(any(target_os = "linux", test))]
 fn memory_stat_value(stat: &str, key: &str) -> Option<u64> {
     stat.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
@@ -78,7 +81,7 @@ fn memory_stat_value(stat: &str, key: &str) -> Option<u64> {
     })
 }
 
-#[cfg(any(target_os = "linux", all(test, celld_internal_tests)))]
+#[cfg(any(target_os = "linux", test))]
 fn cgroup_memory_from_stat(current_bytes: u64, stat: &str, inactive_key: &str) -> CgroupMemory {
     let inactive_file_bytes = memory_stat_value(stat, inactive_key)
         .or_else(|| {
@@ -87,14 +90,31 @@ fn cgroup_memory_from_stat(current_bytes: u64, stat: &str, inactive_key: &str) -
                 .flatten()
         })
         .unwrap_or_default();
+    // The files are separate kernel snapshots. If the inactive charge
+    // races above the earlier current charge, using zero would hide all
+    // active memory from the ordinary pressure and rollout gates.
+    let working_set_bytes = current_bytes
+        .checked_sub(inactive_file_bytes)
+        .unwrap_or(current_bytes);
+    // A database that is read twice is active file cache, and the kernel takes
+    // that back too: at the limit it moves active pages to the inactive list
+    // and drops them. Only a page that still has to reach the disk is not
+    // free yet. Memory of a tmpfs is on neither list, so it stays charged.
+    let [active, dirty, writeback] = if inactive_key == "total_inactive_file" {
+        ["total_active_file", "total_dirty", "total_writeback"]
+    } else {
+        ["active_file", "file_dirty", "file_writeback"]
+    }
+    .map(|key| memory_stat_value(stat, key).unwrap_or_default());
     CgroupMemory {
         current_bytes,
-        // The files are separate kernel snapshots. If the inactive charge
-        // races above the earlier current charge, using zero would hide all
-        // active memory from the ordinary pressure and rollout gates.
-        working_set_bytes: current_bytes
-            .checked_sub(inactive_file_bytes)
-            .unwrap_or(current_bytes),
+        working_set_bytes,
+        unreclaimable_bytes: working_set_bytes
+            .checked_sub(active)
+            .unwrap_or(working_set_bytes)
+            .saturating_add(dirty)
+            .saturating_add(writeback)
+            .min(working_set_bytes),
     }
 }
 
@@ -338,4 +358,55 @@ pub fn tune_allocator() {
 #[cfg(all(test, celld_internal_tests))]
 mod internal_tests {
     include!(env!("CELLD_INTERNAL_MEMORY_TESTS"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cgroup_memory_from_stat;
+
+    #[test]
+    fn file_cache_is_reclaimable_whether_it_is_active_or_not() {
+        for (stat, key, working_set, unreclaimable) in [
+            // A database read twice, with shared memory beside it.
+            (
+                "file 850\nshmem 50\nactive_file 600\ninactive_file 200\n",
+                "inactive_file",
+                800,
+                200,
+            ),
+            // Pages that are not on the disk yet.
+            (
+                "active_file 600\ninactive_file 200\nfile_dirty 70\nfile_writeback 30\n",
+                "inactive_file",
+                800,
+                300,
+            ),
+            (
+                "inactive_file 500\nfile_dirty 500\n",
+                "inactive_file",
+                500,
+                500,
+            ),
+            // cgroup v1 has the sums of the whole hierarchy.
+            (
+                "active_file 1\ntotal_active_file 600\ntotal_inactive_file 200\ntotal_dirty 40\n",
+                "total_inactive_file",
+                800,
+                240,
+            ),
+            // The two files are read one after the other.
+            (
+                "active_file 900\ninactive_file 200\n",
+                "inactive_file",
+                800,
+                800,
+            ),
+            ("", "inactive_file", 1000, 1000),
+        ] {
+            let memory = cgroup_memory_from_stat(1000, stat, key);
+            assert_eq!(memory.current_bytes, 1000);
+            assert_eq!(memory.working_set_bytes, working_set, "{stat:?}");
+            assert_eq!(memory.unreclaimable_bytes, unreclaimable, "{stat:?}");
+        }
+    }
 }

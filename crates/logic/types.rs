@@ -219,7 +219,7 @@ pub struct CapacityPeer {
     /// `None` from a peer that predates the field.
     pub in_use_bytes: Option<u64>,
     pub pressured: bool,
-    /// Whether every configured memory measurement is below its low
+    /// Whether the memory that the kernel cannot take back is below every low
     /// watermark. `None` from a peer that predates this field.
     pub memory_headroom: Option<bool>,
     /// Cold routes that have not finished on this peer.

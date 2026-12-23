@@ -117,13 +117,19 @@ pub struct SimConfig {
 /// plus `heap` for every V8 heap its cells' realms live in, plus `cell` for
 /// every database it holds open: a cell's realm and its pages. The machine has `total`, so the core's ceiling is 80% of it and its
 /// absolute cap 95% (`PressureConfig::from_limits`). A process's RSS is its
-/// in-use memory: no allocator slack, no cgroup and no containers.
+/// in-use memory: no allocator slack and no containers.
 #[derive(Clone, Copy, Debug)]
 pub struct Memory {
     pub total: u64,
     pub base: u64,
     pub heap: u64,
     pub cell: u64,
+    /// The database of the first cell is larger than the machine. A process
+    /// that has it open runs in a memory cgroup that the kernel fills with
+    /// pages of that file, as it does for every file, up to just below the
+    /// limit. It takes them back when the process needs the memory. Without
+    /// this the core sees no cgroup.
+    pub page_cache: bool,
 }
 
 impl Memory {
@@ -143,6 +149,7 @@ impl Memory {
             base,
             heap,
             cell,
+            page_cache: false,
         }
     }
 }
@@ -393,6 +400,9 @@ pub struct Operator {
     pub killed: f64,
     /// How long a new pod takes to start.
     pub pod_start_ms: (u64, u64),
+    /// A pod is ready only once its readiness gate has opened
+    /// (`world/drain.rs`): no client and no rollout sees it before.
+    pub gated: bool,
 }
 
 /// What goes wrong, and how often. Rates are per simulated minute across
@@ -603,6 +613,7 @@ impl SimConfig {
                 replacements: 30.0,
                 surge: r.chance(0.5),
                 pod_start_ms: *r.pick(&[(500, 3_000), (10_000, 20_000)]).unwrap(),
+                gated: true,
                 ..Operator::default()
             },
             ..Self::calm()
@@ -853,6 +864,10 @@ pub struct Stats {
     pub handed_off: u64,
     /// Pods replaced by one with a new name and an empty disk.
     pub replaced: u64,
+    /// The longest time a pod held its lease and was not ready.
+    pub longest_gate_ms: u64,
+    /// The time without a ready pod, after the first one was ready.
+    pub dark_ms: u64,
     /// Alarm handlers that outlived the operation deadline, and those that
     /// the core gave up and the shell ended.
     pub long_alarms: u64,

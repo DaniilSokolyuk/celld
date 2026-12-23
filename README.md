@@ -366,7 +366,9 @@ a cell stops, so a hibernated cell does not hold its storage cache in RSS. The
 A separate absolute cap applies to the complete cgroup charge at 95% of the
 available memory. celld uses the process RSS when it cannot read a cgroup
 charge. The cap protects the node when shedding cannot return a kernel charge.
-The node logs a warning when the cap applies. The cap is a share of the
+The node logs a warning when the cap applies. The cache of a database larger
+than the memory reaches the cap too: the node then sheds and opens no other
+cell, but it keeps its `memory_headroom`. The cap is a share of the
 available memory, not a share of the threshold. Therefore, a
 `CELLD_MAX_RSS_MB` value at or above 95% makes the cap the effective limit, and
 celld reports the decision at startup.

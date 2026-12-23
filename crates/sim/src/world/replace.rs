@@ -7,7 +7,8 @@
 //! led, unless it sealed that log itself, waits for a peer to recover it.
 //!
 //! One pod at a time: the next replacement waits until every pod of the fleet
-//! is up and holds its node lease, and until the new one finds no log of a dead
+//! is up, holds its node lease and has opened its readiness gate
+//! (`Operator::gated`), and until the new one finds no log of a dead
 //! pod that needs another one (`node_log/last_copy.rs`). With `Operator::surge` the new pod is ready before the old one stops.
 //! A share of the old pods (`Operator::killed`) dies at once, as a pod whose
 //! machine is lost, instead of draining.
@@ -53,10 +54,13 @@ impl World {
     }
 
     /// What a readiness probe sees of a pod.
-    fn pod_ready(&self, node: usize) -> bool {
+    pub(super) fn pod_ready(&self, node: usize) -> bool {
         let m = &self.machines[node];
         (m.proc.as_ref()).is_some_and(|p| {
-            p.shutdown.is_none() && p.paused_until.is_none() && p.state.node_authoritative()
+            p.shutdown.is_none()
+                && p.paused_until.is_none()
+                && p.state.node_authoritative()
+                && self.gate_open(node)
         })
     }
 

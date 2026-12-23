@@ -50,6 +50,7 @@ fn wait(shell: &mut Shell, ms: u64) {
         in_use_bytes: 0,
         cgroup_working_set_bytes: None,
         cgroup_current_bytes: None,
+        cgroup_unreclaimable_bytes: None,
         container_reserved_bytes: 0,
     };
     shell.send(Event::LoadSampled { load, now_mono_ms });

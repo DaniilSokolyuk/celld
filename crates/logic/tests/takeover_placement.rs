@@ -51,6 +51,7 @@ fn pressured(name: &str) -> Shell {
             in_use_bytes: 200,
             cgroup_working_set_bytes: None,
             cgroup_current_bytes: None,
+            cgroup_unreclaimable_bytes: None,
             container_reserved_bytes: 0,
         },
         now_mono_ms,

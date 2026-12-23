@@ -10,6 +10,14 @@ use super::handoff::Answer;
 use super::replicator::Disk;
 use super::{shutdown, Pending, Process, Work, World, LOAD_SAMPLE_MS, PEER_PROTOCOL};
 
+/// The charge of a memory cgroup, and what is left of it without the
+/// inactive file pages.
+#[derive(Clone, Copy)]
+struct Cgroup {
+    current: u64,
+    working_set: u64,
+}
+
 impl World {
     /// The supervisor boots a process on `node`. In the fleet posture the
     /// boot first recovers its predecessor's log (`node_log`).
@@ -90,12 +98,15 @@ impl World {
             m.base + m.heap * heaps + m.cell * open + surge
         });
         self.machines[node].proc_mut().memory = memory;
+        let cgroup = self.cgroup(node, memory);
         let load = pressure::Load {
             resident_cells: self.machines[node].proc().state.occupied(),
             rss_bytes: memory,
             in_use_bytes: memory,
-            cgroup_working_set_bytes: None,
-            cgroup_current_bytes: None,
+            cgroup_working_set_bytes: cgroup.map(|c| c.working_set),
+            cgroup_current_bytes: cgroup.map(|c| c.current),
+            // Its file pages are clean.
+            cgroup_unreclaimable_bytes: cgroup.map(|_| memory),
             container_reserved_bytes: 0,
         };
         let event = Event::LoadSampled {
@@ -114,6 +125,24 @@ impl World {
         self.judge_reopen(node);
         self.judge_zombie(node);
         self.judge_resolved(node);
+    }
+
+    /// What the memory cgroup of the process shows (`Memory::page_cache`).
+    fn cgroup(&self, node: usize, memory: u64) -> Option<Cgroup> {
+        let m = self.config.memory.filter(|m| m.page_cache)?;
+        let big = (self.machines[node].proc().replicas.keys()).any(|(cell, _)| cell == "c0");
+        // The kernel takes file pages back at the limit, so the charge stays
+        // just below it. It keeps up to three active file pages for each
+        // inactive one on a machine of 1 GiB.
+        let file = if big {
+            (m.total / 100 * 97).saturating_sub(memory)
+        } else {
+            0
+        };
+        Some(Cgroup {
+            current: memory + file,
+            working_set: memory + file / 4 * 3,
+        })
     }
 
     /// The process on `node` dies. Its open databases stay on disk as it

@@ -91,10 +91,40 @@ pub fn joining_contributes_successor_capacity(
         })
 }
 
+/// Whether the memory of `peer` holds back the readiness of the joining `node`.
+///
+/// The next donor needs somewhere to put its cells, so a joining node without
+/// room always waits. For the memory of another node it waits only where that
+/// can help:
+///
+/// - In a pair the other node is the next donor, and the joining one its only
+///   successor. The donor's own room serves nobody, and it can stay full until
+///   it is replaced, which waits for this readiness.
+/// - In a larger fleet the other nodes are successors too, so it waits for
+///   them. A peer with headroom that sheds all the same has only file cache in
+///   its way. That cache stays for as long as a database is open, so waiting
+///   does not help, and the joining node can take the cells instead.
+fn waits_for_memory(
+    peer: &crate::CapacityPeer,
+    node: &str,
+    live: &[&crate::CapacityPeer],
+    joining_can_absorb: bool,
+) -> bool {
+    if peer.reports_adoption_capacity() {
+        return false;
+    }
+    let joining_has_room =
+        (live.iter()).any(|peer| peer.node == node && peer.reports_adoption_capacity());
+    let pair = live.len() == 2;
+    let only_file_cache = peer.memory_headroom == Some(true);
+    !(joining_has_room && (pair || only_file_cache && joining_can_absorb))
+}
+
 /// Evaluate the drain token and the successor capacity published in live node
-/// leases. The joining node must publish itself. Every live peer must have
-/// memory headroom, each live node must return to its pre-donor restore
-/// baseline, and incumbent ownership must fit the successor-share envelope.
+/// leases. The joining node must publish itself and have memory headroom, no
+/// live peer may hold it back for its own memory (`waits_for_memory`), each live
+/// node must return to its pre-donor restore baseline, and incumbent ownership
+/// must fit the successor-share envelope.
 pub fn fleet_status(
     existing: Option<&DrainToken>,
     node: &str,
@@ -113,9 +143,14 @@ pub fn fleet_status(
     if !live.iter().any(|peer| peer.node == node) {
         return Err(FleetUnsettled::SelfUnpublished);
     }
+    // A paced joining node publishes its peer endpoint before readiness and
+    // accepts ownership-only handoffs without restoring a runtime. When that
+    // node holds less ownership than the busiest incumbent, it is usable
+    // successor capacity for the next donor.
+    let joining_can_absorb = joining_contributes_successor_capacity(peers, node, now_ms);
     if let Some(node) = live
         .iter()
-        .filter(|peer| peer.pressured || peer.memory_headroom == Some(false))
+        .filter(|peer| waits_for_memory(peer, node, &live, joining_can_absorb))
         .map(|peer| &peer.node)
         .min()
     {
@@ -147,15 +182,11 @@ pub fn fleet_status(
         return Err(FleetUnsettled::Restoration { current, maximum });
     }
 
-    // A paced joining node publishes its peer endpoint before readiness and
-    // accepts ownership-only handoffs without restoring a runtime. When that
-    // node holds less ownership than the busiest incumbent, it is usable
-    // successor capacity for the next donor. Requiring the incumbents to
-    // rebalance first creates a closed loop: idle fleets move ownership only
+    // Requiring the incumbents to rebalance first creates a closed loop when
+    // the joining node can absorb the skew: idle fleets move ownership only
     // during a handoff, while the orchestrator waits for readiness before it
     // starts that handoff.
-    let joining_can_absorb_skew = joining_contributes_successor_capacity(peers, node, now_ms);
-
+    //
     // An unpaced or already-full joining node cannot repair ownership during
     // the next drain. Its incumbents must therefore remain within one equal
     // successor share above their mean.
@@ -181,7 +212,7 @@ pub fn fleet_status(
             .map(|peer| peer.resident_cells)
             .max()
             .unwrap_or_default();
-        if current > maximum && !joining_can_absorb_skew {
+        if current > maximum && !joining_can_absorb {
             return Err(FleetUnsettled::OwnershipSkew { current, maximum });
         }
     }

@@ -97,8 +97,40 @@ impl World {
     pub(super) fn start_ready_gate(&mut self, node: usize) {
         let t = self.t;
         self.machines[node].proc_mut().drain.started = t;
-        if self.config.operator.rebalances > 0.0 {
+        if self.runs_gate() {
             self.work(node, 0, Work::Drain(DrainWork::GateTick));
+        }
+    }
+
+    /// The balancer waits for the gate, and so can the pod.
+    fn runs_gate(&self) -> bool {
+        self.config.operator.rebalances > 0.0 || self.config.operator.gated
+    }
+
+    /// Whether the readiness gate lets the health endpoint answer 200.
+    pub(super) fn gate_open(&self, node: usize) -> bool {
+        !self.config.operator.gated || self.machines[node].proc().drain.ready
+    }
+
+    /// How long the pods held their node lease before they were ready, and
+    /// how long none was, up to `until`. Called before the clock moves.
+    pub(super) fn count_readiness(&mut self, until: Time) {
+        // The probe and the audit after the run take pods away.
+        if until > self.config.duration_ms {
+            return;
+        }
+        let (mut ready, mut longest) = (false, 0);
+        for node in 0..self.machines.len() {
+            ready |= self.pod_ready(node);
+            if self.config.operator.gated && self.machines[node].up() {
+                let waiting = self.unready_since(node);
+                longest = longest.max(waiting.map_or(0, |since| until.saturating_sub(since)));
+            }
+        }
+        self.stats.longest_gate_ms = self.stats.longest_gate_ms.max(longest);
+        self.was_ready |= ready;
+        if self.was_ready && !ready {
+            self.stats.dark_ms += until - self.t;
         }
     }
 
@@ -292,8 +324,7 @@ impl World {
     /// and since when it runs.
     pub(super) fn unready_since(&self, node: usize) -> Option<Time> {
         let p = self.machines[node].proc.as_ref()?;
-        let gated = self.config.operator.rebalances > 0.0;
-        (gated && !p.drain.ready && p.shutdown.is_none()).then_some(p.drain.started)
+        (self.runs_gate() && !p.drain.ready && p.shutdown.is_none()).then_some(p.drain.started)
     }
 
     /// Whether the process is handing cells off under a claim of its own.

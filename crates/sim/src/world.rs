@@ -516,6 +516,8 @@ pub struct World {
     release_rng: Rng,
     checker: Checker,
     stats: Stats,
+    /// A pod was ready once.
+    was_ready: bool,
     hash: Fnv,
     trace: Vec<String>,
     halts: Vec<String>,
@@ -600,6 +602,7 @@ impl World {
             release_rng,
             checker: Checker::default(),
             stats: Stats::default(),
+            was_ready: false,
             coverage: Coverage::new(),
             cell_names,
             hash: Fnv(0xcbf2_9ce4_8422_2325),
@@ -686,6 +689,7 @@ impl World {
         self.start_operator();
         self.start_liveness();
         while let Some(((t, _), item)) = self.agenda.pop_first() {
+            self.count_readiness(t);
             self.t = t;
             if matches!(item, Item::End) {
                 break;

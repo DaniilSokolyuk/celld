@@ -275,7 +275,10 @@ impl World {
         let up: Vec<usize> = (0..self.machines.len())
             .filter(|&node| {
                 let m = &self.machines[node];
-                m.up() && m.proc().shutdown.is_none() && m.proc().state.node_authoritative()
+                m.up()
+                    && m.proc().shutdown.is_none()
+                    && m.proc().state.node_authoritative()
+                    && self.gate_open(node)
             })
             .collect();
         self.work_rng.pick(&up).copied()
