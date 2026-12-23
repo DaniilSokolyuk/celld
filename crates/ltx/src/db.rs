@@ -816,6 +816,15 @@ impl Db {
         }
     }
 
+    /// The size of the database in bytes, with the pages that are in the WAL.
+    pub fn database_size(&self) -> Result<u64> {
+        let pages: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .map_err(sql_err)?;
+        Ok(pages as u64 * u64::from(self.page_size))
+    }
+
     /// The size of the main database file in bytes, 0 if absent.
     fn db_file_size(&self) -> Result<i64> {
         match self.host.metadata(&self.path) {

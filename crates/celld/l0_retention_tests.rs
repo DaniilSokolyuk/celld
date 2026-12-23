@@ -270,7 +270,13 @@ impl Node {
     /// Evict without a snapshot, so the handoff reads the local L0 chain, and
     /// restore on another node, which has only the bucket.
     async fn hand_off(&self) -> Vec<i64> {
-        self.ltx.snapshot_budget_bytes.store(1, Ordering::Relaxed);
+        self.hand_off_with_budget(1).await
+    }
+
+    async fn hand_off_with_budget(&self, snapshot_bytes: u64) -> Vec<i64> {
+        self.ltx
+            .snapshot_budget_bytes
+            .store(snapshot_bytes, Ordering::Relaxed);
         let artifact = self.ltx.evict(&self.cell, 1, false, None).await.unwrap();
         assert_eq!(artifact, EvictionRestoreArtifact::L0Chain);
         let successor = start(&self.directory.path().join("successor"), self.store.clone());
@@ -395,6 +401,19 @@ fn a_drain_that_ends_after_a_later_fold_does_not_ask_for_deleted_files() {
 
         node.write(7..=7);
         assert_eq!(node.hand_off().await, values(7));
+    });
+}
+
+/// A snapshot takes the memory of the whole database, however small it is once
+/// compressed.
+#[test]
+fn a_snapshot_is_declined_by_the_size_of_the_database_and_not_of_the_image() {
+    run(async {
+        let node = Node::start(CELL).await;
+        node.sql("CREATE TABLE b (bytes BLOB); INSERT INTO b VALUES (zeroblob(8 << 20));");
+        node.capture();
+        node.write(1..=2);
+        assert_eq!(node.hand_off_with_budget(4 << 20).await, values(2));
     });
 }
 

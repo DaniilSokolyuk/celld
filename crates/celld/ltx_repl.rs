@@ -3955,6 +3955,15 @@ impl LtxRepl {
             if durable_txid == TXID(0) {
                 return Ok(None);
             }
+            // The snapshot holds every page as it is before it writes the
+            // first byte, so the bounded writer refuses a large database
+            // only after the node has paid for all of it.
+            if db.database_size()? > budget as u64 {
+                snapshot_handle
+                    .snapshot_declined
+                    .store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
             let mut data = Vec::new();
             let position = match db.snapshot_to_writer(&mut BoundedWriter {
                 data: &mut data,
