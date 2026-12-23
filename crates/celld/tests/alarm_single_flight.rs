@@ -37,6 +37,15 @@ export class Cell extends DurableObject {
     await storage.put(key, copy);
     const beat = setInterval(() => storage.put(key, { ...copy, last: Date.now() }), 200);
     if (mode === "hang") await new Promise(() => {});
+    if (mode === "reset") {
+      // Told to another object: this one loses its storage.
+      clearInterval(beat);
+      for (let i = 0; i < 100; i++) {
+        await this.env.CELL.getByName("log").beat(key).catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      return;
+    }
     if (mode === "leftover") {
       if (first) await storage.setAlarm(Date.now() + 100);
       setInterval(() => {}, 1);
@@ -48,7 +57,16 @@ export class Cell extends DurableObject {
     await storage.put(key, { ...copy, last: Date.now(), end: Date.now() });
   }
 
+  async beat(key) {
+    const copy = (await this.ctx.storage.get(key)) ?? { start: Date.now(), end: null };
+    await this.ctx.storage.put(key, { ...copy, last: Date.now() });
+  }
+
   async fetch(request) {
+    if (new URL(request.url).pathname === "/write") {
+      await this.ctx.storage.put("write", Date.now());
+      return new Response(this.ctx.id.toString());
+    }
     const mode = new URL(request.url).searchParams.get("arm");
     if (mode) {
       await this.ctx.storage.put("mode", mode);
@@ -60,7 +78,10 @@ export class Cell extends DurableObject {
 }
 
 export default {
-  fetch: (request, env) => env.CELL.getByName("cell").fetch(request),
+  fetch(request, env) {
+    const name = new URL(request.url).searchParams.get("name") ?? "cell";
+    return env.CELL.getByName(name).fetch(request);
+  },
 };
 "#;
 
@@ -165,4 +186,49 @@ async fn an_alarm_whose_entry_fails_does_not_wait_for_ever_for_what_it_left() {
         "{}",
         dev.log()
     );
+}
+
+/// A write that the bucket does not take resets the object, and the alarm runs
+/// again. The copy that still ran must end first.
+#[tokio::test]
+async fn an_alarm_ends_with_the_object_that_is_reset() {
+    let env = [
+        ("CELLD_OPERATION_DEADLINE_MS", "2000"),
+        ("CELLD_WAKER_TICK_MS", "1000"),
+    ];
+    let dev = Dev::start(CONFIG, WORKER, &env).await;
+    let (status, id) = dev.get("/write").await;
+    assert_eq!(status, 200, "{id}");
+    let (status, body) = dev.get("/?arm=reset").await;
+    assert_eq!(status, 200, "{body}");
+    let beats = async || -> Vec<Value> {
+        let (_, body) = dev.get("/?name=log").await;
+        serde_json::from_str(&body).unwrap_or_default()
+    };
+    let started = Instant::now();
+    while beats().await.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(20), "{}", dev.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let bucket =
+        rusqlite::Connection::open(dev.project.path().join(".celld/dev/objects.sqlite3")).unwrap();
+    bucket
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail BEFORE INSERT ON objects WHEN new.key LIKE 'cells/%{id}/%'
+             BEGIN SELECT RAISE(ABORT, 'outage'); END"
+        ))
+        .unwrap();
+    let (status, body) = dev.get("/write").await;
+    assert_ne!(status, 200, "{body}\n{}", dev.log());
+    bucket.execute_batch("DROP TRIGGER fail").unwrap();
+
+    while beats().await.len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(60), "{}", dev.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let copies = beats().await;
+
+    assert!(one_at_a_time(&copies), "{copies:?}");
 }
