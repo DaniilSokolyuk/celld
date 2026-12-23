@@ -120,7 +120,14 @@ impl<'a> RecoveryFold<'a> {
 
     /// Fold a window and release it. A later window can still fill a hole.
     pub(super) async fn next_window(&mut self) -> anyhow::Result<()> {
-        for stranded in self.upload().await? {
+        let stranded = self.upload().await?;
+        self.wait_for_a_later_row(stranded);
+        Ok(())
+    }
+
+    /// Keep the rows behind a hole.
+    pub(super) fn wait_for_a_later_row(&mut self, stranded: Vec<Stranded>) {
+        for stranded in stranded {
             for (txid, bytes) in stranded.rows {
                 self.add(stranded.cell.clone(), stranded.epoch, txid, bytes);
             }

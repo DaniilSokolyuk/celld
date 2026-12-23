@@ -5803,7 +5803,8 @@ impl NodeLogManager {
             let mut tail_parts = 0_u64;
             let mut unread = None;
             for mut source in sources {
-                if has_witness && !source.witness {
+                if witnessed || has_witness && !source.witness {
+                    skipped.push(source);
                     continue;
                 }
                 let read = fold.take_tail(&mut source).await?;
@@ -5811,9 +5812,11 @@ impl NodeLogManager {
                 let Err(error) = read else {
                     if has_witness {
                         unread = None;
-                        break;
+                        witnessed = true;
                     }
                     continue;
+            let mut witnessed = false;
+            let mut skipped = Vec::new();
                 };
                 warn!(
                     member = source.member,
@@ -5837,7 +5840,25 @@ impl NodeLogManager {
                     )));
                 }
             }
-            for stranded in fold.finish().await? {
+            let mut stranded = fold.finish().await?;
+            // A follower that is no witness, of an earlier log epoch for example,
+            // can still hold the row that is missing. After the seal its copy is
+            // garbage. It answered in this pass, so a failure now is a reason to
+            // come back and not to go on without it.
+            if !stranded.is_empty() && !skipped.is_empty() {
+                fold.wait_for_a_later_row(stranded);
+                for mut source in skipped {
+                    fold.take_tail(&mut source).await?.with_context(|| {
+                        format!(
+                            "node-log recovery for {dead}: {} could hold a missing row",
+                            source.member
+                        )
+                    })?;
+                    tail_parts += source.reader.parts;
+                }
+                stranded = fold.finish().await?;
+            }
+            for stranded in stranded {
                 // Every bundle was read. A witness holds every row that
                 // the bucket does not; without one, each follower must
                 // have a final fate, or its rows could fill the hole.

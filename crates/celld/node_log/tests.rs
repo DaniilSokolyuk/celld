@@ -2665,3 +2665,48 @@ fn the_open_sessions_are_found_without_reading_their_rows() {
         assert_eq!(counted(&fleet).0.open_sessions(), [""; 0]);
     });
 }
+
+/// The witness holds the rows after a hole, and the row in the hole lies on a
+/// follower that was left with an earlier log epoch. It must be read before the
+/// later rows are set aside, because the seal lets every follower delete its copy.
+#[test]
+fn a_follower_of_an_earlier_epoch_fills_a_hole() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1", "f2"]).await;
+        fleet.foreign("c", &[(1, 2)]).await;
+        let entry = |seq, txid| Entry {
+            seq,
+            cell: "c".into(),
+            cell_epoch: 1,
+            txid,
+            bytes: row(txid, txid),
+        };
+        for (node, epoch, entries) in [
+            ("f1", 1, vec![entry(1, 4), entry(2, 5)]),
+            ("f2", 7, vec![entry(1, 3)]),
+        ] {
+            let address = format!("{node}:1");
+            let follower = fleet.listen(node, node, &address);
+            let state = FollowerState {
+                fragment_epoch: epoch,
+                ..Default::default()
+            };
+            follower.persist("n0/g1", state).unwrap();
+            let request = AppendReq {
+                leader: "n0/g1".into(),
+                epoch,
+                truncate_to: 0,
+                entries,
+            };
+            assert!(follower.append(request).await.ok);
+            fleet.dead_lease(&format!("{node}/g1"), &address, &[]).await;
+            fleet.expire(node, u64::MAX / 2).await;
+        }
+        let manager = fleet.manager("n2/g1");
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+    });
+}
