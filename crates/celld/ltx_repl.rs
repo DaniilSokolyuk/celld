@@ -4599,10 +4599,7 @@ impl LtxRepl {
         // An epoch that goes on with a chain is discarded as well. Its files do not say
         // where it begins, so the next process would fold it and count its chain from
         // transaction 1.
-        let continues = self
-            .handle(cell, epoch)
-            .is_some_and(|handle| matches!(handle.below, Below::Chain(_)));
-        if !resumes || continues || self.paged_vfs_name(cell, epoch).is_some() {
+        if !resumes || !self.resumes_in_place(cell, epoch) {
             self.remove_local(cell, epoch, false);
             return Ok(());
         }
@@ -4623,6 +4620,13 @@ impl LtxRepl {
             path.display()
         );
         Ok(())
+    }
+
+    /// Can the next process open the files of this epoch again after a clean reload?
+    pub(crate) fn resumes_in_place(&self, cell: &str, epoch: u64) -> bool {
+        self.handle(cell, epoch).is_none_or(|handle| {
+            handle.paged_vfs.is_none() && matches!(handle.below, Below::Nothing)
+        })
     }
 
     /// Enumerate live-named databases. Cached `.evicted` files are separate

@@ -66,6 +66,11 @@ export class Room {
       const said = await facet.say(what, Number(searchParams.get("fill")));
       return Response.json([this.state.id.toString(), said]);
     }
+    const { sql } = this.state.storage;
+    sql.exec("CREATE TABLE IF NOT EXISTS large (fill BLOB)");
+    for (let fill = Number(searchParams.get("fill")); fill > 0; fill--) {
+      sql.exec("INSERT INTO large VALUES (randomblob(1000000))");
+    }
     if (what) this.say(what);
     const all = [...this.state.storage.sql.exec("SELECT what FROM said ORDER BY id")];
     return new Response(JSON.stringify([this.state.id.toString(), all.map((row) => row.what).join()]));
@@ -349,6 +354,45 @@ fn a_large_facet_is_paged_in() {
         assert_eq!(said(&address, "facet?name=new").await.0, "a");
         assert_eq!(said(&address, "facet?name=doomed").await.0, "c");
         assert_eq!(said(&address, "").await.0, "a");
+    });
+}
+
+/// A database above 4 MiB goes on with the chain of its last epoch, and its files do not
+/// say where that began. A clean reload that kept the epoch of the object locked such a
+/// facet out: it had no file, and the bucket had that epoch already.
+#[test]
+fn a_clean_reload_opens_the_facets_that_went_on_with_a_chain() {
+    RUNTIME.block_on(async {
+        for (large_root, large_facet) in [(false, true), (true, false), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            deploy(root).await;
+            let (mut first, mut address, mut internal) = node(root).await;
+            let size = |large| if large { "&fill=6" } else { "" };
+            let (_, scope) = said(&address, &format!("?say=a{}", size(large_root))).await;
+            said(&address, &format!("facet?say=a{}", size(large_facet))).await;
+            said(&address, "facet?name=small&say=a").await;
+            let mut rows = "a".to_string();
+            for turn in 1..=3 {
+                // Asleep, awake, and then the reload.
+                evict(&internal, &scope, "").await;
+                rows += &format!(",b{turn}");
+                for path in ["?", "facet?", "facet?name=small&"] {
+                    let (now, _) = said(&address, &format!("{path}say=b{turn}")).await;
+                    assert_eq!(now, rows, "{path} {large_root} {large_facet}");
+                }
+                let url = format!("http://{internal}/shutdown?handoff=preserve");
+                let answer = reqwest::Client::new().post(url).send().await.unwrap();
+                assert!(answer.status().is_success());
+                first.wait().await.unwrap();
+                (first, address, internal) = node(root).await;
+                rows += &format!(",c{turn}");
+                for path in ["?", "facet?", "facet?name=small&"] {
+                    let (now, _) = said(&address, &format!("{path}say=c{turn}")).await;
+                    assert_eq!(now, rows, "{path} {large_root} {large_facet}");
+                }
+            }
+        }
     });
 }
 
