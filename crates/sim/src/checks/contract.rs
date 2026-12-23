@@ -141,6 +141,7 @@ impl Core {
             | Event::SuccessorAdopted { .. }
             | Event::RestoreCompleted { .. }
             | Event::GenerationChanged { .. }
+            | Event::RuntimeBroken { .. }
             | Event::Published { .. }
             | Event::RuntimeStopped { .. }
             | Event::RuntimeStopFailed { .. }

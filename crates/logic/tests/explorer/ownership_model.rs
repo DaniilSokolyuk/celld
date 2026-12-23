@@ -113,6 +113,8 @@ pub struct ModelConfig {
     pub ambiguous: u8,
     pub losses: u8,
     pub evicts: u8,
+    /// How often the storage engine of a resident cell fails.
+    pub breaks: u8,
     pub drains: u8,
     pub preserved: u8,
     pub flushes: u8,
@@ -142,6 +144,7 @@ impl ModelConfig {
             ambiguous: 1,
             losses: 0,
             evicts: 1,
+            breaks: 0,
             drains: 0,
             preserved: 0,
             flushes: 0,
@@ -294,6 +297,7 @@ struct Budget {
     ambiguous: u8,
     losses: u8,
     evicts: u8,
+    breaks: u8,
     drains: u8,
     preserved: u8,
     flushes: u8,
@@ -340,6 +344,7 @@ pub enum Action {
     Write(Node, RequestId),
     Finish(Node, RequestId),
     Evict(Node),
+    Break(Node),
     Drain(Node),
     /// A planned replacement of the process that keeps its cells.
     PreservedRestart(Node),
@@ -547,7 +552,12 @@ impl Ownership {
                 result: Ok(()),
             }),
             Effect::Publish { op, .. } => queue.push(Event::Published { op, result: Ok(()) }),
-            Effect::StopRuntime { op, .. } => queue.push(Event::RuntimeStopped { op }),
+            Effect::StopRuntime { op, cause, .. } => {
+                if cause == StopCause::Swap {
+                    labels.push("replaced");
+                }
+                queue.push(Event::RuntimeStopped { op });
+            }
             Effect::EnsureDurable { op, epoch, .. } => {
                 // An eviction's proof: everything committed is in the bucket.
                 if self.cfg.mutant != ShellMutant::ReleaseWithoutFlush {
@@ -1150,6 +1160,7 @@ impl Model for Ownership {
                 ambiguous: self.cfg.ambiguous,
                 losses: self.cfg.losses,
                 evicts: self.cfg.evicts,
+                breaks: self.cfg.breaks,
                 drains: self.cfg.drains,
                 preserved: self.cfg.preserved,
                 flushes: self.cfg.flushes,
@@ -1202,6 +1213,9 @@ impl Model for Ownership {
                 }
                 if world.budget.evicts > 0 {
                     actions.push(Action::Evict(node));
+                }
+                if world.budget.breaks > 0 {
+                    actions.push(Action::Break(node));
                 }
             }
             for (request, req) in &proc.reqs {
@@ -1349,6 +1363,14 @@ impl Model for Ownership {
             Action::Evict(node) => {
                 world.budget.evicts -= 1;
                 labels.extend(self.send(&mut world, *node, Event::Evict { cell: CELL.into() }));
+            }
+            Action::Break(node) => {
+                world.budget.breaks -= 1;
+                let event = Event::RuntimeBroken {
+                    cell: CELL.into(),
+                    at_mono_ms: era_ms(world.era),
+                };
+                labels.extend(self.send(&mut world, *node, event));
             }
             Action::Drain(node) => {
                 world.budget.drains -= 1;

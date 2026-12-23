@@ -71,6 +71,9 @@ pub struct Cells {
     sql_cursors: RefCell<HashMap<u64, SqlCursor>>,
     sql_statement_caches: RefCell<HashMap<String, SqlStatementCache>>,
     sql_critical_errors: RefCell<HashMap<String, String>>,
+    /// The root cell of each open facet. The connections are borrowed while a
+    /// write fails, so the failure cannot ask them.
+    facet_roots: RefCell<HashMap<String, String>>,
     /// The schema cookie last read for a cell, and what it was read against.
     schema_cookies: RefCell<HashMap<String, SchemaCookie>>,
 }
@@ -292,6 +295,25 @@ fn sql_statement_caches<T>(f: impl FnOnce(&RefCell<HashMap<String, SqlStatementC
 
 fn sql_critical_errors<T>(f: impl FnOnce(&RefCell<HashMap<String, String>>) -> T) -> T {
     cells(|c| f(&c.sql_critical_errors))
+}
+
+/// Fail every later call on `scope` with `error`, until its database is opened
+/// again. The first time, tell the core, which starts the cell again. A facet
+/// lives in the runtime of its root cell.
+fn latch_critical_error(scope: &str, error: &str) {
+    let first = sql_critical_errors(|errors| {
+        let mut errors = errors.borrow_mut();
+        let first = !errors.contains_key(scope);
+        errors
+            .entry(scope.to_string())
+            .or_insert_with(|| error.to_string());
+        first
+    });
+    if first {
+        tracing::warn!(scope, error, "the database of a cell failed");
+        let root = cells(|c| c.facet_roots.borrow().get(scope).cloned());
+        crate::host_channels::report_broken_cell(root.unwrap_or_else(|| scope.to_string()));
+    }
 }
 
 /// The heap memory one cell can hold in cached SQL statements. The budget
@@ -1094,6 +1116,10 @@ fn finish_open(
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
     sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
+    if let StorageBacking::Embedded { root_scope, .. } = &backing {
+        let root = root_scope.clone();
+        cells(|c| c.facet_roots.borrow_mut().insert(scope.to_string(), root));
+    }
     dbs(|d| {
         d.borrow_mut().insert(
             scope.to_string(),
@@ -1131,6 +1157,7 @@ pub fn close(scope: &str) {
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
     sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
+    cells(|c| c.facet_roots.borrow_mut().remove(scope));
     cells(|c| c.schema_cookies.borrow_mut().remove(scope));
     dbs(|d| d.borrow_mut().remove(scope));
     active_alarms(|alarms| alarms.borrow_mut().remove(scope));
@@ -3074,12 +3101,7 @@ impl D1TransactionOperation {
 }
 
 fn d1_poison_transaction(scope: &str, error: String) {
-    sql_critical_errors(|errors| {
-        errors
-            .borrow_mut()
-            .entry(scope.to_string())
-            .or_insert(error);
-    });
+    latch_critical_error(scope, &error);
 }
 
 fn d1_rollback_after_commit_failure(
@@ -3186,12 +3208,7 @@ fn d1_critical_transaction_failure(
         // A D1 call owns its transaction bracket and cannot hand an open or
         // ambiguous one back to application code. Fail closed even when
         // SQLite did not re-enable autocommit after the control failure.
-        sql_critical_errors(|errors| {
-            errors
-                .borrow_mut()
-                .entry(scope.to_string())
-                .or_insert_with(|| error.clone());
-        });
+        latch_critical_error(scope, &error);
     }
     error
 }
@@ -4006,12 +4023,7 @@ fn record_sqlite_operation_failure(
     );
     let now_autocommit = unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
     if celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit) {
-        sql_critical_errors(|errors| {
-            errors
-                .borrow_mut()
-                .entry(scope.to_string())
-                .or_insert_with(|| error.to_string());
-        });
+        latch_critical_error(scope, error);
     }
 }
 
