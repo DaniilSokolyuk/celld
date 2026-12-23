@@ -297,7 +297,9 @@ in its log and in the `/reload` response.
 An inactive Durable Object runs the new deployment at its next activation.
 A resident one moves when no request, alarm handler, or regular WebSocket
 is active, and it keeps its storage and its hibernatable WebSockets. A
-request that arrives during the move waits for the new code. An outbound
+request that arrives during the move waits for the new code. While the alarm
+handler of an object runs, the object still answers on the old code, and moves
+when the handler ends. An outbound
 call from a request that already runs in the object does not wait, so that
 request can finish on the old code. After
 `CELLD_DEPLOY_MAX_AGE_S` seconds (default 60; 0 forces at once), celld
