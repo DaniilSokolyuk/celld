@@ -223,7 +223,8 @@ Recovery has these limits:
 - Recovery gives up on a follower that it cannot reach three lease lifetimes (at
   least 20 seconds) after the follower's lease expired. If the follower has no
   lease record, the same time counts from the expiry of the dead node's own
-  lease. If no follower is left that can answer, recovery records a bounded loss
+  lease. A node that started later than that counts from its own start, because
+  an outage of the store stops every node of the fleet. If no follower is left that can answer, recovery records a bounded loss
   (`log/<session>.e<epoch>.loss.json`), and recovers what the bucket holds. A
   follower whose lease record cannot be read is never given up.
 - A restarted follower cannot certify a range with a damaged batch or a gap

@@ -386,6 +386,32 @@ fn a_node_that_boots_gives_its_follower_a_grace_of_its_own() {
     });
 }
 
+/// After an outage every node is young, also one that recovers the log of
+/// another. Here `n0` and `n1` start later than `n2`, which sweeps dead
+/// sessions as soon as it runs.
+#[test]
+fn a_node_that_has_just_started_gives_up_on_no_follower_of_another() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        fleet.bundle("n0/g1", "c", &[1, 2]).await;
+
+        let mut sweeper = fleet.manager("n2/g1");
+        sweeper.started_ms = crate::ownership_store::now_ms();
+        let error = sweeper.ensure_recovered(Some("n0")).await.unwrap_err();
+        assert!(
+            error.to_string().contains("1 member(s) undecided"),
+            "{error:#}"
+        );
+        assert_eq!(fleet.losses().await, [""; 0]);
+
+        sweeper.started_ms -= sweeper.member_grace_ms() + 1;
+        sweeper.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
+    });
+}
+
 #[test]
 fn a_follower_whose_lease_record_cannot_be_read_is_never_given_up() {
     run(async {
