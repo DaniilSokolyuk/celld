@@ -5998,6 +5998,8 @@ __celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
     __endActorEvent(actorEvent);
   }
 };
+// How often a run of one occurrence can be cut and start again.
+const CRON_CUTS = 2;
 // The reserved cron cell. It is not a user class: celld registers it under
 // `.cron` for every deployment that declares `triggers.crons`, and one cell
 // per script carries that script's whole schedule. Ownership CAS on that one
@@ -6014,24 +6016,34 @@ class CelldCronSchedule {
     // count to an eviction only makes the next retry sooner, and every retry
     // is capped at the next occurrence anyway, so it need not be durable.
     this._retry = 0;
-    // What a pending retry owes: the occurrence, the expressions of it that
-    // failed, and the deadline the retry was armed for. A retry deadline is a
-    // backoff instant and not an occurrence, so nothing about it can be
-    // recovered from the deadline itself -- without this record the wake
-    // matches no expression, runs nothing, and drops the failed tick in
-    // silence. Held in memory beside `_retry` and for the same reason: an
-    // eviction costs the retry, never the next occurrence.
-    this._owed = null;
+    // Whether `alarm()` runs here now: `getAlarm()` answers null meanwhile.
+    this._running = false;
+  }
+  // What this cell owes, in its storage from the start of a run to its end:
+  // the occurrence, the expressions of it that have not succeeded, how often a
+  // run of it was cut, and the deadline of the retry of a failure, or null
+  // while a run goes on. A run is cut without a word: by the handler budget, a
+  // new version, or the death of the node. Its deadline is then a backoff
+  // instant or still the occurrence, so neither says what to run and for which
+  // time. The record does. The expressions are text, because a new version can
+  // reorder them.
+  _owed() {
+    return this._state.storage.get("owed");
   }
   // celld calls this once per node after a deployment loads, because a cron
   // cell has no client to wake it. Arming is idempotent -- the same schedule
   // and the same clock give the same answer -- so it does not matter which
   // node wins the cell.
   async fetch() {
-    // A pending retry is a deadline this cell already owes, and re-arming
-    // would move it to the next occurrence and lose the tick it owes with it.
-    if (this._owed !== null) return new Response(null, { status: 204 });
+    // A run that goes on, was cut, or waits for its retry has a deadline.
+    // Re-arming would move it to the next occurrence and lose the tick.
+    if (this._running) return new Response(null, { status: 204 });
+    const owed = await this._owed();
     const armed = await this._state.storage.getAlarm();
+    if (owed !== undefined) {
+      if (armed === null) await this._state.storage.setAlarm(Date.now());
+      return new Response(null, { status: 204 });
+    }
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
     // occurrence once, instead of skipping it by re-arming into the future.
@@ -6039,29 +6051,58 @@ class CelldCronSchedule {
     return new Response(null, { status: 204 });
   }
   async alarm(info) {
+    this._running = true;
+    try {
+      await this._run(info);
+    } finally {
+      this._running = false;
+    }
+  }
+  async _run(info) {
     const crons = __cell.crons || [];
-    // A retry wake carries the backoff instant as its deadline, so what to run
-    // and what time to report both come from the record the failure left. Only
-    // a deadline that is not a retry is an occurrence to match against.
-    const owed = this._owed !== null && this._owed.armedFor === info.scheduledTime
-      ? this._owed
+    // A record with a deadline of its own belongs to the wake of that deadline
+    // alone. One without was left by a run that never ended, and its wake comes
+    // at a backoff instant or again at the occurrence. A later occurrence has
+    // been armed by a celld that does not know the record: run that one.
+    const kept = await this._owed();
+    const later = kept !== undefined && info.scheduledTime > kept.at &&
+      info.scheduledTime % 60_000 === 0;
+    const owed = kept !== undefined &&
+        (kept.armedFor === null ? !later : kept.armedFor === info.scheduledTime)
+      ? kept
       : null;
+    const retried = owed !== null && owed.armedFor !== null;
+    const cuts = owed === null ? 0 : owed.cuts + (retried ? 0 : 1);
     const occurrence = owed === null ? info.scheduledTime : owed.at;
     // One deadline can belong to several expressions, and each is its own
     // invocation with its own controller.cron, as on Cloudflare. A retry
     // repeats only the expressions that failed, because the ones that
     // succeeded already ran for this occurrence.
-    const due = owed === null
-      ? __cron_plan(crons, info.scheduledTime, Date.now(), 0, false).matching
-      : owed.indices;
+    let due = owed === null
+      ? __cron_plan(crons, info.scheduledTime, Date.now(), 0, false)
+        .matching.map((index) => crons[index])
+      : owed.crons.filter((cron) => crons.includes(cron));
+    // A handler that is always longer than its budget would hold the schedule
+    // for good.
+    if (cuts > CRON_CUTS) {
+      console.error(
+        `scheduled handler for cron ${JSON.stringify(due)} was cut ${cuts} times, giving up on ${new Date(occurrence).toISOString()}`);
+      due = [];
+    }
     const failed = [];
-    for (const index of due) {
+    for (const [done, cron] of due.entries()) {
+      await this._state.storage.put("owed", {
+        at: occurrence,
+        crons: [...failed, ...due.slice(done)],
+        cuts,
+        armedFor: null,
+      });
       let noRetry = false;
       const controller = {
         // The occurrence, never the instant this attempt started, so a late
         // run and a retry both report the minute they were scheduled for.
         scheduledTime: occurrence,
-        cron: crons[index],
+        cron,
         noRetry() { noRetry = true; },
       };
       const ctx = __beginEvent();
@@ -6075,9 +6116,9 @@ class CelldCronSchedule {
         // throwing would hand the deadline to the generic alarm retry and
         // lose the next occurrence with it.
         console.error(
-          `scheduled handler for cron ${JSON.stringify(crons[index])} failed:`,
+          `scheduled handler for cron ${JSON.stringify(cron)} failed:`,
           error);
-        if (!noRetry) failed.push(index);
+        if (!noRetry) failed.push(cron);
       } finally {
         const drain = __endEvent();
         // The alarm turn is the only host owner for this scheduled event.
@@ -6086,12 +6127,12 @@ class CelldCronSchedule {
         if (drain !== null) await drain;
       }
     }
-    await this._arm(occurrence, failed, owed !== null);
+    await this._arm(occurrence, failed, retried, cuts);
   }
   // `occurrence` is the tick just handled, or null when the cell is only
   // arming, `failed` holds the expressions of it still owed, and `retried`
   // says the deadline just handled was a backoff rather than an occurrence.
-  async _arm(occurrence, failed, retried) {
+  async _arm(occurrence, failed, retried, cuts = 0) {
     const crons = __cell.crons || [];
     // The count is failures within one occurrence, so a fresh occurrence
     // starts at one however the last one ended. Carrying it across would
@@ -6103,10 +6144,12 @@ class CelldCronSchedule {
     const plan = __cron_plan(crons, -1, Date.now(), this._retry, failed.length > 0);
     // The next occurrence beats the backoff whenever it is sooner, and it then
     // cancels the retry rather than queueing behind it, so the record the
-    // retry needed goes when the retry does.
-    this._owed = plan.armIsRetry
-      ? { at: occurrence, indices: failed, armedFor: plan.armAt }
-      : null;
+    // retry needed goes when the retry does. The record changes before the
+    // deadline: a node that dies between the two runs the occurrence again.
+    if (plan.armIsRetry)
+      await this._state.storage.put(
+        "owed", { at: occurrence, crons: failed, cuts, armedFor: plan.armAt });
+    else await this._state.storage.delete("owed");
     // No expression matches again and nothing is owed: the deployment dropped
     // its crons, so the cell retires rather than waking forever.
     if (plan.armAt === null) await this._state.storage.deleteAlarm();
