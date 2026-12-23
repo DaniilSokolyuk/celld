@@ -12,14 +12,13 @@
 //! not need.
 
 use crate::client::ReplicaClient;
-use crate::codec::{decode_page_frame_of, decode_page_index};
+use crate::codec::{decode_page_frame_of, PageIndexDecoder};
 use crate::error::{Error, Result};
 use crate::ltx::{FileInfo, Header, HEADER_SIZE, TRAILER_SIZE};
 use crate::ltx_file_path;
 use crate::TXID;
 use futures_util::StreamExt;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::io::Read;
 use std::io::Seek;
 use std::sync::Mutex;
@@ -44,20 +43,24 @@ const INDEX_LEN_FIELD: u64 = 8;
 pub const READAHEAD_BYTES: u64 = 1024 * 1024;
 
 /// Object page indexes fetched at once while building a map: a whale's plan
-/// of ~200 objects in a few rounds.
+/// of ~200 objects in a few rounds. Each holds a tail fetch at most.
 const INDEX_FETCH_CONCURRENCY: usize = 32;
 
-/// Fetches and decodes one object's page index with ranged reads, without
-/// downloading the object. It reads the tail, takes the index length from the
-/// 8-byte field before the trailer, and decodes the index — a second exact
-/// read only when the index is larger than the tail fetch.
-///
-/// Returns the `(pgno, frame_offset, frame_size)` entries: each page's whole
-/// frame lives at `frame_offset` in the file, `frame_size` bytes long.
-pub async fn fetch_page_index<C: ReplicaClient>(
-    client: &C,
-    info: &FileInfo,
-) -> Result<Vec<(u32, u64, u64)>> {
+/// How much of an index that is larger than the tail fetch is read at once. The
+/// index of a whole database has an entry for each page, about 9 MB for 4 GB.
+const INDEX_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The page index of one object: the range of the file that is still to read,
+/// and the part behind it, which came with the tail.
+struct IndexTail {
+    unread: std::ops::Range<u64>,
+    read: Vec<u8>,
+}
+
+/// Fetches the end of one object's page index with a ranged read, without
+/// downloading the object: it reads the tail and takes the index length from
+/// the 8-byte field before the trailer.
+async fn fetch_index_tail<C: ReplicaClient>(client: &C, info: &FileInfo) -> Result<IndexTail> {
     let size = u64::try_from(info.size).map_err(|_| Error::LTXCorrupted)?;
     let footer = INDEX_LEN_FIELD + TRAILER_SIZE as u64;
     if size < footer {
@@ -66,58 +69,53 @@ pub async fn fetch_page_index<C: ReplicaClient>(
 
     let tail_len = TAIL_FETCH_BYTES.min(size);
     let tail_start = size - tail_len;
-    let tail = client
-        .read_range(
-            info.level,
-            info.min_txid,
-            info.max_txid,
-            tail_start,
-            tail_len,
-        )
-        .await?;
-    if (tail.len() as u64) < footer {
-        return Err(Error::LTXCorrupted);
-    }
+    let mut tail = read_exactly(client, info, tail_start, tail_len).await?;
 
     // The index-length field sits just before the trailer; the index precedes
-    // it. Compute the index's file range from the object size, so a partial
-    // tail read still locates it.
-    let field_at = tail.len() - TRAILER_SIZE - INDEX_LEN_FIELD as usize;
+    // it, and can begin before the tail.
+    let field_at = tail.len() - footer as usize;
     let index_len = u64::from_be_bytes(
         tail[field_at..field_at + INDEX_LEN_FIELD as usize]
             .try_into()
             .map_err(|_| Error::LTXCorrupted)?,
     );
-    let index_end = size - footer;
-    let index_start = index_end
+    let index_start = (size - footer)
         .checked_sub(index_len)
         .ok_or(Error::LTXCorrupted)?;
-
-    if index_start >= tail_start {
-        let lo = (index_start - tail_start) as usize;
-        let hi = (index_end - tail_start) as usize;
-        decode_page_index(&tail[lo..hi])
-    } else {
-        let index_bytes = client
-            .read_range(
-                info.level,
-                info.min_txid,
-                info.max_txid,
-                index_start,
-                index_len,
-            )
-            .await?;
-        decode_page_index(&index_bytes)
-    }
+    let read_from = index_start.max(tail_start);
+    tail.truncate(field_at);
+    // A copy of its own size: a whole plan of tails can wait for its turn.
+    let read = tail[(read_from - tail_start) as usize..].to_vec();
+    Ok(IndexTail {
+        unread: index_start..read_from,
+        read,
+    })
 }
 
-/// Where one page's frame lives: the object that holds it and the byte range of
-/// its frame within that object.
-#[derive(Debug, Clone)]
-pub struct PageLocator {
-    pub info: FileInfo,
-    pub offset: u64,
-    pub size: u64,
+async fn read_exactly<C: ReplicaClient>(
+    client: &C,
+    info: &FileInfo,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<u8>> {
+    let bytes = client
+        .read_range(info.level, info.min_txid, info.max_txid, offset, len)
+        .await?;
+    if bytes.len() as u64 != len {
+        return Err(Error::LTXCorrupted);
+    }
+    Ok(bytes)
+}
+
+/// Where one page's frame lives: the object of the plan that holds it and the
+/// byte range of its frame within that object. A database has one of these for
+/// each page, so it is 16 bytes. A frame is never empty: the size 0 says that
+/// no object has the page.
+#[derive(Debug, Clone, Copy, Default)]
+struct PageLocator {
+    offset: u64,
+    size: u32,
+    object: u32,
 }
 
 /// An immutable per-activation view of a restore cut: which object serves each
@@ -128,23 +126,26 @@ pub struct PageLocator {
 pub struct PageMap {
     pub page_size: u32,
     pub commit: u32,
-    pub pages: HashMap<u32, PageLocator>,
+    /// The plan.
+    objects: Vec<FileInfo>,
+    /// The pages `1..=commit`, in their order.
+    pages: Vec<PageLocator>,
 }
 
 /// Builds a page map over a restore `plan` (as [`crate::replica::calc_restore_plan`]
-/// returns it, oldest object first) without downloading the objects. It fetches
-/// each object's page index and inserts its pages, so a later object in the
+/// returns it, oldest object first) without downloading the objects. It reads
+/// each object's page index and enters its pages, so a later object in the
 /// chain overrides an earlier one — last-writer-wins, the newest version of
 /// each page. The page size and commit come from the newest object's header.
+///
+/// An index goes into the map as it arrives, so the build needs little more than
+/// the map: [`INDEX_FETCH_CONCURRENCY`] tails and one [`INDEX_WINDOW_BYTES`].
 pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> Result<PageMap> {
     let newest = plan.last().ok_or(Error::TxNotAvailable)?;
-    let mut pages: HashMap<u32, PageLocator> = HashMap::new();
     // The indexes are independent reads, so fetch them concurrently; a whale's
-    // plan of two dozen objects otherwise costs two round-trips each, in
+    // plan of two dozen objects otherwise costs a round-trip each, in
     // series, on the activation path. `buffered` keeps plan order for the
     // last-writer-wins insertion below.
-    // Built as a Vec first: a closure held inside this future's state would
-    // make it higher-ranked over the plan's borrow and unspawnable.
     let header_bytes = client
         .read_range(
             newest.level,
@@ -155,36 +156,65 @@ pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> 
         )
         .await?;
     let header = Header::parse(&header_bytes)?;
-    let fetches: Vec<_> = plan
-        .iter()
-        .map(|info| fetch_page_index(client, info))
-        .collect();
-    let mut indexes = futures_util::stream::iter(fetches).buffered(INDEX_FETCH_CONCURRENCY);
-    let mut planned = plan.iter();
-    while let Some(index) = indexes.next().await {
-        let info = planned.next().expect("one index per planned object");
-        let index = index?;
-        // An older object can hold pages past the newest commit (the
-        // database shrank since); they are not part of the cut.
-        for (pgno, offset, size) in index.into_iter().filter(|(p, _, _)| *p <= header.commit) {
-            pages.insert(
-                pgno,
-                PageLocator {
-                    info: info.clone(),
-                    offset,
-                    size,
-                },
-            );
-        }
-    }
-    Ok(PageMap {
+    let mut map = PageMap {
         page_size: header.page_size,
         commit: header.commit,
-        pages,
-    })
+        objects: plan.to_vec(),
+        pages: Vec::new(),
+    };
+    // The count comes from the bucket, so a wrong one must not end the process.
+    map.pages
+        .try_reserve_exact(header.commit as usize)
+        .map_err(|error| Error::Other(format!("map of {} pages: {error}", header.commit).into()))?;
+    map.pages
+        .resize(header.commit as usize, PageLocator::default());
+    // Built as a Vec first: a closure held inside this future's state would
+    // make it higher-ranked over the plan's borrow and unspawnable.
+    let fetches: Vec<_> = plan
+        .iter()
+        .map(|info| fetch_index_tail(client, info))
+        .collect();
+    let mut tails = futures_util::stream::iter(fetches).buffered(INDEX_FETCH_CONCURRENCY);
+    let mut planned = plan.iter().zip(0..);
+    while let Some(tail) = tails.next().await {
+        let (info, object) = planned.next().expect("one index per planned object");
+        let IndexTail { unread, read } = tail?;
+        let mut index = PageIndexDecoder::default();
+        let mut at = unread.start;
+        while at < unread.end {
+            let len = INDEX_WINDOW_BYTES.min(unread.end - at);
+            let window = read_exactly(client, info, at, len).await?;
+            index.feed(&window, |pgno, offset, size| {
+                map.enter(pgno, offset, size, object)
+            })?;
+            at += len;
+        }
+        index.feed(&read, |pgno, offset, size| {
+            map.enter(pgno, offset, size, object)
+        })?;
+        index.finish(|pgno, offset, size| map.enter(pgno, offset, size, object))?;
+    }
+    Ok(map)
 }
 
 impl PageMap {
+    /// An older object can hold pages past the newest commit (the database
+    /// shrank since); they are not part of the cut.
+    fn enter(&mut self, pgno: u32, offset: u64, size: u32, object: u32) {
+        if let Some(page) = self.pages.get_mut(pgno as usize - 1) {
+            *page = PageLocator {
+                offset,
+                size,
+                object,
+            };
+        }
+    }
+
+    fn locate(&self, pgno: u32) -> Option<PageLocator> {
+        let at = (pgno as usize).checked_sub(1)?;
+        self.pages.get(at).copied().filter(|page| page.size > 0)
+    }
+
     /// Serves one page: range-reads its frame from the object the map points to
     /// and decodes it. `None` when the cut has no such page (a page above the
     /// commit, or one never written).
@@ -193,16 +223,17 @@ impl PageMap {
         client: &C,
         pgno: u32,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(loc) = self.pages.get(&pgno) else {
+        let Some(loc) = self.locate(pgno) else {
             return Ok(None);
         };
+        let info = &self.objects[loc.object as usize];
         let frame = client
             .read_range(
-                loc.info.level,
-                loc.info.min_txid,
-                loc.info.max_txid,
+                info.level,
+                info.min_txid,
+                info.max_txid,
                 loc.offset,
-                loc.size,
+                u64::from(loc.size),
             )
             .await?;
         Ok(Some(decode_page_frame_of(
@@ -222,31 +253,36 @@ impl PageMap {
         pgno: u32,
         max_bytes: u64,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        let Some(first) = self.pages.get(&pgno) else {
+        let Some(first) = self.locate(pgno) else {
             return Ok(Vec::new());
         };
         // The cap is in decoded page bytes: frames are LZ4-compressed, and a
         // cap on frame bytes let one fault of a compressible file bring the
         // whole database (a 13MB fixture in a single 1MiB "run").
         let max_pages = (max_bytes / u64::from(self.page_size)).max(1) as u32;
-        let mut end = first.offset + first.size;
+        let frame_end = |page: PageLocator| {
+            let end = page.offset.checked_add(u64::from(page.size));
+            end.ok_or(Error::LTXCorrupted)
+        };
+        let mut end = frame_end(first)?;
         let mut last = pgno;
-        while let Some(next) = self.pages.get(&(last + 1)) {
-            let adjacent = next.info == first.info && next.offset == end;
+        while let Some(next) = last.checked_add(1).and_then(|next| self.locate(next)) {
+            let adjacent = next.object == first.object && next.offset == end;
             if !adjacent || last + 1 - pgno >= max_pages {
                 break;
             }
-            end += next.size;
+            end = frame_end(next)?;
             last += 1;
         }
-        let bytes = reader.read_range(&first.info, first.offset, end - first.offset)?;
+        let info = &self.objects[first.object as usize];
+        let bytes = reader.read_range(info, first.offset, end - first.offset)?;
         let mut run = Vec::with_capacity((last - pgno + 1) as usize);
         let mut at = 0;
         if (bytes.len() as u64) < end - first.offset {
             return Err(Error::LTXCorrupted);
         }
         for pgno_ in pgno..=last {
-            let size = self.pages[&pgno_].size as usize;
+            let size = self.pages[pgno_ as usize - 1].size as usize;
             let page = decode_page_frame_of(&bytes[at..at + size], self.page_size as usize, pgno_)?;
             run.push((pgno_, page));
             at += size;
