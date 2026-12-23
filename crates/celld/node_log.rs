@@ -1748,6 +1748,20 @@ impl FollowerStore {
         sessions
     }
 
+    /// The followed sessions whose fragment is not known to be closed. This asks
+    /// the disk alone, so a log that was sealed since the last fragment GC is
+    /// still among them. A state that cannot be read counts as open.
+    pub fn open_sessions(&self) -> Vec<String> {
+        let mut sessions = self.followed_sessions();
+        sessions.retain(|session| {
+            self.load(session).map_or(true, |state| {
+                let closed = state.sealed_to >= state.fragment_epoch;
+                state.fragment_epoch != 0 && !(closed && state.base == state.end)
+            })
+        });
+        sessions
+    }
+
     fn scan_committed_batches(&self, leader: &str) -> anyhow::Result<CommittedBatchScan> {
         let dir = self.dir(leader);
         let read = match self.filesystem.read_dir(&dir) {
@@ -4385,6 +4399,8 @@ pub struct NodeLogManager {
     boot_address: Mutex<Option<String>>,
     /// Where the boot keeps those of its predecessor.
     follower_asks_file: Option<PathBuf>,
+    /// See [`Self::with_own_address`].
+    own_address: Option<String>,
     /// All silence that this process has counted. A boot that still counts
     /// comes to a decision.
     silence_counted_ms: std::sync::atomic::AtomicU64,
@@ -4937,6 +4953,7 @@ impl NodeLogManager {
             follower_asks: Mutex::default(),
             boot_address: Mutex::default(),
             follower_asks_file: None,
+            own_address: None,
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
             epoch_blocked_since: Mutex::default(),
             #[cfg(test)]
@@ -5851,6 +5868,9 @@ impl NodeLogManager {
                 }
                 let absent = matches!(&lease, Ok(None));
                 let addr = match lease {
+                    _ if *member == self.node && self.own_address.is_some() => {
+                        self.own_address.clone()
+                    }
                     Ok(Some(lease)) => Some(lease.addr),
                     _ => None,
                 };
@@ -6435,6 +6455,14 @@ impl NodeLogManager {
     /// Tell the other nodes during the boot that this one listens at `address`.
     pub fn with_boot_address(self, address: &str) -> Self {
         *self.boot_address.lock().unwrap() = Some(address.to_string());
+        self
+    }
+
+    /// Where this process answers for its own disk. The lease record names the
+    /// address of the last process until this one renews it, and a process that
+    /// finds nobody there would give up the rows on its own disk.
+    pub fn with_own_address(mut self, address: &str) -> Self {
+        self.own_address = Some(address.to_string());
         self
     }
 

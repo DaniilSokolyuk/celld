@@ -1546,6 +1546,135 @@ fn a_pod_that_stops_waits_for_a_leader_that_restarts() {
     });
 }
 
+/// Both containers were killed, and that of the follower starts again on its
+/// disk. A stop signal comes before it serves. Returns the promised cells, the log
+/// of the follower, and how long it took to leave, with its disk.
+async fn follower_stopped_during_its_start(
+    root: &Path,
+    env: &[(&str, &str)],
+) -> (Store, Vec<usize>, String, Duration) {
+    let (store, second, promised) = dead_leader(root, &POD).await;
+    second.kill().await;
+    let (child, log) = Node::spawn(root, "second", env);
+    logged_within(&log, "host_runtime", 30).await;
+    // It waits until its own lease and that of the leader are over.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!log.lock().unwrap().contains("celld listening on "));
+    let (log, took) = stop_starting_pod(root, "second", child, &log).await;
+    (store, promised, log, took)
+}
+
+async fn stop_starting_pod(
+    root: &Path,
+    name: &str,
+    mut child: Child,
+    log: &Mutex<String>,
+) -> (String, Duration) {
+    let started = Instant::now();
+    let pid = child.id().unwrap().to_string();
+    let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+    assert!(kill.unwrap().success());
+    let status = child.wait().await.unwrap();
+    let took = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let log = log.lock().unwrap().clone();
+    eprintln!("left after {took:?}");
+    assert_eq!(status.code(), Some(0), "{log}");
+    std::fs::remove_dir_all(root.join(name)).unwrap();
+    (log, took)
+}
+
+/// A pod that is removed while its container starts again takes its disk along,
+/// as any other. It has no cells to hand off, but it can hold the last copy of the
+/// writes of a dead leader. Its address is a new one here, so it must not look for
+/// its own disk at the address of its last lease.
+#[test]
+fn a_pod_that_stops_during_its_start_recovers_the_dead_log() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (store, promised, log, took) = follower_stopped_during_its_start(root, &POD).await;
+        assert!(took < Duration::from_secs(30), "{took:?}: {log}");
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+        assert!(!log.contains("celld listening on "), "{log}");
+        let third = Node::start_with(root, "third", &POD).await;
+        for cell in promised {
+            third.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
+/// The same, and the leader starts again too. It needs the other pod to recover
+/// its own log, and that one leaves only when the log is complete.
+#[test]
+fn a_pod_that_stops_during_its_start_serves_a_leader_that_restarts() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (store, second, promised) = dead_leader(root, &POD).await;
+        second.kill().await;
+        let (child, log) = Node::spawn(root, "second", &POD);
+        logged_within(&log, "host_runtime", 30).await;
+        let (first, (log, _)) = tokio::join!(
+            Node::start_with(root, "first", &POD),
+            stop_starting_pod(root, "second", child, &log)
+        );
+        for cell in promised {
+            first.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
+/// The store does not answer, so the pod cannot know whether the log on its disk
+/// is still needed. It asks until the bound of a stop, and says what it leaves.
+#[test]
+fn a_pod_that_stops_during_its_start_keeps_to_the_bound_of_a_stop() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (store, second, _) = dead_leader(root, &POD).await;
+        second.kill().await;
+        store.go_away();
+        let env = [("CELLD_BUCKET_WAIT_S", "60")];
+        let (child, log) = Node::spawn(root, "second", &env);
+        logged_within(&log, "awaiting_bucket", 30).await;
+        let (log, took) = stop_starting_pod(root, "second", child, &log).await;
+        assert!(took > Duration::from_secs(7), "{took:?}: {log}");
+        assert!(took < Duration::from_secs(12), "{took:?}: {log}");
+        let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
+        assert!(line.is_some_and(|line| line.contains("first/")), "{log}");
+    });
+}
+
+/// The leader lives and has its rows, so a pod that starts again beside it can
+/// leave at once.
+#[test]
+fn a_pod_that_stops_during_its_start_does_not_wait_for_a_leader_that_lives() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let _store = deploy(root).await;
+        let start = |name| Node::start_with(root, name, &POD);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        for cell in 0..CELLS {
+            assert_eq!(first.get(&format!("/{cell}?put=a")).await.unwrap().0, 200);
+        }
+        second.kill().await;
+        let (child, log) = Node::spawn(root, "second", &POD);
+        logged_within(&log, "host_runtime", 30).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (log, took) = stop_starting_pod(root, "second", child, &log).await;
+        assert!(!log.contains("celld listening on "), "{log}");
+        assert!(took < Duration::from_secs(5), "{took:?}: {log}");
+        for cell in 0..CELLS {
+            first.assert_rows(cell, "a").await;
+        }
+    });
+}
+
 /// The lease of the dead pod outlives the stop bound, so nobody can recover its
 /// log in time. The stop ends within its bound and names the session.
 #[test]

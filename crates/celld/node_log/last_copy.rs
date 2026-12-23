@@ -5,7 +5,8 @@
 //! remove a follower before the log of the dead session is sealed:
 //!
 //! - a node that stops recovers the logs that its own disk is needed for
-//!   ([`NodeLogManager::keep_last_copies`]);
+//!   ([`NodeLogManager::keep_last_copies`]), also when it is stopped before it
+//!   serves ([`NodeLogManager::last_copies_are_safe`]);
 //! - a node that starts is not ready while another node is needed for one
 //!   ([`NodeLogManager::log_on_a_live_follower`]), because its readiness is
 //!   the signal to stop that other node.
@@ -113,6 +114,13 @@ impl NodeLogManager {
         loop {
             let sessions = self.last_copies(&store).await;
             *open.lock().unwrap() = Some(sessions);
+            crate::asyncrt::sleep(LOOK_AGAIN).await;
+        }
+    }
+
+    /// Recover the logs that need this node, and return when none does.
+    pub async fn last_copies_are_safe(self: Arc<Self>, store: Arc<FollowerStore>) {
+        while !self.last_copies(&store).await.is_empty() {
             crate::asyncrt::sleep(LOOK_AGAIN).await;
         }
     }
