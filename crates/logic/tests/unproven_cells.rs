@@ -4,8 +4,8 @@
 
 use celld_logic::pressure::PressureConfig;
 use celld_logic::{
-    on_event, CasOutcome, Config, Effect, Event, Failure, OwnerRecord, OwnershipOnEvict, Phase,
-    RequestError, RestoreOutcome, State, StopCause,
+    on_event, CasOutcome, Config, Effect, Event, EvictError, EvictRefusal, EvictionAdmission,
+    Failure, OwnerRecord, OwnershipOnEvict, Phase, RequestError, RestoreOutcome, State, StopCause,
 };
 use std::collections::VecDeque;
 
@@ -400,4 +400,93 @@ fn a_cell_restores_at_a_new_epoch_after_an_unreadable_cleanup() {
     let claim = shell.position(|effect| matches!(effect, Effect::CasOwner { epoch: 2, .. }));
     let restore = shell.position(|effect| matches!(effect, Effect::Restore { .. }));
     assert!(claim < restore);
+}
+
+impl Shell {
+    /// An operator's eviction, with the release of the record or without, and
+    /// what the node answered.
+    fn evict(&mut self, cell: &str, release: bool) -> Result<EvictionAdmission, EvictError> {
+        let request = self.next_request;
+        self.next_request += 1;
+        self.send(Event::EvictRequested {
+            request,
+            cell: cell.into(),
+            release,
+            now_mono_ms: request,
+        });
+        let answer = self.log.iter().find_map(|effect| match effect {
+            Effect::EvictionAdmission {
+                request: answered,
+                result,
+            } if *answered == request => Some(*result),
+            _ => None,
+        });
+        answer.expect("every eviction is answered")
+    }
+}
+
+const TRANSITIONING: Result<EvictionAdmission, EvictError> =
+    Err(EvictError::Refused(EvictRefusal::CellTransitioning));
+
+#[test]
+fn an_operator_cannot_release_a_cell_that_the_node_keeps() {
+    for mut shell in [after_a_failed_restore(CELL), after_an_unrestored_claim()] {
+        assert_eq!(shell.evict(CELL, true), TRANSITIONING);
+        assert_eq!(shell.releases(), 0);
+        assert!(shell.is_dormant(CELL));
+    }
+}
+
+#[test]
+fn an_operator_releases_a_resident_cell_after_its_proof_and_its_stop() {
+    let mut shell = Shell::new();
+    assert_eq!(shell.request(CELL), Some(Ok(())));
+    assert_eq!(shell.evict(CELL, true), Ok(EvictionAdmission::Pending));
+    let proof = shell.position(|effect| matches!(effect, Effect::EnsureDurable { .. }));
+    let stop = shell.position(|effect| matches!(effect, Effect::StopRuntime { .. }));
+    let release = shell.position(|effect| matches!(effect, Effect::ReleaseOwner { .. }));
+    assert!(proof < stop && stop < release);
+}
+
+/// The stop of an eviction that keeps the record is on its way: its answer
+/// does not promise a release. The next try finds the cell dormant.
+#[test]
+fn an_operator_cannot_release_through_an_eviction_that_keeps_the_record() {
+    let mut shell = Shell::new();
+    assert_eq!(shell.request(CELL), Some(Ok(())));
+    shell.hold_stops = true;
+    assert_eq!(shell.evict(CELL, false), Ok(EvictionAdmission::Pending));
+    assert_eq!(shell.evict(CELL, true), TRANSITIONING);
+    assert_eq!(shell.evict(CELL, false), Ok(EvictionAdmission::Pending));
+    shell.finish_held_stop();
+    assert_eq!(shell.releases(), 0);
+    assert_eq!(shell.evict(CELL, true), Ok(EvictionAdmission::Absent));
+    assert_eq!(shell.releases(), 1);
+    // The write of the record is out: a second one would race it.
+    assert_eq!(shell.evict(CELL, true), TRANSITIONING);
+    assert_eq!(shell.releases(), 1);
+}
+
+/// A database that the device failed is discarded without a proof. Its last
+/// writes can be in this node's log alone, so the record stays.
+#[test]
+fn an_operator_does_not_release_a_cell_that_was_reset() {
+    let mut shell = Shell::new();
+    shell.fail_start = true;
+    shell.hold_stops = true;
+    shell.request(CELL);
+    let op = shell.held_stop.take().expect("the cleanup is held");
+    shell.hold_stops = false;
+    shell.send(Event::RuntimeStopFailed { op });
+    assert!(
+        shell.count(|effect| matches!(
+            effect,
+            Effect::StopRuntime {
+                cause: StopCause::Reset,
+                ..
+            }
+        )) == 1
+    );
+    let _ = shell.evict(CELL, true);
+    assert_eq!(shell.releases(), 0);
 }
