@@ -63,6 +63,10 @@ export class Cell extends DurableObject {
   }
 
   async fetch(request) {
+    if (new URL(request.url).pathname === "/far") {
+      await this.ctx.storage.setAlarm(Date.UTC(2100, 0));
+      return new Response(String(await this.ctx.storage.getAlarm()));
+    }
     if (new URL(request.url).pathname === "/write") {
       await this.ctx.storage.put("write", Date.now());
       return new Response(this.ctx.id.toString());
@@ -231,4 +235,18 @@ async fn an_alarm_ends_with_the_object_that_is_reset() {
     let copies = beats().await;
 
     assert!(one_at_a_time(&copies), "{copies:?}");
+}
+
+/// The timer queue of the node refuses a time more than some two years away.
+#[tokio::test]
+async fn an_alarm_in_a_far_year_does_not_end_the_node() {
+    let dev = Dev::start(CONFIG, WORKER, &[]).await;
+    let (status, body) = dev.get("/far?name=far").await;
+    assert_eq!((status, body.as_str()), (200, "4102444800000"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Another alarm of the same node still fires.
+    copies(&dev, "fail", Duration::from_secs(20), |copies| {
+        !copies.is_empty()
+    })
+    .await;
 }
