@@ -1928,6 +1928,16 @@ impl State {
         }
     }
 
+    /// Forget a release that a claim of this node has overtaken. The record is
+    /// at the next epoch, so that write can no longer apply, and its answer
+    /// must not settle the epoch that followed it.
+    fn retire_release(&mut self, id: &str, cell: &mut Cell) {
+        if let Some(superseded) = cell.releasing.take() {
+            self.cell_ops.remove(&superseded);
+            self.releasing_cells.remove(id);
+        }
+    }
+
     /// Whether a cell takes the handoff path: the node is draining, or a
     /// balancing move reserved this one cell.
     fn hands_off(&self, cell: &Cell) -> bool {
@@ -4143,6 +4153,7 @@ impl State {
                         .and_then(|claim| claim.prior.clone()),
                 };
                 self.record_acquisition(&spec);
+                self.retire_release(&id, &mut cell);
                 cell.unrestored_claim = spec.prior.as_deref() == Some(self.node.as_str());
                 let ownership_only = !cell.requests.is_empty()
                     && cell
@@ -4705,6 +4716,7 @@ impl State {
                     prior: claim.prior.clone(),
                 };
                 self.record_acquisition(&spec);
+                self.retire_release(&id, &mut cell);
                 cell.unrestored_claim = spec.prior.as_deref() == Some(self.node.as_str());
                 let ownership_only = !cell.requests.is_empty()
                     && cell
