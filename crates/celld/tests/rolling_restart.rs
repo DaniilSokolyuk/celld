@@ -858,7 +858,7 @@ fn a_node_that_was_killed_needs_only_its_own_disk() {
 /// Another node was quicker and recovers the log of the first one, whose disk it
 /// does not have. The first one comes back in the middle of that, or when the log
 /// is sealed and the loss recorded. Its rows are intact either way.
-async fn another_node_recovers_the_log_first(proof: bool, sealed: bool) {
+async fn another_node_recovers_the_log_first(proof: bool, sealed: bool, s3: bool) {
     let root = tempfile::tempdir().unwrap();
     let env = short_lease();
     let pair = if proof {
@@ -866,6 +866,9 @@ async fn another_node_recovers_the_log_first(proof: bool, sealed: bool) {
     } else {
         KilledPair::new(root.path(), &env).await
     };
+    let front = s3.then(|| SlowS3::serve(&pair.store, |_, _, _| false));
+    let through = front.as_ref().map(SlowS3::env);
+    let env = [&env[..], through.as_ref().map_or(&[], |env| &env[..])].concat();
     let (child, log) = Node::spawn(root.path(), "stranger", &env);
     let lease = "SELECT count(*) FROM objects WHERE key LIKE '%nodes/first.json'
                  AND json_extract(CAST(body AS TEXT), '$.log.claimant') = 'stranger'";
@@ -925,17 +928,23 @@ async fn another_node_recovers_the_log_first(proof: bool, sealed: bool) {
 
 #[test]
 fn a_node_that_comes_back_while_another_one_recovers_its_log_loses_nothing() {
-    run(another_node_recovers_the_log_first(true, false));
+    run(another_node_recovers_the_log_first(true, false, false));
 }
 
 #[test]
 fn a_node_that_comes_back_to_a_log_that_another_one_gave_up_loses_nothing() {
-    run(another_node_recovers_the_log_first(true, true));
+    run(another_node_recovers_the_log_first(true, true, false));
+}
+
+/// The client of S3 does not find everything that the local store does.
+#[test]
+fn a_node_that_comes_back_to_a_log_that_another_one_gave_up_loses_nothing_over_s3() {
+    run(another_node_recovers_the_log_first(true, true, true));
 }
 
 #[test]
 fn a_node_without_a_proof_gives_its_rows_to_a_log_that_another_one_gave_up() {
-    run(another_node_recovers_the_log_first(false, true));
+    run(another_node_recovers_the_log_first(false, true, false));
 }
 
 /// The same with a disk that is empty: the wait and the record of the loss.

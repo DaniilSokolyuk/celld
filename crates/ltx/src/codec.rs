@@ -318,30 +318,71 @@ impl<W: Write> Encoder<W> {
 }
 
 fn verify_page_index(bytes: &[u8]) -> Result<()> {
-    decode_page_index(bytes).map(|_| ())
+    let mut index = PageIndexDecoder::default();
+    index.feed(bytes, |_, _, _| {})?;
+    index.finish(|_, _, _| {})
 }
 
-/// Decodes a page index into its `(pgno, frame_offset, frame_size)` entries.
-/// The index is varint triples terminated by a `pgno == 0` marker; each entry
-/// locates one page's whole frame (header plus LZ4 body) at `frame_offset` in
-/// the file, `frame_size` bytes long. Paged restore builds its page map from
-/// these, so it can range-read one frame without the object.
-pub(crate) fn decode_page_index(bytes: &[u8]) -> Result<Vec<(u32, u64, u64)>> {
-    let mut position = 0;
-    let mut entries = Vec::new();
-    loop {
-        let page_number = read_uvarint(bytes, &mut position)?;
-        if page_number == 0 {
-            break;
+/// Decodes a page index that arrives in parts, so that nobody holds the index of
+/// a large database as a whole. The index is varint triples terminated by a
+/// `pgno == 0` marker; each entry locates one page's whole frame (header plus
+/// LZ4 body) at `frame_offset` in the file, `frame_size` bytes long. Paged
+/// restore builds its page map from these, so it can range-read one frame
+/// without the object.
+///
+/// `page` takes the `(pgno, frame_offset, frame_size)` of each entry.
+#[derive(Default)]
+pub(crate) struct PageIndexDecoder {
+    /// The end of the last part, which can hold half an entry or the marker.
+    rest: Vec<u8>,
+}
+
+/// Three varints of ten bytes.
+const MAX_INDEX_ENTRY: usize = 30;
+
+impl PageIndexDecoder {
+    pub(crate) fn feed(&mut self, part: &[u8], mut page: impl FnMut(u32, u64, u32)) -> Result<()> {
+        let mut joined = std::mem::take(&mut self.rest);
+        let bytes = if joined.is_empty() {
+            part
+        } else {
+            joined.extend_from_slice(part);
+            &joined
+        };
+        let mut position = 0;
+        while bytes.len() - position >= MAX_INDEX_ENTRY {
+            // More follows, so this cannot be the marker.
+            let (pgno, offset, size) =
+                read_index_entry(bytes, &mut position)?.ok_or(Error::LTXCorrupted)?;
+            page(pgno, offset, size);
         }
-        let offset = read_uvarint(bytes, &mut position)?;
-        let size = read_uvarint(bytes, &mut position)?;
-        entries.push((page_number as u32, offset, size));
+        self.rest = bytes[position..].to_vec();
+        Ok(())
     }
-    if position != bytes.len() {
-        return Err(Error::LTXCorrupted);
+
+    /// The index has no more parts, so it must end here with its marker.
+    pub(crate) fn finish(self, mut page: impl FnMut(u32, u64, u32)) -> Result<()> {
+        let mut position = 0;
+        while let Some((pgno, offset, size)) = read_index_entry(&self.rest, &mut position)? {
+            page(pgno, offset, size);
+        }
+        if position != self.rest.len() {
+            return Err(Error::LTXCorrupted);
+        }
+        Ok(())
     }
-    Ok(entries)
+}
+
+/// `None` at the marker.
+fn read_index_entry(bytes: &[u8], position: &mut usize) -> Result<Option<(u32, u64, u32)>> {
+    let number = |value: u64| u32::try_from(value).map_err(|_| Error::LTXCorrupted);
+    let pgno = number(read_uvarint(bytes, position)?)?;
+    if pgno == 0 {
+        return Ok(None);
+    }
+    let offset = read_uvarint(bytes, position)?;
+    let size = number(read_uvarint(bytes, position)?)?;
+    Ok(Some((pgno, offset, size)))
 }
 
 /// Decodes one page frame — the `[header][optional 4-byte size][LZ4 body]` a

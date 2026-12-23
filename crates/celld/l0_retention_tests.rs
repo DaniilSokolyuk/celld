@@ -1079,5 +1079,38 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
     });
 }
 
+/// Pages of zeros take little room in the bucket, and all of it in memory.
+#[test]
+fn a_small_chain_of_a_large_database_is_paged_in() {
+    run(async {
+        // Each chain is far below the limit, and one database is above it.
+        for (rows, paged) in [(3, true), (1, false)] {
+            let node = Node::start(CELL).await;
+            node.sql("CREATE TABLE blobs (value BLOB);");
+            for _ in 0..rows {
+                node.sql("INSERT INTO blobs VALUES (zeroblob(1000000));");
+            }
+            let evicted = node.ltx.evict(CELL, 1, false, None).await;
+            evicted.unwrap();
+            let watch = node.directory.path().join("successor");
+            let successor = start_with(&watch, node.store.clone(), |name| {
+                let limit = name == "CELLD_LTX_PAGED_MIN_MB";
+                Ok(limit.then(|| "2".into()))
+            });
+            let active = activate(&successor, CELL, 2, false, false).await;
+            assert_eq!(active.vfs.is_some(), paged, "{rows} rows");
+        }
+    });
+}
+
+#[test]
+fn a_small_container_makes_small_handoff_snapshots() {
+    let mib = |count: u64| count << 20;
+    let uploads = 10_000 * SNAPSHOT_BYTES_PER_MS;
+    for (memory, budget) in [(None, uploads), (Some(256), mib(16)), (Some(4096), uploads)] {
+        assert_eq!(snapshot_budget(10_000, memory.map(mib)), budget);
+    }
+}
+
 #[path = "sleep_tests.rs"]
 mod sleep_tests;

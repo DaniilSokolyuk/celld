@@ -1988,9 +1988,9 @@ pub async fn discard(bucket: &Bucket, scripts: &[VersionRef]) -> anyhow::Result<
             .into_iter()
             .map(|object| object.location.to_string())
             .collect();
-        // An S3 listing is a byte prefix, so a listing that escapes the
-        // version directory — a sibling, a pointer key, an exact match —
-        // refuses the whole discard rather than deleting what it names.
+        // A listing names a whole directory. One that escapes the version
+        // directory all the same refuses the whole discard rather than
+        // deleting what it names.
         let keys = discard_deletion_scope(&prefix, &keys, reference)?;
         anyhow::ensure!(
             !keys.is_empty(),

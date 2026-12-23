@@ -155,16 +155,15 @@ impl NodeLogManager {
     /// this one was down or waited for it, and recorded a loss. Give the cells what
     /// is here before one of them opens.
     pub(super) async fn offer_own_disk(&self, dead: &str) -> anyhow::Result<()> {
-        // Without a loss the bucket has every acknowledged row.
-        let records = self.bucket.list(&format!("log/{dead}.")).await?;
-        let is_loss = |key: &str| key.ends_with(".loss.json");
-        if !records.iter().any(|meta| is_loss(meta.location.as_ref())) {
-            return Ok(());
-        }
         for _ in 0..3 {
             let Some(folded) = read_record(&self.bucket, dead).await? else {
                 return Ok(());
             };
+            // Without a loss the bucket has every acknowledged row.
+            let loss = epoch_loss_key(dead, folded.record.epoch);
+            if self.bucket.get(&loss).await?.is_none() {
+                return Ok(());
+            }
             let now = crate::ownership_store::now_ms();
             let Some(open) = log_tier::reopen_recovery(&folded.record, &self.node, now) else {
                 self.recover_as(dead, RecoverMode::Boot).await?;
@@ -253,7 +252,7 @@ impl NodeLogManager {
         epoch: u64,
         disk: &OwnDisk,
     ) -> anyhow::Result<()> {
-        let key = format!("log/{dead}.e{epoch}.loss.json");
+        let key = epoch_loss_key(dead, epoch);
         let Some((bytes, _)) = self.bucket.get(&key).await? else {
             return Ok(());
         };

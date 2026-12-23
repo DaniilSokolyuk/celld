@@ -636,9 +636,9 @@ async fn restore_from_plan_inner<C: ReplicaClient>(
         return Err(Error::Other("no matching backup files available".into()));
     }
 
-    // Merge the files (compactor) and reconstruct the SQLite database image.
+    // Merge the files (compactor) into the pages of the SQLite database.
     let apply_started = Instant::now();
-    let image = build_database_image(&files)?;
+    let image = DatabaseImage::merge(files)?;
 
     // Create the parent directory if needed (replica.go:649-655).
     if let Some(parent) = output_path.parent() {
@@ -676,6 +676,16 @@ pub async fn calc_restore_plan<C: ReplicaClient>(client: &C, txid: TXID) -> Resu
         Arc::new(Semaphore::new(RESTORE_PLAN_CONCURRENCY)),
     )
     .await
+}
+
+/// The size of the database that `plan` restores, from the header of its newest
+/// object.
+pub async fn database_size<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> Result<u64> {
+    let newest = plan.last().ok_or(Error::TxNotAvailable)?;
+    let (min, max) = (newest.min_txid, newest.max_txid);
+    let header = client.read_range(newest.level, min, max, 0, ltx::HEADER_SIZE as u64);
+    let header = ltx::Header::parse(&header.await?)?;
+    Ok(u64::from(header.commit) * u64::from(header.page_size))
 }
 
 /// Calculates a restore plan while a shared semaphore bounds remote listings.
@@ -920,97 +930,117 @@ fn slice_max_txid(infos: &[FileInfo]) -> TXID {
     infos.iter().map(|f| f.max_txid).max().unwrap_or(TXID(0))
 }
 
-/// Merges the LTX `files` (a snapshot followed by incrementals, in plan order)
-/// and reconstructs the full SQLite database image.
-///
-/// This replaces Go's `ltx.NewCompactor(pw, rdrs)` + `Decoder.DecodeDatabaseTo`
-/// (replica.go:667-682). The compactor's contract (ltx@v0.5.1 compactor.go):
-///   * page sizes must match across inputs;
-///   * the **last** input's `Commit` is the final database size;
-///   * for each page number, the **latest** input that carries it wins
-///     (compactor.go:198-228 iterates inputs newest-first);
-///   * pages numbered beyond the final `Commit` are dropped (truncation).
-///
-/// `DecodeDatabaseTo` then writes pages `1..=Commit`, zero-filling the lock page
-/// (decoder.go:236-254). Every input is fully decoded and checksum-verified, so
-/// a corrupt download is caught here.
-fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let mut page_size = None;
-    let mut commit = None;
-    let mut merged: HashMap<u32, Vec<u8>> = HashMap::new();
+/// The newest version of each page of a database, complete.
+struct DatabaseImage {
+    page_size: u32,
+    commit: u32,
+    pages: HashMap<u32, Vec<u8>>,
+}
 
-    for data in files {
-        let (decoded, pages) = ltx::decode_file_with_pages(data)?;
-        let header = decoded.header;
-        if let Some(expected) = page_size {
-            if header.page_size != expected {
-                return Err(Error::Other(
-                    format!(
-                        "input files have mismatched page sizes: {} != {}",
-                        expected, header.page_size
-                    )
-                    .into(),
-                ));
-            }
-        } else {
-            page_size = Some(header.page_size);
-        }
-        let previous_commit = commit.unwrap_or(0);
-        if header.commit > previous_commit {
-            let present: HashSet<u32> = pages.iter().map(|(pgno, _)| *pgno).collect();
-            let lock = ltx::lock_pgno(header.page_size);
-            for pgno in (previous_commit + 1)..=header.commit {
-                if pgno != lock && !present.contains(&pgno) && !merged.contains_key(&pgno) {
+impl DatabaseImage {
+    /// Merges the LTX `files` (a snapshot followed by incrementals, in plan order)
+    /// into the pages of the SQLite database. A file is dropped once it is decoded.
+    ///
+    /// This replaces Go's `ltx.NewCompactor(pw, rdrs)` + `Decoder.DecodeDatabaseTo`
+    /// (replica.go:667-682). The compactor's contract (ltx@v0.5.1 compactor.go):
+    ///   * page sizes must match across inputs;
+    ///   * the **last** input's `Commit` is the final database size;
+    ///   * for each page number, the **latest** input that carries it wins
+    ///     (compactor.go:198-228 iterates inputs newest-first);
+    ///   * pages numbered beyond the final `Commit` are dropped (truncation).
+    ///
+    /// [`Self::write_to`] then writes pages `1..=Commit`, zero-filling the lock page
+    /// (decoder.go:236-254). Every input is fully decoded and checksum-verified, so
+    /// a corrupt download is caught here.
+    fn merge<B: AsRef<[u8]>>(files: impl IntoIterator<Item = B>) -> Result<Self> {
+        let mut page_size = None;
+        let mut commit = None;
+        let mut merged: HashMap<u32, Vec<u8>> = HashMap::new();
+
+        for data in files {
+            let (decoded, pages) = ltx::decode_file_with_pages(data.as_ref())?;
+            let header = decoded.header;
+            if let Some(expected) = page_size {
+                if header.page_size != expected {
                     return Err(Error::Other(
+                        format!(
+                            "input files have mismatched page sizes: {} != {}",
+                            expected, header.page_size
+                        )
+                        .into(),
+                    ));
+                }
+            } else {
+                page_size = Some(header.page_size);
+            }
+            let previous_commit = commit.unwrap_or(0);
+            if header.commit > previous_commit {
+                let present: HashSet<u32> = pages.iter().map(|(pgno, _)| *pgno).collect();
+                let lock = ltx::lock_pgno(header.page_size);
+                for pgno in (previous_commit + 1)..=header.commit {
+                    if pgno != lock && !present.contains(&pgno) && !merged.contains_key(&pgno) {
+                        return Err(Error::Other(
                         format!(
                             "missing newly committed page {pgno} in LTX transaction {} (database grew from {previous_commit} to {} pages)",
                             header.max_txid, header.commit,
                         )
                         .into(),
                     ));
+                    }
                 }
             }
+
+            // Inputs arrive oldest to newest, so moving each page into the map makes
+            // the latest input win without a second staging collection or clone.
+            for (pgno, data) in pages {
+                merged.insert(pgno, data);
+            }
+            commit = Some(header.commit);
         }
 
-        // Inputs arrive oldest to newest, so moving each page into the map makes
-        // the latest input win without a second staging collection or clone.
-        for (pgno, data) in pages {
-            merged.insert(pgno, data);
-        }
-        commit = Some(header.commit);
-    }
+        let (Some(page_size), Some(commit)) = (page_size, commit) else {
+            return Err(Error::Other(
+                "cannot build a database from no LTX files".into(),
+            ));
+        };
+        merged.retain(|pgno, _| *pgno <= commit);
 
-    let (Some(page_size), Some(commit)) = (page_size, commit) else {
-        return Err(Error::Other(
-            "cannot build a database from no LTX files".into(),
-        ));
-    };
-    merged.retain(|pgno, _| *pgno <= commit);
-
-    let page_size_usize = page_size as usize;
-    let lock = ltx::lock_pgno(page_size);
-
-    // Reconstruct the database image: pages 1..=commit, lock page zero-filled
-    // (decoder.go:236-254). A non-lock page missing from the merge means the
-    // backup chain is incomplete.
-    let mut image = Vec::with_capacity(commit as usize * page_size_usize);
-    let zero_page = vec![0u8; page_size_usize];
-    for pgno in 1..=commit {
-        if pgno == lock {
-            image.extend_from_slice(&zero_page);
-            continue;
-        }
-        match merged.get(&pgno) {
-            Some(data) => image.extend_from_slice(data),
-            None => {
+        // A non-lock page missing from the merge means the backup chain is
+        // incomplete.
+        let lock = ltx::lock_pgno(page_size);
+        for pgno in 1..=commit {
+            if pgno != lock && !merged.contains_key(&pgno) {
                 return Err(Error::Other(
                     format!("missing page {pgno} in restore plan (incomplete backup)").into(),
                 ));
             }
         }
+        Ok(Self {
+            page_size,
+            commit,
+            pages: merged,
+        })
     }
 
-    Ok(image)
+    /// The database file in parts: pages `1..=commit`, lock page zero-filled
+    /// (decoder.go:236-254). Nobody holds the file as a whole beside its pages.
+    fn write_to(&self, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        const PART: usize = 1024 * 1024;
+        let page_size = self.page_size as usize;
+        let lock = ltx::lock_pgno(self.page_size);
+        let mut part = Vec::with_capacity(PART);
+        for pgno in 1..=self.commit {
+            match self.pages.get(&pgno) {
+                Some(page) if pgno != lock => part.extend_from_slice(page),
+                _ => part.resize(part.len() + page_size, 0),
+            }
+            if part.len() + page_size > PART {
+                write(&part)?;
+                part.clear();
+            }
+        }
+        write(&part)
+    }
 }
 
 /// Appends `ext` to `path` as a literal suffix (`p` → `p.tmp`), the way Go's
@@ -1023,18 +1053,18 @@ fn append_ext(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Writes `data` to `tmp_path`, fsyncs, then renames onto `final_path` — the
+/// Writes `image` to `tmp_path`, fsyncs, then renames onto `final_path` — the
 /// crash-consistent atomic-write idiom (replica.go:661-694). On any failure the
 /// temp file is removed.
 fn write_file_atomic(
     host: &crate::LtxHost,
     tmp_path: &Path,
     final_path: &Path,
-    data: &[u8],
+    image: &DatabaseImage,
 ) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut file = host.create(tmp_path)?;
-        file.write_all(data)?;
+        image.write_to(|part| Ok(file.write_all(part)?))?;
         file.sync_all()?;
         drop(file);
         host.rename(tmp_path, final_path)?;
@@ -1062,6 +1092,11 @@ pub mod internal {
     }
 
     pub fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
-        super::build_database_image(files)
+        let mut image = Vec::new();
+        DatabaseImage::merge(files)?.write_to(|part| {
+            image.extend_from_slice(part);
+            Ok(())
+        })?;
+        Ok(image)
     }
 }
