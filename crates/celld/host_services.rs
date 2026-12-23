@@ -17,6 +17,7 @@ pub struct HostMetricsSample {
     pub in_use_bytes: u64,
     pub cgroup_working_set_bytes: Option<u64>,
     pub cgroup_current_bytes: Option<u64>,
+    pub cgroup_unreclaimable_bytes: Option<u64>,
     pub open_fds: u64,
     pub fd_limit: u64,
 }
@@ -173,6 +174,7 @@ impl HostServices {
                     in_use_bytes: memory.in_use_bytes,
                     cgroup_working_set_bytes: memory.cgroup_working_set_bytes,
                     cgroup_current_bytes: memory.cgroup_current_bytes,
+                    cgroup_unreclaimable_bytes: memory.cgroup_unreclaimable_bytes,
                     open_fds,
                     fd_limit,
                 }

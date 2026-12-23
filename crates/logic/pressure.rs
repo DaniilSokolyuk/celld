@@ -90,6 +90,10 @@ pub struct Load {
     /// limit constrains, including charges that process RSS does not contain.
     /// `None` outside a readable Linux memory cgroup.
     pub cgroup_current_bytes: Option<u64>,
+    /// `memory.current` without the file pages that the kernel can take back,
+    /// active ones too. Only the headroom reads it. `None` outside a readable
+    /// Linux memory cgroup.
+    pub cgroup_unreclaimable_bytes: Option<u64>,
     /// Memory the node commits to its containers, outside this process.
     ///
     /// A container runs in its own cgroup, a sibling of the node's, so its
@@ -109,9 +113,12 @@ impl Load {
     /// wedge through the cgroup path. The process measurement remains the floor
     /// because cgroup and RSS accounting can differ for shared pages.
     pub fn memory_bytes(self) -> u64 {
+        self.in_use_with(self.cgroup_working_set_bytes)
+    }
+
+    fn in_use_with(self, cgroup_bytes: Option<u64>) -> u64 {
         let allocator_slack = self.rss_bytes.saturating_sub(self.in_use_bytes);
-        let cgroup_in_use = self
-            .cgroup_working_set_bytes
+        let cgroup_in_use = cgroup_bytes
             .unwrap_or_default()
             .saturating_sub(allocator_slack);
         self.in_use_bytes
@@ -244,15 +251,26 @@ impl PressureConfig {
     }
 
     /// Whether the sample leaves the reserve below every configured low
-    /// watermark. A rollout uses this stricter state instead of `!pressured`:
-    /// a node can be below the high watermark without enough room to absorb a
-    /// donor. A disabled ceiling imposes no headroom condition.
+    /// watermark. A rollout asks for more than `!pressured`: a node can be
+    /// below the high watermark without enough room to absorb a donor. A
+    /// disabled ceiling imposes no headroom condition.
+    ///
+    /// File cache is no need for memory: it fills a cgroup up to its limit as
+    /// soon as the databases are larger than that, and the kernel takes it back
+    /// before it kills anyone. So the headroom counts the rest only. The latches
+    /// still read the working set and the complete charge, and a node with
+    /// headroom can be shedding on cache alone.
     pub fn has_headroom(self, sample: Load) -> bool {
         let below = |ceiling: Option<u64>, bytes: u64| {
             ceiling.is_none_or(|ceiling| bytes <= Self::low_watermark(ceiling))
         };
-        below(self.high_bytes, sample.memory_bytes())
-            && below(self.rss_hard_bytes, sample.hard_bytes())
+        let Some(kept) = sample.cgroup_unreclaimable_bytes else {
+            return below(self.high_bytes, sample.memory_bytes())
+                && below(self.rss_hard_bytes, sample.hard_bytes());
+        };
+        let committed = kept.saturating_add(sample.container_reserved_bytes);
+        below(self.high_bytes, sample.in_use_with(Some(kept)))
+            && below(self.rss_hard_bytes, committed)
     }
 
     /// Where the walk down against `metric` has to get the sample to.

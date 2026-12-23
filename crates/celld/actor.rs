@@ -2873,6 +2873,7 @@ impl Actor {
             in_use_bytes: metrics.in_use_bytes,
             cgroup_working_set_bytes: metrics.cgroup_working_set_bytes,
             cgroup_current_bytes: metrics.cgroup_current_bytes,
+            cgroup_unreclaimable_bytes: metrics.cgroup_unreclaimable_bytes,
             // Containers run in sibling cgroups, so the sample above
             // omits their memory; add what they reserve on this node.
             container_reserved_bytes: crate::container::reserved_memory_bytes(),
@@ -4608,7 +4609,7 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"cgroup_unreclaimable_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.owned_cells(),
             self.state.occupied(),
@@ -4642,6 +4643,9 @@ impl Actor {
                 .map_or_else(|| "null".to_string(), |bytes| bytes.to_string()),
             sample
                 .cgroup_current_bytes
+                .map_or_else(|| "null".to_string(), |bytes| bytes.to_string()),
+            sample
+                .cgroup_unreclaimable_bytes
                 .map_or_else(|| "null".to_string(), |bytes| bytes.to_string()),
             node_load.unwrap_or_else(|| "null".to_string()),
             residents,

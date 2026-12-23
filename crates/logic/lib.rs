@@ -925,8 +925,8 @@ pub struct State {
     /// simulation could not reach. It is carried here so a sample
     /// sequence is replayable.
     shedding: bool,
-    /// Whether the last load sample is below every configured low watermark.
-    /// This is stricter than `!shedding` and reserves room for a fleet handoff.
+    /// Whether the last load sample leaves room for a fleet handoff
+    /// (`PressureConfig::has_headroom`). File cache alone can shed and leave it.
     memory_headroom: bool,
     /// Which resource is holding the latch, for the effect the shell logs.
     shed_reason: Option<&'static str>,

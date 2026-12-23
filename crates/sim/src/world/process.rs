@@ -105,6 +105,8 @@ impl World {
             in_use_bytes: memory,
             cgroup_working_set_bytes: cgroup.map(|c| c.working_set),
             cgroup_current_bytes: cgroup.map(|c| c.current),
+            // Its file pages are clean.
+            cgroup_unreclaimable_bytes: cgroup.map(|_| memory),
             container_reserved_bytes: 0,
         };
         let event = Event::LoadSampled {

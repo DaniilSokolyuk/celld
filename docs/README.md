@@ -476,6 +476,10 @@ dormant cells; a restarted node omits it until it has read its ownership
 records. `resident_cells` counts only cells in memory. The memory and CPU
 values are sampled every second.
 
+`memory_headroom` says whether the memory that the kernel cannot take back is
+below 80% of the threshold and of the absolute cap. It does not count the file
+cache, active or not, so a node can have headroom while `pressured` is true.
+
 `GET /state` on the internal listener reports the live counters. Its
 `node_load` object is the lease load block.
 
@@ -556,8 +560,13 @@ a stop of the node that scanned for the fleet, another one takes that over
 within three minutes.
 
 A new process does not report healthy until the fleet settles: no node
-drains, every node is below its memory low watermark, the restore backlogs
-are small, and ownership is balanced. At `CELLD_READY_FLEET_GATE_MS`,
+drains, every node has memory headroom, the restore backlogs are small, and
+ownership is balanced. In a fleet of two live nodes the new process looks at
+its own memory only: the other node is the next one to stop, and it can stay
+full until then. In a larger fleet it does not wait for a node that only file
+cache fills, if it can take that node's cells itself. An update that starts the
+new process before it stops an old one has three live nodes in a fleet of two,
+and waits for both old ones. At `CELLD_READY_FLEET_GATE_MS`,
 celld logs `ready_gate_expired` once, but readiness stays closed, so set
 an orchestrator rollout deadline. After the first healthy response, fleet
 state does not remove readiness.

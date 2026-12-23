@@ -74,6 +74,7 @@ fn sample(resident_cells: usize, now_mono_ms: u64) -> Event {
         in_use_bytes: 1_000,
         cgroup_working_set_bytes: None,
         cgroup_current_bytes: None,
+        cgroup_unreclaimable_bytes: None,
         container_reserved_bytes: 0,
     };
     Event::LoadSampled { load, now_mono_ms }
