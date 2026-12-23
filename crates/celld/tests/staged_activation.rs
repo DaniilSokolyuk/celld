@@ -1155,12 +1155,11 @@ fn component_only_activation_is_visible_to_the_watcher() {
 }
 
 #[test]
-fn discard_refuses_byte_prefix_matches_outside_the_version() {
-    // S3 listings are byte prefixes: a short version matches every
-    // sibling sharing it, and `current.json` matches the script's named
-    // pointer. The CLI parser refuses both shapes, but the library
-    // entry takes a struct — so the deletion scope refuses them too,
-    // and serving code survives either way.
+fn discard_finds_nothing_under_a_part_of_a_version() {
+    // A listing names a whole directory, so a short version matches no
+    // sibling, and `current.json` does not match the script's named pointer.
+    // The CLI parser refuses both shapes, but the library entry takes a
+    // struct, and serving code survives either way.
     let two = two_generations();
     let fleet = &two.fleet;
     let short = two.app_v1[..8].to_string();
@@ -1171,9 +1170,9 @@ fn discard_refuses_byte_prefix_matches_outside_the_version() {
             &fleet.bucket,
             &[version_ref("staged-app", &short)],
         ))
-        .expect_err("short prefix is refused");
+        .expect_err("a short version names nothing");
     assert!(
-        format!("{error:#}").contains("outside the version directory"),
+        format!("{error:#}").contains("nothing to discard"),
         "unexpected error: {error:#}"
     );
     assert!(
@@ -1186,9 +1185,9 @@ fn discard_refuses_byte_prefix_matches_outside_the_version() {
             &fleet.bucket,
             &[version_ref("staged-app", "current.json")],
         ))
-        .expect_err("pointer name is refused");
+        .expect_err("a pointer is no version");
     assert!(
-        format!("{error:#}").contains("outside the version directory"),
+        format!("{error:#}").contains("nothing to discard"),
         "unexpected error: {error:#}"
     );
     assert_eq!(
@@ -1199,10 +1198,9 @@ fn discard_refuses_byte_prefix_matches_outside_the_version() {
 }
 
 #[test]
-fn discard_refuses_keys_outside_the_version_directory() {
-    // Anything a byte-prefix listing returns outside `deploy/<script>/`
-    // `<version>/` — a sibling with a longer name, an object at the
-    // prefix itself — fails the discard before anything is deleted.
+fn discard_leaves_keys_outside_the_version_directory() {
+    // Neither a sibling with a longer name nor an object at the prefix itself
+    // is in `deploy/<script>/<version>/`.
     let two = two_generations();
     let fleet = &two.fleet;
     let sibling = format!("deploy/staged-app/{}junk/evil", two.app_v2);
@@ -1219,32 +1217,16 @@ fn discard_refuses_keys_outside_the_version_directory() {
             .await
             .expect("plant exact key");
     });
-    let error = fleet
-        .block(celld::deploy::discard(
-            &fleet.bucket,
-            &[version_ref("staged-app", &two.app_v2)],
-        ))
-        .expect_err("out-of-scope keys are refused");
-    assert!(
-        format!("{error:#}").contains("outside the version directory"),
-        "unexpected error: {error:#}"
-    );
-    assert!(
-        fleet.version_of("staged-app", &two.app_v2).is_some(),
-        "the version survives a refused discard"
-    );
-
-    // Control: with the planted keys removed, the same discard succeeds.
-    fleet.block(async {
-        let gone = fleet.bucket.delete_many(&[sibling, exact]).await;
-        assert_eq!(gone.len(), 2);
-    });
     fleet
         .block(celld::deploy::discard(
             &fleet.bucket,
             &[version_ref("staged-app", &two.app_v2)],
         ))
-        .expect("clean discard succeeds");
+        .expect("the version is discarded");
+    for key in [sibling, exact] {
+        let kept = fleet.block(fleet.bucket.get(&key)).expect("read the key");
+        assert!(kept.is_some(), "{key} is gone");
+    }
     assert!(fleet.version_of("staged-app", &two.app_v2).is_none());
 }
 

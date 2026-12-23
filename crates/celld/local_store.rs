@@ -380,20 +380,18 @@ impl ObjectStore for LocalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        // S3 byte-prefix semantics, like the fleet backends: the prefix is
-        // raw bytes, so a partial segment matches its siblings and an
-        // object at the prefix itself is returned. A segment-scoped
-        // listing here masked a discard that deleted serving code on S3
-        // while every hermetic test stayed green.
+        // As the client of every fleet backend lists: it adds a slash to the
+        // prefix, so part of a name finds nothing, and neither does the prefix
+        // find an object at itself. A listing that found more here hid a lookup
+        // that never found anything on S3.
         let prefix = prefix.cloned().unwrap_or_default();
         let store = self.clone();
         let objects = async move {
-            let want: &str = prefix.as_ref();
             let objects = store.metadata().await?;
             let metas = objects.iter().map(object_meta).filter(|meta| {
                 meta.as_ref().map_or(true, |meta| {
-                    let location: &str = meta.location.as_ref();
-                    location.starts_with(want)
+                    let mut below = meta.location.prefix_match(&prefix).into_iter().flatten();
+                    below.next().is_some()
                 })
             });
             let metas = metas.collect::<object_store::Result<Vec<_>>>()?;
