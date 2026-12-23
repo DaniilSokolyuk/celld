@@ -2981,10 +2981,16 @@ pub struct FleetShipper {
     /// Rounds the ship loop may keep in flight at once.
     pipeline: usize,
     seq: std::sync::atomic::AtomicU64,
-    /// A failed member degrades the shipper permanently: fleet proofs stop
-    /// and every ack rides the bucket, which is always safe, until the
-    /// maintenance loop CASes a fresh ensemble.
+    /// The batches that no answer has confirmed, by their first sequence. A
+    /// follower takes no batch behind a gap, so a resume sends these again.
+    unconfirmed: Arc<Mutex<BTreeMap<u64, Arc<AppendReq>>>>,
+    /// A failed member degrades the shipper: fleet proofs stop and every ack
+    /// rides the bucket, which is always safe, until the maintenance loop
+    /// CASes a fresh ensemble or resumes this one (see `resume`).
     degraded: Arc<std::sync::atomic::AtomicBool>,
+    /// This epoch never ships again: a fold decided about its followers, or
+    /// its record has moved.
+    retired: std::sync::atomic::AtomicBool,
     /// Batches between capture and credit, one count per round. The
     /// reconfigure barrier cannot see such a batch in the shipped/tiered
     /// counters — its frames credit only after the round completes — so
@@ -3034,6 +3040,55 @@ impl FleetShipper {
         degrade_shared(&self.degraded, self.epoch, why);
     }
 
+    /// Degrade for good.
+    fn retire(&self, why: &str) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.degrade(why);
+    }
+
+    /// Hand a batch to the lane of every member.
+    fn send(
+        &self,
+        req: Arc<AppendReq>,
+    ) -> Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>> {
+        let bytes = req
+            .entries
+            .iter()
+            .map(|entry| entry.bytes.len() as u64)
+            .sum::<u64>();
+        self.lanes
+            .iter()
+            .enumerate()
+            .map(|(index, lane)| {
+                if let Some(stream) = &self.stream {
+                    stream.submitted(index, bytes);
+                }
+                let (resp, receive) = tokio::sync::oneshot::channel();
+                let _ = lane.send(LaneJob {
+                    req: req.clone(),
+                    enqueued: mono_ms(),
+                    bytes,
+                    resp,
+                });
+                receive
+            })
+            .collect()
+    }
+
+    /// Ship again at the same epoch, to the same followers. Their fragments
+    /// still hold every row that this epoch acknowledged, and the ship loop
+    /// sends the later rows again. First come the batches that nobody
+    /// confirmed, with their old sequences: a follower that has one of them
+    /// takes it for a duplicate, and one that has not gets no gap. The caller
+    /// saw no round outstanding, and the lanes keep the order.
+    fn resume(&self) {
+        let unconfirmed: Vec<_> = self.unconfirmed.lock().unwrap().values().cloned().collect();
+        for req in unconfirmed {
+            drop(self.send(req));
+        }
+        self.degraded.store(false, Ordering::SeqCst);
+    }
+
     async fn post_append(&self, member: &Member, req: &AppendReq) -> AppendSend {
         post_append_to(&self.transport, &self.policy, member, req).await
     }
@@ -3042,6 +3097,11 @@ impl FleetShipper {
         !self.degraded.load(Ordering::SeqCst)
     }
 }
+
+/// How long a degraded ensemble waits for the bucket to take its rows before
+/// it resumes instead. A healthy bucket takes them within a flush or two, and
+/// a write waits ten seconds for its proof.
+const RESUME_AFTER_MS: u64 = 3_000;
 
 /// One member's answer to one append POST, classified for the health
 /// ledger: a parsed response, a protocol-level incapability (route
@@ -4080,29 +4140,9 @@ impl FleetShipper {
             truncate_to: covered_seq,
             entries,
         });
-        let req_bytes = req
-            .entries
-            .iter()
-            .map(|entry| entry.bytes.len() as u64)
-            .sum::<u64>();
-        let receivers: Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>> = self
-            .lanes
-            .iter()
-            .enumerate()
-            .map(|(index, lane)| {
-                if let Some(stream) = &self.stream {
-                    stream.submitted(index, req_bytes);
-                }
-                let (resp, receive) = tokio::sync::oneshot::channel();
-                let _ = lane.send(LaneJob {
-                    req: req.clone(),
-                    enqueued: mono_ms(),
-                    bytes: req_bytes,
-                    resp,
-                });
-                receive
-            })
-            .collect();
+        let unconfirmed = self.unconfirmed.clone();
+        unconfirmed.lock().unwrap().insert(first, req.clone());
+        let receivers = self.send(req);
         let view = log_tier::LeaderView {
             epoch: self.epoch,
             ensemble: self.record.ensemble.clone(),
@@ -4124,6 +4164,7 @@ impl FleetShipper {
                 .flatten()
                 .collect();
             if log_tier::ack_fleet_allowed(&view, &ends, last) {
+                unconfirmed.lock().unwrap().remove(&first);
                 // The activation fence: before the epoch's first fleet ack
                 // is credited, the record must set `may_have_fleet_acks`, or
                 // recovery meeting only amnesiac members would seal an empty
@@ -4204,6 +4245,8 @@ pub struct NodeLogManager {
     /// All silence that this process has counted. A boot that still counts
     /// comes to a decision.
     silence_counted_ms: std::sync::atomic::AtomicU64,
+    /// Since when rows that the bucket has not taken hold back a new epoch.
+    epoch_blocked_since: Mutex<Option<u64>>,
     /// Silence that a test counts for every follower from the start.
     #[cfg(test)]
     assumed_silence_ms: u64,
@@ -4751,6 +4794,7 @@ impl NodeLogManager {
             follower_asks: Mutex::default(),
             follower_asks_file: None,
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
+            epoch_blocked_since: Mutex::default(),
             #[cfg(test)]
             assumed_silence_ms: 0,
             live_log,
@@ -6323,6 +6367,55 @@ impl NodeLogManager {
         }
     }
 
+    /// Let a degraded ensemble ship again at its own epoch when the bucket
+    /// does not take the rows that a new epoch has to wait for.
+    ///
+    /// While the store refuses rows, the followers are the only proof there
+    /// is. An ensemble that one slow follower degraded, for four seconds, then
+    /// failed every write until the store was back. The old epoch needs no
+    /// barrier: nothing of its fragments is abandoned. The followers must be at
+    /// the same addresses, and the record must still name this epoch, because a
+    /// failed write of a newer one can be under way.
+    fn resume_blocked_epoch(
+        &self,
+        current: &FleetShipper,
+        live: &BTreeSet<(String, String)>,
+        transition: &LiveLogTransition<'_>,
+    ) {
+        let now = mono_ms();
+        let since = *self.epoch_blocked_since.lock().unwrap().get_or_insert(now);
+        if now.saturating_sub(since) < RESUME_AFTER_MS
+            || current.outstanding.load(Ordering::SeqCst) > 0
+            || current.retired.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let recorded = transition
+            .current()
+            .and_then(|wire| log_from_wire(&wire).ok())
+            .is_some_and(|record| {
+                record.state == LogState::Open
+                    && record.epoch == current.epoch
+                    && record.ensemble == current.record.ensemble
+            });
+        let same = current.members.iter().all(|member| {
+            live.contains(&(member.node.clone(), member.addr.clone()))
+                && !self.health.lock().unwrap().quarantined(&member.node, now)
+        });
+        if !recorded || !same {
+            return;
+        }
+        *self.epoch_blocked_since.lock().unwrap() = None;
+        self.health.lock().unwrap().reset();
+        current.resume();
+        warn!(
+            event = "log_ensemble_resumed",
+            epoch = current.epoch,
+            members = ?current.record.ensemble,
+            "the bucket does not take rows; fleet acks go on at the same log epoch"
+        );
+    }
+
     /// One ensemble-maintenance pass: if the shipper is absent, degraded,
     /// or under-strength while better peers exist, rebuild it. The order is
     /// the model's reconfiguration discipline, enforced against live
@@ -6380,6 +6473,11 @@ impl NodeLogManager {
             .iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             .count();
+        let live: BTreeSet<(String, String)> = peers
+            .iter()
+            .filter(|peer| peer.expires_ms > now)
+            .map(|peer| (peer.node.clone(), peer.addr.clone()))
+            .collect();
         let members: Vec<Member> = peers
             .into_iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
@@ -6422,8 +6520,10 @@ impl NodeLogManager {
                     current.outstanding.load(Ordering::SeqCst) > 0,
                     self.ltx.all_fragment_rows_tiered(),
                 ) {
+                    self.resume_blocked_epoch(&current, &live, &transition);
                     return Ok(());
                 }
+                *self.epoch_blocked_since.lock().unwrap() = None;
             }
         }
         if members.is_empty() {
@@ -6564,7 +6664,9 @@ impl NodeLogManager {
             lanes,
             pipeline,
             seq: std::sync::atomic::AtomicU64::new(0),
+            unconfirmed: Arc::default(),
             degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retired: std::sync::atomic::AtomicBool::new(false),
             outstanding: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             policy: self.policy.clone(),
             stream,
@@ -7445,7 +7547,7 @@ impl NodeLogManager {
                     // for a swap race this degrades a retired object,
                     // which is the correct no-op — the lab measured
                     // the alternative as an epoch-churn loop.
-                    flusher.degrade("record moved under a bundle flush");
+                    flusher.retire("record moved under a bundle flush");
                     warn!(key, "bundle flush not credited: record moved");
                     return false;
                 }
@@ -7722,8 +7824,9 @@ impl NodeLogManager {
     /// this process's own shipper, or a log epoch that moved meanwhile.
     async fn fold_cell_once(&self, cell: &str) -> anyhow::Result<bool> {
         let mut gathered = BTreeMap::new();
-        // Sampled before the followers are read: a degraded shipper never
-        // ships again, so with no round out their answers are final.
+        // Sampled before the followers are read: with no round out, their
+        // answers are final unless the shipper resumes, which a declaration
+        // checks again.
         let shipper = self.inner.lock().unwrap().clone();
         let shipping = shipper.as_ref().is_some_and(|shipper| {
             shipper.is_active() || shipper.outstanding.load(Ordering::SeqCst) > 0
@@ -7846,7 +7949,7 @@ impl NodeLogManager {
                 // followers are gone. Stopping it is always safe: acks fall
                 // to the bucket, and maintenance opens the next epoch.
                 if let Some(shipper) = &shipper {
-                    shipper.degrade("a fold found no follower that holds the log epoch");
+                    shipper.retire("a fold found no follower that holds the log epoch");
                 }
                 return Ok(false);
             }
@@ -7867,6 +7970,13 @@ impl NodeLogManager {
                     })
                 {
                     return Ok(false);
+                }
+                // A resume takes the same guard, so none can follow.
+                if let Some(shipper) = &shipper {
+                    if shipper.is_active() {
+                        return Ok(false);
+                    }
+                    shipper.retire("a fold declares the loss of the log epoch");
                 }
                 self.declare_epoch_loss(&self.session, &record, LossCause::Fold)
                     .await?;
