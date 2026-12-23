@@ -4313,6 +4313,13 @@ impl Actor {
                     }
                 } else {
                     let evicting = matches!(cause, StopCause::Evict { .. });
+                    if matches!(cause, StopCause::Reset) {
+                        // The listeners of an open socket keep the discarded
+                        // instance alive, and it would go on to answer from the
+                        // memory of a write that never became durable, beside
+                        // the instance that takes its place.
+                        crate::js::ws_close_scope(&cell, 1011, "durability unproven");
+                    }
                     if matches!(cause, StopCause::Fence) {
                         // A fenced cell's wake entry belongs to whoever takes the
                         // cell over; a retained local belief would collide with
