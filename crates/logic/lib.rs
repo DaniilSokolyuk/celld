@@ -3541,10 +3541,7 @@ impl State {
         // A cell that waits for its move would now make its requests wait for
         // this handler. It gives the nomination back until the handler ends.
         if cell.swapping && self.serves_beside_its_alarm(id, &cell) {
-            cell.swapping = false;
-            cell.quiescing = false;
-            self.quiescing_cells.remove(id);
-            self.finish_requests(id, &mut cell, Ok(Route::Local), effects);
+            self.withdraw_swap(id, &mut cell, effects);
         }
         self.cells.insert(id.to_string(), cell);
         effects.push(Effect::FireAlarm {
@@ -5554,14 +5551,57 @@ impl State {
             && !self.barriers.values().any(|barrier| barrier.cell == id)
     }
 
+    /// Whether a cell on the old generation can still answer the requests that
+    /// come after a deployment. An eager class moves at once. The cell of a cron
+    /// schedule has no requests but the one that arms the new schedule, and that
+    /// one must not reach the old runtime.
+    fn serves_on_the_old_generation(&self, id: &str) -> bool {
+        !self.swap_is_eager(id) && class_of(id) != cron::RESERVED_CLASS
+    }
+
     /// Whether an alarm handler runs that a swap leaves the cell with, so that
-    /// it answers requests meanwhile. An eager class moves at once. The cell of
-    /// a cron schedule has no requests but the one that arms the new schedule,
-    /// and that one must not reach the old runtime.
+    /// it answers requests meanwhile.
     fn serves_beside_its_alarm(&self, id: &str, cell: &Cell) -> bool {
         matches!(cell.alarm, Some(AlarmState::Firing { .. }))
-            && !self.swap_is_eager(id)
-            && class_of(id) != cron::RESERVED_CLASS
+            && self.serves_on_the_old_generation(id)
+    }
+
+    /// Take back the nomination of a resident cell for a swap, and answer the
+    /// requests that waited for its new runtime on this one.
+    fn withdraw_swap(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
+        cell.swapping = false;
+        cell.quiescing = false;
+        self.quiescing_cells.remove(id);
+        self.finish_requests(id, cell, Ok(Route::Local), effects);
+    }
+
+    /// The resident cells that a swap has nominated.
+    fn swap_nominations(&self) -> Vec<CellId> {
+        let nominated = self.cells.iter().filter(|(_, cell)| {
+            cell.swapping && cell.quiescing && matches!(cell.phase, Phase::Resident { .. })
+        });
+        nominated.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The node is about to leave ([`Event::HoldAlarms`]). It moves no cell to
+    /// the current generation any more: a nominated one waits for its last
+    /// work, and the stop would wait for the requests behind it until its
+    /// window is over, and hand off nothing.
+    ///
+    /// A cell that the swap has cut already goes on with it, and so does one in
+    /// a condemned heap, which answers nothing.
+    fn hold_alarms(&mut self, unwaited_classes: Vec<String>, effects: &mut Vec<Effect>) {
+        self.alarms_held = Some(unwaited_classes.into_iter().collect());
+        for id in self.swap_nominations() {
+            let mut cell = self.cells.remove(&id).expect("nominated cell listed above");
+            if !cell.swap_cancelled
+                && !self.in_condemned_heap(&cell)
+                && self.serves_on_the_old_generation(&id)
+            {
+                self.withdraw_swap(&id, &mut cell, effects);
+            }
+            self.cells.insert(id, cell);
+        }
     }
 
     /// The swap pump, run after every event: move every resident cell on an
@@ -5617,6 +5657,7 @@ impl State {
                     && cell.releasing.is_none()
                     && (self.in_condemned_heap(cell)
                         || (current != 0
+                            && self.alarms_held.is_none()
                             && cell.generation != current
                             && (forced_by_age || !self.serves_beside_its_alarm(id, cell))))
             })
@@ -5629,15 +5670,7 @@ impl State {
             cell.quiescing = true;
             self.quiescing_cells.insert(id);
         }
-        let nominated: Vec<CellId> = self
-            .cells
-            .iter()
-            .filter(|(_, cell)| {
-                cell.swapping && cell.quiescing && matches!(cell.phase, Phase::Resident { .. })
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in nominated {
+        for id in self.swap_nominations() {
             if !self.swap_safe_point(&id) {
                 let eager = self.swap_is_eager(&id);
                 let cell = self.cells.get(&id).expect("nominated cell listed above");
@@ -5907,7 +5940,22 @@ impl State {
     /// durability proof per resident cell at once -- a node holding
     /// thousands turns its own shutdown into the restore storm the eviction
     /// bound exists to prevent, and trips the `validate` ceiling besides.
+    ///
+    /// A swap can have nominated cells before. It ends here, so nothing would
+    /// cut their last work, and as part of the batch they would keep every
+    /// other cell from it. They become ordinary residents, which the pump
+    /// nominates anew and cuts. Their requests stay parked for the successor.
     fn release_all(&mut self, effects: &mut Vec<Effect>) {
+        for id in self.swap_nominations() {
+            let cell = self
+                .cells
+                .get_mut(&id)
+                .expect("nominated cell listed above");
+            cell.swapping = false;
+            cell.swap_cancelled = false;
+            cell.quiescing = false;
+            self.quiescing_cells.remove(&id);
+        }
         if !self.draining {
             self.drain_handoff_ceiling = self.config.max_releases.max(self.handoffs_in_flight());
         }
@@ -7377,9 +7425,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::NodeFenced => state.fence_node(HaltReason::NodeLeaseExpired, &mut effects),
         Event::ReleaseAll => state.release_all(&mut effects),
-        Event::HoldAlarms { unwaited_classes } => {
-            state.alarms_held = Some(unwaited_classes.into_iter().collect());
-        }
+        Event::HoldAlarms { unwaited_classes } => state.hold_alarms(unwaited_classes, &mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
     }
     state.pump_activations(&mut effects);
