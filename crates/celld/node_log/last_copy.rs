@@ -22,12 +22,12 @@ use futures_util::StreamExt;
 use tracing::info;
 use tracing::warn;
 
-use super::member_answered;
 use super::read_record;
 use super::FoldedRead;
 use super::FollowerStore;
 use super::NodeLogManager;
-use super::TailReq;
+use super::PeerHttpError;
+use super::Speaker;
 use crate::asyncrt::mono_ms;
 use celld_logic::log_tier::LogState;
 
@@ -39,6 +39,9 @@ const LEADER_SILENCE_MS: u64 = 5_000;
 const LEADER_ANSWER: std::time::Duration = std::time::Duration::from_secs(2);
 /// The pause between two looks at the logs.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(200);
+/// The question which session a node runs. Only a process that has started
+/// answers it.
+pub const SESSION_PATH: &str = "/peer/log/session";
 const READ_CONCURRENCY: usize = 16;
 
 /// The sessions whose log still needs a node that stops: `None` until it has
@@ -60,17 +63,41 @@ impl Heard {
         }
     }
 
-    fn lately(&self, session: &str) -> bool {
+    /// When this process heard the session last, if that is not long ago.
+    fn lately(&self, session: &str) -> Option<u64> {
         let heard = self.0.lock().unwrap();
-        (heard.get(session)).is_some_and(|at| mono_ms().saturating_sub(*at) < LEADER_SILENCE_MS)
+        let at = *heard.get(session)?;
+        (mono_ms().saturating_sub(at) < LEADER_SILENCE_MS).then_some(at)
     }
 }
 
-/// The expiry of each session's lease after the last question that its leader
-/// did not answer. A later expiry proves that the leader lived after that
-/// question, so it is only this node that cannot reach it.
+/// The last question that the leader of a session did not answer.
+#[derive(Clone, Copy)]
+struct Silence {
+    at_mono_ms: u64,
+    /// The expiry of its lease after that. A later one proves that the leader
+    /// lived after the question, so it is only this node that cannot reach it.
+    expires_ms: u64,
+}
+
 #[derive(Default)]
-pub(super) struct Unanswered(Mutex<BTreeMap<String, u64>>);
+pub(super) struct Unanswered(Mutex<BTreeMap<String, Silence>>);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SessionResp {
+    pub session: String,
+}
+
+/// Who answers at the address of a leader.
+enum Answer {
+    Session(String),
+    /// A node of before `SESSION_PATH`. It runs, but it cannot say as which
+    /// session.
+    Unnamed,
+    /// Nobody, a stranger, or a process that still recovers its predecessor and
+    /// so is a later session.
+    Nobody,
+}
 
 /// Whether followers can hold acknowledged writes that the bucket lacks.
 fn needs_followers(folded: &FoldedRead) -> bool {
@@ -114,10 +141,8 @@ impl NodeLogManager {
         if !needs_followers(&folded) || !folded.record.ensemble.contains(&self.node) {
             return false;
         }
-        // A process that was restarted answers for its node, but it is another
-        // session, and its boot needs this disk.
-        let sends = store.heard.lately(session);
-        if self.leader_lives(session, &folded, sends).await {
+        let heard = || store.heard.lately(session);
+        if self.leader_lives(session, &folded, heard).await {
             return false;
         }
         !self.recovered(session, &folded).await
@@ -143,7 +168,10 @@ impl NodeLogManager {
                     return None;
                 }
                 let session = format!("{node}/{}", folded.wire.generation);
-                if self.leader_lives(&session, &folded, true).await {
+                // This node follows nobody yet, so it takes the word of a node
+                // that cannot name its session.
+                let heard = || Some(mono_ms().saturating_add(1));
+                if self.leader_lives(&session, &folded, heard).await {
                     return None;
                 }
                 (!self.recovered(&session, &folded).await).then_some(session)
@@ -153,19 +181,35 @@ impl NodeLogManager {
         open.next().await
     }
 
-    /// Whether the leader of `session` lives now. `sends`: it can be this
-    /// session that answers, and not a later process of the same node.
+    /// Whether the leader of `session` lives now.
+    ///
+    /// A process that was restarted answers for its node, but it is another
+    /// session, and its boot needs the followers of this one. A node that
+    /// cannot name its session counts only if this one was `heard` after the
+    /// last question that nobody answered.
     ///
     /// Each look decides anew. A renewal that this node saw once says nothing
     /// about a leader that was killed since, and its lease stays live for long.
-    async fn leader_lives(&self, session: &str, folded: &FoldedRead, sends: bool) -> bool {
+    async fn leader_lives(
+        &self,
+        session: &str,
+        folded: &FoldedRead,
+        heard: impl Fn() -> Option<u64>,
+    ) -> bool {
         let expires_ms = folded.wire.expires_ms;
         // A leader without a lease acknowledges nothing and fences itself.
         if expires_ms <= crate::ownership_store::now_ms() {
             return false;
         }
-        if self.leader_answers(session, folded).await && sends {
-            self.unanswered.0.lock().unwrap().remove(session);
+        let silence = self.unanswered.0.lock().unwrap().get(session).copied();
+        let answers = match self.ask_for_session(folded).await {
+            Answer::Session(speaker) => speaker == session,
+            Answer::Unnamed => {
+                heard().is_some_and(|at| silence.is_none_or(|silence| at > silence.at_mono_ms))
+            }
+            Answer::Nobody => false,
+        };
+        if answers {
             return true;
         }
         // Read again: the leader can have renewed before the question.
@@ -173,20 +217,41 @@ impl NodeLogManager {
             Ok(Some(after)) => after.wire.expires_ms,
             _ => expires_ms,
         };
-        let mut unanswered = self.unanswered.0.lock().unwrap();
-        let before = unanswered.insert(session.to_string(), after);
-        before.is_some_and(|before| before < expires_ms)
+        let now = Silence {
+            at_mono_ms: mono_ms(),
+            expires_ms: after,
+        };
+        self.unanswered
+            .0
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), now);
+        silence.is_some_and(|silence| silence.expires_ms < expires_ms)
     }
 
-    async fn leader_answers(&self, session: &str, folded: &FoldedRead) -> bool {
-        let question = TailReq {
-            leader: session.to_string(),
-        };
-        let answer = self.post_tail(&folded.wire.node, &folded.wire.addr, &question);
-        match crate::asyncrt::timeout(LEADER_ANSWER, answer).await {
-            Ok(Ok(_)) => true,
-            Ok(Err(error)) => member_answered(&error),
-            Err(_) => false,
+    async fn ask_for_session(&self, folded: &FoldedRead) -> Answer {
+        let (node, addr) = (&folded.wire.node, &folded.wire.addr);
+        let deadline = Some(LEADER_ANSWER);
+        let question = self
+            .transport
+            .post(node, addr, SESSION_PATH, b"{}".to_vec(), deadline);
+        match crate::asyncrt::timeout(LEADER_ANSWER, question).await {
+            Ok(Ok(answer)) => match serde_json::from_slice(&answer) {
+                Ok(SessionResp { session }) => Answer::Session(session),
+                Err(_) => Answer::Nobody,
+            },
+            // The normal listener of an older node does not know the path. A
+            // node that recovers its predecessor refuses it, in every release.
+            Ok(Err(error)) => match error.downcast_ref::<PeerHttpError>() {
+                Some(http)
+                    if http.speaker == Speaker::Member
+                        && http.status == reqwest::StatusCode::BAD_REQUEST =>
+                {
+                    Answer::Unnamed
+                }
+                _ => Answer::Nobody,
+            },
+            Err(_) => Answer::Nobody,
         }
     }
 
