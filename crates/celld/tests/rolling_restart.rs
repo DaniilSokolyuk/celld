@@ -127,6 +127,23 @@ impl Store {
         self.execute("DROP VIEW objects; ALTER TABLE away RENAME TO objects;");
     }
 
+    /// A field of a JSON object.
+    fn text(&self, key: &str, path: &str) -> String {
+        let db = rusqlite::Connection::open(&self.0).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        let sql = "SELECT json_extract(CAST(body AS TEXT), ?2) FROM objects WHERE key = ?1";
+        db.query_row(sql, [key, path], |row| row.get(0)).unwrap()
+    }
+
+    /// The cells whose record names `node`.
+    fn owned_by(&self, node: &str) -> usize {
+        let db = rusqlite::Connection::open(&self.0).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        let sql = "SELECT count(*) FROM objects WHERE key LIKE '%cells/%/own.json'
+                   AND json_extract(CAST(body AS TEXT), '$.node') = ?1";
+        db.query_row(sql, [node], |row| row.get(0)).unwrap()
+    }
+
     fn count(&self, pattern: &str) -> usize {
         let db = rusqlite::Connection::open(&self.0).unwrap();
         db.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -587,5 +604,112 @@ fn a_fleet_that_stops_together_does_not_wait_for_a_successor() {
         for cell in 0..2 * CELLS {
             fourth.assert_rows(cell, "a").await;
         }
+    });
+}
+
+/// The last node stops while another one starts. It can give up before the new
+/// one is ready, and the new one then takes the cells from the bucket.
+#[test]
+fn a_node_that_starts_while_the_last_one_stops_finds_every_cell() {
+    run(async {
+        let stop_during_start = async |delay_ms: u64| {
+            let root = tempfile::tempdir().unwrap();
+            deploy(root.path()).await;
+            let env = [
+                ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+                ("CELLD_RELEASES", "8"),
+            ];
+            let first = Node::start_with(root.path(), "first", &env).await;
+            for cell in 0..CELLS {
+                let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
+                assert_eq!(reply, (200, "a".into()));
+            }
+            let began = Instant::now();
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                first.stop().await
+            };
+            let start = Node::start_with(root.path(), "second", &env);
+            let (log, second) = tokio::join!(stop, start);
+            assert!(!log.contains("shutdown_handoff_stalled"), "{log}");
+            assert!(began.elapsed() < Duration::from_secs(12));
+            for cell in 0..CELLS {
+                second.assert_rows(cell, "a").await;
+            }
+        };
+        tokio::join!(
+            stop_during_start(0),
+            stop_during_start(250),
+            stop_during_start(700)
+        );
+    });
+}
+
+/// A peer that hangs, or a stranger that has the address of one that is gone,
+/// counts as somebody until the lease ends. Then the donor gives up, and no
+/// record names it, also not of the cells behind the first batch.
+#[test]
+fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
+    run(async {
+        let stop_beside = async |hangs: bool| {
+            let root = tempfile::tempdir().unwrap();
+            let store = deploy(root.path()).await;
+            let env = [
+                ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+                ("CELLD_RELEASES", "8"),
+            ];
+            let start = |name| Node::start_with(root.path(), name, &env);
+            let (first, second) = tokio::join!(start("first"), start("second"));
+            first.wait_for("fleet acks enabled").await;
+            for cell in 0..CELLS {
+                let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
+                assert_eq!(reply, (200, "a".into()));
+            }
+            let signal = async |signal: &str| {
+                let pid = second.child.id().unwrap().to_string();
+                let kill = Command::new("kill").args([signal, &pid]).status().await;
+                assert!(kill.unwrap().success());
+            };
+            let mut stranger = None;
+            if hangs {
+                signal("-STOP").await;
+            } else {
+                let address = store.text("nodes/second.json", "$.addr");
+                signal("-KILL").await;
+                let listener = loop {
+                    match tokio::net::TcpListener::bind(&address).await {
+                        Ok(listener) => break listener,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                };
+                stranger = Some(tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    loop {
+                        let (mut peer, _) = listener.accept().await.unwrap();
+                        let _ = peer.read(&mut [0; 4096]).await;
+                        let answer = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                        let _ = peer.write_all(answer.as_bytes()).await;
+                    }
+                }));
+            }
+            let began = Instant::now();
+            let log = first.stop().await;
+            let stopped = began.elapsed();
+            assert!(
+                !log.contains("shutdown_handoff_stalled"),
+                "{stopped:?}\n{log}"
+            );
+            assert_eq!(store.owned_by("first"), 0, "hangs: {hangs}");
+            if let Some(stranger) = stranger {
+                stranger.abort();
+            } else {
+                signal("-CONT").await;
+            }
+            let third = start("third").await;
+            for cell in 0..CELLS {
+                third.assert_rows(cell, "a").await;
+            }
+        };
+        tokio::join!(stop_beside(true), stop_beside(false));
     });
 }
