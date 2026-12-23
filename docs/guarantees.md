@@ -266,6 +266,12 @@ its own predecessor recovery completes, so nodes that restart together can
 recover acknowledged writes from surviving follower disks. It accepts
 application requests and new follower appends only after startup completes.
 
+A follower returns all that it holds of the dead node in one answer: normally a
+few seconds of writes, and after an outage of the store everything that was
+written in it. Recovery waits at most 60 seconds for the first byte and 10
+seconds for the next ones, and has no limit for the whole. Both nodes hold the
+answer in memory.
+
 Recovery of a large dead node can take minutes. It reads retained bundles in
 windows of at most 512 MiB and uploads and releases each window before the next,
 so memory does not grow with the session; a cell with rows in several windows
