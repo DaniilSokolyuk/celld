@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use crate::chain_end::{self, Below, Chain as BucketChain, ChainEnd, ChainSize};
 use anyhow::anyhow;
+use celld_logic::epoch_gc::Mark;
 use celld_ltx::client::epochs::EpochChain;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
@@ -1179,6 +1180,9 @@ const RESTORE_SNAPSHOT_ATTEMPTS: usize = 3;
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RetiredMark {
     retired_below: u64,
+    /// [`celld_logic::epoch_gc::Mark::replaced`]
+    #[serde(default)]
+    replaced_below: u64,
 }
 
 /// What one epoch-GC pass did for one stream.
@@ -1192,7 +1196,7 @@ pub struct EpochGcOutcome {
     pub settled: bool,
 }
 
-/// One superseded epoch below a stream's chain base.
+/// One superseded epoch: below the base of the chain, or passed over by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpochBelowBase {
     pub listed: celld_logic::epoch_gc::ListedEpoch,
@@ -1209,13 +1213,15 @@ pub(crate) async fn read_retired_mark(
     store: &dyn ObjectStore,
     prefix: &str,
     cell: &str,
-) -> anyhow::Result<Option<u64>> {
+) -> anyhow::Result<Option<Mark>> {
     match store.get(&retired_mark_key(prefix, cell)).await {
         Ok(result) => {
             let bytes = result.bytes().await?;
-            Ok(Some(
-                serde_json::from_slice::<RetiredMark>(&bytes)?.retired_below,
-            ))
+            let mark = serde_json::from_slice::<RetiredMark>(&bytes)?;
+            Ok(Some(Mark {
+                base: mark.retired_below,
+                replaced: mark.replaced_below,
+            }))
         }
         Err(celld_ltx::object_store::Error::NotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),
@@ -1263,6 +1269,32 @@ fn earlier(one: Option<u64>, other: Option<u64>) -> Option<u64> {
     one.into_iter().chain(other).min()
 }
 
+/// The upload time of the newest object of one epoch, the bytes of all, and the upload
+/// time of the first one that opens at TXID 1.
+async fn summarize(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    cell: &str,
+    epoch: u64,
+) -> anyhow::Result<(u64, u64, Option<u64>)> {
+    use celld_ltx::object_store::path::Path as ObjPath;
+    use futures_util::StreamExt as _;
+    let path = ObjPath::from(format!("{prefix}cells/{cell}/ltx/e{epoch}"));
+    let mut objects = store.list(Some(&path));
+    let (mut newest_ms, mut bytes, mut opened_ms) = (0_u64, 0_u64, None);
+    while let Some(object) = objects.next().await {
+        let object = object?;
+        let uploaded_ms = object.last_modified.timestamp_millis().max(0) as u64;
+        newest_ms = newest_ms.max(uploaded_ms);
+        bytes = bytes.saturating_add(object.size);
+        let name = object.location.filename().unwrap_or_default();
+        if celld_ltx::ltx::parse_filename(name).is_ok_and(|(min, _)| min == TXID(1)) {
+            opened_ms = earlier(opened_ms, Some(uploaded_ms));
+        }
+    }
+    Ok((newest_ms, bytes, opened_ms))
+}
+
 /// Scan one stream's epochs the way a restore sees them: build the restore
 /// chain over every listed epoch with the restore code, require its restore
 /// plan to resolve, and summarize each epoch below its base. `None` when the
@@ -1276,8 +1308,6 @@ pub async fn scan_epochs(
     max_below: usize,
     client_for: impl Fn(u64) -> ObjectStoreClient,
 ) -> anyhow::Result<Option<EpochScan>> {
-    use celld_ltx::object_store::path::Path as ObjPath;
-    use futures_util::StreamExt as _;
     let listed = list_epochs(store, prefix, cell).await?;
     let Some(&newest) = listed.last() else {
         return Ok(None);
@@ -1300,10 +1330,37 @@ pub async fn scan_epochs(
             base_opened_ms = earlier(base_opened_ms, uploaded.map(|at| at.as_millis() as u64));
         }
     }
-    let chain: Vec<u64> = chain.spans().into_iter().map(|(e, _)| e).collect();
+    let spans = chain.spans();
+    let files = {
+        let mut files = Vec::new();
+        for level in 0..=replica::SNAPSHOT_LEVEL {
+            files.extend(chain.ltx_files(level, TXID(0)).await?);
+        }
+        files
+    };
+    let chain: Vec<u64> = spans.iter().map(|(e, _)| *e).collect();
     let base = chain.first().copied().unwrap_or(newest);
+    // Above the base, the next epoch of the chain opens with what this one held.
+    let passed_over: Vec<(u64, u64)> = listed
+        .iter()
+        .filter(|epoch| **epoch > base && !chain.contains(epoch))
+        .map(|epoch| {
+            let next = spans.iter().find(|(e, _)| e > epoch).map(|(_, lo)| *lo);
+            let opener = files.iter().filter(|file| Some(file.min_txid) == next);
+            let uploaded = opener.map(|file| {
+                let at = file
+                    .created_at?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?;
+                Some(at.as_millis() as u64)
+            });
+            // The latest, and an unknown time keeps the epoch.
+            let uploaded = uploaded.map(|at| at.unwrap_or(u64::MAX)).max();
+            (*epoch, uploaded.unwrap_or(u64::MAX))
+        })
+        .collect();
     let superseded: Vec<u64> = listed.into_iter().filter(|e| *e < base).collect();
-    let more_below = superseded.len() > max_below;
+    let more_below = superseded.len() + passed_over.len() > max_below;
     let mut below: Vec<EpochBelowBase> = Vec::new();
     // Each epoch in `below` that waits for the next one that opens at TXID 1.
     let mut waiting = 0;
@@ -1313,19 +1370,7 @@ pub async fn scan_epochs(
         if !wanted && waiting == below.len() {
             break;
         }
-        let path = ObjPath::from(format!("{prefix}cells/{cell}/ltx/e{epoch}"));
-        let mut objects = store.list(Some(&path));
-        let (mut newest_ms, mut bytes, mut opened_ms) = (0_u64, 0_u64, None);
-        while let Some(object) = objects.next().await {
-            let object = object?;
-            let uploaded_ms = object.last_modified.timestamp_millis().max(0) as u64;
-            newest_ms = newest_ms.max(uploaded_ms);
-            bytes = bytes.saturating_add(object.size);
-            let name = object.location.filename().unwrap_or_default();
-            if celld_ltx::ltx::parse_filename(name).is_ok_and(|(min, _)| min == TXID(1)) {
-                opened_ms = earlier(opened_ms, Some(uploaded_ms));
-            }
-        }
+        let (newest_ms, bytes, opened_ms) = summarize(store, prefix, cell, epoch).await?;
         if let Some(opened_ms) = opened_ms {
             for entry in &mut below[waiting..] {
                 entry.listed.superseded_ms = opened_ms;
@@ -1343,6 +1388,20 @@ pub async fn scan_epochs(
                 bytes,
             });
         }
+    }
+    for (epoch, superseded_ms) in passed_over {
+        if below.len() >= max_below {
+            break;
+        }
+        let (newest_ms, bytes, _) = summarize(store, prefix, cell, epoch).await?;
+        below.push(EpochBelowBase {
+            listed: celld_logic::epoch_gc::ListedEpoch {
+                epoch,
+                newest_ms,
+                superseded_ms,
+            },
+            bytes,
+        });
     }
     Ok(Some(EpochScan {
         newest,
@@ -1468,7 +1527,7 @@ pub struct LtxRepl {
     /// for [`RETIRED_MARK_TTL_MS`], or [`RETIRED_MARK_ABSENT_TTL_MS`] when it
     /// found none; a mark only rises, so a stale one only under-reports and
     /// keeps a row.
-    retired_marks: Mutex<BTreeMap<String, (Option<u64>, u64)>>,
+    retired_marks: Mutex<BTreeMap<String, (Option<Mark>, u64)>>,
     /// How old the newest object of a superseded epoch must be before epoch
     /// GC deletes the epoch, or `None` when epoch GC is off
     /// (`CELLD_LTX_RETENTION_SECS`, unset or `0`). Deletion is off by default:
@@ -2156,7 +2215,7 @@ impl LtxRepl {
     /// The stream's retired mark, by its exact stream name. A read error
     /// answers the cached mark, or none: a missing mark keeps rows, which
     /// costs space, never data.
-    pub async fn retired_mark(&self, cell: &str) -> Option<u64> {
+    pub async fn retired_mark(&self, cell: &str) -> Option<Mark> {
         let now = asyncrt::mono_ms();
         if let Some((mark, read_at)) = self.retired_marks.lock().unwrap().get(cell) {
             let ttl = if mark.is_some() {
@@ -2178,32 +2237,39 @@ impl LtxRepl {
         self.remember_retired(cell, mark, now)
     }
 
-    /// Record that the stream's epochs below `below` are retired. The owner
+    /// Record which of the stream's epochs are retired. The owner
     /// writes this before it deletes any of them, so a prefix is never gone
     /// while its bundle rows still look uncovered. The write is not
     /// conditional: an owner that stalled after its checks can write an
     /// older, lower base over a successor's mark. Every written base was a
     /// real base once, so a lower mark only makes some rows look uncovered
     /// again, which costs a re-upload and a later pass, not data.
-    async fn record_retired(&self, cell: &str, below: u64) -> anyhow::Result<()> {
+    async fn record_retired(&self, cell: &str, mark: Mark) -> anyhow::Result<()> {
         let body = serde_json::to_vec(&RetiredMark {
-            retired_below: below,
+            retired_below: mark.base,
+            replaced_below: mark.replaced,
         })?;
         self.store
             .put(&self.retired_mark_key(cell), body.into())
             .await
-            .map_err(|error| anyhow!("record retired epochs of {cell} below e{below}: {error}"))?;
-        self.remember_retired(cell, Some(below), asyncrt::mono_ms());
+            .map_err(|error| anyhow!("record the retired epochs of {cell}: {error}"))?;
+        self.remember_retired(cell, Some(mark), asyncrt::mono_ms());
         Ok(())
     }
 
     /// Cache a mark read or written at `at`. The cached value never falls,
     /// because an older read racing a newer write must not lower it.
     /// Returns the mark the cache now holds.
-    fn remember_retired(&self, cell: &str, mark: Option<u64>, at: u64) -> Option<u64> {
+    fn remember_retired(&self, cell: &str, mark: Option<Mark>, at: u64) -> Option<Mark> {
         let mut marks = self.retired_marks.lock().unwrap();
         let entry = marks.entry(cell.to_string()).or_insert((None, at));
-        entry.0 = entry.0.max(mark);
+        if let Some(mark) = mark {
+            let known = entry.0.unwrap_or_default();
+            entry.0 = Some(Mark {
+                base: known.base.max(mark.base),
+                replaced: known.replaced.max(mark.replaced),
+            });
+        }
         entry.1 = at;
         entry.0
     }
@@ -2309,8 +2375,8 @@ impl LtxRepl {
         if !confirm_owner().await? {
             return Ok(None);
         }
-        if plan.record {
-            self.record_retired(cell, plan.retired_below).await?;
+        if let Some(mark) = plan.record {
+            self.record_retired(cell, mark).await?;
         }
         for victim in &plan.delete {
             self.client_for(cell, *victim)

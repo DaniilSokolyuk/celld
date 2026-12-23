@@ -862,6 +862,51 @@ fn a_disk_without_room_gets_no_new_base() {
     });
 }
 
+/// The epochs that a fold has joined are of no use to a restore of the cell as it is.
+/// The owner pays for them, so they go after the grace, as those below a base do.
+#[test]
+fn epoch_gc_deletes_what_a_fold_has_joined() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        for value in 4..64 {
+            node.write(value..=value);
+            node.sleep().await;
+            node.folded().await;
+            assert!(node.wake().await);
+        }
+        node.write(64..=64);
+        node.synced().await;
+        let image = node.image();
+        let listed = async || list_epochs(node.store.as_ref(), "", CELL).await.unwrap();
+        assert_eq!(listed().await.len(), 61);
+        let collect = async |grace| {
+            let owner = || async { Ok(true) };
+            let pass = node.ltx.gc_superseded_epochs(CELL, 61, grace, owner);
+            pass.await.unwrap().unwrap()
+        };
+        assert!(collect(60_000).await.deleted.is_empty());
+        let outcome = collect(0).await;
+        assert!(outcome.settled && outcome.retired_below == 1, "{outcome:?}");
+        let (chain, _) = node.chain().await;
+        assert!(listed().await.len() <= chain.len() + 1, "{chain:?}");
+        assert_eq!(node.restored().await, image);
+
+        // A log of one of these epochs is recovered later. Its rows are not missing.
+        let mark = node.ltx.retired_mark(CELL).await;
+        let last = *outcome.deleted.last().unwrap();
+        assert!(celld_logic::epoch_gc::retired(last, mark));
+        assert!(!celld_logic::epoch_gc::retired(60, mark));
+        let rows = node.ltx.chain_rows(CELL, last, vec![(9_999, vec![1])]);
+        let rows = rows.await.unwrap();
+        assert!(rows.rows.is_empty() && rows.hole.is_none());
+
+        node.sleep().await;
+        let mut other = node.elsewhere(false);
+        other.wake_as(true).await;
+        assert_eq!(other.image(), image);
+    });
+}
+
 /// A thousand sleeps would make a chain of a thousand epochs, and a paged cell did.
 #[test]
 fn the_chain_of_a_cell_that_sleeps_often_stays_short() {

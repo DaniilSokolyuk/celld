@@ -133,19 +133,10 @@ async fn a_paged_epoch_keeps_the_epoch_it_paged_in() {
         .unwrap();
     assert_eq!(last_txid(&bucket, 1), last_txid(&bucket, 2));
 
-    let restored = paged.restore_snapshot(CELL).await.unwrap().unwrap();
-    let written: Vec<u64> = Connection::open(restored.path())
-        .unwrap()
-        .prepare("SELECT id FROM rows WHERE written ORDER BY id")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(written, [1, 3]);
+    assert_eq!(written(&paged).await, [1, 3]);
 
-    // Epoch GC keeps the source: the next paged owner still needs it. The
-    // pass decides nothing until the owner's background fill completes.
+    // Epoch GC keeps the source: the next paged owner still needs it. No
+    // restore reads the fenced epoch. The pass decides nothing until the owner's background fill completes.
     write(&paged, 4).await;
     let ltx = paged.ltx();
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
@@ -159,5 +150,17 @@ async fn a_paged_epoch_keeps_the_epoch_it_paged_in() {
     })
     .await
     .expect("epoch GC decides once the fill completes");
-    assert_eq!((outcome.retired_below, outcome.deleted), (1, vec![]));
+    assert_eq!((outcome.retired_below, outcome.deleted), (1, vec![2]));
+    evict(&paged, 4).await;
+    assert_eq!(written(&paged).await, [1, 3, 4]);
+}
+
+/// The rows that a restore finds.
+async fn written(node: &Replication) -> Vec<u64> {
+    let restored = node.restore_snapshot(CELL).await.unwrap().unwrap();
+    let database = Connection::open(restored.path()).unwrap();
+    let sql = "SELECT id FROM rows WHERE written ORDER BY id";
+    let mut rows = database.prepare(sql).unwrap();
+    let rows = rows.query_map([], |row| row.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
 }
