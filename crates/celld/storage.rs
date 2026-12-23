@@ -13,6 +13,7 @@
 //! `scope` column survives from the single-db era and still keys rows, but a
 //! db now holds exactly one cell.
 use anyhow::Context as _;
+use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -2444,8 +2445,17 @@ fn d1_bind_value(value: &serde_json::Value) -> Result<rusqlite::types::Value, D1
         }
         serde_json::Value::Number(number) => Ok(Value::Real(number.as_f64().unwrap_or(0.0))),
         serde_json::Value::String(text) => Ok(Value::Text(text.clone())),
+        serde_json::Value::Object(object) if object.contains_key(D1_BYTES) => object[D1_BYTES]
+            .as_str()
+            .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+            .map(Value::Blob)
+            .ok_or_else(|| D1Failure {
+                family: "D1_TYPE_ERROR",
+                message: "a BLOB bind is not base64".to_string(),
+            }),
         serde_json::Value::Array(items) => {
-            // Upstream's wire format for a BLOB bind: an array of bytes.
+            // Upstream's wire format for a BLOB bind: an array of bytes. The
+            // CLI sends it, and so does a node of an earlier version.
             let mut bytes = Vec::with_capacity(items.len());
             for item in items {
                 match item.as_u64().filter(|byte| *byte < 256) {
@@ -2481,10 +2491,16 @@ fn d1_json_string_len(value: &str) -> usize {
     })
 }
 
+/// The key of a BLOB on its way between the D1 cell and the engine: base64.
+const D1_BYTES: &str = "__celld_base64";
+
+/// The heap that one byte of a BLOB takes in the caller, which gets an array
+/// of numbers.
+const D1_ARRAY_ELEMENT_BYTES: usize = 8;
+
 /// One result cell as JSON, plus the approximate bytes it will occupy in the
-/// caller's heap, for the result-bytes cap. BLOBs cross as arrays of bytes --
-/// the shape upstream D1 returns them in -- which is what retired the
-/// `__celld_bytes` sentinel on this path.
+/// caller's heap, for the result-bytes cap. A BLOB is base64 here; the client
+/// makes the array of bytes that upstream D1 returns.
 unsafe fn d1_row_value(
     statement: *mut rusqlite::ffi::sqlite3_stmt,
     index: i32,
@@ -2530,14 +2546,11 @@ unsafe fn d1_row_value(
         }
         rusqlite::ffi::SQLITE_BLOB => {
             let length = rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
-            // A BLOB becomes one serde_json::Value per byte before it reaches
-            // JSON or V8. Charge that expansion before allocating it. Raw
-            // byte length let a sub-limit BLOB allocate hundreds of MiB and
-            // defeat the result cap itself.
+            // Charge the array that the caller gets before allocating
+            // anything. Raw byte length let a sub-limit BLOB defeat the cap.
             let expanded = length
-                .saturating_mul(std::mem::size_of::<serde_json::Value>())
-                .saturating_add(scalar_bytes)
-                .saturating_add(2);
+                .saturating_mul(D1_ARRAY_ELEMENT_BYTES)
+                .saturating_add(scalar_bytes);
             if expanded > available {
                 return Err(D1RowValueError::ResultLimit);
             }
@@ -2547,12 +2560,8 @@ unsafe fn d1_row_value(
             } else {
                 std::slice::from_raw_parts(pointer, length)
             };
-            Ok((
-                serde_json::Value::Array(
-                    bytes.iter().map(|byte| serde_json::json!(byte)).collect(),
-                ),
-                expanded,
-            ))
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Ok((serde_json::json!({ D1_BYTES: encoded }), expanded))
         }
         _ => {
             if scalar_bytes > available {

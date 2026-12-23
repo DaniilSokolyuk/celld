@@ -7751,10 +7751,31 @@ const __d1Failure = (failure) => {
   return error;
 };
 
+// A BLOB is a Uint8Array between the isolates and base64 between the cell and
+// the engine. An application sees an array of numbers, as upstream returns it,
+// but that shape on the way took up to 32 bytes of memory for each byte: a
+// BLOB of 1 MB added 200 MiB to the node, and one of 1.05 MB was over the
+// result limit.
+const __D1_BYTES = "__celld_base64";
+const __d1Params = (params) => (params || []).map((value) =>
+  ArrayBuffer.isView(value) ? { [__D1_BYTES]: value.toBase64() } : value);
+const __d1MapRows = (result, map) => {
+  for (const { rows } of Array.isArray(result) ? result : [result]) {
+    for (const row of rows || []) {
+      for (let index = 0; index < row.length; index++) row[index] = map(row[index]);
+    }
+  }
+  return result;
+};
+const __d1FromEngine = (value) => value !== null && typeof value === "object"
+  ? Uint8Array.fromBase64(value[__D1_BYTES]) : value;
+const __d1ToPublic = (value) =>
+  ArrayBuffer.isView(value) ? Array.from(value) : value;
+
 const __d1Run = (scope, request) => {
   const response = JSON.parse(__d1_run(scope, JSON.stringify(request)));
   if (response.error) throw __d1Failure(response.error);
-  return response.ok;
+  return __d1MapRows(response.ok, __d1FromEngine);
 };
 
 class __D1DatabaseCell {
@@ -7769,7 +7790,7 @@ class __D1DatabaseCell {
       __d1Run(scope, {
         mode: "prepared",
         sql: String(statement.sql),
-        params: statement.params || [],
+        params: __d1Params(statement.params),
         first: !!statement.first,
       })
     );
@@ -7779,7 +7800,7 @@ class __D1DatabaseCell {
       mode: "batch",
       statements: statements.map((statement) => ({
         sql: String(statement.sql),
-        params: statement.params || [],
+        params: __d1Params(statement.params),
       })),
     });
   }
@@ -7816,7 +7837,7 @@ class __D1DatabaseCell {
       } else {
         result = this.__d1Query(body.statements || []);
       }
-      return Response.json({ result });
+      return Response.json({ result: __d1MapRows(result, __d1ToPublic) });
     } catch (error) {
       return Response.json({ error: String(error && error.message || error) }, { status: 400 });
     }
@@ -7870,18 +7891,18 @@ const __d1BindValue = (value) => {
       Array.isArray(value) &&
       value.every((byte) => typeof byte === "number" && byte >= 0 && byte < 256)
     ) {
-      return value;
+      return Uint8Array.from(value);
     }
-    if (value instanceof ArrayBuffer) {
-      return Array.from(new Uint8Array(value));
-    }
+    // A copy, because the application can change its buffer before it runs
+    // the statement.
+    if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
     // A typed view binds its ELEMENT values, each truncated to a byte --
     // Int8Array([-1]) stores 0xff, Float32Array([1.5]) stores 0x01 -- not
     // its underlying byte window, so Uint16Array([65, 66]) stores 2 bytes
     // and not 4. Upstream behaves this way (verified against workerd's D1;
     // the differential suite pins it), and the bare Array.from that
     // preceded this produced elements the engine then refused as bytes.
-    if (ArrayBuffer.isView(value)) return Array.from(Uint8Array.from(value));
+    if (ArrayBuffer.isView(value)) return Uint8Array.from(value);
   }
   const error = new Error(
     `D1_TYPE_ERROR: Type '${kind}' not supported for value '${value}'`,
@@ -7940,6 +7961,7 @@ class D1PreparedStatement {
   }
   async raw(options) {
     const result = await this._run();
+    __d1MapRows(result, __d1ToPublic);
     return options && options.columnNames
       ? [result.columns, ...result.rows]
       : result.rows;
@@ -7950,7 +7972,7 @@ class D1PreparedStatement {
 // `__proto__` would walk the prototype chain and silently drop the value,
 // while fromEntries defines an own property whatever the name.
 const __d1Shape = (columns, row) =>
-  Object.fromEntries(row.map((value, index) => [columns[index], value]));
+  Object.fromEntries(row.map((value, index) => [columns[index], __d1ToPublic(value)]));
 
 const __d1PublicResult = (result) => ({
   success: true,
