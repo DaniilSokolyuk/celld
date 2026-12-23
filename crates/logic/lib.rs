@@ -3969,6 +3969,9 @@ impl State {
                 cell.alarm_wake = false;
                 cell.resume_demand = false;
                 self.resuming_cells.remove(&id);
+                if std::mem::take(&mut cell.confirming) {
+                    self.settle_confirmation(&id);
+                }
             }
             self.cells.insert(id, cell);
         }
@@ -6802,6 +6805,9 @@ impl State {
         self.capacity_waiters.clear();
         self.quiescing_cells.clear();
         self.adopting_cells.clear();
+        // The owner read of a cell that still confirms can settle nothing now.
+        self.confirming = false;
+        self.confirming_cells.clear();
         self.active_requests.clear();
         self.active_cells.clear();
         self.admitted_gates.clear();
@@ -6878,6 +6884,8 @@ impl State {
             set_phase(&mut self.occupied, &mut cell, Phase::Fenced);
             cell.waiting_for = None;
             cell.waiting_activation = None;
+            cell.confirming = false;
+            cell.handoff = false;
             cell.alarm = None;
             cell.alarm_wake = false;
             cell.websockets.clear();
