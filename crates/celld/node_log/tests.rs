@@ -107,7 +107,7 @@ impl Fleet {
             None,
         )
         .unwrap();
-        NodeLogManager::new_with_log_transport(
+        let mut manager = NodeLogManager::new_with_log_transport(
             session,
             self.bucket.clone(),
             Arc::new(OwnLog {
@@ -123,7 +123,10 @@ impl Fleet {
             Arc::new(ltx),
             self.transport.clone(),
             celld_logic::log_evict::EvictionPolicy::default(),
-        )
+        );
+        // A process that has run for longer than any grace.
+        manager.started_ms = 0;
+        manager
     }
 
     /// A lease that expired long before any grace, with an open log that
@@ -347,6 +350,36 @@ fn a_follower_without_a_lease_record_is_given_up_after_the_grace() {
         fleet.expire("n0", expiry - 20_000).await;
         let node = fleet.manager("n2/g3");
         node.ensure_recovered(Some("n0")).await.unwrap();
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// The store failed for longer than a lease and the grace, so every node
+/// fenced itself. The first one up must not give up on the next, whose disk
+/// holds the tail and which starts a little later.
+#[test]
+fn a_node_that_boots_gives_its_follower_a_grace_of_its_own() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        fleet.bundle("n0/g1", "c", &[1, 2]).await;
+
+        let mut booted = fleet.manager("n0/g2");
+        booted.started_ms = crate::ownership_store::now_ms();
+        let error = booted.recover_self().await.unwrap_err();
+        assert!(
+            error.to_string().contains("1 member(s) undecided"),
+            "{error:#}"
+        );
+        assert!(!fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [""; 0]);
+
+        // The follower never comes, and this process has waited for it.
+        booted.started_ms -= booted.member_grace_ms() + 1;
+        booted.recover_self().await.unwrap();
         assert!(fleet.sealed("n0").await);
         assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
         assert_eq!(fleet.restorable("c").await, Ok(2));
