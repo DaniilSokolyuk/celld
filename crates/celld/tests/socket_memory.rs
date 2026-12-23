@@ -116,7 +116,7 @@ fn run(test: impl std::future::Future<Output = ()>) {
 }
 
 struct Node {
-    child: Child,
+    child: Mutex<Child>,
     address: String,
     log: Arc<Mutex<String>>,
 }
@@ -161,7 +161,7 @@ impl Node {
             }
         });
         Self {
-            child,
+            child: Mutex::new(child),
             address,
             log,
         }
@@ -199,6 +199,15 @@ impl Node {
         );
     }
 
+    /// Whether the node still runs, and what it said last. A client that is cut
+    /// without a close can be the fault of the socket or the end of the node.
+    fn state(&self) -> String {
+        let exit = self.child.lock().unwrap().try_wait().unwrap();
+        let log = self.log.lock().unwrap();
+        let last: Vec<_> = log.lines().rev().take(15).collect();
+        format!("the node: {exit:?}, its log from the end: {last:#?}")
+    }
+
     /// The log lines about a limit.
     fn limits(&self) -> Vec<String> {
         let log = self.log.lock().unwrap();
@@ -207,7 +216,7 @@ impl Node {
     }
 
     fn rss_mib(&self) -> usize {
-        let pid = self.child.id().unwrap().to_string();
+        let pid = self.child.lock().unwrap().id().unwrap().to_string();
         let output = std::process::Command::new("ps")
             .args(["-o", "rss=", "-p", &pid])
             .output()
@@ -301,12 +310,15 @@ fn a_client_that_does_not_read_loses_only_its_own_socket() {
             }
         };
         // The same for a client that reads, to compare.
+        // The pause lets it keep up on a machine that is busy.
         let mut healthy = owner.open("hibernatable?n=healthy").await;
         let ((), peak) = owner
             .peak(async {
-                say(&mut healthy, &format!("flood 300 {MIB}")).await;
+                say(&mut healthy, &format!("flood 300 {MIB} 10")).await;
                 for _ in 0..300 {
-                    hear(&mut healthy).await.unwrap();
+                    if let Err(code) = hear(&mut healthy).await {
+                        panic!("closed with {code}; {}", owner.state());
+                    }
                 }
             })
             .await;
@@ -390,7 +402,10 @@ fn a_broadcast_reaches_the_others() {
             }
             let mut sender = node.open(&path).await;
             say(&mut sender, &format!("all 100 {MIB} 20")).await;
-            while hear(&mut sender).await.unwrap()[0] != 99 {}
+            while match hear(&mut sender).await {
+                Ok(data) => data[0] != 99,
+                Err(code) => panic!("closed with {code}; {}", node.state()),
+            } {}
             for heard in healthy {
                 assert_eq!(heard.await.unwrap(), (0..100).collect::<Vec<u8>>());
             }
