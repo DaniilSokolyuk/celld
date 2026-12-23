@@ -508,6 +508,8 @@ pub struct World {
     /// Which pods are replaced, and which of them die at once.
     replace_rng: Rng,
     replacement: Option<replace::Replacement>,
+    /// The cells that a clean reload ever opened in place.
+    resumed: BTreeSet<String>,
     /// Which alarm handlers outlive the operation deadline.
     long_rng: Rng,
     /// Which evictions release the record.
@@ -593,6 +595,7 @@ impl World {
             background_rng,
             replace_rng,
             replacement: None,
+            resumed: BTreeSet::new(),
             long_rng,
             release_rng,
             checker: Checker::default(),
@@ -902,6 +905,7 @@ impl World {
             violations: self.checker.violations,
             watched: self.checker.watched,
             stats: self.stats,
+            resumed: self.resumed,
             coverage: self.coverage,
         }
     }
