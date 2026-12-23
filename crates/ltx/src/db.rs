@@ -1768,7 +1768,10 @@ impl Db {
             read(file, page.as_mut_ptr().cast(), n as c_int, offset)
         };
         if rc != ffi::SQLITE_OK {
-            return Err(std::io::Error::other(format!("read page {pgno}: sqlite rc {rc}")).into());
+            return Err(sql_err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(rc),
+                Some(format!("read page {pgno}: sqlite rc {rc}")),
+            )));
         }
         Ok(page)
     }

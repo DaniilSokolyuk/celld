@@ -5284,9 +5284,34 @@ impl State {
         let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
             unreachable!()
         };
+        if cause == StopCause::Cleanup {
+            // The device failed the database, so no attempt can prove it. A
+            // reset discards it and releases nothing: the record still names
+            // this node, whose next activation folds the acknowledged tail
+            // out of the node log before it restores from the bucket.
+            let next = self.cell_op(&id);
+            set_phase(
+                &mut self.occupied,
+                &mut cell,
+                Phase::Cleaning {
+                    op: next,
+                    epoch,
+                    cause: StopCause::Reset,
+                },
+            );
+            effects.push(Effect::StopRuntime {
+                op: next,
+                cell: id.clone(),
+                epoch,
+                cause: StopCause::Reset,
+                bounded: false,
+            });
+            self.cells.insert(id, cell);
+            return;
+        }
         assert!(
             matches!(cause, StopCause::Evict { .. }),
-            "only an eviction stop is bounded"
+            "only an eviction or a cleanup stop fails"
         );
         self.finish_eviction(op, Err(error), effects);
 

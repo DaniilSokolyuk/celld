@@ -359,3 +359,45 @@ fn a_failed_first_start_closes_the_database_before_the_cell_parks() {
     assert!(shell.is_dormant(CELL));
     assert_eq!(shell.state.occupied(), 0);
 }
+
+/// The cleanup of a failed start reports that the device failed the database.
+fn after_an_unreadable_cleanup() -> Shell {
+    let mut shell = after_a_failed_swap_restart();
+    let cleanup = shell.held_stop.take().expect("the cleanup is held");
+    shell.log.clear();
+    shell.send(Event::RuntimeStopFailed { op: cleanup });
+    shell
+}
+
+fn is_reset(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::StopRuntime {
+            cause: StopCause::Reset,
+            bounded: false,
+            ..
+        }
+    )
+}
+
+#[test]
+fn an_unreadable_cleanup_discards_the_database_and_keeps_the_record() {
+    let mut shell = after_an_unreadable_cleanup();
+    assert_eq!(shell.count(is_reset), 1);
+    shell.finish_held_stop();
+    assert_eq!(shell.state.occupied(), 0);
+
+    shell.send(Event::Rebalance { cells: 4 });
+    shell.send(Event::ReleaseAll);
+    assert_eq!(shell.releases(), 0, "the log can hold the last writes");
+}
+
+#[test]
+fn a_cell_restores_at_a_new_epoch_after_an_unreadable_cleanup() {
+    let mut shell = after_an_unreadable_cleanup();
+    shell.finish_held_stop();
+    assert_eq!(shell.request(CELL), Some(Ok(())));
+    let claim = shell.position(|effect| matches!(effect, Effect::CasOwner { epoch: 2, .. }));
+    let restore = shell.position(|effect| matches!(effect, Effect::Restore { .. }));
+    assert!(claim < restore);
+}
