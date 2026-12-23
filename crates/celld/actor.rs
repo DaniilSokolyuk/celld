@@ -2348,14 +2348,34 @@ struct ActorHostServices {
 }
 
 impl Actor {
-    fn schedule_wake_maintenance(&self, cell: String, alarm: celld_logic::wake::AlarmSnapshot) {
+    /// Write what the bucket holds for the alarm of a cell: its entry, and the
+    /// certificate that retires older ones.
+    ///
+    /// The entry of a restored alarm was written by the process that armed it,
+    /// so this one first sees the alarm uncovered, and the core keeps such a
+    /// cell in memory, under pressure too. The entry is known once this is
+    /// done, but the core would hear of it only with the next request to the
+    /// cell. An object that is asked once and has its alarm tomorrow gets
+    /// none, so the core is told here.
+    fn schedule_wake_maintenance(
+        &self,
+        cell: String,
+        alarm: celld_logic::wake::AlarmSnapshot,
+        out: &mut StepOutput,
+    ) {
         let Some(host) = self.host.clone() else {
             return;
         };
         let ownership = self.ownership.clone();
         let node = self.state.node().to_string();
         let deadline = std::time::Duration::from_millis(self.operation_deadline_ms);
-        crate::asyncrt::spawn(async move {
+        // Whether the entry of this very alarm is known.
+        let covers = move |host: &CellHost, cell: &str| {
+            host.alarm_observation(cell)
+                .map(|(current, covered)| covered && current.same_installation(alarm))
+        };
+        let uncovered = alarm.at_ms().is_some() && covers(&host, &cell) == Some(false);
+        let maintenance = async move {
             match crate::asyncrt::timeout(
                 deadline,
                 crate::js::maintain_wake_entry(&cell, alarm, &host, &ownership, &node),
@@ -2366,8 +2386,26 @@ impl Actor {
                 Ok(Err(error)) => tracing::warn!(%cell, %error, "wake maintenance deferred"),
                 Err(_) => tracing::warn!(%cell, "wake maintenance timed out; a later scan retries"),
             }
-        })
-        .detach();
+            (host, cell)
+        };
+        if !uncovered {
+            crate::asyncrt::spawn(async move {
+                maintenance.await;
+            })
+            .detach();
+            return;
+        }
+        out.spawn_detached(async move {
+            let (host, cell) = maintenance.await;
+            // The core drops this if it knows a later alarm by now.
+            CompletedEffect::plain(Event::AlarmObserved {
+                covered: covers(&host, &cell) == Some(true),
+                cell,
+                alarm,
+                now_ms: now_ms(),
+                now_mono_ms: crate::asyncrt::mono_ms(),
+            })
+        });
     }
 
     pub async fn from_environment(
@@ -3076,7 +3114,7 @@ impl Actor {
             Message::MaintainWake { cell } => {
                 if let Some(host) = &self.host {
                     let alarm = host.with_alarm(&cell, |alarm, _| alarm);
-                    self.schedule_wake_maintenance(cell, alarm);
+                    self.schedule_wake_maintenance(cell, alarm, out);
                 }
             }
             Message::WakeHint { .. } if self.preserving => {}
@@ -3462,7 +3500,7 @@ impl Actor {
                 });
             }
             Effect::ReconcileWakeEntry { cell, alarm } => {
-                self.schedule_wake_maintenance(cell, alarm);
+                self.schedule_wake_maintenance(cell, alarm, out);
             }
             Effect::ReleaseOwner { op, cell, epoch } => {
                 if self.handoff_timings.contains_key(&cell) {
