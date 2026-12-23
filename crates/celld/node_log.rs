@@ -4082,6 +4082,14 @@ impl FleetShipper {
 /// or left an epoch inside the grace.
 pub(crate) const EPOCH_GC_RETRY_MS: u64 = 5 * 60 * 1000;
 
+/// The passes over one activation that may decide nothing and still be
+/// followed by another at the next tick. The first pass finds that the epoch
+/// of the activation is not listed and queues the fold that lists it, so only
+/// a later pass can delete. A cell that every visit wakes for a minute or two
+/// was gone before [`EPOCH_GC_RETRY_MS`] was over, and kept each epoch it ever
+/// had.
+const EPOCH_GC_EARLY_PASSES: u32 = 2;
+
 /// The period of the node-log maintenance loop, which runs epoch GC.
 pub(crate) const LOG_MAINTENANCE_TICK_MS: u64 = 30 * 1000;
 
@@ -4096,6 +4104,14 @@ const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 /// one pass. A bucket node runs the pass alone on the tick, and the bound
 /// still keeps one tick from listing the bucket thousands of times.
 pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
+
+/// When epoch GC looks at an activation again.
+#[derive(Clone, Copy)]
+struct EpochGcDue {
+    at_ms: u64,
+    /// The passes in a row that decided nothing.
+    undecided: u32,
+}
 
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
@@ -4137,8 +4153,9 @@ pub struct NodeLogManager {
     /// first sees it, so it waits behind the overdue pairs. A
     /// pass that decides nothing (an idle cell whose opener is not listed
     /// yet, a paged cell still filling, an epoch inside the grace) waits
-    /// [`EPOCH_GC_RETRY_MS`] instead of listing the bucket every tick.
-    epoch_gc_due: Mutex<BTreeMap<(String, u64), u64>>,
+    /// [`EPOCH_GC_RETRY_MS`] instead of listing the bucket every tick, but
+    /// for the first [`EPOCH_GC_EARLY_PASSES`].
+    epoch_gc_due: Mutex<BTreeMap<(String, u64), EpochGcDue>>,
     /// Retained bundles this process has already declared unreadable. The
     /// record is the durable one; this only keeps one process from
     /// rewriting the same declaration on every scan.
@@ -6619,23 +6636,31 @@ impl NodeLogManager {
         // tick ahead of every overdue cell for as long as the arrivals lasted.
         // Stamping `now` without recording it would restart the
         // wait of an unexamined cell on every pass, so the stamp is kept.
-        let due: Vec<(String, u64)> = {
+        let first = EpochGcDue {
+            at_ms: now,
+            undecided: 0,
+        };
+        let due: Vec<((String, u64), u32)> = {
             let mut schedule = self.epoch_gc_due.lock().unwrap();
             schedule.retain(|key, _| resident.contains(key));
-            let mut due: Vec<(u64, (String, u64))> = resident
+            let mut due: Vec<(u64, (String, u64), u32)> = resident
                 .into_iter()
                 .filter(|(cell, _)| !crate::engine_api::is_facet_cell(cell))
-                .map(|key| (*schedule.entry(key.clone()).or_insert(now), key))
-                .filter(|(at, _)| *at <= now)
+                .map(|key| {
+                    let due = *schedule.entry(key.clone()).or_insert(first);
+                    (due.at_ms, key, due.undecided)
+                })
+                .filter(|(at, ..)| *at <= now)
                 .collect();
             due.sort();
             due.into_iter()
                 .take(EPOCH_GC_CELLS_PER_PASS)
-                .map(|(_, key)| key)
+                .map(|(_, key, undecided)| (key, undecided))
                 .collect()
         };
-        for (cell, epoch) in due {
-            let next = match self
+        for ((cell, epoch), before) in due {
+            let mut undecided = 0;
+            let wait_ms = match self
                 .ltx
                 .gc_superseded_epochs(&cell, epoch, grace_ms, || self.owns_epoch(&cell, epoch))
                 .await
@@ -6654,13 +6679,20 @@ impl NodeLogManager {
                     // A settled cell is looked at again later, because a
                     // recovery upload issued before the retirement can still
                     // recreate a deleted prefix.
-                    mono_ms().saturating_add(if outcome.settled {
+                    if outcome.settled {
                         EPOCH_GC_SETTLED_RETRY_MS
                     } else {
                         EPOCH_GC_RETRY_MS
-                    })
+                    }
                 }
-                Ok(None) => mono_ms().saturating_add(EPOCH_GC_RETRY_MS),
+                Ok(None) => {
+                    undecided = before + 1;
+                    if undecided <= EPOCH_GC_EARLY_PASSES {
+                        0
+                    } else {
+                        EPOCH_GC_RETRY_MS
+                    }
+                }
                 Err(error) => {
                     warn!(
                         event = "ltx_epoch_gc",
@@ -6669,13 +6701,14 @@ impl NodeLogManager {
                         %error,
                         "epoch GC pass failed"
                     );
-                    mono_ms().saturating_add(EPOCH_GC_RETRY_MS)
+                    EPOCH_GC_RETRY_MS
                 }
             };
-            self.epoch_gc_due
-                .lock()
-                .unwrap()
-                .insert((cell, epoch), next);
+            let due = EpochGcDue {
+                at_ms: mono_ms().saturating_add(wait_ms),
+                undecided,
+            };
+            self.epoch_gc_due.lock().unwrap().insert((cell, epoch), due);
         }
         Ok(())
     }
