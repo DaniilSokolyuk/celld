@@ -314,7 +314,8 @@ follower to the end, and if the follower then leaves with its disk before that,
 the rows that were not read yet are lost. That is so with
 `CELLD_RECOVERY_SCRATCH_MB=0`, on a full disk, and for the part of a tail above
 about 1.75 GiB with the default. If the follower stops in the middle, its rows
-until then are kept and the attempt fails. It reads retained bundles and the
+until then are kept and the attempt fails. When the attempt fails later, the next
+one of this node uses the copy that it has. It reads retained bundles and the
 tail in windows, and uploads and releases each window before the next, so memory
 does not grow with the session. A window is a sixteenth of the memory at which
 the node begins to shed cells (`CELLD_MAX_RSS_MB`), at least 8 MiB and at most

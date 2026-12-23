@@ -15,13 +15,28 @@ pub(super) struct TailSource {
     /// The parts that no fold has taken yet, on the disk of this node, and then
     /// the last one that was read.
     copied: VecDeque<Segment>,
-    scratch: Option<Scratch>,
+    pub(super) scratch: Option<Scratch>,
     rows: Vec<Entry>,
     pub(super) held_fragment_epoch: u64,
     /// The seal and the first part certify the whole range.
     pub(super) witness: bool,
     /// The follower stopped in the middle. What it returned before is here.
     stopped: bool,
+    /// The whole tail, which a later pass can read again, and how many parts of
+    /// it this one has read.
+    copy: Option<(Arc<TailCopy>, usize)>,
+}
+
+/// The whole tail of a complete witness, on this node. The follower can be gone
+/// when a pass fails for another reason, and the next pass needs only this.
+pub(super) struct TailCopy {
+    pub(super) member: String,
+    /// The log epoch of the sealed fragment, so nothing can come after it.
+    pub(super) epoch: u64,
+    parts: Vec<Segment>,
+    scratch: Option<tokio::sync::Mutex<Scratch>>,
+    /// The part after those.
+    rows: Vec<Entry>,
 }
 
 impl TailSource {
@@ -41,7 +56,31 @@ impl TailSource {
             held_fragment_epoch,
             witness,
             stopped: false,
+            copy: None,
         }
+    }
+
+    /// The copy of an earlier pass, for which nobody has to be asked.
+    pub(super) fn of_copy(leader: &str, copy: Arc<TailCopy>) -> Self {
+        let reader = TailReader::new(&copy.member, "", leader, true);
+        let mut source = Self::new(&copy.member, reader, Vec::new(), copy.epoch, true);
+        source.copy = Some((copy, 0));
+        source
+    }
+
+    /// When the whole tail is here, share it with the passes after this one.
+    pub(super) fn share(&mut self) -> Option<Arc<TailCopy>> {
+        if self.copy.is_none() && self.witness && self.reader.is_done() {
+            let copy = TailCopy {
+                member: self.member.clone(),
+                epoch: self.held_fragment_epoch,
+                parts: std::mem::take(&mut self.copied).into(),
+                scratch: self.scratch.take().map(tokio::sync::Mutex::new),
+                rows: std::mem::take(&mut self.rows),
+            };
+            self.copy = Some((Arc::new(copy), 0));
+        }
+        self.copy.as_ref().map(|(copy, _)| copy.clone())
     }
 
     /// Copy the tail to the disk of this node. The fold can take minutes, at the
@@ -59,7 +98,7 @@ impl TailSource {
     ) -> anyhow::Result<anyhow::Result<()>> {
         loop {
             // The last part stays in memory: a small tail needs no disk.
-            let next = if self.reader.is_done() {
+            let next = if self.copy.is_some() || self.reader.is_done() {
                 return Ok(Ok(()));
             } else {
                 let rows = std::mem::take(&mut self.rows);
@@ -84,6 +123,7 @@ impl TailSource {
         }
     }
 
+    /// What this pass has copied.
     pub(super) fn copied_bytes(&self) -> u64 {
         self.scratch.as_ref().map_or(0, |scratch| scratch.length)
     }
@@ -138,18 +178,28 @@ impl TailSource {
     }
 
     /// The next rows, in the order of their sequences, from the disk first.
-    async fn next(
+    pub(super) async fn next(
         &mut self,
         manager: &NodeLogManager,
         beat: Option<&mut ClaimBeat>,
     ) -> anyhow::Result<anyhow::Result<Option<Vec<Entry>>>> {
-        if let (Some(segment), Some(scratch)) = (self.copied.pop_front(), &mut self.scratch) {
-            let bytes = scratch.read(segment).await?;
-            let mut rest = bytes.as_slice();
-            let mut rows = Vec::new();
-            while !rest.is_empty() {
-                rows.push(decode_entry(&mut rest)?);
+        if let Some((copy, read)) = &mut self.copy {
+            let part = *read;
+            *read += 1;
+            let (Some(segment), Some(scratch)) = (copy.parts.get(part), &copy.scratch) else {
+                let last = part == copy.parts.len() && !copy.rows.is_empty();
+                return Ok(Ok(last.then(|| copy.rows.clone())));
+            };
+            let mut scratch = scratch.lock().await;
+            let rows = read_part(manager, self.reader.leader(), beat, &mut scratch, *segment).await;
+            if rows.is_err() {
+                // The next pass must not fail for the same reason.
+                manager.forget_tail_copy(self.reader.leader());
             }
+            return rows.map(|rows| Ok(Some(rows)));
+        }
+        if let (Some(segment), Some(scratch)) = (self.copied.pop_front(), &mut self.scratch) {
+            let rows = read_part(manager, self.reader.leader(), beat, scratch, segment).await?;
             return Ok(Ok(Some(rows)));
         }
         self.scratch = None;
@@ -162,6 +212,27 @@ impl TailSource {
         }
         self.reader.next(manager, beat).await
     }
+}
+
+/// Read one part from the disk, which can be slow, and hold the claim meanwhile.
+async fn read_part(
+    manager: &NodeLogManager,
+    leader: &str,
+    beat: Option<&mut ClaimBeat>,
+    scratch: &mut Scratch,
+    segment: Segment,
+) -> anyhow::Result<Vec<Entry>> {
+    let read = scratch.read(segment);
+    let bytes = match beat {
+        Some(beat) => manager.under_claim(leader, beat, read).await??,
+        None => read.await?,
+    };
+    let mut rest = bytes.as_slice();
+    let mut rows = Vec::new();
+    while !rest.is_empty() {
+        rows.push(decode_entry(&mut rest)?);
+    }
+    Ok(rows)
 }
 
 /// The rows that lie in the first `data_len` bytes of a bundle, and the others.
