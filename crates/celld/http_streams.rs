@@ -37,7 +37,6 @@ pub(crate) const HTTP_TEE_BRANCH_CAPACITY: usize = 16;
 const RESPONSE_STREAM_CONSUMER_CANCELED: &str = "response stream consumer canceled";
 const RESPONSE_STREAM_CLOSE_IN_PROGRESS: &str = "response stream close is already in progress";
 pub(crate) enum HttpStreamSource {
-    Response(reqwest::Response),
     Receiver(tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>),
     Stream(HttpChunkStream),
 }
@@ -1833,11 +1832,6 @@ pub(crate) async fn next_http_stream_chunk(
     source: &mut HttpStreamSource,
 ) -> Result<Option<Vec<u8>>, String> {
     match source {
-        HttpStreamSource::Response(response) => response
-            .chunk()
-            .await
-            .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
-            .map_err(|error| format!("response stream: {error}")),
         HttpStreamSource::Receiver(receiver) => match receiver.recv().await {
             Some(Ok(bytes)) => Ok(Some(bytes)),
             Some(Err(error)) => Err(error),
@@ -1955,15 +1949,40 @@ pub(crate) async fn response_stream_close(
     Ok(())
 }
 
+/// The body of a `fetch()` response, which ends with an error when nothing comes
+/// for `silence`. Each chunk begins a new wait, so a body that goes on has no
+/// limit. The deadline of the registry cannot do this: a read that waits holds
+/// the entry, and only entries that nobody holds expire.
+pub(crate) fn fetch_body_stream(
+    response: reqwest::Response,
+    silence: std::time::Duration,
+) -> HttpChunkStream {
+    let body = Box::pin(response.bytes_stream());
+    Box::pin(futures_util::stream::unfold(
+        Some(body),
+        move |body| async move {
+            let mut body = body?;
+            match asyncrt::timeout(silence, body.next()).await {
+                Ok(Some(chunk)) => {
+                    let chunk = chunk
+                        .map(|bytes| bytes.to_vec())
+                        .map_err(|error| format!("response stream: {error}"));
+                    Some((chunk, Some(body)))
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    let error = format!("response stream: no data for {} s", silence.as_secs());
+                    Some((Err(error), None))
+                }
+            }
+        },
+    ))
+}
+
 /// Move a host response source into a directly-polled stream. No pump task is
 /// needed: the eventual HTTP or JS consumer supplies the backpressure.
 fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
     match source {
-        HttpStreamSource::Response(response) => Box::pin(response.bytes_stream().map(|chunk| {
-            chunk
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| format!("response stream: {error}"))
-        })),
         HttpStreamSource::Receiver(receiver) => {
             Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver))
         }

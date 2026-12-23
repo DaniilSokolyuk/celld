@@ -101,6 +101,8 @@ The `tail` and `email` handlers are unavailable.
 
 ### [Streams](https://developers.cloudflare.com/workers/runtime-apis/streams/)
 
+- A `fetch()` waits 120 seconds (`CELLD_FETCH_TIMEOUT_S`) for the response, and as
+  long for each next part of its body. A body that goes on has no limit.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
