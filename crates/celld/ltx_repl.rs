@@ -5139,7 +5139,7 @@ async fn sync_loop(
 /// The rows that one bundle holds, in bytes. The one that reaches this size is
 /// still in it, so a larger transaction is a bundle of its own. The flush needs
 /// two copies for a moment.
-const BUNDLE_BYTES: usize = 16 << 20;
+pub(crate) const BUNDLE_BYTES: usize = 16 << 20;
 
 #[derive(Default)]
 struct BundleCapture {

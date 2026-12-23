@@ -3142,3 +3142,40 @@ fn a_log_that_cannot_be_opened_for_a_moment_is_not_damaged() {
         }
     });
 }
+
+/// The pieces of a footer give the same rows as the whole, wherever they are cut.
+#[test]
+fn a_footer_is_read_in_pieces() {
+    run(async {
+        let fleet = Fleet::new();
+        let entries: Vec<_> = (1..=40)
+            .map(|txid| celld_ltx::bundle::BundleEntry {
+                cell: format!("cell-{}", "x".repeat(txid as usize % 7)),
+                cell_epoch: 1,
+                txid,
+                bytes: vec![1; 10],
+            })
+            .collect();
+        let whole = celld_ltx::bundle::encode(&entries).unwrap();
+        fleet.bucket.put("b", whole.clone()).await.unwrap();
+        let expected = celld_ltx::bundle::decode_rows(&whole).unwrap();
+        for piece in [1, 7, 45, 100, 1 << 20] {
+            let reader = bundle_reader::FooterReader::open(&fleet.bucket, "b").await;
+            let mut reader = reader.unwrap().unwrap().unwrap();
+            assert_eq!(reader.data_len, 400);
+            let mut rows = Vec::new();
+            while let Some(some) = reader.next(&fleet.bucket, piece).await.unwrap() {
+                rows.extend(some);
+            }
+            assert_eq!(rows, expected, "{piece}");
+        }
+        for (key, body) in [
+            ("cut", whole[..whole.len() - 1].to_vec()),
+            ("huge", [&[0xff; 4][..], b"CLB1"].concat()),
+        ] {
+            fleet.bucket.put(key, body).await.unwrap();
+            let reader = bundle_reader::FooterReader::open(&fleet.bucket, key).await;
+            assert!(reader.unwrap().unwrap().is_err(), "{key}");
+        }
+    });
+}

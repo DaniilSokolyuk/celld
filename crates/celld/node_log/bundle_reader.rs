@@ -11,6 +11,8 @@ use celld_ltx::bundle::BundleRow;
 /// How much of the end of a bundle is read for its footer at first. It holds the
 /// rows of thousands of transactions.
 const FOOTER_BYTES: u64 = 256 << 10;
+/// One piece of the footer of a large bundle.
+pub(super) const FOOTER_PIECE_BYTES: u64 = 1 << 20;
 /// The length of the footer and the magic, behind the footer.
 const TRAILER_BYTES: u64 = 8;
 
@@ -80,6 +82,73 @@ pub(super) async fn read_footer(
         }),
         Err(error) => Err(error.to_string()),
     }))
+}
+
+/// The footer of a large bundle, a piece at a time. A backlog of 300 MB in rows
+/// of 500 bytes has 600,000 of them: 59 MiB of footer, and 78 MiB of rows.
+pub(super) struct FooterReader {
+    key: String,
+    /// The end of the rows, where the footer begins.
+    pub(super) data_len: u64,
+    at: u64,
+    end: u64,
+    rest: Vec<u8>,
+}
+
+impl FooterReader {
+    /// `None` when the bundle is gone. The inner error is the reason why it is
+    /// damaged.
+    pub(super) async fn open(
+        bucket: &Bucket,
+        key: &str,
+    ) -> anyhow::Result<Option<Result<Self, String>>> {
+        let Some((trailer, size)) = read(bucket, key, BlobRange::Suffix(TRAILER_BYTES)).await?
+        else {
+            return Ok(None);
+        };
+        let end = size.saturating_sub(TRAILER_BYTES);
+        let footer = match trailer.split_first_chunk::<4>() {
+            Some((length, b"CLB1")) => u64::from(u32::from_le_bytes(*length)),
+            _ => return Ok(Some(Err("bundle: bad magic".into()))),
+        };
+        let Some(data_len) = end.checked_sub(footer) else {
+            return Ok(Some(Err("bundle: footer overruns the object".into())));
+        };
+        Ok(Some(Ok(Self {
+            key: key.into(),
+            data_len,
+            at: data_len,
+            end,
+            rest: Vec::new(),
+        })))
+    }
+
+    /// The next rows, or `None` after the last one.
+    pub(super) async fn next(
+        &mut self,
+        bucket: &Bucket,
+        piece_bytes: u64,
+    ) -> anyhow::Result<Option<Vec<BundleRow>>> {
+        let mut rows = Vec::new();
+        while rows.is_empty() {
+            if self.at == self.end {
+                let whole = self.rest.is_empty();
+                anyhow::ensure!(whole, "bundle {}: truncated row", self.key);
+                return Ok(None);
+            }
+            let length = piece_bytes.min(self.end - self.at);
+            let piece = read_range(bucket, &self.key, self.at, length).await?;
+            let piece = piece.ok_or_else(|| anyhow!("bundle {} disappeared", self.key))?;
+            self.at += length;
+            self.rest.extend_from_slice(&piece);
+            let mut footer = self.rest.as_slice();
+            while let Some(row) = celld_ltx::bundle::next_row(&mut footer)? {
+                rows.push(row);
+            }
+            self.rest = footer.to_vec();
+        }
+        Ok(Some(rows))
+    }
 }
 
 /// Split rows into ranges of the object, each of at most `max` bytes unless it is

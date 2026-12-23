@@ -337,6 +337,14 @@ const RECOVERY_GATHER_WINDOW_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(test)]
 const RECOVERY_GATHER_WINDOW_BYTES: u64 = 1;
 
+/// The largest object that the flush of this release puts, unless it ends with a
+/// large row: the rows, and as much as a fifth of that for their places.
+#[cfg(not(test))]
+const ORDINARY_BUNDLE_BYTES: u64 = crate::ltx_repl::BUNDLE_BYTES as u64 * 6 / 5;
+/// Every bundle is a large one, so that the unit tests read them in ranges.
+#[cfg(test)]
+const ORDINARY_BUNDLE_BYTES: u64 = 0;
+
 /// The gather window of this node: a pod of 256 MiB has no room for the largest.
 fn recovery_window_bytes() -> u64 {
     let room = crate::machine::recovery_window_bytes();
@@ -5784,10 +5792,12 @@ impl NodeLogManager {
             #[cfg(not(all(test, celld_internal_tests)))]
             let window_bytes = recovery_window_bytes();
             // One of these was flushed whole by a leader of before the bounded
-            // flush. It is read in ranges.
+            // flush. It is read in ranges. A bundle of today is read at once, also
+            // when it is a little larger than the window of a small node.
+            let at_once = window_bytes.max(ORDINARY_BUNDLE_BYTES);
             let large: BTreeSet<String> = bundle_metas
                 .iter()
-                .filter(|meta| meta.size > window_bytes)
+                .filter(|meta| meta.size > at_once)
                 .map(|meta| meta.location.as_ref().to_string())
                 .collect();
             let windows = gather_windows(
@@ -5809,21 +5819,24 @@ impl NodeLogManager {
                 let (large, window): (Vec<_>, Vec<_>) =
                     window.into_iter().partition(|key| large.contains(key));
                 for key in large {
-                    let footer = bundle_reader::read_footer(&self.bucket, &key)
+                    let mut footer = bundle_reader::FooterReader::open(&self.bucket, &key)
                         .await
                         .with_context(|| format!("read retained recovery bundle {key}"))?
                         .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?
                         .map_err(|error| {
                             anyhow!("decode retained recovery bundle {key}: {error}")
                         })?;
-                    let lost = fold
-                        .take_bundle(&key, footer.rows, footer.data_len)
-                        .await?
-                        .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?;
-                    anyhow::ensure!(
-                        lost.is_empty(),
-                        "read a row from recovery bundle {key}: it overruns the data section"
-                    );
+                    let piece = bundle_reader::FOOTER_PIECE_BYTES;
+                    while let Some(rows) = footer.next(&self.bucket, piece).await? {
+                        let lost = fold
+                            .take_bundle(&key, rows, footer.data_len)
+                            .await?
+                            .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?;
+                        anyhow::ensure!(
+                            lost.is_empty(),
+                            "read a row from recovery bundle {key}: it overruns the data section"
+                        );
+                    }
                 }
                 let fetches = window.into_iter().map(|key| {
                     let bucket = self.bucket.clone();

@@ -97,32 +97,38 @@ pub fn decode_rows(bundle: &[u8]) -> Result<Vec<BundleRow>> {
     let (_, mut footer) = split_data_and_footer(bundle)?;
     let mut rows = Vec::new();
     while !footer.is_empty() {
-        if footer.len() < 2 {
-            return Err(malformed("truncated row"));
-        }
-        let cell_len = u16::from_le_bytes(footer[..2].try_into().unwrap()) as usize;
-        footer = &footer[2..];
-        if footer.len() < cell_len + 32 {
-            return Err(malformed("truncated row"));
-        }
-        let cell = std::str::from_utf8(&footer[..cell_len])
-            .map_err(|_| malformed("cell name not utf-8"))?
-            .to_string();
-        footer = &footer[cell_len..];
-        let mut values = [0_u64; 4];
-        for value in &mut values {
-            *value = u64::from_le_bytes(footer[..8].try_into().unwrap());
-            footer = &footer[8..];
-        }
-        rows.push(BundleRow {
-            cell,
-            cell_epoch: values[0],
-            txid: values[1],
-            offset: values[2],
-            len: values[3],
-        });
+        rows.push(next_row(&mut footer)?.ok_or_else(|| malformed("truncated row"))?);
     }
     Ok(rows)
+}
+
+/// Take the next row from a piece of a footer. `None` means that the row goes on
+/// behind the piece.
+pub fn next_row(footer: &mut &[u8]) -> Result<Option<BundleRow>> {
+    if footer.len() < 2 {
+        return Ok(None);
+    }
+    let cell_len = u16::from_le_bytes(footer[..2].try_into().unwrap()) as usize;
+    let Some(row) = footer.get(2..2 + cell_len + 32) else {
+        return Ok(None);
+    };
+    let (cell, mut rest) = row.split_at(cell_len);
+    let cell = std::str::from_utf8(cell)
+        .map_err(|_| malformed("cell name not utf-8"))?
+        .to_string();
+    let mut values = [0_u64; 4];
+    for value in &mut values {
+        *value = u64::from_le_bytes(rest[..8].try_into().unwrap());
+        rest = &rest[8..];
+    }
+    *footer = &footer[2 + cell_len + 32..];
+    Ok(Some(BundleRow {
+        cell,
+        cell_epoch: values[0],
+        txid: values[1],
+        offset: values[2],
+        len: values[3],
+    }))
 }
 
 /// One row's verbatim L0 bytes out of a complete bundle object.
