@@ -3075,7 +3075,8 @@ async fn handle_internal(
             if !celld_logic::cell::valid_cell_scope(cell) {
                 malformed_scope()
             } else {
-                eviction_response(app.evict(cell.to_string()).await)
+                let release = request.uri().query() == Some("release");
+                eviction_response(app.evict(cell.to_string(), release).await)
             }
         }
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),

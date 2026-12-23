@@ -58,7 +58,9 @@ response formats. These routes do not authenticate the caller:
 
 - `/state` reports node state.
 - `/cell/<SCOPE>` resolves or activates a cell.
-- `/evict/<SCOPE>` tries to evict a resident cell and reports the result.
+- `/evict/<SCOPE>` tries to evict a resident cell and reports the result. The
+  ownership record keeps this node, so its next request here can start from the
+  local file. With `?release` the record names no node afterwards.
 - `/do/<ID>` sends a direct request to an ordinary Durable Object.
 - `POST /shutdown` starts a graceful ownership handoff. `handoff=preserve`
   prepares a same-node reload.
