@@ -1230,6 +1230,39 @@ fn a_pod_whose_request_hangs_still_recovers_the_dead_log() {
     });
 }
 
+/// The handoff begins, but the bucket takes the release of no cell. The stop
+/// gives up on the cells after a while, and not on the dead pod's log.
+#[test]
+fn a_pod_whose_handoff_stalls_still_recovers_the_dead_log() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        // The handoff may make no progress for 15 seconds of these.
+        let env = [POD[0], ("CELLD_SHUTDOWN_TOTAL_MS", "24000")];
+        let (store, second, promised) = dead_leader(root.path(), &env).await;
+        let reply = second.get("/stuck?put=a").await.unwrap();
+        assert_eq!(reply, (200, "a".into()));
+        assert_eq!(store.owned_by("second"), 1);
+        store.execute(
+            "CREATE TRIGGER refuse_release BEFORE INSERT ON objects
+             WHEN NEW.key IN (SELECT key FROM objects WHERE key LIKE '%cells/%/own.json'
+                              AND json_extract(CAST(body AS TEXT), '$.node') = 'second')
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        );
+        store.end_lease("first", 18_000);
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        store.execute("DROP TRIGGER refuse_release");
+        assert!(log.contains("shutdown_handoff_stalled"), "{log}");
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+        assert!(took < Duration::from_secs(24), "{took:?}: {log}");
+
+        let third = Node::start_with(root.path(), "third", &env).await;
+        for cell in promised {
+            third.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
 /// The pod waits for the end of a dead pod's lease, but its own cells are gone.
 /// Another one that stops now must not wait for its turn as long.
 #[test]
