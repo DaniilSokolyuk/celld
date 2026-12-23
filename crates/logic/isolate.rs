@@ -292,6 +292,21 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
     }
 }
 
+/// May a RETIRING isolate's worker and heap be freed? Only when it is
+/// provably drained: no queued or running turn, and no live affiliation.
+/// An affiliation is any dispatched event's claim on the isolate, held
+/// across suspensions — a suspended event holds no turn, so `turns`
+/// alone is not drained-ness, and freeing on it re-enters a freed heap
+/// when the event's host I/O completes (denoland/celld#147). `cells` is
+/// consulted too: `retire` never selects a housed isolate, but a
+/// generation-wide retirement marks every isolate of a superseded
+/// deployment, housed or not, and freeing a housed one would drop every
+/// resident cell in it. A cell whose residency dropped mid-event is still
+/// the affiliation's case, not this one.
+pub fn may_free(load: &IsolateLoad) -> bool {
+    load.retiring && load.turns == 0 && load.requests == 0 && load.cells == 0
+}
+
 /// Which isolate to retire, if any.
 ///
 /// Worth starting only when the rest of the pool can absorb the current turns
@@ -316,24 +331,13 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
 /// Cell and stateless pools both run this maintenance decision. The cell pool
 /// uses this filter to reclaim empty heaps after eviction while preserving
 /// every isolate that still holds a realm.
-/// May a RETIRING isolate's worker and heap be freed? Only when it is
-/// provably drained: no queued or running turn, and no live affiliation.
-/// An affiliation is any dispatched event's claim on the isolate, held
-/// across suspensions — a suspended event holds no turn, so `turns`
-/// alone is not drained-ness, and freeing on it re-enters a freed heap
-/// when the event's host I/O completes (denoland/celld#147). `cells` is
-/// consulted too: `retire` never selects a housed isolate, but a
-/// generation-wide retirement marks every isolate of a superseded
-/// deployment, housed or not, and freeing a housed one would drop every
-/// resident cell in it. A cell whose residency dropped mid-event is still
-/// the affiliation's case, not this one.
-pub fn may_free(load: &IsolateLoad) -> bool {
-    load.retiring && load.turns == 0 && load.requests == 0 && load.cells == 0
-}
-
-pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
+///
+/// The pool keeps `keep_live` live isolates. A stateless pool keeps one, or the
+/// request after a quiet interval would load the script again. An empty cell
+/// heap holds nothing that a later cell can use, so a cell pool keeps none.
+pub fn retire(load: &PoolLoad, keep_live: usize) -> Option<IsolateId> {
     let live = load.live().count();
-    if live == 0 {
+    if live <= keep_live {
         return None;
     }
 
