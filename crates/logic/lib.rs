@@ -3198,7 +3198,15 @@ impl State {
             // alarm) is therefore confirmation, not new demand. Cancelling
             // here re-emits EnsureDurable forever while the cell has no pin.
             let safe_drain_refresh = self.draining && (at_ms.is_none() || covered);
-            if !safe_drain_refresh {
+            // Without a drain the same holds for the alarm that the core knows
+            // already: the maintenance of its entry has ended, and no more.
+            let confirms_coverage = covered
+                && source == cell.alarm_source
+                && matches!(
+                    cell.alarm,
+                    Some(AlarmState::Armed { at_ms: armed, .. }) if at_ms == Some(armed)
+                );
+            if !safe_drain_refresh && !confirms_coverage {
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
             }
         }
