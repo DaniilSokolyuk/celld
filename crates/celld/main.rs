@@ -3754,9 +3754,10 @@ fn main() -> anyhow::Result<()> {
     celld::runtime::init_v8();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
-    if let Some(workers) = celld::env_vars::positive::<usize>("CELLD_TOKIO_THREADS")? {
-        builder.worker_threads(workers);
-    }
+    builder.worker_threads(celld::pool::host_workers(
+        celld::env_vars::positive("CELLD_TOKIO_THREADS")?,
+        std::thread::available_parallelism().map_or(1, |cpus| cpus.get()),
+    ));
     builder.build()?.block_on(async_main(telemetry_config))
 }
 

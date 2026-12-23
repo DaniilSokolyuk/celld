@@ -99,6 +99,7 @@ pub mod replication;
 pub mod runtime;
 pub(crate) mod secret_bindings;
 pub mod startup;
+pub(crate) mod statement_limit;
 pub mod storage;
 pub mod telemetry;
 pub mod wake;

@@ -388,6 +388,8 @@ TUNING:
   CELLD_FETCH_TIMEOUT_S           Outbound fetch: the wait for the response, and
                                   for more of its body (default: 120)
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
+  CELLD_SQL_STATEMENT_TIMEOUT_MS  Time limit of one SQL statement of an application
+                                  (default and maximum: the handler budget)
   CELLD_TOKIO_THREADS             Tokio runtime worker threads
   CELLD_DURABILITY                `fleet` acks when every follower holds the
                                   write on disk, or when the bucket upload
