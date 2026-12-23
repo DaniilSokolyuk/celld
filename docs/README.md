@@ -551,6 +551,16 @@ celld logs `ready_gate_expired` once, but readiness stays closed, so set
 an orchestrator rollout deadline. After the first healthy response, fleet
 state does not remove readiness.
 
+A node that dies without a drain leaves its last acknowledged writes on the
+disks of its followers. Where a disk goes away with its pod, two rules keep
+the last copy. A new process also stays unready while the log of a dead node
+is open and another live node follows it, usually for one lease lifetime; at
+`CELLD_READY_FLEET_GATE_MS` this reason ends with the error
+`ready_with_an_open_log`. And a node that stops first recovers the logs of
+dead nodes that it follows. If `CELLD_SHUTDOWN_TOTAL_MS` ends that, it logs
+the error `shutdown_leaves_the_last_copy` with the sessions: keep the disk
+of that node until another node has recovered them.
+
 A cut handoff can leave the log of the stopped process for its
 replacement to recover. Another process can replace a recovery that does
 not respond for 30 seconds.
@@ -569,7 +579,11 @@ itself.
 `POST /shutdown?handoff=preserve` prepares a same-node restart that keeps
 the ownership records. It cancels cold activations and uploads each
 stopped database first. If an upload fails, the next process uses normal
-recovery. The internal operator API is alpha and can change in any
+recovery. With `fleet` durability, use it only when no other node can take
+the cells over meanwhile: if the replacement renews the node lease as late
+as its expiry, a peer can already have claimed a cell, and the replacement
+then acknowledges writes to it that are lost. A stop with SIGTERM does not
+have this limit. The internal operator API is alpha and can change in any
 release, so keep operator tooling and celld releases together.
 
 ## Upgrade notes

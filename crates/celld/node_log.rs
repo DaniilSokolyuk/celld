@@ -45,9 +45,12 @@ use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 
+mod last_copy;
 mod recovery_progress;
 #[cfg(test)]
 mod tests;
+
+pub use last_copy::LastCopies;
 
 /// The one peer-POST boundary used by the node log.
 ///
@@ -1511,6 +1514,7 @@ pub struct FollowerStore {
     /// floor the 2026-08-25 gate decomposition landed on. A restart
     /// starts empty and conservatively re-syncs each chain once.
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
+    heard: last_copy::Heard,
     #[cfg(celld_internal_tests)]
     directory_sync_for_test: Arc<DirectorySyncForTest>,
 }
@@ -1528,6 +1532,7 @@ impl FollowerStore {
             logs: Mutex::new(HashMap::new()),
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
+            heard: Default::default(),
             #[cfg(celld_internal_tests)]
             directory_sync_for_test: Arc::new(move |path| directory_filesystem.sync_all(path)),
         }
@@ -2027,6 +2032,7 @@ impl FollowerStore {
         }
         let frames = batch.frames;
         let leader = frames[0].leader.clone();
+        self.heard.note(&leader);
         let epoch = frames[0].epoch;
         let total_entries: usize = frames.iter().map(|frame| frame.entries.len()).sum();
         let handled = mono_us();
@@ -4190,6 +4196,7 @@ pub struct NodeLogManager {
     /// generation from the node lease record. Every self record, bundle,
     /// fragment, and loss key hangs off it.
     session: String,
+    leases_seen: last_copy::Leases,
     /// What the recoveries of dead sessions learned about silent followers.
     follower_asks: Mutex<BTreeMap<String, FollowerAsks>>,
     /// Where the boot keeps those of its predecessor.
@@ -4740,6 +4747,7 @@ impl NodeLogManager {
         Self {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
+            leases_seen: Default::default(),
             follower_asks: Mutex::default(),
             follower_asks_file: None,
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),

@@ -49,9 +49,21 @@ pub enum FleetUnsettled {
     Drain,
     Unreadable,
     SelfUnpublished,
-    MemoryHeadroom { node: String },
-    Restoration { current: u64, maximum: u64 },
-    OwnershipSkew { current: usize, maximum: usize },
+    MemoryHeadroom {
+        node: String,
+    },
+    Restoration {
+        current: u64,
+        maximum: u64,
+    },
+    OwnershipSkew {
+        current: usize,
+        maximum: usize,
+    },
+    /// The log of a dead session is open, and a live node still follows it.
+    LastCopy {
+        session: String,
+    },
 }
 
 /// Whether the joining node can receive ownership during the next paced
