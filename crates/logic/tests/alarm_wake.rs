@@ -1,6 +1,7 @@
 //! A cell's alarm against the ways the cell leaves this node: an eviction, and
 //! a move to another node.
 
+use celld_logic::isolate::HeapId;
 use celld_logic::pressure::PressureConfig;
 use celld_logic::wake::AlarmSnapshot;
 use celld_logic::{
@@ -759,4 +760,40 @@ fn a_claim_that_its_donor_gave_up_still_wakes_for_the_alarm() {
     );
     let effects = settle(&mut state, hint(WakeHintScope::Owned), nothing);
     assert!(starts_activation(&effects), "{effects:?}");
+}
+
+/// A heap over its limit fails what its cells run, the alarm too. Such a cell
+/// does not stay for its alarm, deployment or not.
+#[test]
+fn an_alarm_does_not_keep_a_cell_in_a_condemned_heap() {
+    let mut state = State::new("node", config());
+    let request = Event::RequestAt {
+        request: 1,
+        cell: CELL.into(),
+        now_mono_ms: 1,
+    };
+    let effects = settle(&mut state, request, |effect| {
+        matches!(effect, Effect::StartRuntime { .. })
+    });
+    let start = effects.iter().find_map(|effect| match effect {
+        Effect::StartRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+    let started = Event::RuntimeStarted {
+        op: start.expect("the cell starts"),
+        isolate: Some(HeapId::new(1)),
+        generation: 0,
+        result: Ok(()),
+    };
+    settle(&mut state, started, nothing);
+    let armed = settle(&mut state, observed(1_000, true), nothing);
+    let fired = settle(&mut state, due(alarm_timer(&armed), 1_000), nothing);
+    assert!(fires(&fired).is_some());
+    let condemned = Event::HeapsCondemned {
+        heaps: vec![HeapId::new(1)],
+        now_mono_ms: 2_000,
+    };
+    let effects = settle(&mut state, condemned, nothing);
+    let cut = |effect: &Effect| matches!(effect, Effect::CancelCellActivity { alarm: Some(_), .. });
+    assert!(effects.iter().any(cut), "{effects:?}");
 }
