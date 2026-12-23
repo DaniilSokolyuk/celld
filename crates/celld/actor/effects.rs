@@ -268,6 +268,11 @@ impl StepOutput {
     }
 }
 
+/// The longest wait in a timer queue. `DelayQueue` panics on one of more than
+/// 2^36 ms, some two years. Only the alarm of a cell can be further away, and
+/// the core arms it again when its timer comes early.
+const MAX_DELAY_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
 pub(crate) fn drain_step_output(
     out: &mut StepOutput,
     effects: &mut FuturesUnordered<EffectFuture>,
@@ -300,9 +305,8 @@ pub(crate) fn drain_step_output(
         } else {
             &mut *delays
         };
-        let delay = std::time::Duration::from_millis(
-            arm.at_mono_ms.saturating_sub(crate::asyncrt::mono_ms()),
-        );
+        let delay = arm.at_mono_ms.saturating_sub(crate::asyncrt::mono_ms());
+        let delay = std::time::Duration::from_millis(delay.min(MAX_DELAY_MS));
         let key = delays.insert(arm.clone(), delay);
         if let Some(displaced) = timers.install(&arm, key) {
             delays.remove(&displaced);
