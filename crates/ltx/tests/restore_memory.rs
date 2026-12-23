@@ -2,14 +2,14 @@
 // clock, filesystem and async rules do not apply to it.
 #![allow(clippy::disallowed_methods)]
 
-//! How much memory the restore of a whole database takes.
+//! How much memory the restore and the snapshot of a whole database take.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use celld_ltx::client::file::FileReplicaClient;
 use celld_ltx::ltx::{self, Header, HEADER_FLAG_NO_CHECKSUM};
-use celld_ltx::{replica, ReplicaClient, TXID};
+use celld_ltx::{replica, CheckpointMode, Db, ReplicaClient, TXID};
 
 struct Counted;
 
@@ -93,4 +93,28 @@ async fn the_memory_of_a_restore_does_not_follow_the_database() {
         };
         assert!(data == page(at as u32 + 1, txid), "page {}", at + 1);
     }
+}
+
+/// A snapshot holds one page after another, and not the database.
+#[tokio::test]
+async fn the_memory_of_a_snapshot_does_not_follow_the_database() {
+    let _alone = ALONE.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("database");
+    let mut db = Db::open(&path).unwrap();
+    let app = rusqlite::Connection::open(&path).unwrap();
+    app.execute_batch("CREATE TABLE t (b BLOB); INSERT INTO t VALUES (randomblob(40000000));")
+        .unwrap();
+    db.sync().unwrap();
+    db.checkpoint(CheckpointMode::Truncate).unwrap();
+    drop(app);
+
+    let mut file = std::fs::File::create(root.path().join("snapshot")).unwrap();
+    let before = HELD.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    db.snapshot_to_writer(&mut file).unwrap();
+    let peak = PEAK.load(Ordering::SeqCst) - before;
+    eprintln!("a snapshot of 40 MB held {peak} bytes");
+    assert!(file.metadata().unwrap().len() > 40_000_000);
+    assert!(peak < 4 << 20, "{peak}");
 }
