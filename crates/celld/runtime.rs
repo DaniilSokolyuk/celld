@@ -1753,7 +1753,22 @@ impl RuntimeManager {
                 // final isolate turn. The event reply is itself held behind
                 // every wake-entry arm, so waiting for the drive makes that
                 // final cache authoritative before the core sees completion.
-                let final_write = drive.await.expect("cell alarm drive task panicked")?;
+                //
+                // That turn comes once the event's leftover I/O ends. A
+                // handler that answered, and whose wake entry then failed to
+                // write, can leave a timer that never ends, and no operation
+                // deadline watches a firing alarm. Past the handler budget the
+                // leftover work is retired as a shutdown retires it.
+                let mut drive = drive;
+                let budget = js::handler_budget();
+                let joined = match crate::asyncrt::timeout(budget, &mut drive).await {
+                    Ok(joined) => joined,
+                    Err(_) => {
+                        js::abort_request_for_shutdown(request_id);
+                        drive.await
+                    }
+                };
+                let final_write = joined.expect("cell alarm drive task panicked")?;
                 // The drive completed its final isolate turn before this
                 // branch. Its alarm cache is therefore authoritative even
                 // when the handler failed: `Some` is the automatic retry or
@@ -2502,6 +2517,13 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
             if entry.disconnected_past(budget) {
                 return Wake::Expired;
             }
+            // Read on every pass and not only after a tick. Work that ends
+            // sooner than the tick, as a short interval does, hid it for good.
+            if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
+                if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
+                    return cancelled;
+                }
+            }
             let next = if ops.is_empty() {
                 asyncrt::sleep(CANCELLATION_TICK).await;
                 None
@@ -2517,11 +2539,6 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
             };
             if let Some(next) = next {
                 return next;
-            }
-            if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
-                if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
-                    return cancelled;
-                }
             }
             if entry.background_look_due() {
                 return Wake::Poll;

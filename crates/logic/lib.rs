@@ -2853,9 +2853,8 @@ impl State {
             .iter()
             .filter_map(|effect| match effect {
                 // Every operation that holds something back. The activation
-                // stages hold a caller; a durability proof holds an eviction;
-                // a firing alarm holds the cell out of dormancy. All three
-                // keep the ownership record claimed while they wait.
+                // stages hold a caller; a durability proof holds an eviction.
+                // Both keep the ownership record claimed while they wait.
                 //
                 // `StopRuntime` is the deliberate exception. A returned host
                 // error can take the failed-stop path, but a pending release
@@ -2865,7 +2864,13 @@ impl State {
                 // requests. Its total duration scales with the replica. The
                 // shell cannot cancel the task, so retiring the core op would
                 // discard late success and let another request duplicate it.
-                Effect::Restore { .. } => None,
+                // A firing alarm is the same: the deadline cannot stop its
+                // handler, and retiring the op fired the alarm again beside
+                // the copy that still ran (denoland/celld#256). That copy
+                // settles the alarm however it ends: an answer, a throw, the
+                // handler budget, or the stop of the runtime. The shell bounds
+                // its last turn by the same budget (`fire_alarm`).
+                Effect::Restore { .. } | Effect::FireAlarm { .. } => None,
                 Effect::ReadOwner { op, .. }
                 | Effect::ReadNodeLease { op, .. }
                 | Effect::RecoverNodeLog { op, .. }
@@ -2882,8 +2887,7 @@ impl State {
                 | Effect::AdoptReleased { op, .. }
                 // A held write response: a swallowed durability proof must not
                 // hang a client forever.
-                | Effect::AwaitDurable { op, .. }
-                | Effect::FireAlarm { op, .. } => Some(*op),
+                | Effect::AwaitDurable { op, .. } => Some(*op),
                 _ => None,
             })
             .collect();
@@ -2942,33 +2946,6 @@ impl State {
         // demand reads the record and claims or follows the real owner.
         if matches!(cell.phase, Phase::Adopting { op: current, .. } if current == op) {
             self.successor_adopted(op, Err(Failure::Definite), effects);
-            return;
-        }
-        // A firing alarm is tracked on the cell rather than in its phase, so
-        // it is looked for first. Expiry re-arms it exactly as a failed
-        // handler would, which keeps alarms at-least-once instead of turning
-        // a stuck handler into a lost one.
-        if matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op) {
-            // The cell comes from the index here, unlike the event, which
-            // carries its own: an expiry that cannot find the op has nothing
-            // to time out, so depending on the index is safe, while the event
-            // cannot depend on it because a fold may retire the firing state
-            // while the write it reports is still unproven. The epoch is read
-            // for completeness and never used — a failure opens no gate, and
-            // the gate is the only thing `alarm_finished` reads it for.
-            let epoch = match cell.phase {
-                Phase::Resident { epoch } => epoch,
-                _ => 0,
-            };
-            let (id, now_mono_ms) = (id.clone(), self.now_mono_ms);
-            self.alarm_finished(
-                op,
-                (id, epoch),
-                now_ms,
-                now_mono_ms,
-                Err(Failure::Ambiguous),
-                effects,
-            );
             return;
         }
         if phase_op(&cell.phase) != Some(op) {
