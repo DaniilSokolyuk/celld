@@ -397,7 +397,7 @@ TUNING:
                                   (default: `fleet`; `bucket` always waits)
   CELLD_LOG_PIPELINE              Fleet log rounds in flight (default: 4)
   CELLD_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
-  CELLD_LTX_TRUNCATE_PAGES        WAL pages before a truncate checkpoint (default: 128; Queues never truncate; 0 disables)
+  CELLD_LTX_TRUNCATE_PAGES        WAL pages before a checkpoint (default: 128; 0: 1000 pages and no truncation, as for Queues)
   CELLD_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
   CELLD_CONSOLE_JSON              Worker console as JSON lines (1) or text (0, default)
   RUST_LOG                        Runtime log filter (default: info)
