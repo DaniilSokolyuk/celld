@@ -883,11 +883,19 @@ fn a_leader_whose_followers_were_all_replaced_recruits_again() {
             leader.fleet.dead_lease(follower, "gone:1", &[]).await;
         }
         let suspects = || leader.manager.suspect_self.load(Ordering::SeqCst);
-        let maintain = || async {
-            // No renewal carries the new record here, so a pass that recruits
-            // waits for one.
+        // No renewal carries the new record here, so a pass that recruits waits
+        // for one long after it has dropped the suspicion.
+        let dropped = || async {
             let pass = leader.manager.maintain();
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), pass).await;
+            crate::asyncrt::select! {
+                pass = pass => pass.unwrap(),
+                _ = async {
+                    while suspects() {
+                        crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            !suspects()
         };
         // What `evict_gray_followers` does on a correlated stall.
         leader.shipper.degrade("both followers stalled");
@@ -895,16 +903,13 @@ fn a_leader_whose_followers_were_all_replaced_recruits_again() {
 
         // Nobody renews a lease, or one of the stalled followers does: the
         // fault can still be here.
-        maintain().await;
-        assert!(suspects());
+        assert!(!dropped().await);
         leader.fleet.expire("f3", u64::MAX / 2).await;
         leader.fleet.expire("f1", u64::MAX / 2).await;
-        maintain().await;
-        assert!(suspects());
+        assert!(!dropped().await);
 
         leader.fleet.expire("f1", 1).await;
-        maintain().await;
-        assert!(!suspects());
+        assert!(dropped().await);
     });
 }
 
