@@ -4890,6 +4890,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         let boot_ms = now_ms();
         let first_scan_ms = celld_logic::wake::next_scan_ms(&node, boot_ms as i64, tick_ms as i64);
         let live = celld::dead_node_gc::live_nodes(&client, boot_ms).await;
+        // The node in whose place this one starts can have been killed a moment
+        // ago. Its lease is valid still, so this scan leaves its cells alone, and
+        // the first periodic one comes when that lease has ended.
+        let leases_end_ms = if live.iter().any(|other| *other != node) {
+            boot_ms.saturating_add(lease_ttl_ms_from_environment() + 1_000) as i64
+        } else {
+            i64::MAX
+        };
         let due =
             celld::wake::due_scan(&client, celld_logic::wake::scan_horizon_ms(first_scan_ms)).await;
         let due = celld::wake::elected_due(
@@ -4940,7 +4948,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             app.tx.clone(),
             celld::wake::ScanTimes {
                 tick_ms,
-                first_ms: first_scan_ms,
+                first_ms: first_scan_ms.min(leases_end_ms),
             },
             app.wake_scans.clone(),
             app.draining.clone(),

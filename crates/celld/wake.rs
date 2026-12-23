@@ -458,6 +458,28 @@ async fn same_node_still_holds_waker(bucket: &Bucket, node: &str) -> bool {
 /// Correctness never depends on it — concurrent wakers race activation CAS
 /// harmlessly — so a caller skips the tick when another node holds the role.
 pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i64) -> bool {
+    hold_waker(bucket, node, now_ms, ttl_ms, false).await
+}
+
+/// [`try_hold_waker`], and also from a holder whose node lease has ended. A node
+/// that was killed gives nothing back, and its role outlives its lease by
+/// minutes.
+///
+/// This costs a node without the role one read of the holder's lease. Only the
+/// due scan asks, once in a tick. A holder that is alive after all, and only
+/// failed to renew its lease in time, finds the new record at its next renewal
+/// and leaves the role alone. Until then both scan, which is harmless.
+pub(crate) async fn take_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i64) -> bool {
+    hold_waker(bucket, node, now_ms, ttl_ms, true).await
+}
+
+async fn hold_waker(
+    bucket: &Bucket,
+    node: &str,
+    now_ms: i64,
+    ttl_ms: i64,
+    from_the_dead: bool,
+) -> bool {
     let body =
         |expires: i64| format!("{{\"node\":{node:?},\"expires_ms\":{expires}}}").into_bytes();
     let token = match bucket.get(WAKER_KEY).await {
@@ -466,9 +488,16 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
         Ok(Some((bytes, etag))) => {
             let lease = serde_json::from_slice::<WakerRoleLease>(&bytes).ok();
             let held_by_us = lease.as_ref().is_some_and(|lease| lease.node == node);
-            let expires = lease.map_or(0, |lease| lease.expires_ms);
+            let expires = lease.as_ref().map_or(0, |lease| lease.expires_ms);
             if !celld_logic::wake::waker_may_claim(held_by_us, expires, now_ms) {
-                return false;
+                let holder = lease.filter(|_| from_the_dead).map(|lease| lease.node);
+                let Some(holder) = holder else {
+                    return false;
+                };
+                let now_ms = now_ms.max(0) as u64;
+                if !crate::dead_node_gc::lease_is_dead(bucket, &holder, now_ms).await {
+                    return false;
+                }
             }
             Some(etag)
         }
@@ -952,6 +981,29 @@ mod waker_role_tests {
             release_waker(&bucket, "a").await;
             assert!(try_hold_waker(&bucket, "b", now, 60_000).await);
             release_waker(&bucket, "a").await;
+            assert!(!try_hold_waker(&bucket, "a", now, 60_000).await);
+        });
+    }
+
+    #[test]
+    fn the_role_of_a_dead_node_is_free_and_that_of_a_live_one_is_not() {
+        with_bucket(async |bucket| {
+            let now = crate::asyncrt::wall_ms();
+            let lease = |expires: i64| format!("{{\"node\":\"a\",\"expires_ms\":{expires}}}");
+            let write = async |expires| {
+                let body = lease(expires).into_bytes();
+                bucket.put("nodes/a.json", body).await.unwrap();
+            };
+            assert!(try_hold_waker(&bucket, "a", now, 60_000).await);
+            write(now + 5_000).await;
+            assert!(!take_waker(&bucket, "b", now, 60_000).await);
+            bucket.put("nodes/a.json", b"?".to_vec()).await.unwrap();
+            assert!(!take_waker(&bucket, "b", now, 60_000).await);
+
+            write(now - 1).await;
+            assert!(!try_hold_waker(&bucket, "b", now, 60_000).await);
+            assert!(take_waker(&bucket, "b", now, 60_000).await);
+            // The holder was alive after all.
             assert!(!try_hold_waker(&bucket, "a", now, 60_000).await);
         });
     }

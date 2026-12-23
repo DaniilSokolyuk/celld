@@ -200,6 +200,11 @@ impl Node {
         }
     }
 
+    /// Kill the node, as an out-of-memory kill does.
+    async fn kill(mut self) {
+        self.child.kill().await.unwrap();
+    }
+
     /// Stop the node as an orchestrator does.
     async fn stop(mut self) {
         let pid = self.child.id().unwrap().to_string();
@@ -305,6 +310,29 @@ fn an_alarm_rings_on_time_on_a_peer_of_a_node_that_stops() {
             };
             assert_on_time(name, late);
         }
+    });
+}
+
+/// A node that is killed cannot give the waker role back. The one that comes in
+/// its place has another name and started at once, when the lease of the dead one
+/// was still valid, so its first scan left the cells alone.
+#[test]
+fn an_alarm_rings_on_time_after_its_node_was_killed_with_the_waker_role() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [("CELLD_WAKER_TICK_MS", "20000")];
+        let first = Node::start(root.path(), "first", &env).await;
+        waker_is(root.path(), "first", 25).await;
+        // The kill comes 30 seconds before the minute of the alarm. The role is
+        // valid for 40 seconds more at least.
+        let minute_ms = in_a_later_minute(32) - 2_000;
+        first.arm("alarm", minute_ms + 2_000).await;
+        tokio::time::sleep(Duration::from_millis(minute_ms - 30_000 - now_ms())).await;
+        first.kill().await;
+
+        let second = Node::start(root.path(), "second", &env).await;
+        assert_on_time("alarm", second.late("alarm", 120).await);
     });
 }
 
