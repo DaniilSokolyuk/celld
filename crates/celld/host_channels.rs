@@ -72,6 +72,19 @@ pub fn set_gate_tx(tx: tokio::sync::mpsc::UnboundedSender<GateReq>) {
     let _ = GATE_TX.set(tx);
 }
 
+type BrokenCell = dyn Fn(String) + Send + Sync;
+static BROKEN_CELL: OnceLock<Box<BrokenCell>> = OnceLock::new();
+/// Who hears that the storage of a root cell failed for good: the actor.
+pub fn set_broken_cell(report: Box<BrokenCell>) {
+    let _ = BROKEN_CELL.set(report);
+}
+/// A tool or a test has no actor, and nobody to tell.
+pub(crate) fn report_broken_cell(cell: String) {
+    if let Some(report) = BROKEN_CELL.get() {
+        report(cell);
+    }
+}
+
 /// A service-binding call: `env.NAME.fetch()`. Unlike a Durable Object call
 /// there is no identity to resolve — any isolate running `script` will do — so
 /// the runtime hands this straight to that script's stateless isolate pool.

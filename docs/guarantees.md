@@ -172,6 +172,14 @@ An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
 `storage.sync()`; celld rejects output while a write cursor is unfinished.
 
+A full disk, an I/O error or a lack of memory can make SQLite discard a
+transaction. The call fails, and so does every later one on this instance of the
+object, whose memory can disagree with its database. celld never acknowledges what
+was discarded. It gives the running work of the object one second to answer, and
+starts the object again on the same database at the same epoch, without a restore.
+What was acknowledged is unchanged. An object starts again at most once in five
+seconds; while the fault lasts, it can answer calls that only read.
+
 ### The ensemble needs two nodes
 
 A node never counts itself as a follower, and one follower is enough, therefore

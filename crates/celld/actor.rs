@@ -475,6 +475,11 @@ pub enum Message {
     /// request shell has already stopped admission; this closes wake and
     /// service paths that do not pass through the HTTP gate.
     BeginPreserve,
+    /// The storage of `cell` failed for good; see `Event::RuntimeBroken`.
+    RuntimeBroken {
+        cell: String,
+        at_mono_ms: u64,
+    },
     /// The node adopted a new application generation. Resident cells on an
     /// older one move to it at a safe point, or by force after `max_age_ms`;
     /// cells of an eager class move at once.
@@ -3061,6 +3066,9 @@ impl Actor {
             }
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
+            Message::RuntimeBroken { cell, at_mono_ms } => {
+                self.drive(Event::RuntimeBroken { cell, at_mono_ms }, out);
+            }
             Message::GenerationChanged {
                 generation,
                 max_age_ms,
@@ -4309,6 +4317,8 @@ impl Actor {
                     // replica release, no local unlink -- the same epoch
                     // starts again on the current generation as soon as the
                     // core hears the stop.
+                    // A forced one began a timing that no handoff ends.
+                    self.handoff_timings.remove(&cell);
                     self.published.remove(&cell);
                     if let Some(runtime) = self.host.clone() {
                         let released = cell.clone();
