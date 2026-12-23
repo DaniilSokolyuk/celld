@@ -247,9 +247,11 @@ fn needing_hint(
 /// next tick.
 #[derive(Default)]
 pub struct ScanRequests {
-    /// A peer stopped. It gave the waker role back, and nobody may know the
-    /// alarms that it leaves behind.
+    /// A peer stopped and gave the waker role back, or it died. Nobody may know
+    /// the alarms that it leaves behind.
     pub peer_left: tokio::sync::Notify,
+    /// Whether this node had the waker role in its last scan for the fleet.
+    pub has_role: std::sync::atomic::AtomicBool,
     /// This node took a cell from a peer. It stays out of memory, and nobody
     /// here knows whether it has an alarm before the next tick.
     pub cell_adopted: tokio::sync::Notify,
@@ -410,6 +412,9 @@ async fn run_due_scans(
         };
         let now_ms = crate::asyncrt::wall_ms();
         if for_the_fleet {
+            requests
+                .has_role
+                .store(elected.is_some(), std::sync::atomic::Ordering::Relaxed);
             next_scan_ms = celld_logic::wake::next_scan_ms(&node, now_ms, tick_ms as i64);
             next_scan_mono_ms = after_ms(next_scan_ms);
         }

@@ -304,6 +304,58 @@ pub fn parse_minute_prefix(prefix: &str) -> Option<i64> {
     parse_minute(prefix.strip_prefix(ENTRY_PREFIX)?.trim_end_matches('/'))
 }
 
+/// The peers that this node saw alive, and until when their leases were valid.
+///
+/// It learns only from samples that the node reads for other reasons, and names
+/// each death once: a record that is expired when it is first seen, or that
+/// stays in the bucket afterwards, is not news.
+#[derive(Default)]
+pub struct PeerLeases(BTreeMap<String, u64>);
+
+impl PeerLeases {
+    /// Fold in a sample that was taken at `view_ms`, and return the peers whose
+    /// leases have ended since the last one. A sample is judged at its own time:
+    /// its leases are copies, which age while the nodes renew.
+    pub fn ended(
+        &mut self,
+        node: &str,
+        view_ms: u64,
+        peers: &[super::CapacityPeer],
+    ) -> Vec<String> {
+        for peer in peers {
+            if peer.node != node && peer.expires_ms > view_ms {
+                let expires_ms = self.0.entry(peer.node.clone()).or_default();
+                *expires_ms = peer.expires_ms.max(*expires_ms);
+            }
+        }
+        let mut ended = Vec::new();
+        self.0.retain(|peer, expires_ms| {
+            let valid = *expires_ms > view_ms;
+            if !valid {
+                ended.push(peer.clone());
+            }
+            valid
+        });
+        ended
+    }
+}
+
+/// Whether `node` looks for the alarms of a peer that has died. The node with
+/// the waker role does. The dead one can have had the role, so the first of the
+/// live nodes does too, and takes it then. No other node scans, or a large fleet
+/// would do it all at once.
+pub fn scans_for_the_dead(
+    node: &str,
+    has_role: bool,
+    view_ms: u64,
+    peers: &[super::CapacityPeer],
+) -> bool {
+    let live = peers
+        .iter()
+        .filter(|peer| peer.expires_ms > view_ms && !peer.draining);
+    has_role || live.map(|peer| peer.node.as_str()).min() == Some(node)
+}
+
 const MINUTE_MS: Ms = 60_000;
 
 /// When the wake scan of `node` runs next.

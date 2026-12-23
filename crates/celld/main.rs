@@ -4796,6 +4796,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(sample_ms));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut peer_leases = celld_logic::wake::PeerLeases::default();
             let mut settled_after_ms = 0;
             loop {
                 tick.tick().await;
@@ -4807,7 +4808,29 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 // lease dead at once: on the 2026-09-05 fleet that closed the
                 // gate and skipped balancing on a third of the ticks.
                 let (view_ms, peers) = match ownership.read_shared_capacity_peers(sample_ms).await {
-                    Ok(view) => view,
+                    Ok((view_ms, peers)) => {
+                        // A node that is killed tells nobody. Its alarms would
+                        // wait for the next scan, up to a minute.
+                        let ended = peer_leases.ended(&node, view_ms, &peers);
+                        let has_role = app
+                            .wake_scans
+                            .has_role
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        if !ended.is_empty()
+                            && !app.is_draining()
+                            && celld_logic::wake::scans_for_the_dead(
+                                &node, has_role, view_ms, &peers,
+                            )
+                        {
+                            tracing::info!(
+                                event = "wake_scan_for_dead_peers",
+                                peers = ?ended,
+                                "the leases of these peers have ended; looking for their alarms"
+                            );
+                            app.wake_scans.peer_left.notify_one();
+                        }
+                        (view_ms, peers)
+                    }
                     Err(error) => {
                         // At info with the chain: a failed tick closes the
                         // format gate, and a fleet run has to say why.
