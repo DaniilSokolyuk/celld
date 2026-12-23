@@ -4366,19 +4366,18 @@ impl Worker {
             }
             Begun::Threw(failure) => {
                 let BegunFailure {
-                    answer,
+                    mut entry,
                     cpu_error,
-                    tail_report,
                 } = *failure;
                 let error = take_execution_termination(tc)
                     .or_else(|| cpu_error.map(anyhow::Error::msg))
                     .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
-                if let Some((mut report, context)) = tail_report {
-                    report.record_failure(format!("{error:#}"));
-                    report.finish(&context);
-                }
-                answer.fail(error);
-                (None, Vec::new())
+                entry.trace = trace;
+                entry.fail(error);
+                let previous_io_context = install_io_context(tc, &entry.context);
+                let ops = finish_turn(tc, &mut entry);
+                restore_io_context(tc, previous_io_context);
+                (Some(entry), ops)
             }
             Begun::Nothing => (None, Vec::new()),
         };
@@ -4647,9 +4646,10 @@ enum Begun {
 }
 
 struct BegunFailure {
-    answer: Answer,
+    /// The request without its answer. It is in flight after the answer if the
+    /// handler gave work to `waitUntil` before it threw.
+    entry: InFlight,
     cpu_error: Option<String>,
-    tail_report: Option<(TailReportState, Arc<IoContext>)>,
 }
 
 /// Start a request: build it, call the Worker's `fetch`, and hand back what
@@ -4739,26 +4739,26 @@ fn begin<'s>(
         response_status: None,
         failure: None,
     });
+    let mut threw = false;
+    let mut background = None;
     let promise = match started {
         Ok(Started::Running(ret, active)) => match ret.try_cast::<v8::Promise>() {
             Ok(promise) => Ok((promise, active)),
             Err(_) => resolved_promise(tc, ret).map(|promise| (promise, active)),
         },
-        Ok(Started::Threw) => {
-            let cpu_error = context.finish_cpu_turn().err();
-            restore_io_context(tc, previous_io_context);
-            drop(guard);
-            return Begun::Threw(Box::new(BegunFailure {
-                answer: Answer::Fetch(reply),
-                cpu_error,
-                tail_report: tail_report.take().map(|report| (report, context)),
-            }));
+        Ok(Started::Threw(work)) => {
+            threw = true;
+            background = work.map(|promise| v8::Global::new(tc, promise));
+            let undefined = v8::undefined(tc).into();
+            resolved_promise(tc, undefined).map(|promise| (promise, None))
         }
         Err(error) => Err(error),
     };
     match promise {
         Ok((promise, active_request_id)) => {
-            tc.perform_microtask_checkpoint();
+            if !threw {
+                tc.perform_microtask_checkpoint();
+            }
             let entry = InFlight {
                 runtime_state,
                 promise: v8::Global::new(tc, promise),
@@ -4769,7 +4769,7 @@ fn begin<'s>(
                 active_request_id,
                 reply: Some(Answer::Fetch(reply)),
                 gated_reply: None,
-                background: None,
+                background,
                 completed_cell_event: false,
                 disconnected_cell_event: false,
                 ops: std::collections::HashSet::new(),
@@ -4781,9 +4781,16 @@ fn begin<'s>(
                 failure: None,
                 tail_report,
             };
+            let cpu_error = threw
+                .then(|| entry.context.finish_cpu_turn().err())
+                .flatten();
             restore_io_context(tc, previous_io_context);
             drop(guard);
-            Begun::Running(Box::new(entry))
+            if threw {
+                Begun::Threw(Box::new(BegunFailure { entry, cpu_error }))
+            } else {
+                Begun::Running(Box::new(entry))
+            }
         }
         Err(error) => {
             let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
@@ -5835,8 +5842,14 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 // counts against its retry limit — unlike a budget overrun
                 // or a disconnect, which `fail` records as not counting.
                 entry.settle_alarm(false, true);
-                let _ = end_event_context(tc);
-                entry.context.seal_wait_until();
+                // What the handler gave to `waitUntil` before it threw runs to
+                // its end, as in workerd: an error reporter sends its report
+                // there and then throws the error again.
+                let background = end_event_context(tc).ok().flatten();
+                entry.background = background.map(|promise| v8::Global::new(tc, promise));
+                if entry.background.is_none() {
+                    entry.context.seal_wait_until();
+                }
                 if let Some(request_id) = entry.active_request_id {
                     finish_incoming_request(tc, request_id);
                 }
@@ -5924,10 +5937,10 @@ fn start_fetch<'s>(
         // otherwise the pending exception is on the caller's TryCatch, which
         // is the only scope that can read it, so it formats the message.
         let error = take_execution_termination(tc);
-        let _ = end_event_context(tc);
+        let background = end_event_context(tc).ok().flatten();
         return match error {
             Some(error) => Err(error),
-            None => Ok(Started::Threw),
+            None => Ok(Started::Threw(background)),
         };
     };
     // A handler that suspends must be reachable by an abort: register it as an
@@ -5956,10 +5969,11 @@ fn start_fetch<'s>(
 }
 
 /// What `start_fetch` produced: a running handler, or a synchronous throw
-/// whose exception only the caller's `TryCatch` can read.
+/// whose exception only the caller's `TryCatch` can read, with the `waitUntil`
+/// work from before the throw.
 enum Started<'s> {
     Running(v8::Local<'s, v8::Value>, Option<RequestId>),
-    Threw,
+    Threw(Option<v8::Local<'s, v8::Promise>>),
 }
 
 fn settle_isolate_heap(isolate: &mut v8::Isolate) {
@@ -6486,9 +6500,10 @@ impl Worker {
             }
             Begun::Threw(failure) => {
                 let BegunFailure {
-                    answer, cpu_error, ..
+                    mut entry,
+                    cpu_error,
                 } = *failure;
-                answer.fail(
+                entry.fail(
                     take_execution_termination(tc)
                         .or_else(|| cpu_error.map(anyhow::Error::msg))
                         .unwrap_or_else(|| anyhow!("cell event threw: {}", exc!(tc))),

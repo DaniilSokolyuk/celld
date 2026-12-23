@@ -118,6 +118,9 @@ export class Cell extends DurableObject {
       case "/cell/lazy":
         this.ready ??= io(kind, this.env, upstream, 500);
         return new Response(await this.ready);
+      case "/cell/throw":
+        this.ctx.waitUntil(sleep(200).then(() => { this.state = "reported"; }));
+        throw new Error("the object threw");
       // The turns until now, and those until the client left.
       case "/cell/forever":
         this.left = "never";
@@ -131,8 +134,20 @@ export class Cell extends DurableObject {
   }
 }
 
+let reports = 0;
+
 export default {
-  async fetch(request, env, ctx) {
+  fetch(request, env, ctx) {
+    const { pathname } = new URL(request.url);
+    if (pathname !== "/throw" && pathname !== "/reject") return answer(request, env, ctx);
+    ctx.waitUntil(sleep(200).then(() => { reports++; }));
+    const error = new Error("the Worker threw");
+    if (pathname === "/reject") return Promise.reject(error);
+    throw error;
+  },
+};
+
+async function answer(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/cell/"))
       return env.CELL.getByName(url.searchParams.get("cell")).fetch(request);
@@ -153,10 +168,11 @@ export default {
         shared ??= sleep(500);
         ctx.waitUntil(shared);
         return new Response("ok");
+      case "/reports":
+        return new Response(`${reports}`);
     }
     return new Response("ready");
-  },
-};
+}
 "#;
 
 /// An HTTP server that answers `/N` with "ok" after N milliseconds.
@@ -437,6 +453,22 @@ fn a_request_ends_when_another_settles_its_wait_until() {
             assert_eq!(node.get(path), "ok");
         }
     }
+    node.wait_for_no_requests();
+}
+
+/// An error reporter gives its report to `waitUntil` and throws the error
+/// again. The caller hears of the error, and the report still leaves.
+#[test]
+fn work_given_to_wait_until_outlives_a_throw() {
+    let node = Node::start(&[]);
+    for (sent, path) in ["/reject", "/throw"].into_iter().enumerate() {
+        let said = node.get(path);
+        assert!(said.contains("the Worker threw"), "{path}: {said}");
+        node.wait_for("/reports", &(sent + 1).to_string());
+    }
+    let said = node.get("/cell/throw?cell=one");
+    assert!(said.contains("the object threw"), "{said}");
+    node.wait_for("/cell/state?cell=one", "reported");
     node.wait_for_no_requests();
 }
 
