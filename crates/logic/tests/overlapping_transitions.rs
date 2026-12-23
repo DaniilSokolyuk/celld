@@ -624,3 +624,64 @@ fn a_drain_reserves_no_cell_that_left_while_it_reserved_another() {
     }
     assert_eq!(shell.state.quiescing(), 0);
 }
+
+/// A reload in place that finds two live epochs of a cell on the disk goes on
+/// with the newest one. Both took a place, and the place of the one that lost
+/// its entry never came back.
+#[test]
+fn a_reload_resumes_one_epoch_of_a_cell() {
+    let mut shell = Shell::new(config());
+    let now = shell.now;
+    shell.send(Event::StartNodeLease {
+        now_ms: now,
+        now_mono_ms: now,
+        spec: NodeLeaseSpec {
+            addr: "node:8081".into(),
+            peer_protocol: 1,
+            generation: "new".into(),
+            resume_generation: Some("old".into()),
+            ttl_ms: 30_000,
+        },
+    });
+    let op = shell.expect("a self lease read", |effect| match effect {
+        Effect::ReadSelfNodeLease { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::SelfNodeLeaseRead {
+        op,
+        now_ms: now,
+        now_mono_ms: now,
+        result: Ok(Some(NodeLeaseRecord {
+            node: "node".into(),
+            addr: "node:8081".into(),
+            expires_ms: now + 30_000,
+            peer_protocol: 1,
+            generation: "old".into(),
+            log_state: None,
+            etag: "e1".into(),
+        })),
+    });
+    let op = shell.expect("a lease write", |effect| match effect {
+        Effect::CasNodeLease { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::NodeLeaseCasCompleted {
+        op,
+        now_ms: now,
+        now_mono_ms: now,
+        result: Ok(LeaseCasOutcome::Applied { etag: "e2".into() }),
+        stamped_log_state: None,
+    });
+
+    shell.local_cells(&[("a", 6), ("a", 7), ("b", 3)]);
+
+    let restored: Vec<_> = (shell.inbox.iter())
+        .filter_map(|effect| match effect {
+            Effect::Restore { cell, spec, .. } => Some((cell.as_str(), spec.epoch)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored, [("a", 7), ("b", 3)]);
+    shell.settle();
+    assert_eq!(shell.state.occupied(), 2);
+}
