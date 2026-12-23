@@ -22,6 +22,8 @@ pub mod gate;
 pub mod http;
 pub mod isolate;
 pub mod kv;
+#[cfg(feature = "ledger")]
+mod ledger;
 pub mod log_evict;
 pub mod log_tier;
 mod output_gate;
@@ -37,6 +39,8 @@ pub mod sweep;
 pub mod wake;
 
 mod types;
+#[cfg(feature = "ledger")]
+pub use ledger::{Ledger, LedgerBarrier, LedgerCell};
 pub use types::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -10,6 +10,12 @@ license = "Apache-2.0"
 path = "lib.rs"
 test = false
 
+# `State::ledger`: the bookkeeping that the simulator judges against the
+# phases (`ledger.rs`). Only `celld-sim` enables it, so `cargo build -p celld`
+# compiles the core without it.
+[features]
+ledger = []
+
 [lints.rust.unexpected_cfgs]
 level = "warn"
 check-cfg = ["cfg(celld_internal_tests)"]

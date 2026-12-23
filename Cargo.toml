@@ -25,6 +25,24 @@ incremental = true
 # the shipped release profile stays stripped.
 strip = false
 debug = "line-tables-only"
+# The core simulator, `crates/sim`: optimized, and with `State::validate` after
+# every event. A run catches a panic of the core and reports it with its seed,
+# so the profile unwinds. `sim-unvalidated` checks the core as it ships.
+[profile.sim]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 3
+panic = "unwind"
+strip = false
+debug-assertions = true
+overflow-checks = true
+
+[profile.sim-unvalidated]
+inherits = "sim"
+debug-assertions = false
+overflow-checks = false
+
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.rsa]
