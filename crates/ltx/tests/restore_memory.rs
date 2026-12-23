@@ -32,21 +32,38 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static ALLOCATOR: Counted = Counted;
 
+/// The allocator counts for the whole process, so one test runs at a time.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Pages that do not compress, and that name themselves.
+fn page(number: u32, txid: u64) -> Vec<u8> {
+    let mut state = (u64::from(number) << 8 | txid).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut word = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_be_bytes()
+    };
+    (0..512).flat_map(|_| word()).collect()
+}
+
+/// A restore holds the parts of the objects that it works on, and not the
+/// database.
 #[tokio::test]
-async fn a_restore_holds_the_database_once() {
-    const PAGE: usize = 4096;
-    const PAGES: u32 = 8192;
+async fn the_memory_of_a_restore_does_not_follow_the_database() {
+    let _alone = ALONE.lock().await;
+    const PAGES: u32 = 24_576;
     let root = tempfile::tempdir().unwrap();
     let client = FileReplicaClient::new(root.path().to_str().unwrap());
     for (txid, step) in [(1, 1), (2, 3), (3, 5)] {
         let pages: Vec<_> = (1..=PAGES)
             .step_by(step)
-            .map(|page| (page, vec![(u64::from(page) * txid) as u8; PAGE]))
+            .map(|number| (number, page(number, txid)))
             .collect();
         let header = Header {
             version: ltx::VERSION,
             flags: HEADER_FLAG_NO_CHECKSUM,
-            page_size: PAGE as u32,
+            page_size: 4096,
             commit: PAGES,
             min_txid: TXID(txid),
             max_txid: TXID(txid),
@@ -63,19 +80,17 @@ async fn a_restore_holds_the_database_once() {
     PEAK.store(before, Ordering::SeqCst);
     replica::restore(&client, &output, TXID(0)).await.unwrap();
     let peak = PEAK.load(Ordering::SeqCst) - before;
-    let size = PAGE * PAGES as usize;
-    eprintln!("a restore of {size} bytes held {peak}");
-    assert!(peak < size * 3 / 2, "{peak}");
+    eprintln!("a restore of {PAGES} pages held {peak} bytes");
+    assert!(peak < 24 << 20, "{peak}");
 
     let image = std::fs::read(output).unwrap();
-    assert_eq!(image.len(), size);
-    for (at, page) in image.chunks(PAGE).enumerate() {
+    assert_eq!(image.len(), PAGES as usize * 4096);
+    for (at, data) in image.chunks(4096).enumerate() {
         let txid = match at {
             _ if at % 5 == 0 => 3,
             _ if at % 3 == 0 => 2,
             _ => 1,
         };
-        let value = ((at + 1) * txid) as u8;
-        assert!(page.iter().all(|byte| *byte == value), "page {}", at + 1);
+        assert!(data == page(at as u32 + 1, txid), "page {}", at + 1);
     }
 }
