@@ -717,6 +717,57 @@ fn a_facet_makes_its_chain_shorter_only_while_it_opens() {
     });
 }
 
+/// The facet was never closed for long: one epoch, and an object for each of its rows. To
+/// make that shorter takes the whole database, and a request waits.
+#[test]
+fn a_facet_never_uploads_its_whole_database_while_it_opens() {
+    run(async {
+        let mut node = Node::start_for_sleep_as(FACET).await;
+        for value in 4..150 {
+            node.write(value..=value);
+            node.synced().await;
+        }
+        let image = node.image();
+        node.ltx.evict(FACET, 1, false, None).await.unwrap();
+        assert!(node.chain().await.1 > 128);
+        node.wake_as(true).await;
+        assert_eq!(node.image(), image);
+        assert_eq!(node.folds().await, 0);
+    });
+}
+
+/// S3 does not answer the upload that would make the chain shorter. The facet opens
+/// without it, and the next opening tries again.
+#[test]
+fn a_facet_opens_while_its_fold_hangs() {
+    run(async {
+        let mut node = Node::start_for_sleep_as(FACET).await;
+        node.store.hang_folds.store(true, Ordering::SeqCst);
+        let mut slowest = 0;
+        for value in 4..15 {
+            node.write(value..=value);
+            node.ltx
+                .evict(FACET, node.epoch, false, None)
+                .await
+                .unwrap();
+            let started = asyncrt::mono_ms();
+            node.wake_as(true).await;
+            slowest = slowest.max(asyncrt::mono_ms() - started);
+        }
+        assert!((1_500..6_000).contains(&slowest), "{slowest} ms");
+        assert_eq!(node.image().values, values(14));
+        assert!(node.chain().await.0.len() > 8);
+        node.store.hang_folds.store(false, Ordering::SeqCst);
+        node.ltx
+            .evict(FACET, node.epoch, false, None)
+            .await
+            .unwrap();
+        node.wake_as(true).await;
+        assert!(node.chain().await.0.len() <= 8);
+        assert_eq!(node.image().values, values(14));
+    });
+}
+
 /// Two owners fold at the same time. The base of the first one arrives, epoch GC deletes
 /// what lies below it, and then the fold of the second one arrives, which goes on from
 /// the old base.

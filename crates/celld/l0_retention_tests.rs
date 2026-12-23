@@ -40,6 +40,8 @@ struct Store {
     folded_bytes: AtomicU64,
     /// Every upload of an object.
     object_puts: AtomicU64,
+    /// The object of a fold gets no answer.
+    hang_folds: AtomicBool,
     held: Notify,
     release: Notify,
 }
@@ -88,6 +90,7 @@ impl Default for Store {
             bases: Default::default(),
             folded_bytes: Default::default(),
             object_puts: Default::default(),
+            hang_folds: Default::default(),
             held: Default::default(),
             release: Default::default(),
         }
@@ -146,6 +149,9 @@ impl ObjectStore for Store {
         }
         if key.contains("/0008/") || key.contains("/0009/") {
             let bytes = payload.content_length() as u64;
+            if self.hang_folds.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             self.folded_bytes.fetch_add(bytes, Ordering::SeqCst);
         }
         self.count_l0(location)?;

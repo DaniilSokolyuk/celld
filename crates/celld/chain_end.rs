@@ -308,6 +308,9 @@ impl Listed {
         let (from, Some((output, reserved))) = chosen else {
             return Ok(None);
         };
+        if from == 0 && !rule.base {
+            return Ok(None);
+        }
         let spans = self.chain.spans();
         let first = spans[from].1;
         let joined = self.plan.iter().filter(|file| file.min_txid >= first);

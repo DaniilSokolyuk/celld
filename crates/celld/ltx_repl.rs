@@ -1476,6 +1476,8 @@ pub struct LtxRepl {
     /// The size of a database, in bytes, up to which an epoch may open with the
     /// whole of it, and a handoff uploads it ([`crate::chain_end`]).
     whole_image_bytes: AtomicU64,
+    /// Folds that facets make while they open.
+    opening_folds: Semaphore,
     /// One fold of a chain at a time.
     fold_turn: Arc<Semaphore>,
     /// The cells whose fold waits or runs.
@@ -1825,6 +1827,7 @@ impl LtxRepl {
             )),
             whole_image_bytes: AtomicU64::new(chain_end::WHOLE_IMAGE_BYTES),
             replaced_grace_ms: AtomicU64::new(celld_logic::epoch_gc::REPLACED_GRACE_MS),
+            opening_folds: Semaphore::new(OPENING_FOLDS),
             fold_turn: Arc::new(Semaphore::new(1)),
             scratch_budget: Arc::new(crate::node_log::scratch::Budget::from_env()),
             chain_folds: Arc::default(),
@@ -4260,6 +4263,9 @@ impl LtxRepl {
             small: 0,
             base: false,
         };
+        let Ok(_turn) = self.opening_folds.try_acquire() else {
+            return size;
+        };
         let started = asyncrt::mono_ms();
         let work = async {
             let client = self.clients_of(cell);
@@ -4269,7 +4275,14 @@ impl LtxRepl {
             }
         };
         let elapsed_ms = || asyncrt::mono_ms().saturating_sub(started);
-        match work.await {
+        // What still arrives after that says what the chain says, under an epoch that is
+        // open here.
+        let limit = Duration::from_millis(OPENING_FOLD_MS);
+        let done = match asyncrt::timeout(limit, work).await {
+            Ok(done) => done,
+            Err(_) => Err(anyhow!("it took more than {OPENING_FOLD_MS} ms")),
+        };
+        match done {
             Ok(Some((bytes, folded))) => {
                 info!(
                     event = "ltx_chain_fold",
@@ -6576,6 +6589,11 @@ fn database_pages(host: &LtxHost, path: &Path) -> anyhow::Result<u32> {
     );
     Ok(u32::try_from(bytes / page)?)
 }
+
+/// A facet that opens makes its chain shorter only if that is quick, since requests wait
+/// and the facets of one object open one after another. Else a later opening does it.
+const OPENING_FOLDS: usize = 2;
+const OPENING_FOLD_MS: u64 = 1_500;
 
 /// The stream of a facet nests under that of its root.
 fn is_facet(cell: &str) -> bool {
