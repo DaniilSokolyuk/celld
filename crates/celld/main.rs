@@ -158,25 +158,119 @@ fn exit_flushed(code: i32) -> ! {
     std::process::exit(code);
 }
 
-/// Exit on a stop signal until the node can hand off. It has nothing to hand
-/// off before that. celld is the first process of its container, and the kernel
-/// drops a signal that such a process does not handle: a stop of a node that
-/// waits for its bucket or for a follower would last until the SIGKILL.
-fn exit_on_signal_while_starting() -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
-    Ok(tokio::spawn(async move {
-        celld::asyncrt::select! {
-            _ = sigterm.recv() => {}
-            _ = sigint.recv() => {}
+/// The stop signal of this process, from its first moment to its last.
+///
+/// celld is the first process of its container, and the kernel drops a signal
+/// that such a process does not handle: a stop of a node that waits for its
+/// bucket or for a follower would last until the SIGKILL.
+struct StopSignal {
+    /// When the signal came.
+    at: watch::Receiver<Option<tokio::time::Instant>>,
+    /// The node serves, and hands off when the signal comes.
+    serving: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StopSignal {
+    /// Until the node serves, it has no cell to hand off, so a signal ends it at
+    /// once. The exception is a disk that holds the log of another node. The pod
+    /// takes that disk along, so the start gets the time of a stop to bring the
+    /// log to safety (`leave_with_no_last_copy`). Only the disk is asked: the
+    /// store can be what the start waits for.
+    fn listen(data_dir: std::path::PathBuf, bound: std::time::Duration) -> anyhow::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let (signalled, at) = watch::channel(None);
+        let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let serves = serving.clone();
+        tokio::spawn(async move {
+            celld::asyncrt::select! {
+                _ = sigterm.recv() => {}
+                _ = sigint.recv() => {}
+            }
+            let now = tokio::time::Instant::now();
+            let _ = signalled.send(Some(now));
+            let serves = || serves.load(std::sync::atomic::Ordering::SeqCst);
+            if serves() {
+                return;
+            }
+            let sessions = celld::node_log::FollowerStore::new(&data_dir, None, "").open_sessions();
+            if sessions.is_empty() {
+                exit_while_starting();
+            }
+            tracing::info!(
+                event = "stop_waits_for_last_copies",
+                ?sessions,
+                bound_ms = bound.as_millis() as u64,
+                "stop signal before the node served; its disk holds the logs of other sessions"
+            );
+            tokio::time::sleep_until(now + bound).await;
+            if !serves() {
+                tracing::error!(
+                    event = "shutdown_leaves_the_last_copy",
+                    ?sessions,
+                    shutdown_total_ms = bound.as_millis() as u64,
+                    "this node stops during its start while the logs of dead sessions can still \
+                     need its disk; acknowledged writes are lost if the disk goes away with it"
+                );
+                exit_flushed(0);
+            }
+        });
+        Ok(Self { at, serving })
+    }
+
+    /// Wait for the signal, and answer when it came.
+    async fn received(&self) -> tokio::time::Instant {
+        let mut at = self.at.clone();
+        loop {
+            if let Some(at) = *at.borrow_and_update() {
+                return at;
+            }
+            if at.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
-        tracing::info!(
-            event = "stopped_while_starting",
-            "stop signal before the node served"
-        );
-        exit_flushed(0);
-    }))
+    }
+}
+
+fn exit_while_starting() -> ! {
+    tracing::info!(
+        event = "stopped_while_starting",
+        "stop signal before the node served"
+    );
+    exit_flushed(0);
+}
+
+/// Recover the own predecessor, unless a stop signal comes. The node takes no
+/// lease then. It recovers the logs that need its disk, and exits when the last
+/// one is sealed, here or by a peer that this node serves meanwhile. The signal
+/// task bounds that.
+async fn leave_with_no_last_copy(
+    stop: &StopSignal,
+    manager: Arc<celld::node_log::NodeLogManager>,
+    follower: Option<Arc<celld::node_log::FollowerStore>>,
+    recovery: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let leave = async {
+        stop.received().await;
+        if let Some(follower) = follower {
+            manager.last_copies_are_safe(follower).await;
+        }
+        exit_while_starting()
+    };
+    let recovery = async {
+        let recovered = recovery.await;
+        // The own log can be done first, or fail for good. The other logs still
+        // need this disk.
+        if stop.at.borrow().is_some() {
+            std::future::pending::<()>().await;
+        }
+        recovered
+    };
+    celld::asyncrt::select! {
+        recovered = recovery => recovered,
+        () = leave => unreachable!("the process has exited"),
+    }
 }
 
 /// Await shutdown work only while the orchestrator-compatible process budget
@@ -3789,7 +3883,18 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         }
         Action::Run(settings) => settings,
     };
-    let starting = exit_on_signal_while_starting()?;
+    // The data directory comes first: the node-session id is pinned beside
+    // the follower fragments it recovers, so a restart answers for its
+    // predecessor instead of minting a stranger (upstream #249).
+    let data_dir = std::env::var_os("CELLD_TEST_DATA_DIR")
+        .or_else(|| std::env::var_os("CELLD_WATCH"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("celld-{}", std::process::id())));
+    let shutdown_timing = celld::env_vars::shutdown_timing()?;
+    let stop = StopSignal::listen(
+        data_dir.clone(),
+        std::time::Duration::from_millis(shutdown_timing.total_ms),
+    )?;
     celld::js::init_socket_tls()?;
     celld::outbound::check_proxy_environment()?;
     // Operators need the applied worker count to verify CELLD_TOKIO_THREADS;
@@ -3905,13 +4010,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         });
     });
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
-    // The data directory comes first: the node-session id is pinned beside
-    // the follower fragments it recovers, so a restart answers for its
-    // predecessor instead of minting a stranger (upstream #249).
-    let data_dir = std::env::var_os("CELLD_TEST_DATA_DIR")
-        .or_else(|| std::env::var_os("CELLD_WATCH"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("celld-{}", std::process::id())));
     let node = celld::machine::resolve_node_session_id(std::env::var("CELLD_NODE").ok(), &data_dir);
     let clean_reload_node = node.clone();
     celld::control_plane::install_reexec_node_session_id(&node)?;
@@ -4441,7 +4539,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 app.peer_auth.clone(),
                 celld::node_log::eviction_policy_from_env()?,
             );
-            let manager = Arc::new(manager.with_follower_asks_in(&data_dir));
+            let manager = manager
+                .with_follower_asks_in(&data_dir)
+                .with_own_address(&advertise);
+            let manager = Arc::new(manager);
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             log_manager = Some(manager.clone());
             if let Some(follower) = &follower {
@@ -4507,6 +4608,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     )
                 })
             };
+            let recovery =
+                leave_with_no_last_copy(&stop, manager.clone(), follower.clone(), recovery);
             recover_with_follower_listener(&internal_listener, app.clone(), recovery).await?;
             let mut owner = celld::node_log::DurabilityOwner::new(manager, durability == "fleet");
             owner.start_background(follower.clone());
@@ -4939,11 +5042,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // A SIGTERM (systemd stop, `docker stop`, a Kubernetes pod delete) or a
     // SIGINT begins the same graceful shutdown as `POST /shutdown`, so the
     // orchestrator's ordinary stop drains and hands off instead of killing.
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    starting.abort();
+    stop.serving
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let (connection_drain_tx, connection_drain) = watch::channel(false);
-    let shutdown_timing = celld::env_vars::shutdown_timing()?;
     let drain_ms = shutdown_timing.drain_no_progress_ms;
     let shutdown_total_ms = shutdown_timing.total_ms;
     let drain_token_wait_ms = shutdown_timing.drain_token_wait_ms;
@@ -5089,8 +5190,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 }));
             }
             mode = shutdown_rx.recv() => break mode.unwrap_or(ShutdownMode::Handoff),
-            _ = sigterm.recv() => break ShutdownMode::Handoff,
-            _ = sigint.recv() => break ShutdownMode::Handoff,
+            _ = stop.received() => break ShutdownMode::Handoff,
             code = fence_rx.recv() => {
                 exit_flushed(code.unwrap_or(3));
             }
@@ -5124,12 +5224,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
-    // This deadline starts at the stop signal and covers token acquisition,
-    // request drain, ownership handoff, transport flush, and local durability
-    // shutdown. Progress can extend only the inner stall deadline. The
-    // absolute bound leaves the orchestrator time to observe an orderly exit
-    // instead of replacing a progressing donor with SIGKILL.
-    let shutdown_started = tokio::time::Instant::now();
+    // This deadline starts at the stop signal, which can have come before the
+    // node served. It covers token acquisition, request drain, ownership
+    // handoff, transport flush, and local durability shutdown. Progress can
+    // extend only the inner stall deadline. The absolute bound leaves the
+    // orchestrator time to observe an orderly exit instead of replacing a
+    // progressing donor with SIGKILL.
+    let shutdown_started = (*stop.at.borrow()).unwrap_or_else(tokio::time::Instant::now);
     let process_deadline = shutdown_started + std::time::Duration::from_millis(shutdown_total_ms);
     // A donor normally spends its complete budget making safe handoff
     // progress. Reserve at most one second, and never more than ten percent of

@@ -1006,6 +1006,26 @@ fn a_renewal_proves_for_one_look_that_a_leader_lives() {
     });
 }
 
+/// A node that is stopped during its start asks its disk alone whether it can
+/// leave at once. An open log holds it, and one that was sealed and collected
+/// does not, although the follower keeps its state file.
+#[test]
+fn a_collected_log_is_not_an_open_session() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await;
+        let fleet = &leader.fleet;
+        let store = fleet.listen("f1", "f1", "f1:1");
+        assert_eq!(store.open_sessions(), [""; 0]);
+        acknowledge(&store, &[1]).await;
+        assert_eq!(store.open_sessions(), ["n0/g1"]);
+
+        fleet.expire("n0", 1).await;
+        fleet.manager("f1/g1").recover("n0/g1").await.unwrap();
+        store.gc_fragments().await;
+        assert_eq!(store.open_sessions(), [""; 0]);
+    });
+}
+
 /// The leader was killed and its container runs again, at the same address and
 /// within the five seconds in which its last append still counts. It answers,
 /// but as another session, and it needs this disk to recover the first one.
