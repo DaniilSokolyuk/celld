@@ -288,7 +288,25 @@ impl Node {
 
     /// Start the process of a node, which writes its output to the log.
     fn spawn(root: &Path, name: &str, env: &[(&str, &str)]) -> (Child, Arc<Mutex<String>>) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
+        let node = Command::new(env!("CARGO_BIN_EXE_celld"));
+        Self::spawn_command(node, root, name, env)
+    }
+
+    /// The node raises its soft limit to the hard one, so this sets both.
+    fn spawn_with_open_files(root: &Path, name: &str, limit: usize) -> (Child, Arc<Mutex<String>>) {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "ulimit -n $0 && exec \"$@\""]);
+        shell.args([&limit.to_string(), env!("CARGO_BIN_EXE_celld")]);
+        Self::spawn_command(shell, root, name, &[])
+    }
+
+    fn spawn_command(
+        mut command: Command,
+        root: &Path,
+        name: &str,
+        env: &[(&str, &str)],
+    ) -> (Child, Arc<Mutex<String>>) {
+        let mut child = command
             .current_dir(root)
             .args(["--no-control-plane", "--bucket", "celld-dev"])
             .args(["--listen", "127.0.0.1:0"])
@@ -1465,5 +1483,54 @@ fn a_caller_hears_that_the_fate_of_its_write_is_not_known() {
         assert_eq!(status, 500, "{said}");
         assert!(said.contains("durability unproven"), "{said}");
         assert!(said.contains("is not known"), "{said}");
+    });
+}
+
+/// Clients open connections and send nothing, until the node has no descriptor
+/// for one more. That must not end it, and it must keep some for itself: without
+/// a connection to the store it would lose its lease.
+#[test]
+fn a_node_whose_descriptors_are_all_taken_goes_on() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = deploy(root).await;
+        let (child, log) = Node::spawn_with_open_files(root, "node", 256);
+        let mut node = Node::ready(child, log).await;
+        let mut idle = Vec::new();
+        let connect = || TcpStream::connect(&node.address);
+        while let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(1), connect()).await {
+            idle.push(client);
+            assert!(idle.len() < 2_000);
+        }
+        node.wait_for("accept_failed").await;
+
+        // Longer than a lease. The client has its connection from before.
+        let new = node.get("/new?put=a").await.unwrap();
+        assert_eq!(new, (200, "a".into()));
+        let mut rows = Vec::new();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(15) {
+            rows.push("a");
+            let kept = node.get("/kept?put=a").await.unwrap();
+            assert_eq!(kept, (200, rows.join(",")));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(node.child.try_wait().unwrap().is_none());
+        let failures = node.log.lock().unwrap().matches("accept_failed").count();
+        assert!(failures < 5, "{failures} lines");
+
+        drop(idle);
+        node.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let health = node.get("/.well-known/celld/health");
+        let health = tokio::time::timeout(Duration::from_secs(5), health).await;
+        assert_eq!(health.unwrap().unwrap().0, 200);
+
+        let log = node.stop().await;
+        assert!(!log.contains("shutdown_handoff_stalled"), "{log}");
+        assert_eq!(store.owned_by("node"), 0, "{log}");
+        let next = Node::start(root, "next").await;
+        let kept = next.get("/kept").await.unwrap();
+        assert_eq!(kept, (200, rows.join(",")));
     });
 }

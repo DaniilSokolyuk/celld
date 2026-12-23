@@ -15,6 +15,7 @@
 //! monotonic lease timers.
 
 use anyhow::Context as _;
+use celld::accept_backoff::AcceptBackoff;
 use celld::actor::*;
 use celld::bucket::Bucket;
 use celld::cell_dispatch::{
@@ -3476,6 +3477,17 @@ fn serve_http_connection(
     })
 }
 
+/// Nobody reaches this node any more, and it cannot open the listener again. Its
+/// cells still can go to another node.
+fn listener_gone(surface: HttpSurface, error: &std::io::Error) {
+    tracing::error!(
+        event = "listener_gone",
+        surface = surface.name(),
+        %error,
+        "a listener of this node is gone; the node hands off its cells and exits"
+    );
+}
+
 /// Serve the surviving follower disks before recovering this node's own
 /// predecessor. After a correlated restart, every predecessor can need a
 /// fragment on another restarting node. Waiting to accept until recovery
@@ -3490,13 +3502,14 @@ async fn recover_with_follower_listener(
     let (drain_tx, drain_rx) = watch::channel(false);
     let (shutdown_tx, _shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
+    let mut accept = AcceptBackoff::new(HttpSurface::Recovery.name());
     tokio::pin!(recovery);
     let result = loop {
         celld::asyncrt::select! {
             result = &mut recovery => break result,
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => connections.push(serve_http_connection(
+            accepted = listener.accept(), if accept.accepting() => {
+                match accept.take(accepted) {
+                    Ok(Some((stream, _))) => connections.push(serve_http_connection(
                         stream,
                         HttpSurface::Recovery,
                         app.clone(),
@@ -3504,9 +3517,11 @@ async fn recover_with_follower_listener(
                         drain_rx.clone(),
                         CONNECTION_DRAIN_GRACE,
                     )),
+                    Ok(None) => {}
                     Err(error) => break Err(error.into()),
                 }
             }
+            () = accept.resumed(), if !accept.accepting() => accept.resume(),
             Some(()) = connections.next(), if !connections.is_empty() => {}
         }
     };
@@ -4966,30 +4981,47 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         LOCAL_CACHE_PRUNE_PERIOD,
     );
     local_cache_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut public_accept = AcceptBackoff::new(HttpSurface::Public.name())
+        .with_reserve(celld::startup::open_file_limit());
+    let mut internal_accept = AcceptBackoff::new(HttpSurface::Internal.name());
     let shutdown_mode = loop {
         celld::asyncrt::select! {
-            connection = listener.accept() => {
-                let (stream, _) = connection?;
-                connections.push(serve_http_connection(
-                    stream,
-                    HttpSurface::Public,
-                    app.clone(),
-                    shutdown_tx.clone(),
-                    connection_drain.clone(),
-                    connection_grace,
-                ));
+            connection = listener.accept(), if public_accept.accepting() => {
+                match public_accept.take(connection) {
+                    Ok(Some((stream, _))) => connections.push(serve_http_connection(
+                        stream,
+                        HttpSurface::Public,
+                        app.clone(),
+                        shutdown_tx.clone(),
+                        connection_drain.clone(),
+                        connection_grace,
+                    )),
+                    Ok(None) => {}
+                    Err(error) => {
+                        listener_gone(HttpSurface::Public, &error);
+                        break ShutdownMode::Handoff;
+                    }
+                }
             }
-            connection = internal_listener.accept() => {
-                let (stream, _) = connection?;
-                connections.push(serve_http_connection(
-                    stream,
-                    HttpSurface::Internal,
-                    app.clone(),
-                    shutdown_tx.clone(),
-                    connection_drain.clone(),
-                    connection_grace,
-                ));
+            () = public_accept.resumed(), if !public_accept.accepting() => public_accept.resume(),
+            connection = internal_listener.accept(), if internal_accept.accepting() => {
+                match internal_accept.take(connection) {
+                    Ok(Some((stream, _))) => connections.push(serve_http_connection(
+                        stream,
+                        HttpSurface::Internal,
+                        app.clone(),
+                        shutdown_tx.clone(),
+                        connection_drain.clone(),
+                        connection_grace,
+                    )),
+                    Ok(None) => {}
+                    Err(error) => {
+                        listener_gone(HttpSurface::Internal, &error);
+                        break ShutdownMode::Handoff;
+                    }
+                }
             }
+            () = internal_accept.resumed(), if !internal_accept.accepting() => internal_accept.resume(),
             Some(()) = connections.next(), if !connections.is_empty() => {}
             call = do_call_rx.recv() => {
                 let Some(call) = call else {
@@ -5108,6 +5140,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 exit_flushed(3);
             }
             _ = replication_health.tick() => {
+                public_accept.check();
                 if let Some(runtime) = &app.runtime {
                     match runtime.replication_status() {
                         Ok(None) => {}
@@ -5124,6 +5157,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
+    // The handoff can need the descriptors that this kept back.
+    drop(public_accept);
     // This deadline starts at the stop signal and covers token acquisition,
     // request drain, ownership handoff, transport flush, and local durability
     // shutdown. Progress can extend only the inner stall deadline. The
