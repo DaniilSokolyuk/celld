@@ -11,13 +11,15 @@
 //! its drain ends at the no-progress interval. The next owner must then
 //! recover the log. It must not open the cell from an empty prefix.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use celld::deploy;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 
 /// The deploy library runs in this process and takes one host runtime.
@@ -65,6 +67,11 @@ export class Room extends DurableObject {
   }
   async fetch(request) {
     const params = new URL(request.url).searchParams;
+    if (params.has("alarm")) {
+      await this.ctx.storage.setAlarm(Date.now());
+      await new Promise((done) => { this.rang = done; });
+      return new Response("the alarm ended");
+    }
     if (params.has("facet")) {
       const facet = this.ctx.facets.get("f", () => ({ class: this.ctx.exports.Child }));
       await facet.put(params.get("facet"));
@@ -74,6 +81,10 @@ export class Room extends DurableObject {
     if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
     const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
     return new Response(rows.map((row) => row.value).join());
+  }
+  async alarm() {
+    await new Promise((done) => setTimeout(done, 6000));
+    this.rang();
   }
 }
 "#;
@@ -693,6 +704,129 @@ fn a_stop_signal_ends_a_node_that_waits_for_the_store() {
         let status = status.unwrap().unwrap();
         // The default action of the signal would leave no exit code.
         assert_eq!(status.code(), Some(0), "{status}");
+    });
+}
+
+/// Send requests to `address` one after another, each on a connection of its
+/// own, until the task is aborted. Count the answers by their status, and as
+/// zero the connections that the node took and then closed without an answer.
+async fn ask(address: String, answers: Arc<Mutex<BTreeMap<u16, usize>>>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let Ok(mut stream) = TcpStream::connect(&address).await else {
+            continue;
+        };
+        let request = format!("GET /0 HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n");
+        let mut reply = Vec::new();
+        let _ = stream.write_all(request.as_bytes()).await;
+        let _ = stream.read_to_end(&mut reply).await;
+        let status = String::from_utf8_lossy(&reply)
+            .split(' ')
+            .nth(1)
+            .map_or(0, |status| status.parse().unwrap());
+        *answers.lock().unwrap().entry(status).or_default() += 1;
+    }
+}
+
+/// Clients come to a node that stops for as long as its address leads to it.
+/// It refuses them until it exits, also while it makes its last writes durable:
+/// a client that is cut off cannot know that its request never ran.
+#[test]
+fn a_node_that_stops_refuses_requests_until_it_exits() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let answers = Arc::<Mutex<BTreeMap<u16, usize>>>::default();
+        for turn in 0..4 {
+            let node = Node::start(root.path(), &format!("n{turn}")).await;
+            let clients: Vec<_> = (0..12)
+                .map(|_| tokio::spawn(ask(node.address.clone(), answers.clone())))
+                .collect();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            node.stop().await;
+            for client in clients {
+                client.abort();
+            }
+        }
+        let answers = answers.lock().unwrap();
+        assert!(
+            answers[&503] > 0,
+            "nobody came while it stopped: {answers:?}"
+        );
+        // The listener itself closes between two system calls.
+        let cut = answers.get(&0).copied().unwrap_or_default();
+        assert!(cut <= 1, "cut off: {answers:?}");
+    });
+}
+
+/// Clients of a node, each on its own connections, and the answers they got.
+struct Clients {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    answers: Arc<Mutex<BTreeMap<u16, usize>>>,
+}
+
+impl Clients {
+    fn of(node: &Node) -> Self {
+        let answers = Arc::<Mutex<BTreeMap<u16, usize>>>::default();
+        let client = || tokio::spawn(ask(node.address.clone(), answers.clone()));
+        let tasks = (0..4).map(|_| client()).collect();
+        Self { tasks, answers }
+    }
+
+    /// The node is gone. It refused these clients for all the time of `least`,
+    /// and cut nobody off.
+    fn assert_refused(self, least: usize) {
+        for task in self.tasks {
+            task.abort();
+        }
+        let answers = self.answers.lock().unwrap();
+        let count = |status| answers.get(&status).copied().unwrap_or_default();
+        assert!(count(503) > least, "{answers:?}");
+        // The listener itself closes between two system calls.
+        assert!(count(0) <= 1, "{answers:?}");
+    }
+}
+
+/// A request that was accepted before the stop waits for an alarm, and both end
+/// well. The clients that come meanwhile are refused at once.
+#[test]
+fn a_stop_that_waits_for_an_alarm_refuses_and_answers_what_it_accepted() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [("CELLD_SHUTDOWN_TOTAL_MS", "40000")];
+        let node = Node::start_with(root.path(), "node", &env).await;
+        let url = format!("http://{}/1?alarm", node.address);
+        let accepted = tokio::spawn(node.client.get(url).send());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let clients = Clients::of(&node);
+        let began = Instant::now();
+        let log = node.stop().await;
+        let took = began.elapsed();
+        let accepted = accepted.await.unwrap().unwrap();
+        assert_eq!(accepted.status(), 200, "{log}");
+        assert_eq!(accepted.text().await.unwrap(), "the alarm ended");
+        assert!(took > Duration::from_secs(3), "{took:?}: {log}");
+        clients.assert_refused(100);
+    });
+}
+
+/// The stop waits for the lease of a dead leader and recovers its log. The
+/// clients are refused all that time.
+#[test]
+fn a_stop_that_recovers_a_dead_log_refuses_requests() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (store, second, promised) = dead_leader(root.path(), &POD).await;
+        let clients = Clients::of(&second);
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        assert!(took > Duration::from_secs(3), "{took:?}: {log}");
+        clients.assert_refused(100);
+        let third = Node::start_with(root.path(), "third", &POD).await;
+        for cell in promised {
+            third.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
     });
 }
 
