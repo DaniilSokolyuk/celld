@@ -1,9 +1,10 @@
 //! Runs of the ownership model.
 //!
 //! The pass runs use a small configuration that fits a debug-build CI job.
-//! `cargo test --release -p celld-logic --test ownership_explorer -- --ignored
-//! --nocapture` runs larger ones, and each of them prints its state count, its
-//! depth, the bound it hit and its run time.
+//! `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --release
+//! -p celld-logic --test ownership_explorer -- --ignored --nocapture` runs larger
+//! ones, and each of them prints its state count, its depth, the bound it hit
+//! and its run time. Without the assertions the core does not check its state.
 
 mod explorer;
 
