@@ -62,8 +62,8 @@ async function run(env, time) {
 }
 
 export class Job extends DurableObject {
-  async arm() {
-    const time = Date.now() + 500;
+  async arm(wait) {
+    const time = Date.now() + wait;
     await this.ctx.storage.put("time", time);
     await this.ctx.storage.setAlarm(time);
   }
@@ -81,7 +81,10 @@ export default {
     if (new URL(request.url).pathname === "/hold") await log(env).hold(15_000);
     if (new URL(request.url).pathname === "/version")
       return new Response(String(await env.JOB.getByName("job").version()));
-    if (new URL(request.url).pathname === "/arm") await env.JOB.getByName("job").arm();
+    if (new URL(request.url).pathname === "/arm") {
+      const wait = Number(new URL(request.url).searchParams.get("wait") ?? 500);
+      await env.JOB.getByName("job").arm(wait);
+    }
     return new Response((await log(env).note()).join());
   },
   async scheduled(controller, env) {
@@ -464,6 +467,59 @@ fn a_deployment_lets_a_cron_finish() {
         assert_eq!(runs(&lines, first), ["start", "end"], "{lines:?}");
         let next = time(&lines[2]);
         assert!(next > first && next.is_multiple_of(120_000), "{lines:?}");
+    });
+}
+
+/// The only other node takes the offer of a cell and never answers. The node that
+/// stops must not wait for it until its deadline: the record is released by then,
+/// so the next node serves the cell, and the alarm in it still rings.
+#[test]
+fn a_stop_does_not_wait_for_a_successor_that_never_answers() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy_with(root.path(), &CONFIG.replace(r#""* * * * *""#, ""), 0, 0).await;
+        let env = [
+            ("CELLD_WAKER_TICK_MS", "1000"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "24000"),
+        ];
+        let first = Node::start(root.path(), "first", &env).await;
+        assert_eq!(first.get("/arm?wait=30000").await.unwrap().0, 200);
+        assert_eq!(first.get("/").await.unwrap().0, 200);
+
+        let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = mute.local_addr().unwrap().to_string();
+        let offers = tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(mute.accept().await.unwrap());
+            }
+        });
+        let bucket = celld::dev::open_local_bucket(&root.path().join("objects.sqlite3")).unwrap();
+        let (lease, _) = bucket.get("nodes/first.json").await.unwrap().unwrap();
+        let mut lease: serde_json::Value = serde_json::from_slice(&lease).unwrap();
+        lease["node"] = "mute".into();
+        lease["addr"] = address.into();
+        lease["expires_ms"] = (lease["expires_ms"].as_u64().unwrap() + 600_000).into();
+        lease.as_object_mut().unwrap().remove("log");
+        let lease = serde_json::to_vec(&lease).unwrap();
+        bucket.put("nodes/mute.json", lease).await.unwrap();
+
+        let log = first.log.clone();
+        let stopped = Instant::now();
+        first.stop().await;
+        let took = stopped.elapsed();
+        let log = log.lock().unwrap().clone();
+        assert!(log.contains("cell_handoff_unanswered"), "{took:?}\n{log}");
+        assert!(!log.contains("shutdown_handoff_stalled"), "{took:?}\n{log}");
+        assert!(took < Duration::from_secs(15), "{took:?}\n{log}");
+
+        offers.abort();
+        bucket.delete("nodes/mute.json").await.unwrap();
+        let second = Node::start(root.path(), "second", &env).await;
+        // Nobody asks for the object. Its alarm wakes it.
+        let lines = second.lines(2, 60).await;
+        let at = time(&lines[0]);
+        assert_eq!(runs(&lines, at), ["start", "end"], "{lines:?}");
     });
 }
 

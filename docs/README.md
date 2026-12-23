@@ -546,6 +546,14 @@ Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot
 claim the token within its wait proceeds without it.
 
+A peer answers the offer of a cell when it has claimed the ownership record. A
+node that stops waits 5 seconds for that answer and asks twice. Then it leaves
+the cell: the record is released already, so the peer, or the next node that
+gets a request for the cell, claims it. An alarm in it still rings, at the
+latest when a scan for due alarms finds it. A scan runs each minute, but after
+a stop of the node that scanned for the fleet, another one takes that over
+within three minutes.
+
 A new process does not report healthy until the fleet settles: no node
 drains, every node is below its memory low watermark, the restore backlogs
 are small, and ownership is balanced. At `CELLD_READY_FLEET_GATE_MS`,

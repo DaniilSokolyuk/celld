@@ -728,3 +728,35 @@ fn an_alarm_does_not_keep_a_cell_past_the_maximum_age() {
     let effects = settle(&mut swap.state, due(timer, end + 200), nothing);
     assert!(fires(&effects).is_some());
 }
+
+/// A donor stops to wait while the successor still claims the cell. The claim
+/// ends alone, and the cell is the successor's: its alarm wakes it there.
+#[test]
+fn a_claim_that_its_donor_gave_up_still_wakes_for_the_alarm() {
+    let mut state = State::new("node", config());
+    let offer = Event::HandoffRequestAt {
+        request: 1,
+        cell: CELL.into(),
+        now_ms: WALL_MS,
+        now_mono_ms: 1,
+    };
+    let effects = settle(&mut state, offer, |effect| {
+        matches!(effect, Effect::CasOwner { .. })
+    });
+    let claim = effects.iter().find_map(|effect| match effect {
+        Effect::CasOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    settle(&mut state, Event::Cancel { request: 1 }, nothing);
+    let claimed = Event::OwnerCasCompleted {
+        op: claim.expect("the successor claims the cell"),
+        result: Ok(CasOutcome::Applied),
+    };
+    let effects = settle(&mut state, claimed, nothing);
+    assert!(
+        matches!(state.phase(CELL), Some(Phase::Dormant { .. })),
+        "{effects:?}"
+    );
+    let effects = settle(&mut state, hint(WakeHintScope::Owned), nothing);
+    assert!(starts_activation(&effects), "{effects:?}");
+}
