@@ -9,7 +9,6 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
 
 use celld::cell_restore::{restore, Point};
 use celld::deploy;

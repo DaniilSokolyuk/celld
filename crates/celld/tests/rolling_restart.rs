@@ -587,6 +587,5 @@ fn a_fleet_that_stops_together_does_not_wait_for_a_successor() {
         for cell in 0..2 * CELLS {
             fourth.assert_rows(cell, "a").await;
         }
-        println!("two nodes stopped within {both:?}, the one alone within {alone:?}");
     });
 }
