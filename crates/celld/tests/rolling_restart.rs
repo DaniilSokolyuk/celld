@@ -322,7 +322,7 @@ impl Node {
         name: &str,
         env: &[(&str, &str)],
     ) -> (Child, Arc<Mutex<String>>) {
-        let mut child = command
+        command
             .current_dir(root)
             .args(["--no-control-plane", "--bucket", "celld-dev"])
             .args(["--listen", "127.0.0.1:0"])
@@ -336,9 +336,11 @@ impl Node {
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        if env.iter().any(|(name, _)| *name == "S3_ENDPOINT") {
+            command.env_remove("CELLD_INTERNAL_DEV_STORE");
+        }
+        let mut child = command.spawn().unwrap();
         let log = Arc::new(Mutex::new(String::new()));
         capture(child.stdout.take().unwrap(), log.clone());
         capture(child.stderr.take().unwrap(), log.clone());
@@ -1690,6 +1692,278 @@ fn a_pod_that_stops_during_its_start_keeps_to_the_bound_of_a_stop() {
         let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
         assert!(line.is_some_and(|line| line.contains("first/")), "{log}");
     });
+}
+
+/// The objects of a [`Store`] over the S3 protocol, for a node whose bucket must
+/// be slow in one place and not in the others.
+struct SlowS3 {
+    endpoint: String,
+    held: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SlowS3 {
+    /// Never answer a request that `holds` picks by its method, its path with
+    /// the query, and its body.
+    fn serve(store: &Store, holds: fn(&str, &str, &str) -> bool) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (database, holding) = (store.0.clone(), held.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (store, holding) = (Store(database.clone()), holding.clone());
+                std::thread::spawn(move || {
+                    let _ = answer_s3(&store, stream.unwrap(), holds, &holding);
+                });
+            }
+        });
+        Self { endpoint, held }
+    }
+
+    async fn holds_a_request(&self, log: &Mutex<String>) {
+        let started = Instant::now();
+        while self.held.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            let log = || log.lock().unwrap().clone();
+            assert!(started.elapsed() < RECOVERY_LIMIT, "{}", log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn env(&self) -> [(&str, &str); 4] {
+        [
+            ("S3_ENDPOINT", &self.endpoint),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", "id"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+        ]
+    }
+}
+
+fn answer_s3(
+    store: &Store,
+    stream: std::net::TcpStream,
+    holds: fn(&str, &str, &str) -> bool,
+    held: &std::sync::atomic::AtomicUsize,
+) -> std::io::Result<()> {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    let mut stream = std::io::BufReader::new(stream);
+    let mut first = String::new();
+    stream.read_line(&mut first)?;
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        stream.read_line(&mut line)?;
+        let Some((name, value)) = line.trim_end().split_once(": ") else {
+            break;
+        };
+        headers.insert(name.to_ascii_lowercase(), value.to_owned());
+    }
+    let length = (headers.get("content-length")).map_or(0, |length| length.parse().unwrap());
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body)?;
+    let mut words = first.split(' ');
+    let (method, target) = (words.next().unwrap(), words.next().unwrap_or("/"));
+    if holds(method, target, &String::from_utf8_lossy(&body)) {
+        held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Until the node has gone.
+        let _ = stream.read(&mut [0]);
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(&format!("http://s3{target}")).unwrap();
+    let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+    // The names that this test meets need no other decoding.
+    let path = url.path().replace("%3A", ":").replace("%3D", "=");
+    let key = path
+        .trim_start_matches("/celld-dev")
+        .trim_start_matches('/');
+    let (status, extra, answer) = match method {
+        "GET" if query.contains_key("list-type") => {
+            ("200 OK", String::new(), list_s3(store, &query))
+        }
+        "GET" | "HEAD" => read_s3(store, key, headers.get("range")),
+        "PUT" => write_s3(store, key, &headers, &body),
+        "DELETE" => {
+            store.with(|db| db.execute("DELETE FROM objects WHERE key = ?1", [key]));
+            ("204 No Content", String::new(), Vec::new())
+        }
+        _ => ("501 Not Implemented", String::new(), Vec::new()),
+    };
+    let length = answer.len();
+    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n");
+    let stream = stream.get_mut();
+    stream.write_all(format!("{head}{extra}\r\n").as_bytes())?;
+    if method != "HEAD" {
+        stream.write_all(&answer)?;
+    }
+    Ok(())
+}
+
+type S3Answer = (&'static str, String, Vec<u8>);
+
+fn http_date(ms: i64) -> String {
+    httpdate::fmt_http_date(std::time::UNIX_EPOCH + Duration::from_millis(ms as u64))
+}
+
+fn read_s3(store: &Store, key: &str, range: Option<&String>) -> S3Answer {
+    use rusqlite::OptionalExtension as _;
+    let sql = "SELECT body, etag, modified_ms FROM objects WHERE key = ?1";
+    let found = store.with(|db| {
+        db.query_row(sql, [key], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+    });
+    let Some((body, etag, modified_ms)): Option<(Vec<u8>, i64, i64)> = found else {
+        return ("404 Not Found", String::new(), Vec::new());
+    };
+    let head = format!(
+        "ETag: \"{etag}\"\r\nLast-Modified: {}\r\n",
+        http_date(modified_ms)
+    );
+    let Some(range) = range else {
+        return ("200 OK", head, body);
+    };
+    let (from, to) = range["bytes=".len()..].split_once('-').unwrap();
+    let size = body.len();
+    let (from, end) = match (from.parse::<usize>(), to.parse::<usize>()) {
+        (Ok(from), Ok(to)) => (from, size.min(to + 1)),
+        (Ok(from), Err(_)) => (from, size),
+        (Err(_), last) => (size.saturating_sub(last.unwrap()), size),
+    };
+    let head = format!("{head}Content-Range: bytes {from}-{}/{size}\r\n", end - 1);
+    ("206 Partial Content", head, body[from..end].to_vec())
+}
+
+fn write_s3(store: &Store, key: &str, headers: &BTreeMap<String, String>, body: &[u8]) -> S3Answer {
+    let matches = headers.get("if-match").map(|etag| etag.trim_matches('"'));
+    let creates = headers.contains_key("if-none-match");
+    let now_ms = celld::ownership_store::now_ms() as i64;
+    let etag: Option<i64> = store.with(|db| {
+        let write =
+            rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        let mut etags = write.prepare("SELECT etag FROM objects WHERE key = ?1")?;
+        let current = (etags.query_map([key], |row| row.get::<_, i64>(0))?).next();
+        let current = current.transpose()?.map(|etag| etag.to_string());
+        drop(etags);
+        if (creates && current.is_some()) || (matches.is_some() && current.as_deref() != matches) {
+            return Ok(None);
+        }
+        let etag = write.query_row(
+            "UPDATE store_sequence SET next_etag = next_etag + 1 RETURNING next_etag - 1",
+            [],
+            |row| row.get(0),
+        )?;
+        write.execute(
+            "INSERT OR REPLACE INTO objects(key, body, etag, modified_ms, attributes)
+             VALUES (?1, ?2, ?3, ?4, '[]')",
+            rusqlite::params![key, body, etag, now_ms],
+        )?;
+        write.commit()?;
+        Ok(Some(etag))
+    });
+    match etag {
+        Some(etag) => ("200 OK", format!("ETag: \"{etag}\"\r\n"), Vec::new()),
+        None => ("412 Precondition Failed", String::new(), Vec::new()),
+    }
+}
+
+fn list_s3(store: &Store, query: &BTreeMap<String, String>) -> Vec<u8> {
+    let prefix = query.get("prefix").cloned().unwrap_or_default();
+    let after = query.get("start-after").cloned().unwrap_or_default();
+    let sql = "SELECT key, etag, modified_ms, length(body) FROM objects
+               WHERE substr(key, 1, length(?1)) = ?1 AND key > ?2 ORDER BY key";
+    let objects: Vec<(String, i64, i64, i64)> = store.with(|db| {
+        db.prepare(sql)?
+            .query_map([&prefix, &after], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect()
+    });
+    let mut parents = std::collections::BTreeSet::new();
+    let mut listed = String::new();
+    for (key, etag, modified_ms, size) in objects {
+        if query.contains_key("delimiter") {
+            if let Some((child, _)) = key[prefix.len()..].split_once('/') {
+                parents.insert(format!("{prefix}{child}/"));
+                continue;
+            }
+        }
+        let modified = std::time::UNIX_EPOCH + Duration::from_millis(modified_ms as u64);
+        let modified = chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339();
+        listed += &format!(
+            "<Contents><Key>{key}</Key><LastModified>{modified}</LastModified>\
+             <ETag>\"{etag}\"</ETag><Size>{size}</Size></Contents>"
+        );
+    }
+    for parent in parents {
+        listed += &format!("<CommonPrefixes><Prefix>{parent}</Prefix></CommonPrefixes>");
+    }
+    format!("<ListBucketResult><IsTruncated>false</IsTruncated>{listed}</ListBucketResult>")
+        .into_bytes()
+}
+
+/// A pod starts again beside a leader that lives, so its own log holds nothing
+/// up, and its bucket stops answering what `holds` picks. Then the leader dies,
+/// whose writes only this pod has, and the pod is stopped.
+async fn stopped_behind_a_slow_store(holds: fn(&str, &str, &str) -> bool) {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let store = deploy(root).await;
+    let start = |name| Node::start_with(root, name, &POD);
+    let (first, second) = tokio::join!(start("first"), start("second"));
+    first.wait_for("fleet acks enabled").await;
+    second.wait_for("fleet acks enabled").await;
+    let promised = promise_through_the_log(&store, &first).await;
+    second.kill().await;
+    store.end_lease("second", 0);
+
+    let slow = SlowS3::serve(&store, holds);
+    let address = free_address();
+    let own = [
+        ("CELLD_INTERNAL_ADDR", &address[..]),
+        ("CELLD_SHUTDOWN_TOTAL_MS", "20000"),
+    ];
+    let env = [&POD[..1], &own, &slow.env()].concat();
+    let (child, log) = Node::spawn(root, "second", &env);
+    slow.holds_a_request(&log).await;
+    first.kill().await;
+    store.accept_rows();
+    store.end_lease("first", 3_000);
+    let asked = reqwest::Client::builder().no_proxy().build().unwrap();
+    let asked = asked.get(format!("http://{address}/"));
+    let answer = asked.timeout(Duration::from_secs(3)).send().await;
+    let (log, took) = stop_starting_pod(root, "second", child, &log).await;
+
+    let third = Node::start_with(root, "third", &POD).await;
+    for cell in promised {
+        third.assert_rows(cell, "a").await;
+    }
+    assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+    assert!(took < Duration::from_secs(18), "{took:?}: {log}");
+    assert!(answer.is_ok(), "{answer:?}: {log}");
+}
+
+/// The first look for due alarms can take as long as the bucket likes. The other
+/// nodes reach this one meanwhile, and a stop does not wait for it.
+#[test]
+fn a_pod_that_stops_while_its_first_wake_scan_hangs_recovers_the_dead_log() {
+    let holds = |method: &str, target: &str, _: &str| {
+        method == "GET" && target.contains("list-type") && target.contains("wake%2Fentries")
+    };
+    run(stopped_behind_a_slow_store(holds));
+}
+
+/// The same while the bucket does not answer the first lease of the node.
+#[test]
+fn a_pod_that_stops_while_its_first_lease_hangs_recovers_the_dead_log() {
+    let holds = |method: &str, target: &str, body: &str| {
+        let lease = || serde_json::from_str::<serde_json::Value>(body).unwrap();
+        method == "PUT"
+            && target.contains("nodes/second.json")
+            && lease()["expires_ms"].as_u64() > Some(celld::ownership_store::now_ms())
+    };
+    run(stopped_behind_a_slow_store(holds));
 }
 
 /// The leader lives and has its rows, so a pod that starts again beside it can

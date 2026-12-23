@@ -228,7 +228,7 @@ struct Machine {
     /// The clean-reload marker a preserved process left: its generation.
     reload: Option<String>,
     /// A boot is waiting for its predecessor's log to be recovered. It
-    /// serves its follower disk meanwhile, as `recover_with_follower_listener`
+    /// serves its follower disk meanwhile, as `RecoveryListener`
     /// does, so a fleet-wide restart cannot wait on itself.
     booting: bool,
     /// The boot attempt under way: an answer for an earlier one, which a

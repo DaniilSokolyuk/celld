@@ -261,23 +261,55 @@ pub struct ScanRequests {
 /// them waits, so that it does not run for each.
 const ADOPTION_GATHERS: Duration = Duration::from_secs(1);
 
-/// When the periodic scan runs: the boot scan looks ahead to the first one, so
+/// The boot scan. It acts for the fleet: it is what finds the alarms this
+/// node's previous incarnation left behind, and any orphan that came
+/// due while nothing was watching. It probes like the elected waker
+/// does, so a rolling restart does not send every node the whole
+/// fleet's due set once each.
+///
+/// Returns when the first periodic scan runs. This one looks ahead to it, so
 /// both must mean the same instant.
-#[derive(Clone, Copy)]
-pub struct ScanTimes {
-    pub tick_ms: u64,
-    pub first_ms: i64,
+async fn boot_scan(
+    bucket: &Bucket,
+    ownership: &BucketOwnership,
+    node: &str,
+    actor: &tokio::sync::mpsc::UnboundedSender<crate::actor::Message>,
+    tick_ms: u64,
+) -> i64 {
+    let boot_ms = crate::asyncrt::wall_ms();
+    let first_scan_ms = celld_logic::wake::next_scan_ms(node, boot_ms, tick_ms as i64);
+    let live = crate::dead_node_gc::live_nodes(bucket, boot_ms.max(0) as u64).await;
+    // The node in whose place this one starts can have been killed a moment
+    // ago. Its lease is valid still, so this scan leaves its cells alone, and
+    // the first periodic one comes when that lease has ended.
+    let leases_end_ms = if live.iter().any(|other| *other != node) {
+        let ttl_ms = crate::machine::lease_ttl_ms_from_environment() as i64;
+        boot_ms.saturating_add(ttl_ms + 1_000)
+    } else {
+        i64::MAX
+    };
+    let due = due_scan(bucket, celld_logic::wake::scan_horizon_ms(first_scan_ms)).await;
+    let mut owners = KnownOwners::default();
+    let due = elected_due(ownership, node, &live, due, boot_ms, &mut owners).await;
+    for (cell, entry_ms) in due {
+        let _ = actor.send(crate::actor::Message::WakeHint {
+            cell,
+            entry_ms,
+            scope: celld_logic::WakeHintScope::Fleet,
+        });
+    }
+    first_scan_ms.min(leases_end_ms)
 }
 
-/// Run the periodic wake scan after node authority and the boot scan complete.
+/// Run the boot scan and then the periodic one, once the node has authority.
 /// The interval, election, store reads, and Actor hints stay in one path so a
 /// caller cannot run a scan without delivering the entries it discovers.
-pub async fn run_periodic(
+pub async fn run_scans(
     bucket: Bucket,
     ownership: std::sync::Arc<BucketOwnership>,
     node: String,
     actor: tokio::sync::mpsc::UnboundedSender<crate::actor::Message>,
-    times: ScanTimes,
+    tick_ms: u64,
     requests: std::sync::Arc<ScanRequests>,
     leaving: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -291,13 +323,14 @@ pub async fn run_periodic(
     };
     {
         let scans = async {
+            let first_ms = boot_scan(&bucket, &ownership, &node, &actor, tick_ms).await;
             tokio::join!(
                 run_due_scans(
                     bucket.clone(),
                     ownership.clone(),
                     node.clone(),
                     actor.clone(),
-                    times,
+                    (tick_ms, first_ms),
                     &requests,
                 ),
                 run_cleanup(
@@ -305,7 +338,7 @@ pub async fn run_periodic(
                     ownership.clone(),
                     node.clone(),
                     actor.clone(),
-                    times.tick_ms
+                    tick_ms
                 ),
             )
         };
@@ -383,17 +416,16 @@ async fn run_due_scans(
     ownership: std::sync::Arc<BucketOwnership>,
     node: String,
     actor: tokio::sync::mpsc::UnboundedSender<crate::actor::Message>,
-    times: ScanTimes,
+    (tick_ms, first_ms): (u64, i64),
     requests: &ScanRequests,
 ) {
-    let tick_ms = times.tick_ms;
     let after_ms = |at_ms: i64| {
         let wait_ms = at_ms.saturating_sub(crate::asyncrt::wall_ms()).max(0) as u64;
         crate::asyncrt::mono_ms().saturating_add(wait_ms)
     };
     let mut dead_node_gc = crate::dead_node_gc::DeadNodeGc::default();
     let mut owners = KnownOwners::default();
-    let mut next_scan_ms = times.first_ms;
+    let mut next_scan_ms = first_ms;
     let mut next_scan_mono_ms = after_ms(next_scan_ms);
     loop {
         let for_the_fleet = crate::asyncrt::select! {

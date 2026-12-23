@@ -31,7 +31,7 @@ use celld::js::{
     ArmGate, AssetCallReq, Compat, DoCallReq, HttpResponse, HttpResponseWebSocket, QueueBinding,
     QueueDispatchReq, RpcCallReq, SvcCallReq, SvcRpcReq, WorkerConfigOptions, WorkflowBinding,
 };
-use celld::ownership_store::{now_ms, BucketOwnership};
+use celld::ownership_store::BucketOwnership;
 use celld::peer_auth::{self, PeerAuth};
 use celld::protocol::DeployPointer;
 use celld::runtime::{Replication, RuntimeFetch, RuntimeManager, RuntimeOptions, ServiceFetch};
@@ -3619,48 +3619,79 @@ fn listener_gone(surface: HttpSurface, error: &std::io::Error) {
     );
 }
 
+/// The internal listener until the node serves.
+///
 /// Serve the surviving follower disks before recovering this node's own
 /// predecessor. After a correlated restart, every predecessor can need a
 /// fragment on another restarting node. Waiting to accept until recovery
-/// finishes makes those intact disks look lost and seals out acked writes.
-/// Only authenticated seal and tail requests run here: the actor has no
+/// finishes makes those intact disks look lost and seals out acked writes. The
+/// same holds while the node waits for its lease afterwards.
+/// Only authenticated seal and tail requests run here: the node has no
 /// lease yet, so neither application work nor new log appends can run.
-async fn recover_with_follower_listener(
-    listener: &tokio::net::TcpListener,
+struct RecoveryListener<'a> {
+    listener: &'a tokio::net::TcpListener,
     app: AppHandle,
-    recovery: impl std::future::Future<Output = anyhow::Result<()>>,
-) -> anyhow::Result<()> {
-    let (drain_tx, drain_rx) = watch::channel(false);
-    let (shutdown_tx, _shutdown_rx) = mpsc::unbounded_channel();
-    let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
-    let mut accept = AcceptBackoff::new(HttpSurface::Recovery.name());
-    tokio::pin!(recovery);
-    let result = loop {
-        celld::asyncrt::select! {
-            result = &mut recovery => break result,
-            accepted = listener.accept(), if accept.accepting() => {
-                match accept.take(accepted) {
-                    Ok(Some((stream, _))) => connections.push(serve_http_connection(
-                        stream,
-                        HttpSurface::Recovery,
-                        app.clone(),
-                        shutdown_tx.clone(),
-                        drain_rx.clone(),
-                        CONNECTION_DRAIN_GRACE,
-                    )),
-                    Ok(None) => {}
-                    Err(error) => break Err(error.into()),
-                }
-            }
-            () = accept.resumed(), if !accept.accepting() => accept.resume(),
-            Some(()) = connections.next(), if !connections.is_empty() => {}
+    accept: AcceptBackoff,
+    connections: FuturesUnordered<ConnectionFuture>,
+    drain: watch::Sender<bool>,
+    shutdown: mpsc::UnboundedSender<ShutdownMode>,
+}
+
+impl<'a> RecoveryListener<'a> {
+    fn new(listener: &'a tokio::net::TcpListener, app: AppHandle) -> Self {
+        Self {
+            listener,
+            app,
+            accept: AcceptBackoff::new(HttpSurface::Recovery.name()),
+            connections: FuturesUnordered::new(),
+            drain: watch::channel(false).0,
+            shutdown: mpsc::unbounded_channel().0,
         }
-    };
-    // Retire the recovery-only keep-alives on either outcome, so no stale
-    // service survives into normal operation or an unsuccessful boot.
-    let _ = drain_tx.send(true);
-    while connections.next().await.is_some() {}
-    result
+    }
+
+    /// Answer the other nodes until `step` of the start is done. The
+    /// connections stay open for the next step.
+    async fn serve_during(
+        &mut self,
+        step: impl std::future::Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        tokio::pin!(step);
+        let result = loop {
+            celld::asyncrt::select! {
+                result = &mut step => break result,
+                accepted = self.listener.accept(), if self.accept.accepting() => {
+                    match self.accept.take(accepted) {
+                        Ok(Some((stream, _))) => self.connections.push(serve_http_connection(
+                            stream,
+                            HttpSurface::Recovery,
+                            self.app.clone(),
+                            self.shutdown.clone(),
+                            self.drain.subscribe(),
+                            CONNECTION_DRAIN_GRACE,
+                        )),
+                        Ok(None) => {}
+                        Err(error) => break Err(error.into()),
+                    }
+                }
+                () = self.accept.resumed(), if !self.accept.accepting() => self.accept.resume(),
+                Some(()) = self.connections.next(), if !self.connections.is_empty() => {}
+            }
+        };
+        if result.is_err() {
+            // The start ends here. Let the answers that are on their way finish.
+            let _ = self.drain.send(true);
+            while self.connections.next().await.is_some() {}
+        }
+        result
+    }
+
+    /// Retire the recovery-only keep-alives, so no stale service survives into
+    /// normal operation. The caller drives what is left of them beside its own
+    /// connections: a wait for them here would leave the listener unattended.
+    fn retire(self) -> FuturesUnordered<ConnectionFuture> {
+        let _ = self.drain.send(true);
+        self.connections
+    }
 }
 #[path = "main/cli.rs"]
 mod cli;
@@ -4563,6 +4594,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     );
     let mut durability_owner = DurabilityOwnerSelection::new(follower.clone());
     let mut log_manager = None;
+    let mut recovery_listener = RecoveryListener::new(&internal_listener, app.clone());
     if let Ownership::Bucket(bucket_ownership) = &actor.ownership {
         if let (Some(replication), Some(spec)) = (
             app.runtime
@@ -4665,7 +4697,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             };
             let recovery =
                 leave_with_no_last_copy(&stop, manager.clone(), follower.clone(), recovery);
-            recover_with_follower_listener(&internal_listener, app.clone(), recovery).await?;
+            recovery_listener.serve_during(recovery).await?;
             let mut owner = celld::node_log::DurabilityOwner::new(manager, durability == "fleet");
             owner.start_background(follower.clone());
             durability_owner.install_runtime(owner);
@@ -5015,49 +5047,29 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     if let Some((client, ownership)) = wake_scan {
         let authority_wait_seconds = if clean_reload_candidate { 60 } else { 10 };
         let deadline = Instant::now() + std::time::Duration::from_secs(authority_wait_seconds);
-        while !app.healthy().await {
-            if Instant::now() >= deadline {
-                anyhow::bail!("node authority was not established before wake scan");
+        let authority = async {
+            while !app.healthy().await {
+                if Instant::now() >= deadline {
+                    anyhow::bail!("node authority was not established before wake scan");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        // The boot scan acts for the fleet: it is what finds the alarms this
-        // node's previous incarnation left behind, and any orphan that came
-        // due while nothing was watching. It probes like the elected waker
-        // does, so a rolling restart does not send every node the whole
-        // fleet's due set once each.
-        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
-        let boot_ms = now_ms();
-        let first_scan_ms = celld_logic::wake::next_scan_ms(&node, boot_ms as i64, tick_ms as i64);
-        let live = celld::dead_node_gc::live_nodes(&client, boot_ms).await;
-        // The node in whose place this one starts can have been killed a moment
-        // ago. Its lease is valid still, so this scan leaves its cells alone, and
-        // the first periodic one comes when that lease has ended.
-        let leases_end_ms = if live.iter().any(|other| *other != node) {
-            boot_ms.saturating_add(lease_ttl_ms_from_environment() + 1_000) as i64
-        } else {
-            i64::MAX
+            Ok(())
         };
-        let due =
-            celld::wake::due_scan(&client, celld_logic::wake::scan_horizon_ms(first_scan_ms)).await;
-        let due = celld::wake::elected_due(
-            &ownership,
-            &node,
-            &live,
-            due,
-            boot_ms as i64,
-            &mut Default::default(),
-        )
-        .await;
-        for (cell, entry_ms) in due {
-            let _ = app.tx.send(Message::WakeHint {
-                cell,
-                entry_ms,
-                scope: celld_logic::WakeHintScope::Fleet,
-            });
-        }
+        // A stop does not wait for the lease. It goes on to the loop below,
+        // which brings the logs on this disk to safety.
+        let authority = async {
+            celld::asyncrt::select! {
+                established = authority => established,
+                _ = stop.received() => Ok(()),
+            }
+        };
+        recovery_listener.serve_during(authority).await?;
+        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
 
-        // And again, on a timer, for the rest of the process's life.
+        // The boot scan, and the same again on a timer for the rest of the
+        // process's life. Both run beside the serving loop: a bucket that is
+        // slow to list must not keep this node from its peers or from a stop.
         //
         // The boot scan alone only covers alarms that came due while nothing
         // was watching *before this node started*. A node that dies while
@@ -5081,15 +5093,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // hint for a cell this node already serves is ignored, and one for a
         // cell with a live owner elsewhere resolves to that owner rather
         // than stealing it.
-        let scans = celld::asyncrt::spawn(celld::wake::run_periodic(
+        let scans = celld::asyncrt::spawn(celld::wake::run_scans(
             client,
             ownership.clone(),
             node.clone(),
             app.tx.clone(),
-            celld::wake::ScanTimes {
-                tick_ms,
-                first_ms: first_scan_ms.min(leases_end_ms),
-            },
+            tick_ms,
             app.wake_scans.clone(),
             app.draining.clone(),
         ));
@@ -5155,7 +5164,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // deadline.
     let connection_grace =
         CONNECTION_DRAIN_GRACE.min(std::time::Duration::from_millis(drain_ms / 4));
-    let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
+    let mut connections = recovery_listener.retire();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut gate_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut service_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
