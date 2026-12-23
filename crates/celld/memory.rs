@@ -362,7 +362,52 @@ fn trim_c_heap() {
 #[cfg(not(target_os = "linux"))]
 fn trim_c_heap() {}
 
-/// The container size, in bytes, up to which freed pages go back after a second.
+/// The setting that gives a node in a container of `limit` bytes two arenas, or
+/// `None` when it keeps what it has: in a larger container, and when the operator
+/// set a number in `_RJEM_MALLOC_CONF`. The other options there stay.
+#[cfg(any(target_os = "linux", test))]
+fn few_arenas(limit: Option<u64>, configured: &str) -> Option<String> {
+    let small = limit.is_some_and(|limit| limit <= SHORT_DECAY_LIMIT_BYTES);
+    if !small || configured.contains("narenas") {
+        return None;
+    }
+    let separator = if configured.is_empty() { "" } else { "," };
+    Some(format!("{configured}{separator}narenas:2"))
+}
+
+/// Start the process over with two arenas in a small container. The first thing
+/// that `main` does, since nothing carries over but the arguments and the
+/// environment.
+///
+/// jemalloc makes four arenas for each CPU that it sees, and those are the CPUs of
+/// the host and not the quota of the container. Each one keeps free pages of its
+/// own. It reads the number before `main`, so only a new start changes it. The
+/// setting then says `narenas`, so this happens once.
+pub fn restart_with_few_arenas() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt as _;
+        const SETTING: &str = "_RJEM_MALLOC_CONF";
+        let configured = std::env::var(SETTING).unwrap_or_default();
+        let Some(setting) = few_arenas(cgroup_limit_bytes(), &configured) else {
+            return;
+        };
+        let Ok(executable) = std::env::current_exe() else {
+            return;
+        };
+        let mut arguments = std::env::args_os();
+        let mut command = std::process::Command::new(executable);
+        if let Some(name) = arguments.next() {
+            command.arg0(name);
+        }
+        // It returns only when it failed. The node then runs with the arenas that it
+        // has, which costs a few MB and nothing else.
+        let _ = command.args(arguments).env(SETTING, setting).exec();
+    }
+}
+
+/// The container size, in bytes, up to which freed pages go back after a second,
+/// and up to which a node has only two arenas.
 const SHORT_DECAY_LIMIT_BYTES: u64 = 1 << 30;
 
 /// Does a node in a container of `limit` bytes give its freed pages back sooner?
@@ -509,6 +554,23 @@ mod decay_tests {
         assert!(!short_decay(mib(1025), ""));
         assert!(!short_decay(None, ""));
         assert!(!short_decay(mib(256), "dirty_decay_ms:5000"));
+    }
+
+    #[test]
+    fn only_a_small_container_without_a_number_gets_few_arenas() {
+        let mib = |mib: u64| Some(mib << 20);
+        let two = |configured: &str| few_arenas(mib(256), configured);
+        assert_eq!(two("").as_deref(), Some("narenas:2"));
+        assert_eq!(
+            two("dirty_decay_ms:500").as_deref(),
+            Some("dirty_decay_ms:500,narenas:2")
+        );
+        // The process that was started over does not start over again.
+        assert_eq!(two(&two("").unwrap()), None);
+        assert_eq!(two("narenas:8"), None);
+        assert!(few_arenas(mib(1024), "").is_some());
+        assert_eq!(few_arenas(mib(1025), ""), None);
+        assert_eq!(few_arenas(None, ""), None);
     }
 
     #[test]
