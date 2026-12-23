@@ -1676,6 +1676,20 @@ fn cell_overload_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// The answer for a Worker that failed. The application did not write it, and
+/// the header says so to a proxy, also in the answer to a HEAD request.
+fn failed_worker_response(error: impl std::fmt::Display) -> HttpReply {
+    let mut failed = response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("Worker failed: {error:#}"),
+    );
+    failed.headers_mut().insert(
+        hyper::header::HeaderName::from_static("x-celld-error"),
+        hyper::header::HeaderValue::from_static("worker"),
+    );
+    failed
+}
+
 fn cell_overload_response() -> HttpReply {
     let mut refused = response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -2412,10 +2426,7 @@ async fn handle_ingress(
                 format!("Worker refused: {refused}"),
             ),
             // A build failure is a fault, not saturation.
-            Some(celld::pool::AdmitError::Build(_)) | None => response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Worker failed: {error:#}"),
-            ),
+            Some(celld::pool::AdmitError::Build(_)) | None => failed_worker_response(error),
         },
     }
 }
