@@ -2742,7 +2742,12 @@ class DurableObjectState {
   blockConcurrencyWhile(f) {
     // The native context binds the gate and its operations to one driver.
     // Its async continuations keep that driver even inside a foreign turn.
-    return __with_input_gate_context(() => this._blockConcurrencyWhile(f));
+    // Work of an event that ended needs another one of this object, which the
+    // host finds only for an instance that still runs.
+    const live = !this._aborted &&
+      __cell.instances[this._scope]?.__celldState === this;
+    return __with_input_gate_context(
+      () => this._blockConcurrencyWhile(f), live ? this._scope : undefined);
   }
   _blockConcurrencyWhile(f) {
     if (typeof f !== "function")

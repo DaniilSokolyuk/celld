@@ -101,6 +101,12 @@ impl IoContext {
         claims.activity.send_replace(activity);
     }
 
+    /// Whether a later event's turn can still claim this event.
+    pub(super) fn accepts_cross_entry_gates(&self) -> bool {
+        let claims = self.cross_entry_gates.state.lock().unwrap();
+        matches!(claims.lifecycle, CrossEntryGateLifecycle::Accepting { .. })
+    }
+
     pub(super) fn has_cross_entry_gate_claim(&self) -> bool {
         let claims = self.cross_entry_gates.state.lock().unwrap();
         matches!(
@@ -194,9 +200,12 @@ impl InFlight {
 
     /// End an event that its driver found idle. Call it in a turn: another
     /// event's turn can have resumed `waitUntil` work since the verdict, and
-    /// then the driver takes the operation of that work and goes on.
+    /// then the driver takes the operation of that work and goes on. It can also
+    /// have claimed this event for a block, and then the driver waits for it.
     pub(crate) fn end_idle(&mut self) -> bool {
-        if self.answered() && self.context.has_handed_ops() {
+        if self.answered()
+            && (self.context.has_handed_ops() || !self.context.retire_without_cross_entry_gate())
+        {
             return false;
         }
         self.stuck();
