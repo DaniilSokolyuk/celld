@@ -189,6 +189,13 @@ A node without an ensemble stays correct. It acknowledges each write on a bucket
 proof instead, at the cost of latency: an object store round trip is much slower
 than a follower fsync.
 
+A slow or failed append takes the ensemble out of service, and a new one opens
+once the bucket holds every row of the old one. If the bucket does not take rows
+for three seconds, for example in an outage, the node goes on with the same
+followers instead, and first sends again what they did not confirm. All of them
+must be live at their old addresses. Otherwise no write is acknowledged until
+the bucket takes rows again.
+
 ### The takeover recovery gate
 
 In fleet mode, celld can acknowledge a write before its bucket upload completes.
