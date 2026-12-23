@@ -869,6 +869,8 @@ pub struct State {
     /// adoption, so the pump reads it where it decides, and no cell can hold
     /// a swap flag it is not swapping under.
     swap_eager_classes: BTreeSet<String>,
+    /// The heaps of `Event::HeapsCondemned` that a cell still lives in.
+    condemned_heaps: BTreeSet<isolate::HeapId>,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
@@ -905,6 +907,7 @@ impl State {
             generation_changed_mono_ms: 0,
             swap_max_age_ms: 0,
             swap_eager_classes: BTreeSet::new(),
+            condemned_heaps: BTreeSet::new(),
             resuming: false,
             resuming_cells: BTreeSet::new(),
             confirming: false,
@@ -5482,9 +5485,9 @@ impl State {
             && !self.barriers.values().any(|barrier| barrier.cell == id)
     }
 
-    /// The swap pump, run after every event once a generation change has
-    /// been announced: move every resident cell on an older generation to
-    /// the current one, at most `max_releases` at a time.
+    /// The swap pump, run after every event: move every resident cell on an
+    /// older generation, or in a condemned heap, to the current generation, at
+    /// most `max_releases` at a time.
     ///
     /// A nominated cell quiesces first, exactly as a shutdown handoff does:
     /// new requests queue for the restarted runtime instead of routing to the
@@ -5498,8 +5501,15 @@ impl State {
     /// once when its class is eager: its activity is cancelled, which is what
     /// a Cloudflare deployment does to every object unconditionally. The
     /// hibernatable sockets survive either way.
+    ///
+    /// A cell in a condemned heap goes first and is forced at once. The shell
+    /// starts it again in another heap.
     fn pump_swap(&mut self, effects: &mut Vec<Effect>) {
-        if self.current_generation == 0
+        if !self.condemned_heaps.is_empty() {
+            let housed: BTreeSet<_> = self.cells.values().filter_map(|c| c.isolate).collect();
+            self.condemned_heaps.retain(|heap| housed.contains(heap));
+        }
+        if (self.current_generation == 0 && self.condemned_heaps.is_empty())
             || self.draining
             || self.fenced
             || !self.node_authoritative()
@@ -5513,7 +5523,7 @@ impl State {
             >= self.swap_max_age_ms;
         let in_flight = self.cells.values().filter(|cell| cell.swapping).count();
         let room = self.config.max_releases.saturating_sub(in_flight);
-        let stale: Vec<CellId> = self
+        let mut stale: Vec<(bool, CellId)> = self
             .cells
             .iter()
             .filter(|(_, cell)| {
@@ -5521,11 +5531,13 @@ impl State {
                     && !cell.swapping
                     && !cell.quiescing
                     && cell.releasing.is_none()
-                    && cell.generation != current
+                    && ((current != 0 && cell.generation != current)
+                        || self.in_condemned_heap(cell))
             })
-            .map(|(id, _)| id.clone())
+            .map(|(id, cell)| (!self.in_condemned_heap(cell), id.clone()))
             .collect();
-        for id in stale.into_iter().take(room) {
+        stale.sort();
+        for (_, id) in stale.into_iter().take(room) {
             let cell = self.cells.get_mut(&id).expect("stale cell listed above");
             cell.swapping = true;
             cell.quiescing = true;
@@ -5547,7 +5559,8 @@ impl State {
                     Some(AlarmState::Firing { op, .. }) => Some(op),
                     _ => None,
                 };
-                if !(forced_by_age || eager) || cell.swap_cancelled {
+                let forced = forced_by_age || eager || self.in_condemned_heap(cell);
+                if !forced || cell.swap_cancelled {
                     continue;
                 }
                 let requests = self
@@ -5601,6 +5614,11 @@ impl State {
                 bounded: false,
             });
         }
+    }
+
+    fn in_condemned_heap(&self, cell: &Cell) -> bool {
+        cell.isolate
+            .is_some_and(|heap| self.condemned_heaps.contains(&heap))
     }
 
     /// The generation a cell's runtime was started on, if it has one.
@@ -7022,6 +7040,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::AlarmObserved { now_mono_ms, .. }
         | Event::AlarmFinished { now_mono_ms, .. }
         | Event::LoadSampled { now_mono_ms, .. }
+        | Event::HeapsCondemned { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. } => Some(*now_mono_ms),
         _ => None,
     }
@@ -7232,6 +7251,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::LoadSampled { load, now_mono_ms } => {
             state.load_sampled(load, now_mono_ms, &mut effects)
         }
+        Event::HeapsCondemned { heaps, .. } => state.condemned_heaps.extend(heaps),
         Event::InvalidateRemote { cell, node, epoch } => {
             state.invalidate_remote(&cell, &node, epoch)
         }

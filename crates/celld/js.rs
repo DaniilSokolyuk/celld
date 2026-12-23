@@ -2353,6 +2353,13 @@ impl WorkerIsolate {
             }
             locker.low_memory_notification();
             if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+                // What a full collection leaves is the live state of the
+                // cells, and an isolate that fails every call never lets go
+                // of it. Its cells start again in another one, as Cloudflare
+                // resets the objects of an isolate that ran out of memory.
+                if let Some(slot) = crate::pool::current_slot() {
+                    slot.condemn("the heap stays over its limit after a full collection");
+                }
                 return;
             }
         }
