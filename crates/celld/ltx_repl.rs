@@ -4508,6 +4508,12 @@ async fn upload_drain_window(
             return Err(error);
         }
     }
+    let bytes = uploads
+        .iter()
+        .map(|(_, _, bytes)| bytes.len())
+        .sum::<usize>();
+    drop(uploads);
+    crate::memory::large_buffers_freed(2 * bytes);
     Ok(())
 }
 
@@ -5118,6 +5124,11 @@ async fn sync_loop(
     }
 }
 
+/// The rows that one bundle holds, in bytes. The one that reaches this size is
+/// still in it, so a larger transaction is a bundle of its own. The flush needs
+/// two copies for a moment.
+const BUNDLE_BYTES: usize = 16 << 20;
+
 /// The bundle loop: paced like the per-cell tiering it replaces, but the
 /// unit is the node, not the cell. Every dirty cell's captured L0 segments
 /// go up as ONE object per flush interval — the Class A collapse — and the
@@ -5126,6 +5137,10 @@ async fn sync_loop(
 /// whether by a per-cell object or a bundle row; the replica's own
 /// position deliberately does NOT advance, so the direct sync_wait drain
 /// still knows exactly which frames lack per-cell objects.
+///
+/// While the bucket takes nothing, the backlog is everything that was written in
+/// the outage. Each tick tries again with the first `BUNDLE_BYTES` of it, and
+/// the rest stays on the disk.
 async fn bundle_loop(
     cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     registration: Arc<Mutex<RegistrationState>>,
@@ -5137,17 +5152,26 @@ async fn bundle_loop(
     }
     let mut tick = asyncrt::interval(Duration::from_millis(flush_ms));
     tick.set_missed_tick_behavior(asyncrt::MissedTickBehavior::Delay);
+    // The cell with which a full bundle ended, when the bucket took it. The
+    // next one follows at once and begins behind it, so that a cell with a long
+    // backlog does not hold up the others.
+    let mut full_at: Option<(String, u64)> = None;
     loop {
-        asyncrt::select_biased! {
-            "a stop signal that ties the bundle tick prevents another bucket flush";
-            _ = stop.stopped() => break,
-            _ = tick.tick() => {},
+        if full_at.is_none() {
+            asyncrt::select_biased! {
+                "a stop signal that ties the bundle tick prevents another bucket flush";
+                _ = stop.stopped() => break,
+                _ = tick.tick() => {},
+            }
+        } else if stop.is_stopped() {
+            break;
         }
+        let behind = full_at.take();
         let installed = registered_durability(&registration).map(|targets| targets.manager.clone());
         let Some(active) = installed.filter(|sink| sink.bundle_active()) else {
             continue;
         };
-        let work: Vec<((String, u64), CellHandle)> = {
+        let mut work: Vec<((String, u64), CellHandle)> = {
             let map = cells.lock().unwrap();
             map.iter()
                 .filter(|(_, cell)| {
@@ -5159,12 +5183,24 @@ async fn bundle_loop(
         if work.is_empty() {
             continue;
         }
-        type Credits = Vec<(CellHandle, u64, u64)>;
-        let (entries, credits): (Vec<celld_ltx::bundle::BundleEntry>, Credits) =
+        if let Some(behind) = behind {
+            let next = work.partition_point(|(key, _)| *key <= behind);
+            work.rotate_left(next);
+        }
+        // The tickets are those that the bundle covers, or none for a cell whose
+        // rows did not all fit.
+        type Credits = Vec<(CellHandle, Option<u64>, u64)>;
+        type Full = Option<(String, u64)>;
+        let (entries, credits, full): (Vec<celld_ltx::bundle::BundleEntry>, Credits, Full) =
             asyncrt::blocking(move || {
                 let mut entries = Vec::new();
                 let mut credits = Vec::new();
+                let mut full = None;
+                let mut held = 0;
                 for ((cell, epoch), handle) in work {
+                    if full.is_some() {
+                        break;
+                    }
                     let tickets = handle.req_seq.load(Ordering::SeqCst);
                     note_capture(&handle, tickets);
                     let mut replica = handle.replica.lock().unwrap();
@@ -5177,14 +5213,23 @@ async fn bundle_loop(
                     let Ok(pos) = db.pos() else { continue };
                     let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
                     let mut complete = true;
+                    let mut through = pos.txid.0;
                     for txid in from..=pos.txid.0 {
                         match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                            Ok(bytes) => entries.push(celld_ltx::bundle::BundleEntry {
-                                cell: cell.clone(),
-                                cell_epoch: epoch,
-                                txid,
-                                bytes,
-                            }),
+                            Ok(bytes) => {
+                                held += bytes.len();
+                                entries.push(celld_ltx::bundle::BundleEntry {
+                                    cell: cell.clone(),
+                                    cell_epoch: epoch,
+                                    txid,
+                                    bytes,
+                                });
+                                if held >= BUNDLE_BYTES {
+                                    full = Some((cell.clone(), epoch));
+                                    through = txid;
+                                    break;
+                                }
+                            }
                             Err(error) => {
                                 warn!(%error, txid, "read staged l0 for bundle failed");
                                 complete = false;
@@ -5194,10 +5239,11 @@ async fn bundle_loop(
                     }
                     drop(replica);
                     if complete {
-                        credits.push((handle, tickets, pos.txid.0));
+                        let tickets = (through == pos.txid.0).then_some(tickets);
+                        credits.push((handle, tickets, through));
                     }
                 }
-                (entries, credits)
+                (entries, credits, full)
             })
             .await
             .unwrap_or_default();
@@ -5214,9 +5260,12 @@ async fn bundle_loop(
                     "flushed a bundle"
                 );
             }
+            full_at = full;
             for (handle, tickets, position) in credits {
                 handle.durable_txid.fetch_max(position, Ordering::SeqCst);
-                handle.synced_seq.fetch_max(tickets, Ordering::SeqCst);
+                if let Some(tickets) = tickets {
+                    handle.synced_seq.fetch_max(tickets, Ordering::SeqCst);
+                }
                 handle
                     .last_sync_ms
                     .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);

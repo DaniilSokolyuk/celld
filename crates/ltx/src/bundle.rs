@@ -60,7 +60,9 @@ pub struct BundleEntry {
 }
 
 pub fn encode(entries: &[BundleEntry]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    // A buffer that grows instead holds a large bundle twice while it moves.
+    let size = |entry: &BundleEntry| entry.bytes.len() + entry.cell.len() + 34;
+    let mut out = Vec::with_capacity(entries.iter().map(size).sum::<usize>() + 12);
     let mut footer = Vec::new();
     for entry in entries {
         let cell = entry.cell.as_bytes();

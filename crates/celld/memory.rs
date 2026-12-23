@@ -355,6 +355,65 @@ pub fn tune_allocator() {
     }
 }
 
+/// Take a file that is on the disk out of the file cache. Nobody reads the log of
+/// a neighbour while that one lives, and an outage of the store leaves hundreds
+/// of MB of it. They fill the cgroup up to its limit, and then the node sheds its
+/// cells and takes no others, with 27 MB in use.
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // Advice about the cache of the host, best effort.
+pub(crate) fn drop_file_cache(path: &std::path::Path) {
+    use std::os::fd::AsRawFd as _;
+    if let Ok(file) = std::fs::File::open(path) {
+        // SAFETY: the descriptor is open for the whole call. The advice changes
+        // no data, and pages that are not written back stay.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn drop_file_cache(_: &std::path::Path) {}
+
+/// Say that buffers of `bytes` together were freed, or are about to be, by code
+/// that goes through many large ones: the rows of a node log. When they add up to
+/// a window of a recovery, the pages that jemalloc keeps go back to the kernel.
+///
+/// jemalloc keeps a freed page for about 10 seconds. A recovery that reads 100 MB
+/// a second then holds far more in free pages than in rows: 158 MB with 22 MB in
+/// use. The kernel cannot reclaim them, and a container of 256 MiB is killed.
+pub(crate) fn large_buffers_freed(bytes: usize) {
+    static WINDOW: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(crate::machine::recovery_window_bytes);
+    give_back_after(bytes as u64, *WINDOW);
+}
+
+fn give_back_after(bytes: u64, window: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FREED: AtomicU64 = AtomicU64::new(0);
+    if FREED.fetch_add(bytes, Ordering::Relaxed) + bytes < window {
+        return;
+    }
+    FREED.store(0, Ordering::Relaxed);
+    if allocator_slack_bytes() >= window {
+        purge_allocator();
+    }
+}
+
+fn purge_allocator() {
+    // 4096 is `MALLCTL_ARENAS_ALL`.
+    let name = c"arena.4096.purge";
+    let null = std::ptr::null_mut::<libc::c_void>;
+    // SAFETY: the name is a C string, and this control takes and returns no
+    // value. It touches only pages that no allocation uses.
+    let error = unsafe {
+        tikv_jemalloc_sys::mallctl(name.as_ptr(), null(), std::ptr::null_mut(), null(), 0)
+    };
+    if error != 0 {
+        tracing::debug!(error, "the allocator did not give its free pages back");
+    }
+}
+
 #[cfg(all(test, celld_internal_tests))]
 mod internal_tests {
     include!(env!("CELLD_INTERNAL_MEMORY_TESTS"));
@@ -362,7 +421,44 @@ mod internal_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::cgroup_memory_from_stat;
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout};
+
+    /// The unit tests run on the allocator of the system, so this one asks
+    /// jemalloc itself.
+    #[test]
+    fn freed_buffers_go_back_to_the_kernel_at_once() {
+        // jemalloc itself gives back 8 MiB and more in one piece, so every other
+        // buffer stays.
+        const BYTES: usize = 1 << 20;
+        const COUNT: usize = 256;
+        let layout = Layout::from_size_align(BYTES, 4096).unwrap();
+        // SAFETY: each buffer is written within its layout, and freed once.
+        let buffers = unsafe {
+            let buffers: Vec<*mut u8> = (0..2 * COUNT)
+                .map(|_| {
+                    let buffer = tikv_jemallocator::Jemalloc.alloc(layout);
+                    assert!(!buffer.is_null());
+                    buffer.write_bytes(1, BYTES);
+                    buffer
+                })
+                .collect();
+            for buffer in buffers.iter().step_by(2) {
+                tikv_jemallocator::Jemalloc.dealloc(*buffer, layout);
+            }
+            buffers
+        };
+        let freed = (COUNT * BYTES) as u64;
+        let kept = allocator_slack_bytes();
+        assert!(kept >= freed / 2, "{kept}");
+        give_back_after(freed, freed / 16);
+        let kept = allocator_slack_bytes();
+        assert!(kept < freed / 8, "{kept}");
+        for buffer in buffers.iter().skip(1).step_by(2) {
+            // SAFETY: these are the buffers that were not freed above.
+            unsafe { tikv_jemallocator::Jemalloc.dealloc(*buffer, layout) };
+        }
+    }
 
     #[test]
     fn file_cache_is_reclaimable_whether_it_is_active_or_not() {
