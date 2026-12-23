@@ -1463,12 +1463,6 @@ struct FollowerPersistTiming {
     directory_us: u64,
 }
 
-/// One node's store of the log fragments that it follows.
-///
-/// Each follower session uses `<root>/peerlog/<node>/<generation>/`. The store
-/// persists the seal mark before it sends the response, so the mark survives a
-/// follower restart. The store also reads the former flat layout during an
-/// upgrade.
 /// A seal has read a whole fragment, which can take longer than the node that
 /// asked for it waits.
 #[derive(Clone, Copy)]
@@ -1478,6 +1472,12 @@ struct Proof {
     unheard: bool,
 }
 
+/// One node's store of the log fragments that it follows.
+///
+/// Each follower session uses `<root>/peerlog/<node>/<generation>/`. The store
+/// persists the seal mark before it sends the response, so the mark survives a
+/// follower restart. The store also reads the former flat layout during an
+/// upgrade.
 pub struct FollowerStore {
     root: PathBuf,
     filesystem: Arc<dyn celld_ltx::FileSystem>,
