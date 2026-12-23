@@ -183,16 +183,8 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     .and_then(celld::js::parse_request_id),
                 capacity_handoff: inner.headers().get(HANDOFF_HEADER).is_some(),
             };
-            let headers: Vec<_> = inner
-                .headers()
-                .iter()
+            let headers: Vec<_> = header_pairs(inner.headers())
                 .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
-                .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|value| (name.as_str().to_string(), value.to_string()))
-                })
                 .collect();
             // A Worker can request a socket with just `Upgrade: websocket`.
             // Complete the tunnel handshake only after saving the headers the
