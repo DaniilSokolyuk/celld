@@ -3429,6 +3429,20 @@ impl State {
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
+            // A swap has cut what ran here and waits for its end. A handler
+            // started now would run on the old generation past the maximum
+            // age. It starts on the new one.
+            Phase::Resident { .. } if cell.swap_cancelled => {
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
             Phase::Resident { epoch } => epoch,
             Phase::EnsuringDurability { epoch, .. } => {
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
@@ -3507,6 +3521,14 @@ impl State {
             observed: None,
         });
         cell.alarm_wake = false;
+        // A cell that waits for its move would now make its requests wait for
+        // this handler. It gives the nomination back until the handler ends.
+        if cell.swapping && self.serves_beside_its_alarm(id, &cell) {
+            cell.swapping = false;
+            cell.quiescing = false;
+            self.quiescing_cells.remove(id);
+            self.finish_requests(id, &mut cell, Ok(Route::Local), effects);
+        }
         self.cells.insert(id.to_string(), cell);
         effects.push(Effect::FireAlarm {
             op,
@@ -5511,6 +5533,16 @@ impl State {
             && !self.barriers.values().any(|barrier| barrier.cell == id)
     }
 
+    /// Whether an alarm handler runs that a swap leaves the cell with, so that
+    /// it answers requests meanwhile. An eager class moves at once. The cell of
+    /// a cron schedule has no requests but the one that arms the new schedule,
+    /// and that one must not reach the old runtime.
+    fn serves_beside_its_alarm(&self, id: &str, cell: &Cell) -> bool {
+        matches!(cell.alarm, Some(AlarmState::Firing { .. }))
+            && !self.swap_is_eager(id)
+            && class_of(id) != cron::RESERVED_CLASS
+    }
+
     /// The swap pump, run after every event: move every resident cell on an
     /// older generation, or in a condemned heap, to the current generation, at
     /// most `max_releases` at a time.
@@ -5521,6 +5553,11 @@ impl State {
     /// a safe point. Work already admitted finishes. At the safe point the
     /// cell stops with `StopCause::Swap`, and `runtime_stopped` starts it
     /// again on the current generation at the same epoch.
+    ///
+    /// A cell whose alarm handler runs is not nominated yet, because its
+    /// requests would wait for a handler that can take minutes. It goes on
+    /// serving on the old generation, and is nominated in the event that
+    /// settles the alarm (`serves_beside_its_alarm`).
     ///
     /// A cell that never reaches a safe point — a regular WebSocket, an
     /// endless request — is forced once the maximum age has passed, or at
@@ -5552,13 +5589,15 @@ impl State {
         let mut stale: Vec<(bool, CellId)> = self
             .cells
             .iter()
-            .filter(|(_, cell)| {
+            .filter(|(id, cell)| {
                 matches!(cell.phase, Phase::Resident { .. })
                     && !cell.swapping
                     && !cell.quiescing
                     && cell.releasing.is_none()
-                    && ((current != 0 && cell.generation != current)
-                        || self.in_condemned_heap(cell))
+                    && (self.in_condemned_heap(cell)
+                        || (current != 0
+                            && cell.generation != current
+                            && (forced_by_age || !self.serves_beside_its_alarm(id, cell))))
             })
             .map(|(id, cell)| (!self.in_condemned_heap(cell), id.clone()))
             .collect();

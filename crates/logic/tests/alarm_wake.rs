@@ -65,7 +65,7 @@ fn settle(state: &mut State, event: Event, hold: fn(&Effect) -> bool) -> Vec<Eff
                 Effect::StartRuntime { op, .. } => Some(Event::RuntimeStarted {
                     op,
                     isolate: None,
-                    generation: 0,
+                    generation: state.current_generation(),
                     result: Ok(()),
                 }),
                 Effect::Publish { op, .. } => Some(Event::Published { op, result: Ok(()) }),
@@ -538,4 +538,193 @@ fn a_cell_whose_newest_alarm_has_no_entry_stays() {
     // The entry is not there, or it is that of an older alarm.
     assert!(!leaves_after_arming_itself(HOUR_MS, HOUR_MS, false));
     assert!(!leaves_after_arming_itself(2 * HOUR_MS, HOUR_MS, true));
+}
+
+/// A cell on an old deployment whose alarm handler runs.
+struct Swap {
+    state: State,
+    cell: &'static str,
+    /// The operation of the alarm that runs.
+    alarm: u64,
+}
+
+const MAX_AGE_MS: u64 = 60_000;
+/// When the new deployment comes. The alarm has run for a while then.
+const DEPLOYED_MS: u64 = 5_000;
+
+impl Swap {
+    fn request(&mut self, request: u64, now_mono_ms: u64) -> bool {
+        let event = Event::RequestAt {
+            request,
+            cell: self.cell.into(),
+            now_mono_ms,
+        };
+        // The request stays active until `finish`.
+        serves(&settle(&mut self.state, event, is_complete), request)
+    }
+
+    fn finish(&mut self, request: u64) -> Vec<Effect> {
+        settle(
+            &mut self.state,
+            Event::ActivityFinished { request },
+            nothing,
+        )
+    }
+
+    fn deploy(&mut self) -> Vec<Effect> {
+        let event = Event::GenerationChanged {
+            generation: 1,
+            now_mono_ms: DEPLOYED_MS,
+            max_age_ms: MAX_AGE_MS,
+            eager_classes: Vec::new(),
+        };
+        settle(&mut self.state, event, nothing)
+    }
+
+    fn arm(&mut self, in_ms: u64) -> Timer {
+        let event = Event::AlarmObserved {
+            cell: self.cell.into(),
+            alarm: AlarmSnapshot::without_wake(Some((WALL_MS + in_ms) as i64)),
+            covered: true,
+            now_ms: WALL_MS,
+            now_mono_ms: 10,
+        };
+        alarm_timer(&settle(&mut self.state, event, nothing))
+    }
+
+    /// The handler ends, and has set the next alarm.
+    fn alarm_ends(&mut self, at_ms: u64, next_ms: u64) -> Vec<Effect> {
+        let event = Event::AlarmFinished {
+            op: self.alarm,
+            cell: self.cell.into(),
+            epoch: 1,
+            now_ms: WALL_MS + at_ms,
+            now_mono_ms: at_ms,
+            result: Ok((
+                AlarmSnapshot::without_wake(Some((WALL_MS + next_ms) as i64)),
+                true,
+                None,
+            )),
+        };
+        settle(&mut self.state, event, nothing)
+    }
+
+    fn moved(&self) -> bool {
+        self.state.cell_generation(self.cell) == Some(1)
+    }
+}
+
+fn is_complete(effect: &Effect) -> bool {
+    matches!(effect, Effect::Complete { .. })
+}
+
+fn serves(effects: &[Effect], wanted: u64) -> bool {
+    effects.iter().any(|effect| {
+        matches!(effect, Effect::Complete { request, result: Ok(_) } if *request == wanted)
+    })
+}
+
+/// A resident cell with no alarm yet.
+fn resident(cell: &'static str) -> Swap {
+    let mut swap = Swap {
+        state: State::new("node", config()),
+        cell,
+        alarm: 0,
+    };
+    assert!(swap.request(1, 1));
+    swap.finish(1);
+    swap
+}
+
+/// The same with its alarm handler running.
+fn ringing(cell: &'static str) -> Swap {
+    let mut swap = resident(cell);
+    let timer = swap.arm(1_000);
+    let fired = settle(&mut swap.state, due(timer, 1_000), nothing);
+    swap.alarm = fires(&fired).expect("the alarm fires").0;
+    swap
+}
+
+#[test]
+fn a_cell_serves_on_the_old_version_until_its_alarm_ends() {
+    let mut swap = ringing(CELL);
+    swap.deploy();
+    for request in 2..50 {
+        assert!(swap.request(request, DEPLOYED_MS + request));
+        swap.finish(request);
+    }
+    assert!(!swap.moved());
+    let effects = swap.alarm_ends(20_000, HOUR_MS);
+    assert!(swap.moved(), "{effects:?}");
+}
+
+/// Requests that come without a pause do not keep the cell after its alarm.
+#[test]
+fn a_cell_takes_no_request_after_its_alarm_has_ended() {
+    let mut swap = ringing(CELL);
+    swap.deploy();
+    assert!(swap.request(2, 6_000));
+    swap.alarm_ends(7_000, HOUR_MS);
+    assert!(!swap.request(3, 8_000), "it waits for the new version");
+    let effects = swap.finish(2);
+    assert!(swap.moved() && serves(&effects, 3), "{effects:?}");
+}
+
+/// The schedule of a script takes the request that arms the new one, so it
+/// stays reserved for the move.
+#[test]
+fn the_cell_of_a_schedule_answers_only_on_the_new_version() {
+    let mut swap = ringing(".cron:app");
+    swap.deploy();
+    assert!(!swap.request(2, 6_000));
+    let effects = swap.alarm_ends(20_000, HOUR_MS);
+    assert!(swap.moved() && serves(&effects, 2), "{effects:?}");
+}
+
+/// An alarm that comes due on a cell that waits for its last request gives the
+/// cell back until it ends.
+#[test]
+fn an_alarm_that_starts_before_the_move_does_not_hold_the_requests() {
+    let mut swap = resident(CELL);
+    let timer = swap.arm(6_000);
+    assert!(swap.request(2, 4_000));
+    swap.deploy();
+    assert!(!swap.request(3, 5_500), "the cell waits for request 2");
+    let fired = settle(&mut swap.state, due(timer, 6_000), is_complete);
+    swap.alarm = fires(&fired).expect("the alarm fires").0;
+    assert!(serves(&fired, 3), "{fired:?}");
+    assert!(swap.request(4, 7_000));
+    for request in 2..5 {
+        swap.finish(request);
+    }
+    assert!(!swap.moved());
+    swap.alarm_ends(20_000, HOUR_MS);
+    assert!(swap.moved());
+}
+
+/// The maximum age cuts the handler, and an alarm that arms itself again at
+/// once starts on the new version only.
+#[test]
+fn an_alarm_does_not_keep_a_cell_past_the_maximum_age() {
+    let mut swap = ringing(CELL);
+    swap.deploy();
+    let end = DEPLOYED_MS + MAX_AGE_MS;
+    assert!(swap.request(2, end - 1));
+    // The node looks once in a second.
+    let any = Timer::CellAlarm {
+        cell: "other".into(),
+        generation: 0,
+    };
+    settle(&mut swap.state, due(any, end - 10), nothing);
+    let cut = swap.request(3, end);
+    assert!(!cut, "it waits for the new version");
+    let effects = swap.alarm_ends(end + 10, end + 11);
+    let timer = alarm_timer(&effects);
+    let effects = settle(&mut swap.state, due(timer, end + 11), nothing);
+    assert_eq!(fires(&effects), None, "the old version still runs");
+    let timer = alarm_timer(&effects);
+    let effects = swap.finish(2);
+    assert!(swap.moved() && serves(&effects, 3), "{effects:?}");
+    let effects = settle(&mut swap.state, due(timer, end + 200), nothing);
+    assert!(fires(&effects).is_some());
 }
