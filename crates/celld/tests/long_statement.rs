@@ -51,9 +51,21 @@ const CONFIG: &str = r#"{
 const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+
 export default {
-  fetch(request, env) {
+  async fetch(request, env, ctx) {
     const [, room] = new URL(request.url).pathname.split("/");
+    if (room === "worker") {
+      // Both timers end at once, so nothing pauses between the two turns.
+      const answer = wait(50), after = wait(50);
+      ctx.waitUntil(after.then(() => {
+        // The clock of a Worker stands still during a turn.
+        for (let left = 4e9; left > 0; left--);
+      }));
+      await answer;
+      return new Response("answered");
+    }
     if (!room) return new Response("ok");
     return env.ROOM.get(env.ROOM.idFromName(room)).fetch(request);
   },
@@ -362,5 +374,21 @@ fn long_statements_do_not_stop_the_other_isolates() {
         node.assert_kept(&other.to_string(), &object).await;
         worker.assert_quick("a Worker without an object");
         object.assert_quick("another object");
+    });
+}
+
+/// Tokio keeps the task that a turn woke last, here the one that sends the
+/// answer, for the same worker. It must not wait for the next turn there.
+#[test]
+fn an_answer_leaves_before_the_long_turn_after_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let node = Node::start(root.path(), "node", 2).await;
+        // In the first request of a node the two timers do not end together.
+        assert_eq!(node.get("/").await.0, 200);
+        let started = Instant::now();
+        assert_eq!(node.get("/worker").await, (200, "answered".into()));
+        assert!(started.elapsed() < LIMIT, "{:?}", started.elapsed());
     });
 }

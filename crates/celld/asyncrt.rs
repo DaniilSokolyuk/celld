@@ -244,6 +244,15 @@ pub(crate) fn in_place<T>(operation: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Let the tasks run that this task has woken.
+///
+/// Tokio keeps the task that was woken last for the same worker, and no other
+/// worker can take it. A task that goes on without a pause into a long
+/// synchronous operation would hold it back until the end.
+pub(crate) async fn yield_now() {
+    tokio::task::yield_now().await;
+}
+
 pub fn block_on<F>(future: F) -> F::Output
 where
     F: Future + Send + 'static,

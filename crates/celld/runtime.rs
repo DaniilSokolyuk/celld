@@ -2317,6 +2317,10 @@ async fn drive_worker(
     after_turn(&entry);
 
     while !entry.finished() {
+        // The answer goes out before work that follows it, such as `waitUntil`.
+        if entry.answered() {
+            crate::asyncrt::yield_now().await;
+        }
         let started = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await {
             Wake::Op(op, result) => {
                 slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
