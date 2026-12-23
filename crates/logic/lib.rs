@@ -3616,6 +3616,8 @@ impl State {
     /// outbound socket keeps its resident runtime alive, so a shutdown drain
     /// must let that socket finish its message and close handlers locally.
     /// Ordinary requests still wait for the successor once the cell quiesces.
+    /// So do the events of a hibernatable socket, which outlives the runtime:
+    /// a swap that admitted them would wait for work that it keeps admitting.
     fn websocket_request(
         &mut self,
         request: RequestId,
@@ -3626,7 +3628,9 @@ impl State {
         let held_resident = self.node_authoritative()
             && self.cells.get(&id).is_some_and(|cell| {
                 matches!(cell.phase, Phase::Resident { .. })
-                    && cell.websockets.contains_key(&websocket)
+                    && cell.websockets.get(&websocket).is_some_and(|kind| {
+                        !cell.quiescing || !matches!(kind, WebSocketKind::Hibernatable)
+                    })
             });
         if held_resident {
             self.complete_request(&id, request, Ok(Route::Local), effects);
