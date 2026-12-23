@@ -5858,6 +5858,10 @@ impl State {
                 if cell.is_some_and(Cell::keeps_record) {
                     return refuse(EvictRefusal::CellTransitioning);
                 }
+                // The drain releases this cell in its turn.
+                if self.draining && self.handoffs_in_flight() >= self.config.max_releases {
+                    return refuse(EvictRefusal::ConcurrencyLimit);
+                }
                 let epoch = *epoch;
                 self.release_dormant(id, epoch, false, effects);
                 Ok(None)
