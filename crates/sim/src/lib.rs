@@ -924,6 +924,8 @@ pub struct Outcome {
     /// a run. See `checks.rs`.
     pub watched: Vec<Violation>,
     pub stats: Stats,
+    /// The cells that a clean reload ever opened in place.
+    pub resumed: std::collections::BTreeSet<String>,
     /// The phase transitions the cores took (`coverage.rs`).
     pub coverage: coverage::Coverage,
 }

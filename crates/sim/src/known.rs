@@ -12,9 +12,10 @@ pub fn excused(config: &SimConfig, outcome: &Outcome) -> Result<(), String> {
     let clocks = faults.max_skew_ms > 0
         || faults.clock_steps > 0.0
         || (faults.pauses > 0.0 && faults.suspend_probability > 0.0);
-    // The replacement opened the databases of its predecessor in place.
-    let resumed = outcome.stats.resumed > 0;
     for violation in &outcome.violations {
+        // A replacement opened a database of this cell in place.
+        let resumed = (outcome.resumed.iter())
+            .any(|cell| violation.detail.split_whitespace().any(|word| word == cell));
         let known = match violation.kind {
             // A read needs no look at the owner record, so it is as fresh as
             // the node's belief in its lease.
@@ -35,13 +36,17 @@ pub fn excused(config: &SimConfig, outcome: &Outcome) -> Result<(), String> {
             ));
         }
     }
-    match &outcome.panic {
-        // `/evict?release` of a dormant cell takes no place in the drain.
-        Some(panic)
-            if !(panic.contains("exceeds release ceiling") && outcome.stats.releases > 0) =>
-        {
-            Err(panic.clone())
-        }
-        _ => Ok(()),
+    let Some(panic) = &outcome.panic else {
+        return Ok(());
+    };
+    // `/evict?release` of a dormant cell takes no place in the drain.
+    let released = panic.contains("exceeds release ceiling") && outcome.stats.releases > 0;
+    // The last request for a cell is cancelled while a restarted node still
+    // confirms that it owns the cell.
+    let cancelled =
+        panic.contains("left the owner read in Inactive") && outcome.stats.cancelled > 0;
+    match released || cancelled {
+        true => Ok(()),
+        false => Err(panic.clone()),
     }
 }
