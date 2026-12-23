@@ -11,8 +11,9 @@
 use super::*;
 use std::hash::Hasher;
 
-/// The rows that a tail reads at once, in bytes. One row can be larger.
-pub(super) const TAIL_PIECE_BYTES: usize = 4 << 20;
+/// The rows in one part of a tail, in bytes. One row can be larger, and is then
+/// a part of its own.
+pub(super) const TAIL_PART_BYTES: usize = 4 << 20;
 
 /// The length of what stands before the entries of a committed batch.
 const BATCH_HEADER_LEN: usize = 4 + 4 * 8 + 4;
@@ -25,7 +26,7 @@ enum Kind {
     Entries,
 }
 
-/// Consecutive rows in one file, at most `TAIL_PIECE_BYTES` unless it is one row.
+/// Consecutive rows in one file, at most a part of a tail unless it is one row.
 #[derive(Clone, Copy)]
 struct Piece {
     first: u64,
@@ -282,6 +283,7 @@ impl Scan {
         pieces.shrink_to_fit();
         Fragment {
             epoch: state.fragment_epoch,
+            end: state.end,
             pieces,
             torn: self.torn,
             unknown: self.unknown || self.unknown_unreadable_range,
@@ -292,6 +294,8 @@ impl Scan {
 /// The readable rows of one fragment, about 70 bytes for each file.
 pub(super) struct Fragment {
     epoch: u64,
+    /// The end of the fragment when its directory was read.
+    end: u64,
     /// By first row. Two pieces can hold the same row: a torn batch leaves its
     /// file, and the retransmission commits again under other boundaries. One
     /// sequence is one set of bytes, because the leader assigns it once for each
@@ -321,6 +325,13 @@ impl Fragment {
         }
         covered >= end
     }
+}
+
+/// What a read of a fragment returned.
+struct Taken {
+    count: u32,
+    through: u64,
+    more: bool,
 }
 
 impl FollowerStore {
@@ -395,7 +406,7 @@ impl FollowerStore {
             if kind == Kind::Batch {
                 match bytes
                     .map_err(anyhow::Error::from)
-                    .and_then(|bytes| read_batch(&bytes, named, self.piece_bytes))
+                    .and_then(|bytes| read_batch(&bytes, named, self.part_bytes))
                 {
                     Ok(batch) => scan.batches.push(batch),
                     Err(error) => {
@@ -413,7 +424,7 @@ impl FollowerStore {
                     continue;
                 }
             };
-            let (pieces, result) = split(&bytes, 0, named, kind, self.piece_bytes);
+            let (pieces, result) = split(&bytes, 0, named, kind, self.part_bytes);
             let first = pieces.first().map(|piece| piece.first);
             let next = pieces.last().map_or(named.0, |piece| piece.last + 1);
             if kind == Kind::Entry && first.is_some_and(|first| first != named.0) {
@@ -480,29 +491,50 @@ impl FollowerStore {
         Ok(self.recovered_disk_range_complete(leader) && fragment.covers(state.base, state.end))
     }
 
-    /// The fragment as it is on the disk. Files never change, so only the new ones
-    /// are read.
-    fn fragment(&self, leader: &str, state: FollowerState) -> anyhow::Result<Arc<Fragment>> {
+    /// The fragment as it is on the disk, at least up to `end`. A leader that
+    /// lives appends between two parts of a tail, and its files never change, so
+    /// only a tail that begins reads the directory again.
+    fn fragment(
+        &self,
+        leader: &str,
+        state: FollowerState,
+        end: Option<u64>,
+    ) -> anyhow::Result<Arc<Fragment>> {
         let known = self.fragments.lock().unwrap().get(leader).cloned();
         let known = known.filter(|known| known.epoch == state.fragment_epoch);
+        if let Some(known) = &known {
+            if end.is_some_and(|end| end <= known.end) {
+                return Ok(known.clone());
+            }
+        }
         let scan = self.scan(leader, known.as_deref())?;
         Ok(self.remember(leader, scan.into_fragment(state)))
     }
 
-    /// Append the encoded entries after `after` to `out`, each row once, and
-    /// return their number.
+    /// Append the encoded entries after `after` to `out`, each row once, until
+    /// they are more than `max` bytes. The first one always fits.
     fn take_rows(
         &self,
         leader: &str,
         fragment: &Fragment,
         after: u64,
+        max: usize,
         out: &mut Vec<u8>,
-    ) -> anyhow::Result<u32> {
+    ) -> anyhow::Result<Taken> {
         let dir = self.dir(leader);
-        let (mut count, mut through) = (0, after);
+        let start = out.len();
+        let mut taken = Taken {
+            count: 0,
+            through: after,
+            more: false,
+        };
         for piece in &fragment.pieces {
-            if piece.last <= through {
+            if piece.last <= taken.through {
                 continue;
+            }
+            if taken.count > 0 && out.len() - start + piece.len as usize > max {
+                taken.more = true;
+                return Ok(taken);
             }
             let bytes = self
                 .filesystem
@@ -515,14 +547,14 @@ impl FollowerStore {
             let mut rest = bytes.as_slice();
             while !rest.is_empty() {
                 let (seq, raw) = next_entry(&mut rest)?;
-                if seq > through {
+                if seq > taken.through {
                     out.extend_from_slice(raw);
-                    count += 1;
-                    through = seq;
+                    taken.count += 1;
+                    taken.through = seq;
                 }
             }
         }
-        Ok(count)
+        Ok(taken)
     }
 
     /// Answer a tail in the form that the peer asked for. The range and the rows
@@ -538,8 +570,12 @@ impl FollowerStore {
         let guard = self.guard(leader);
         let _held = guard.lock().await;
         let state = self.load(leader)?;
-        let fragment = self.fragment(leader, state)?;
-        let (base, end) = (state.base, state.end);
+        let part = req.part.as_ref();
+        let fragment = self.fragment(leader, state, part.and_then(|part| part.end))?;
+        let end = part
+            .and_then(|part| part.end)
+            .map_or(state.end, |end| end.min(state.end));
+        let base = state.base.min(end);
         let range = TailRange {
             fragment_epoch: state.fragment_epoch,
             base,
@@ -547,38 +583,59 @@ impl FollowerStore {
             complete: self.recovered_disk_range_complete(leader) && fragment.covers(base, end),
         };
         let mut out = Vec::new();
-        if matches!(req.tail_format, TailFormat::Ranged) {
-            out.extend_from_slice(TAIL_MAGIC);
+        let (after, max) = match part {
+            Some(part) => {
+                out.extend_from_slice(TAIL_PART_MAGIC);
+                let max = part.max_bytes.min(self.part_bytes as u64) as usize;
+                (part.after.max(state.base), max)
+            }
+            None if matches!(req.tail_format, TailFormat::Ranged) => {
+                out.extend_from_slice(TAIL_MAGIC);
+                (state.base, usize::MAX)
+            }
+            None => {
+                // A legacy reader cannot see an incomplete range or an absent
+                // fragment epoch. Stripping that evidence into a successful
+                // entries-only response would revive silent partial recovery.
+                anyhow::ensure!(
+                    range.fragment_epoch != 0 && range.complete,
+                    "log wire: legacy tail cannot certify the retained range"
+                );
+                out.extend_from_slice(LEGACY_TAIL_MAGIC);
+                (state.base, usize::MAX)
+            }
+        };
+        if part.is_some() || matches!(req.tail_format, TailFormat::Ranged) {
             out.extend_from_slice(&range.fragment_epoch.to_le_bytes());
             out.extend_from_slice(&range.base.to_le_bytes());
             out.extend_from_slice(&range.end.to_le_bytes());
             out.push(u8::from(range.complete));
-        } else {
-            // A legacy reader cannot see an incomplete range or an absent
-            // fragment epoch. Stripping that evidence into a successful
-            // entries-only response would revive silent partial recovery.
-            anyhow::ensure!(
-                range.fragment_epoch != 0 && range.complete,
-                "log wire: legacy tail cannot certify the retained range"
-            );
-            out.extend_from_slice(LEGACY_TAIL_MAGIC);
+        }
+        // What the rows decide stands before them.
+        let decided = out.len();
+        if part.is_some() {
+            out.extend_from_slice(&[0; 9]);
         }
         let count = out.len();
         out.extend_from_slice(&[0; 4]);
         let expected: u64 = fragment
             .pieces
             .iter()
-            .filter(|piece| piece.last > base)
+            .filter(|piece| piece.last > after)
             .map(|piece| piece.len)
             .sum();
-        out.reserve_exact(expected as usize);
+        out.reserve_exact(expected.min(max as u64) as usize);
         let taken = self
-            .take_rows(leader, &fragment, base, &mut out)
+            .take_rows(leader, &fragment, after, max, &mut out)
             .inspect_err(|_| {
                 // The next seal reads the disk again and finds the damage.
                 self.fragments.lock().unwrap().remove(leader);
             })?;
-        out[count..count + 4].copy_from_slice(&taken.to_le_bytes());
+        if part.is_some() {
+            out[decided..decided + 8].copy_from_slice(&taken.through.to_le_bytes());
+            out[decided + 8] = u8::from(taken.more);
+        }
+        out[count..count + 4].copy_from_slice(&taken.count.to_le_bytes());
         Ok(out)
     }
 }

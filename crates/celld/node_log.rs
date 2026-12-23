@@ -44,10 +44,12 @@ use futures_util::StreamExt;
 use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
+use tail_reader::{LegacyTail, TailReader};
 
 mod fragment;
 mod last_copy;
 mod recovery_progress;
+mod tail_reader;
 #[cfg(test)]
 mod tests;
 
@@ -974,6 +976,8 @@ impl LiveLogTransition<'_> {
 //   legacy tail:   "CLT1" u32 count entry*
 //   ranged tail:   "CLT2" u64 fragment_epoch u64 base u64 end
 //                  u8 complete u32 count entry*
+//   tail part:     "CLT3" u64 fragment_epoch u64 base u64 end
+//                  u8 complete u64 through u8 more u32 count entry*
 //   entry:         "CLE1" u64 seq u16 cell_len cell u64 cell_epoch
 //                  u64 txid u32 len bytes
 
@@ -982,6 +986,7 @@ const APPEND_MAGIC: &[u8; 4] = b"CLA1";
 // does not prove that its retained range is complete.
 const LEGACY_TAIL_MAGIC: &[u8; 4] = b"CLT1";
 const TAIL_MAGIC: &[u8; 4] = b"CLT2";
+const TAIL_PART_MAGIC: &[u8; 4] = b"CLT3";
 const ENTRY_MAGIC: &[u8; 4] = b"CLE1";
 
 pub struct Entry {
@@ -1138,15 +1143,16 @@ fn decode_entries(buf: &mut &[u8], what: &str) -> anyhow::Result<Vec<Entry>> {
 
 pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
     let buf = &mut body;
-    match take(buf, 4, "tail magic")? {
+    let part = match take(buf, 4, "tail magic")? {
         magic if magic == LEGACY_TAIL_MAGIC => {
             return Ok(TailReply::Legacy {
                 entries: decode_entries(buf, "tail")?,
             });
         }
-        magic if magic == TAIL_MAGIC => {}
+        magic if magic == TAIL_MAGIC => false,
+        magic if magic == TAIL_PART_MAGIC => true,
         _ => return Err(anyhow!("log wire: bad tail magic")),
-    }
+    };
     let fragment_epoch = take_u64(buf, "tail fragment_epoch")?;
     let base = take_u64(buf, "tail base")?;
     let end = take_u64(buf, "tail end")?;
@@ -1162,6 +1168,16 @@ pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
         end,
         complete,
     };
+    if part {
+        let through = take_u64(buf, "tail part through")?;
+        let more = take(buf, 1, "tail part more")?[0] != 0;
+        return Ok(TailReply::Part(TailPart {
+            range,
+            through,
+            more,
+            entries: decode_entries(buf, "tail part")?,
+        }));
+    }
     let entries = decode_entries(buf, "tail")?;
     if range.complete && !tail_covers_sealed_range(range.base, range.end, &entries) {
         anyhow::bail!("log wire: complete tail does not cover its range");
@@ -1289,6 +1305,20 @@ pub struct TailWireReq {
     pub request: TailReq,
     #[serde(default)]
     tail_format: TailFormat,
+    /// Ask for a part. A follower that knows no parts ignores this and returns
+    /// all that it holds as `CLT2`, so one request serves both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part: Option<TailPartReq>,
+}
+
+/// The rows after a sequence, and not more than some bytes of them.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct TailPartReq {
+    after: u64,
+    /// The end of the range that the first part named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<u64>,
+    max_bytes: u64,
 }
 
 impl TailWireReq {
@@ -1296,11 +1326,23 @@ impl TailWireReq {
         Self {
             request,
             tail_format: TailFormat::Ranged,
+            part: None,
+        }
+    }
+
+    fn part(request: TailReq, after: u64, end: Option<u64>) -> Self {
+        Self {
+            part: Some(TailPartReq {
+                after,
+                end,
+                max_bytes: fragment::TAIL_PART_BYTES as u64,
+            }),
+            ..Self::ranged(request)
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TailRange {
     pub fragment_epoch: u64,
     pub base: u64,
@@ -1315,11 +1357,22 @@ pub struct TailResp {
     pub entries: Vec<Entry>,
 }
 
+/// Some of the rows of `range`, in order. Each part says again what the follower
+/// holds, so a reader sees when that changed between two of them.
+pub struct TailPart {
+    pub range: TailRange,
+    /// The last sequence that this part speaks for.
+    pub through: u64,
+    pub more: bool,
+    pub entries: Vec<Entry>,
+}
+
 /// An old response is decodable data, not evidence of either completeness
 /// or loss. Never synthesize a retained range from its returned entries.
 pub enum TailReply {
     Legacy { entries: Vec<Entry> },
     Ranged(TailResp),
+    Part(TailPart),
 }
 
 // ── The follower side ───────────────────────────────────────────────────────
@@ -1420,8 +1473,8 @@ pub struct FollowerStore {
     /// Where the rows of a fragment lie, for the followers that a tail or a
     /// seal has read.
     fragments: Mutex<HashMap<String, Arc<fragment::Fragment>>>,
-    /// The most that a tail reads at once, unless it is one row.
-    piece_bytes: usize,
+    /// The most that one part of a tail holds, unless it is one row.
+    part_bytes: usize,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
@@ -1453,11 +1506,11 @@ impl FollowerStore {
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
             fragments: Default::default(),
-            // One row at a time, so that the unit tests cross pieces.
-            piece_bytes: if cfg!(test) {
+            // One row for each part, so that the unit tests cross parts.
+            part_bytes: if cfg!(test) {
                 1
             } else {
-                fragment::TAIL_PIECE_BYTES
+                fragment::TAIL_PART_BYTES
             },
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
@@ -4778,22 +4831,6 @@ impl NodeLogManager {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// The tail POST: a JSON request, a binary response (the entries
-    /// dominate it).
-    async fn post_tail(&self, node: &str, addr: &str, req: &TailReq) -> anyhow::Result<TailReply> {
-        let bytes = self
-            .transport
-            .post(
-                node,
-                addr,
-                "/peer/log/tail",
-                serde_json::to_vec(&TailWireReq::ranged(req.clone()))?,
-                None,
-            )
-            .await?;
-        decode_tail_resp(&bytes).context(UndecodableTail)
-    }
-
     /// Node-log recovery, the model's StartRecovery/SealFollower/
     /// FinishRecovery in one pass: fence via CAS, seal every reachable
     /// member, gather their tails, require one matching member to return its
@@ -5380,24 +5417,17 @@ impl NodeLogManager {
                 };
                 let held_fragment_epoch =
                     sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
-                let tail = TailReq {
-                    leader: dead.to_string(),
-                };
-                let request = self.post_tail(member, &addr, &tail);
-                let mut tail = match self.under_claim(dead, &mut beat, request).await? {
-                    Ok(TailReply::Ranged(tail)) => tail,
-                    Ok(TailReply::Legacy { .. }) => {
-                        // A legacy body has no retained range, even when the
-                        // seal claims an empty or different fragment. Do not
-                        // turn missing evidence into conclusive amnesia through
-                        // the failed-read classifier below.
+                let mut reader = TailReader::new(member, &addr, dead, true);
+                let first = reader.next(self, Some(&mut beat)).await?;
+                let mut rows = match first {
+                    Ok(rows) => rows.unwrap_or_default(),
+                    // A legacy body has no retained range, even when the seal
+                    // claims an empty or different fragment. Do not turn missing
+                    // evidence into conclusive amnesia through the failed-read
+                    // classifier below.
+                    Err(error) if error.is::<LegacyTail>() => {
                         inconclusive += 1;
-                        warn!(
-                            member,
-                            dead,
-                            epoch = record.epoch,
-                            "recovery received a legacy tail without range evidence"
-                        );
+                        warn!(member, dead, epoch = record.epoch, %error, "recovery cannot use a tail");
                         continue;
                     }
                     Err(error) => {
@@ -5424,69 +5454,67 @@ impl NodeLogManager {
                         continue;
                     }
                 };
-                tail.entries.sort_by_key(|entry| entry.seq);
                 // A matching fragment epoch identifies the right fragment,
                 // but it does not prove that every retained sequence is still
                 // readable. The seal and tail responses must describe the same
                 // range, and the ranged tail must certify its own complete read.
-                // A legacy response was kept inconclusive above, so it cannot
-                // certify recovery or declare loss.
+                // This is what the first part says; the reader holds each later
+                // one to it, and the follower counts after the last.
+                let range = reader.range().unwrap_or_default();
+                let mut witness = false;
                 if held_fragment_epoch == record.epoch {
-                    match sealed.base {
-                        Some(base)
-                            if tail.range.fragment_epoch == held_fragment_epoch
-                                && tail.range.base == base
-                                && tail.range.end == sealed.end
-                                && tail.range.complete
-                                && sealed.fragment_epoch == held_fragment_epoch
-                                && tail_covers_sealed_range(base, sealed.end, &tail.entries) =>
-                        {
-                            complete_witnesses += 1;
-                        }
-                        Some(base)
-                            if tail.range.fragment_epoch == held_fragment_epoch
-                                && tail.range.base == base
-                                && tail.range.end == sealed.end
-                                && (!tail.range.complete
-                                    || !tail_covers_sealed_range(
-                                        base,
-                                        sealed.end,
-                                        &tail.entries,
-                                    )) =>
-                        {
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                "sealed follower returned an incomplete tail"
-                            );
-                        }
-                        Some(base) => {
-                            inconclusive += 1;
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                tail_epoch = tail.range.fragment_epoch,
-                                tail_base = tail.range.base,
-                                tail_end = tail.range.end,
-                                tail_complete = tail.range.complete,
-                                "sealed follower returned inconsistent tail metadata"
-                            );
-                        }
-                        None => {
-                            inconclusive += 1;
-                            warn!(
-                                dead,
-                                member, "sealed follower did not report its retained range"
-                            );
-                        }
+                    let agreed = range.fragment_epoch == held_fragment_epoch
+                        && sealed.base == Some(range.base)
+                        && range.end == sealed.end;
+                    if agreed && range.complete && sealed.fragment_epoch == held_fragment_epoch {
+                        witness = true;
+                    } else if agreed && !range.complete {
+                        warn!(
+                            dead,
+                            member,
+                            base = range.base,
+                            end = sealed.end,
+                            "sealed follower returned an incomplete tail"
+                        );
+                    } else {
+                        inconclusive += 1;
+                        warn!(
+                            dead,
+                            member,
+                            base = sealed.base,
+                            end = sealed.end,
+                            tail_epoch = range.fragment_epoch,
+                            tail_base = range.base,
+                            tail_end = range.end,
+                            tail_complete = range.complete,
+                            "sealed follower returned inconsistent tail metadata"
+                        );
                     }
                 }
-                for entry in tail.entries {
-                    gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
+                let read = loop {
+                    for entry in rows {
+                        gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
+                    }
+                    rows = match reader.next(self, Some(&mut beat)).await? {
+                        Ok(Some(rows)) => rows,
+                        Ok(None) => break Ok(()),
+                        Err(error) => break Err(error),
+                    };
+                };
+                match read {
+                    Ok(()) => complete_witnesses += usize::from(witness),
+                    Err(error) => {
+                        warn!(
+                            member,
+                            dead,
+                            epoch = record.epoch,
+                            %error,
+                            "recovery could not read a tail to its end"
+                        );
+                        if held_fragment_epoch == record.epoch {
+                            inconclusive += 1;
+                        }
+                    }
                 }
             }
             self.keep_follower_asks(asks).await;
@@ -7589,6 +7617,30 @@ impl NodeLogManager {
         Ok(())
     }
 
+    /// Read the whole tail of a follower and keep the rows of `cell`.
+    async fn gather_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        reader: &mut TailReader,
+        gathered: &mut BTreeMap<(String, u64, u64), Vec<u8>>,
+    ) -> anyhow::Result<anyhow::Result<()>> {
+        loop {
+            let rows = match reader.next(self, None).await? {
+                Ok(Some(rows)) => rows,
+                Ok(None) => return Ok(Ok(())),
+                Err(error) => return Ok(Err(error)),
+            };
+            if reader.range().unwrap_or_default().fragment_epoch != epoch {
+                return Ok(Ok(()));
+            }
+            for entry in rows.into_iter().filter(|entry| entry.cell == cell) {
+                let key = (entry.cell, entry.cell_epoch, entry.txid);
+                gathered.entry(key).or_insert(entry.bytes);
+            }
+        }
+    }
+
     /// One pass of `fold_cell`. False when the only thing in the way was
     /// this process's own shipper, or a log epoch that moved meanwhile.
     async fn fold_cell_once(&self, cell: &str) -> anyhow::Result<bool> {
@@ -7629,22 +7681,15 @@ impl NodeLogManager {
                     continue;
                 }
             };
-            let mut tail = match self
-                .post_tail(
-                    member,
-                    &addr,
-                    &TailReq {
-                        leader: self.session.clone(),
-                    },
-                )
-                .await
-            {
-                Ok(TailReply::Ranged(tail)) => tail,
-                Ok(TailReply::Legacy { .. }) => {
-                    warn!(
-                        cell,
-                        member, "live-session fold received a legacy tail without range evidence"
-                    );
+            // The leader lives, so its fragments are not sealed.
+            let mut reader = TailReader::new(member, &addr, &self.session, false);
+            let read = self
+                .gather_cell(cell, record.epoch, &mut reader, &mut gathered)
+                .await?;
+            match read {
+                Ok(()) => {}
+                Err(error) if error.is::<LegacyTail>() => {
+                    warn!(cell, member, %error, "live-session fold cannot use a tail");
                     undecided.push(member);
                     continue;
                 }
@@ -7662,9 +7707,8 @@ impl NodeLogManager {
                     }
                     continue;
                 }
-            };
-            tail.entries.sort_by_key(|entry| entry.seq);
-            let range = tail.range;
+            }
+            let range = reader.range().unwrap_or_default();
             if range.fragment_epoch != record.epoch {
                 warn!(
                     cell,
@@ -7675,7 +7719,7 @@ impl NodeLogManager {
                 );
                 continue;
             }
-            if range.complete && tail_covers_sealed_range(range.base, range.end, &tail.entries) {
+            if range.complete {
                 complete_witnesses += 1;
             } else {
                 warn!(
@@ -7686,14 +7730,6 @@ impl NodeLogManager {
                     tail_complete = range.complete,
                     "live-session fold rejected an incomplete follower tail"
                 );
-            }
-            for entry in tail.entries {
-                if entry.cell != cell {
-                    continue;
-                }
-                gathered
-                    .entry((entry.cell, entry.cell_epoch, entry.txid))
-                    .or_insert(entry.bytes);
             }
         }
         // Activation is durable before the epoch's first fleet credit. An

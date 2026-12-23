@@ -2039,3 +2039,370 @@ fn an_older_node_gets_the_whole_tail_that_it_asks_for() {
         }
     });
 }
+
+/// Runs before the nth request for a part, from 1. False loses the request.
+type BeforePart = dyn Fn(usize) -> bool + Send + Sync;
+
+/// A network that a test disturbs between two parts of a tail.
+struct Disturbed {
+    network: Arc<Network>,
+    before: Box<BeforePart>,
+    /// The followers are from before the parts: they ignore the field.
+    old_followers: bool,
+    /// How long each answer takes.
+    pause: std::time::Duration,
+    /// Who was asked, and after which row, or 0 for a seal.
+    asked: Mutex<Vec<(String, u64)>>,
+}
+
+impl LogTransport for Disturbed {
+    fn post<'a>(
+        &'a self,
+        node: &'a str,
+        addr: &'a str,
+        path: &'a str,
+        body: Vec<u8>,
+        deadline: Option<std::time::Duration>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut request: serde_json::Value = serde_json::from_slice(&body)?;
+            let after = request["part"]["after"].as_u64();
+            let nth = {
+                let mut asked = self.asked.lock().unwrap();
+                asked.push((format!("{path} {node}"), after.unwrap_or(0)));
+                asked
+                    .iter()
+                    .filter(|(path, _)| path.starts_with("/peer/log/tail"))
+                    .count()
+            };
+            if path == "/peer/log/tail" {
+                assert!(after.is_some(), "{request}");
+                anyhow::ensure!((self.before)(nth), "the connection was lost");
+            }
+            crate::asyncrt::sleep(self.pause).await;
+            if self.old_followers {
+                request.as_object_mut().unwrap().remove("part");
+            }
+            let body = serde_json::to_vec(&request)?;
+            self.network.post(node, addr, path, body, deadline).await
+        })
+    }
+}
+
+/// The dead session `n0/g1` with five rows on each follower, and a node that
+/// recovers it over a disturbed network.
+async fn disturbed(
+    followers: &[&str],
+    old_followers: bool,
+    before: impl Fn(usize, &Fleet) -> bool + Send + Sync + 'static,
+) -> (Arc<Fleet>, Arc<Disturbed>, NodeLogManager) {
+    let fleet = Arc::new(Fleet::new());
+    fleet.dead_lease("n0/g1", "n0:1", followers).await;
+    for follower in followers {
+        let address = format!("{follower}:1");
+        let store = fleet.listen(follower, follower, &address);
+        acknowledge(&store, &[1, 2, 3, 4, 5]).await;
+        fleet
+            .dead_lease(&format!("{follower}/g1"), &address, &[])
+            .await;
+        fleet.expire(follower, u64::MAX / 2).await;
+    }
+    let seen = fleet.clone();
+    let disturbed = Arc::new(Disturbed {
+        network: fleet.network.clone(),
+        before: Box::new(move |nth| before(nth, &seen)),
+        old_followers,
+        pause: std::time::Duration::ZERO,
+        asked: Mutex::default(),
+    });
+    let mut manager = fleet.manager("n2/g1");
+    manager.transport = disturbed.clone();
+    (fleet, disturbed, manager)
+}
+
+impl Disturbed {
+    fn parts(&self) -> Vec<u64> {
+        let asked = self.asked.lock().unwrap();
+        let parts = asked
+            .iter()
+            .filter(|(path, _)| path.starts_with("/peer/log/tail"));
+        parts.map(|(_, after)| *after).collect()
+    }
+}
+
+/// The fragment is sealed first, and then each part holds one row here.
+#[test]
+fn a_tail_is_read_in_parts_behind_the_seal() {
+    run(async {
+        let (fleet, network, manager) = disturbed(&["f1"], false, |_, _| true).await;
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(network.asked.lock().unwrap()[0].0, "/peer/log/seal f1");
+        assert_eq!(network.parts(), [0, 1, 2, 3, 4]);
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+        assert_eq!(fleet.losses().await, [""; 0]);
+    });
+}
+
+/// During a rollout the node that recovers knows parts, and the follower not.
+#[test]
+fn a_follower_that_knows_no_parts_returns_its_whole_tail() {
+    run(async {
+        let (fleet, network, manager) = disturbed(&["f1"], true, |_, _| true).await;
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(network.parts(), [0]);
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+        assert_eq!(fleet.losses().await, [""; 0]);
+    });
+}
+
+/// Only the part that was lost is asked again.
+#[test]
+fn a_lost_part_is_asked_again_and_the_others_are_not() {
+    run(async {
+        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, _| nth != 3).await;
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(network.parts(), [0, 1, 2, 2, 3, 4]);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+    });
+}
+
+/// A new process of the follower has only the disk, and listens elsewhere.
+#[test]
+fn a_follower_that_restarts_between_two_parts_goes_on() {
+    run(async {
+        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, fleet| {
+            if nth == 3 {
+                fleet.listen("f1", "f1", "f1:1");
+            }
+            true
+        })
+        .await;
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(network.parts(), [0, 1, 2, 3, 4]);
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+        assert_eq!(fleet.losses().await, [""; 0]);
+    });
+}
+
+/// The rows that arrived prove nothing about those that did not. The pass
+/// decides nothing, and the next one sees a follower that has no fragment.
+#[test]
+fn a_follower_that_loses_its_disk_between_two_parts_certifies_nothing() {
+    run(async {
+        let (fleet, _, manager) = disturbed(&["f1"], false, |nth, fleet| {
+            if nth == 3 {
+                fleet.listen("f1", "empty", "f1:1");
+            }
+            true
+        })
+        .await;
+        let error = manager.ensure_recovered(Some("n0")).await.unwrap_err();
+        assert!(error.to_string().contains("undecided"), "{error:#}");
+        assert!(!fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [""; 0]);
+
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.losses().await, [FOLD_LOSS]);
+    });
+}
+
+/// A second complete follower stands in for one that stops in the middle.
+#[test]
+fn another_witness_takes_over_in_the_middle_of_a_tail() {
+    run(async {
+        let (fleet, network, manager) = disturbed(&["f1", "f2"], false, |nth, fleet| {
+            if nth == 4 {
+                fleet.network.0.lock().unwrap().remove("f1:1");
+            }
+            true
+        })
+        .await;
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        let asked = network.asked.lock().unwrap().clone();
+        assert!(
+            asked.contains(&("/peer/log/tail f2".into(), 4)),
+            "{asked:?}"
+        );
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+        assert_eq!(fleet.losses().await, [""; 0]);
+    });
+}
+
+/// A file that breaks after the seal has proved it is no longer a proof.
+#[test]
+#[allow(clippy::disallowed_methods)] // Damages a file of a follower's disk.
+fn a_file_that_is_damaged_between_two_parts_certifies_nothing() {
+    run(async {
+        let (fleet, _, manager) = disturbed(&["f1"], false, |nth, fleet| {
+            if nth == 3 {
+                for path in walkdir(&fleet.disk("f1")) {
+                    if path.extension().is_some_and(|ext| ext == "batch") {
+                        let mut bytes = std::fs::read(&path).unwrap();
+                        let middle = bytes.len() / 2;
+                        bytes[middle] ^= 1;
+                        std::fs::write(&path, bytes).unwrap();
+                    }
+                }
+            }
+            true
+        })
+        .await;
+        let error = manager.ensure_recovered(Some("n0")).await.unwrap_err();
+        assert!(error.to_string().contains("undecided"), "{error:#}");
+        assert!(!fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [""; 0]);
+    });
+}
+
+/// Each part arrives before the heartbeat is due, and all of them take longer
+/// than it. The claim must not wait for a part that is slow.
+/// After cnicolov/celld@88aed520.
+#[test]
+fn quick_parts_do_not_starve_the_heartbeat_of_the_claim() {
+    run(async {
+        let (fleet, network, mut manager) = disturbed(&["f1"], false, |_, _| true).await;
+        manager.transport = Arc::new(Disturbed {
+            network: network.network.clone(),
+            before: Box::new(|_| true),
+            old_followers: false,
+            pause: RECOVERY_HEARTBEAT / 4,
+            asked: Mutex::default(),
+        });
+        let started = crate::ownership_store::now_ms();
+        claimed(&fleet, "n2", 0).await;
+        let mut beat = ClaimBeat::new();
+        let mut reader = TailReader::new("f1", "f1:1", "n0/g1", true);
+        let mut rows = 0;
+        while let Some(part) = reader
+            .next(&manager, Some(&mut beat))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            rows += part.len();
+        }
+        assert_eq!(rows, 5);
+        let folded = read_record(&fleet.bucket, "n0/g1").await.unwrap().unwrap();
+        let renewed = folded.record.claimed_ms.unwrap();
+        assert!(renewed >= started + 4_000, "{renewed} after {started}");
+    });
+}
+
+/// Several rows in one part, several files, and a file larger than a part.
+/// After cnicolov/celld@88aed520.
+#[test]
+fn parts_are_bounded_and_cover_a_sealed_range_once() {
+    run(async {
+        for part_bytes in [1, 1_500, 4_096, 5_000, 1 << 20] {
+            let fleet = Fleet::new();
+            fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+            let bucket = Some(fleet.bucket.clone());
+            let mut follower = FollowerStore::new(&fleet.disk("f1"), bucket, "f1");
+            follower.part_bytes = part_bytes;
+            for batch in 0..8 {
+                let entries = (batch * 4 + 1..=batch * 4 + 4)
+                    .map(|seq| Entry {
+                        seq,
+                        cell: "c".into(),
+                        cell_epoch: 1,
+                        txid: seq,
+                        bytes: vec![seq as u8; 1024],
+                    })
+                    .collect();
+                let request = AppendReq {
+                    leader: "n0/g1".into(),
+                    epoch: 1,
+                    truncate_to: 0,
+                    entries,
+                };
+                assert!(follower.append(request).await.ok);
+            }
+            let leader = || "n0/g1".to_string();
+            let seal = SealReq {
+                leader: leader(),
+                epoch: 1,
+            };
+            let sealed = follower.seal(&seal).await.unwrap();
+            let range = TailRange {
+                fragment_epoch: sealed.fragment_epoch,
+                base: sealed.base.unwrap(),
+                end: sealed.end,
+                complete: true,
+            };
+            assert_eq!((range.fragment_epoch, range.base, range.end), (1, 0, 32));
+            let (mut after, mut seen, mut parts) = (0, Vec::new(), 0);
+            loop {
+                let request = TailWireReq::part(TailReq { leader: leader() }, after, Some(32));
+                let answer = follower.answer_tail(&request).await.unwrap();
+                // One row can be larger than a part.
+                assert!(
+                    answer.len() <= part_bytes.max(1_100) + 64,
+                    "{}",
+                    answer.len()
+                );
+                let TailReply::Part(part) = decode_tail_resp(&answer).unwrap() else {
+                    panic!("a part is never taken for a whole tail");
+                };
+                assert_eq!(part.range, range);
+                for entry in &part.entries {
+                    assert_eq!(entry.bytes, vec![entry.seq as u8; 1024]);
+                    seen.push(entry.seq);
+                }
+                after = part.through;
+                parts += 1;
+                if !part.more {
+                    break;
+                }
+            }
+            assert_eq!(seen, (1..=32).collect::<Vec<_>>());
+            let expected = match part_bytes {
+                1 | 1_500 => 32,
+                4_096 | 5_000 => parts,
+                _ => 1,
+            };
+            assert_eq!(parts, expected, "{part_bytes}");
+        }
+    });
+}
+
+/// The rows of the bundles are older than those of the followers, and a part of
+/// the tail that fails is asked again. The tail must not hide the bundles.
+/// After cnicolov/celld@88aed520.
+#[test]
+fn a_retried_tail_folds_behind_the_bundles() {
+    run(async {
+        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, _| nth != 2).await;
+        // The follower holds the rows 1 to 5 of `c`. This cell begins earlier.
+        fleet.bundle_at("n0/g1", 1, "d", &[1, 2]).await;
+        fleet.bundle_at("n0/g1", 2, "d", &[3]).await;
+        let follower = fleet.network.0.lock().unwrap()["f1:1"].1.clone();
+        for (seq, txid) in [(6, 3), (7, 4), (8, 5)] {
+            let entry = Entry {
+                seq,
+                cell: "d".into(),
+                cell_epoch: 1,
+                txid,
+                bytes: row(txid, txid),
+            };
+            let request = AppendReq {
+                leader: "n0/g1".into(),
+                epoch: 1,
+                truncate_to: 0,
+                entries: vec![entry],
+            };
+            assert!(follower.append(request).await.ok);
+        }
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(network.parts(), [0, 1, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+        assert_eq!(fleet.restorable("d").await, Ok(5));
+        assert_eq!(fleet.losses().await, [""; 0]);
+    });
+}
