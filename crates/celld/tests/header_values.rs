@@ -131,11 +131,22 @@ const ROOM_WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/anew") {
+      // The first node gives up an instance that it made without the name.
+      const id = env.ROOM.idFromName("другая").toString();
+      const room = env.ROOM.get(env.ROOM.idFromString(id));
+      return new Response(await room.stop().catch((error) => String(error)));
+    }
+    if (url.pathname === "/other") return env.ROOM.getByName("другая").fetch(request);
     const room = env.ROOM.getByName("комната");
+    if (url.pathname === "/rpc") return new Response(await room["имя"]("ж"));
     return room.fetch(request);
   },
 };
 export class Room extends DurableObject {
+  stop() { this.ctx.abort("anew"); }
+  ["имя"](word) { return this.ctx.id.name + " " + word; }
   fetch(request) {
     const names = ["cookie", "x-utf8", "x-latin1", "x-ascii", "x-cells-scope"];
     const seen = [...names.map((name) => request.headers.get(name)), this.ctx.id.name];
@@ -177,6 +188,10 @@ async fn object_on_another_node_gets_every_header() {
     }"#;
     deploy(root, config, ROOM_WORKER).await;
     let (_owner, first) = node(root, "owner").await;
+    let get = async |address: &str, path: &str| {
+        let url = format!("http://{address}{path}");
+        reqwest::get(url).await.unwrap().text().await.unwrap()
+    };
     // The first call gives the object to the first node.
     let mut failures = Vec::new();
     let mut check = |what: String, ok: bool, got: &str| {
@@ -185,12 +200,14 @@ async fn object_on_another_node_gets_every_header() {
         }
     };
     let mut second = None;
+    let mut peer = String::new();
     for side in ["owner", "peer"] {
         let address = if side == "owner" {
             first.clone()
         } else {
             let (child, address) = node(root, "peer").await;
             second = Some(child);
+            peer = address.clone();
             address
         };
         let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
@@ -216,7 +233,14 @@ async fn object_on_another_node_gets_every_header() {
                 );
             }
         }
+        let named = get(&address, "/rpc").await;
+        check(format!("{side} rpc"), named == "комната ж", &named);
     }
+
+    // The first node keeps the object, and hears its name from the second.
+    get(&first, "/anew").await;
+    let other = head(&peer, b"GET /other HTTP/1.1\r\nHost: h\r\n\r\n").await;
+    check("name".into(), other.contains(r#""другая"]"#), &other);
 
     drop(second);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
