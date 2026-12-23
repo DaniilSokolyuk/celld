@@ -7713,6 +7713,7 @@ impl NodeLogManager {
                 return false;
             }
         };
+        drop(entries);
         let rows = match celld_ltx::bundle::decode_rows(&body) {
             Ok(rows) => rows,
             Err(error) => {
