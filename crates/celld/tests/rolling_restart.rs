@@ -11,13 +11,15 @@
 //! its drain ends at the no-progress interval. The next owner must then
 //! recover the log. It must not open the cell from an empty prefix.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use celld::deploy;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 
 /// The deploy library runs in this process and takes one host runtime.
@@ -693,6 +695,59 @@ fn a_stop_signal_ends_a_node_that_waits_for_the_store() {
         let status = status.unwrap().unwrap();
         // The default action of the signal would leave no exit code.
         assert_eq!(status.code(), Some(0), "{status}");
+    });
+}
+
+/// Send requests to `address` one after another, each on a connection of its
+/// own, until the task is aborted. Count the answers by their status, and as
+/// zero the connections that the node took and then closed without an answer.
+async fn ask(address: String, answers: Arc<Mutex<BTreeMap<u16, usize>>>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let Ok(mut stream) = TcpStream::connect(&address).await else {
+            continue;
+        };
+        let request = format!("GET /0 HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n");
+        let mut reply = Vec::new();
+        let _ = stream.write_all(request.as_bytes()).await;
+        let _ = stream.read_to_end(&mut reply).await;
+        let status = String::from_utf8_lossy(&reply)
+            .split(' ')
+            .nth(1)
+            .map_or(0, |status| status.parse().unwrap());
+        *answers.lock().unwrap().entry(status).or_default() += 1;
+    }
+}
+
+/// Clients come to a node that stops for as long as its address leads to it.
+/// It refuses them until it exits, also while it makes its last writes durable:
+/// a client that is cut off cannot know that its request never ran.
+#[test]
+fn a_node_that_stops_refuses_requests_until_it_exits() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let answers = Arc::<Mutex<BTreeMap<u16, usize>>>::default();
+        for turn in 0..4 {
+            let node = Node::start(root.path(), &format!("n{turn}")).await;
+            let clients: Vec<_> = (0..12)
+                .map(|_| tokio::spawn(ask(node.address.clone(), answers.clone())))
+                .collect();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            node.stop().await;
+            for client in clients {
+                client.abort();
+            }
+        }
+        let answers = answers.lock().unwrap();
+        println!("answers by status, 0 is none: {answers:?}");
+        assert!(
+            answers[&503] > 0,
+            "nobody came while it stopped: {answers:?}"
+        );
+        // The listener itself closes between two system calls.
+        let cut = answers.get(&0).copied().unwrap_or_default();
+        assert!(cut <= 1, "cut off: {answers:?}");
     });
 }
 

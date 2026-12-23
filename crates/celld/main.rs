@@ -62,6 +62,10 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// continues after this bound, so durability and resident activity still use
 /// the complete shutdown grace.
 const CONNECTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the exit waits for the public connections that it accepted last.
+/// Their requests are refused without any work, so only a client that opened a
+/// connection and sent nothing takes this long.
+const LAST_REFUSAL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Retry a failed shutdown accept quickly enough to keep peer and health
 /// traffic available, then reduce repeated error work while the listener is
@@ -3186,12 +3190,80 @@ struct ShutdownConnection {
     recovered_after_error: bool,
 }
 
+/// The next connection, or `None` when `stop` is signalled and none waits.
+async fn accept_until(
+    listener: &tokio::net::TcpListener,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>> {
+    celld::asyncrt::select_biased! {
+        "a client that already waits in the queue is answered before the listener closes";
+        accepted = listener.accept() => Some(accepted),
+        _ = stop.changed() => None,
+    }
+}
+
+/// Close the listener and return the connections which its queue still held.
+/// The kernel resets those that nobody accepted. The socket leaves the reactor
+/// first, so a client has only the time between two system calls to join them.
+fn close_listener(listener: tokio::net::TcpListener) -> Vec<tokio::net::TcpStream> {
+    let mut last = Vec::new();
+    if let Ok(listener) = listener.into_std() {
+        while let Ok((stream, _)) = listener.accept() {
+            last.push(stream);
+        }
+    }
+    last.into_iter()
+        .filter_map(|stream| {
+            stream.set_nonblocking(true).ok()?;
+            tokio::net::TcpStream::from_std(stream).ok()
+        })
+        .collect()
+}
+
+/// Refuse public requests from the end of the drain to the exit.
+///
+/// The process still makes its last writes durable then, which takes as long as
+/// the bucket does, and its listener is open. A connection that nobody serves
+/// waits all that time and is reset at the exit. Its client cannot tell that
+/// from a request which ran, so it must not send a write again. A refusal says
+/// that nothing ran.
+///
+/// This ends when `acceptor` has closed the public listener and every
+/// connection is answered.
+async fn refuse_until_exit(
+    mut accepted: mpsc::Receiver<ShutdownConnection>,
+    mut refusals: FuturesUnordered<ConnectionFuture>,
+    refuse: impl Fn(tokio::net::TcpStream) -> ConnectionFuture,
+    mut acceptor: tokio::task::JoinHandle<()>,
+) {
+    // A peer gets no answer. This node released its cells and closes its log,
+    // so it must not accept a call or acknowledge an append.
+    let mut unanswered = Vec::new();
+    loop {
+        celld::asyncrt::select! {
+            Some(connection) = accepted.recv() => match connection.surface {
+                HttpSurface::Public => {
+                    refusals.push(refuse(connection.stream));
+                    let _ = connection.received.send(());
+                }
+                HttpSurface::Internal | HttpSurface::Recovery => unanswered.push(connection),
+            },
+            Some(()) = refusals.next(), if !refusals.is_empty() => {}
+            _ = &mut acceptor => break,
+        }
+    }
+    while refusals.next().await.is_some() {}
+}
+
+/// Accept connections for the shutdown loop until `stop` is signalled. The
+/// listener is closed when the task ends.
 fn spawn_shutdown_acceptor(
     listener: tokio::net::TcpListener,
     surface: HttpSurface,
     connections: mpsc::Sender<ShutdownConnection>,
+    mut stop: watch::Receiver<bool>,
     #[cfg(all(test, celld_internal_tests))] mut fail_next_for_test: bool,
-) {
+) -> tokio::task::JoinHandle<()> {
     // Shutdown selects finish whenever a timer, request, or actor message
     // wins. Keep each listener's accept and retry waits in one task so those
     // unrelated events cannot cancel a wait or reset its retry delay.
@@ -3205,10 +3277,10 @@ fn spawn_shutdown_acceptor(
             let inject_failure = std::mem::take(&mut fail_next_for_test);
             #[cfg(all(test, celld_internal_tests))]
             let accepted = if inject_failure {
-                Err(std::io::Error::new(
+                Some(Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionAborted,
                     "injected listener accept failure during shutdown",
-                ))
+                )))
             } else if std::mem::take(&mut connect_after_failure_for_test) {
                 let retry_address = listener
                     .local_addr()
@@ -3221,12 +3293,15 @@ fn spawn_shutdown_acceptor(
                 *SHUTDOWN_ACCEPT_FAILURE_CLIENT
                     .lock()
                     .expect("lock the shutdown accept failure test connection") = Some(connection);
-                listener.accept().await
+                Some(listener.accept().await)
             } else {
-                listener.accept().await
+                accept_until(&listener, &mut stop).await
             };
             #[cfg(not(all(test, celld_internal_tests)))]
-            let accepted = listener.accept().await;
+            let accepted = accept_until(&listener, &mut stop).await;
+            let Some(accepted) = accepted else {
+                break;
+            };
             match accepted {
                 Ok((stream, _)) => {
                     if recovering {
@@ -3272,7 +3347,21 @@ fn spawn_shutdown_acceptor(
                 }
             }
         }
-    });
+        for stream in close_listener(listener) {
+            let (received, wait_until_received) = oneshot::channel();
+            let connection = ShutdownConnection {
+                stream,
+                surface,
+                received,
+                #[cfg(all(test, celld_internal_tests))]
+                recovered_after_error: false,
+            };
+            if connections.send(connection).await.is_err() {
+                return;
+            }
+            let _ = wait_until_received.await;
+        }
+    })
 }
 
 fn serve_http_connection(
@@ -5032,6 +5121,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // it could serve a health response or authenticated peer request.
     let (drain_connection_tx, drain_connection) = watch::channel(false);
     let mut drain_connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
+    // A public connection carries one request from now on, whose refusal closes
+    // it. Its watch is never signalled: that would close a connection whose
+    // request is still on the way, and the client could not tell that from a
+    // request which ran.
+    let (_refusal_tx, refusal) = watch::channel(false);
+    let mut refusals: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
+    let (stop_accepting_tx, stop_accepting) = watch::channel(false);
     // Each acceptor waits until this loop receives its previous connection.
     // One surface therefore cannot occupy both slots and block the other.
     let (shutdown_connection_tx, mut shutdown_connection_rx) = mpsc::channel(2);
@@ -5042,34 +5138,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         shutdown_accept_failure_test_active,
         "listener failure armed",
     );
-    #[cfg(all(test, celld_internal_tests))]
-    {
-        spawn_shutdown_acceptor(
-            listener,
-            HttpSurface::Public,
-            shutdown_connection_tx.clone(),
-            shutdown_accept_failure_test_active,
-        );
-        spawn_shutdown_acceptor(
-            internal_listener,
-            HttpSurface::Internal,
-            shutdown_connection_tx,
-            false,
-        );
-    }
-    #[cfg(not(all(test, celld_internal_tests)))]
-    {
-        spawn_shutdown_acceptor(
-            listener,
-            HttpSurface::Public,
-            shutdown_connection_tx.clone(),
-        );
-        spawn_shutdown_acceptor(
-            internal_listener,
-            HttpSurface::Internal,
-            shutdown_connection_tx,
-        );
-    }
+    let public_acceptor = spawn_shutdown_acceptor(
+        listener,
+        HttpSurface::Public,
+        shutdown_connection_tx.clone(),
+        stop_accepting.clone(),
+        #[cfg(all(test, celld_internal_tests))]
+        shutdown_accept_failure_test_active,
+    );
+    spawn_shutdown_acceptor(
+        internal_listener,
+        HttpSurface::Internal,
+        shutdown_connection_tx,
+        stop_accepting,
+        #[cfg(all(test, celld_internal_tests))]
+        false,
+    );
     // The disk of this node goes with its pod, so a stop first recovers the
     // logs of dead sessions that need it. The listeners stay open meanwhile:
     // the recovery, here or on a peer, asks this node for the rows.
@@ -5222,12 +5306,18 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     let Some(connection) = connection else {
                         anyhow::bail!("shutdown listener tasks stopped during pre-drain");
                     };
-                    drain_connections.push(serve_http_connection(
+                    let (served, close) = match connection.surface {
+                        HttpSurface::Public => (&mut refusals, &refusal),
+                        HttpSurface::Internal | HttpSurface::Recovery => {
+                            (&mut drain_connections, &drain_connection)
+                        }
+                    };
+                    served.push(serve_http_connection(
                         connection.stream,
                         connection.surface,
                         app.clone(),
                         shutdown_tx.clone(),
-                        drain_connection.clone(),
+                        close.clone(),
                         connection_grace,
                     ));
                     #[cfg(all(test, celld_internal_tests))]
@@ -5237,6 +5327,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     let _ = connection.received.send(());
                 }
                 Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
+                Some(_) = refusals.next(), if !refusals.is_empty() => {}
                 Some(_) = connections.next(), if !connections.is_empty() => {}
                 call = do_call_rx.recv() => {
                     let Some(call) = call else {
@@ -5449,17 +5540,24 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     let Some(connection) = connection else {
                         anyhow::bail!("shutdown listener tasks stopped during drain");
                     };
-                    drain_connections.push(serve_http_connection(
+                    let (served, close) = match connection.surface {
+                        HttpSurface::Public => (&mut refusals, &refusal),
+                        HttpSurface::Internal | HttpSurface::Recovery => {
+                            (&mut drain_connections, &drain_connection)
+                        }
+                    };
+                    served.push(serve_http_connection(
                         connection.stream,
                         connection.surface,
                         app.clone(),
                         shutdown_tx.clone(),
-                        drain_connection.clone(),
+                        close.clone(),
                         connection_grace,
                     ));
                     let _ = connection.received.send(());
                 }
                 Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
+                Some(_) = refusals.next(), if !refusals.is_empty() => {}
                 Some(_) = connections.next(), if !connections.is_empty() => {}
                 call = do_call_rx.recv() => {
                     let Some(call) = call else {
@@ -5555,6 +5653,24 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     }
     let _ = connection_drain_tx.send(true);
     let _ = drain_connection_tx.send(true);
+    let refusing = tokio::spawn(refuse_until_exit(
+        shutdown_connection_rx,
+        refusals,
+        {
+            let (app, shutdown) = (app.clone(), shutdown_tx.clone());
+            move |stream| {
+                serve_http_connection(
+                    stream,
+                    HttpSurface::Public,
+                    app.clone(),
+                    shutdown.clone(),
+                    refusal.clone(),
+                    connection_grace,
+                )
+            }
+        },
+        public_acceptor,
+    ));
     // Release the token whether or not the drain completed: the process is
     // about to exit either way, and the next donor must not wait out the TTL.
     // The connection flush below needs nothing from the token, so releasing
@@ -5765,6 +5881,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         shutdown_accept_failure_test_active,
         "local durability shutdown finished",
     );
+    // From here a new connection is refused by the kernel, which says as plainly
+    // as our own refusal that nothing ran.
+    let _ = stop_accepting_tx.send(true);
+    before_process_deadline(
+        process_deadline,
+        tokio::time::timeout(LAST_REFUSAL_GRACE, refusing),
+    )
+    .await;
     // Exit without unwinding. Returning from here drops the tokio runtime
     // and the V8 platform underneath tasks and isolates that are still
     // alive -- on a deadline-cut drain that teardown segfaults (status 139
