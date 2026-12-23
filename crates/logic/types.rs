@@ -1241,6 +1241,11 @@ pub enum Effect {
         epoch: Epoch,
         scheduled_ms: i64,
     },
+    /// End the handler of a firing that the core has given up.
+    AbortAlarm {
+        op: OpId,
+        cell: CellId,
+    },
     Complete {
         request: RequestId,
         result: Result<Route, RequestError>,
