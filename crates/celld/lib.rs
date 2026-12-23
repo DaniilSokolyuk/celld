@@ -98,6 +98,7 @@ pub(crate) mod r2_store;
 pub mod replication;
 pub mod runtime;
 pub(crate) mod secret_bindings;
+mod session_disk;
 pub mod startup;
 pub(crate) mod statement_limit;
 pub mod storage;

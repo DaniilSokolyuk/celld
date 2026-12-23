@@ -3280,3 +3280,224 @@ fn a_disk_that_does_not_tell_its_free_space_costs_no_budget() {
     assert!(budget.take(60, 0, &root.path().join("absent")).is_err());
     assert!(budget.take(100, 0, root.path()).is_ok());
 }
+
+/// The disk of `n2`, whose session `n2/g0` led a log that the follower `f1` had,
+/// and was killed. `f1` never comes back.
+struct Crashed {
+    fleet: Fleet,
+}
+
+impl Crashed {
+    /// The bucket has the first two rows of `c`, and the disk the rows 1 to 5.
+    async fn new() -> Self {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n2/g0", "n2:1", &["f1"]).await;
+        fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        fleet.foreign("c", &[(1, 2)]).await;
+        let crashed = Self { fleet };
+        crashed.owner("c", "n2", 1).await;
+        crashed.files("c", 1, 1..=5);
+        let before = crashed.fleet.manager("n2/g0");
+        before.ltx.session_disk.begin("n2/g0");
+        crashed
+    }
+
+    async fn owner(&self, cell: &str, node: &str, epoch: u64) {
+        let body = serde_json::json!({ "node": node, "epoch": epoch });
+        let key = format!("cells/{cell}/own.json");
+        let body = serde_json::to_vec(&body).unwrap();
+        self.fleet.bucket.put(&key, body).await.unwrap();
+    }
+
+    fn file(&self, cell: &str, epoch: u64, name: &str) -> PathBuf {
+        let directory = format!("cells-n2/{cell}/ltx/e{epoch}/.db.sqlite-litestream/ltx/0");
+        self.fleet.disk(&directory).join(name)
+    }
+
+    #[allow(clippy::disallowed_methods)] // Writes the disk of a node that is not there.
+    fn files(&self, cell: &str, epoch: u64, txids: std::ops::RangeInclusive<u64>) {
+        for txid in txids {
+            let path = self.file(cell, epoch, &format!("{txid:016x}-{txid:016x}.ltx"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, page_row(txid)).unwrap();
+        }
+    }
+
+    /// Start `session` on the disk of `n2`, in a moment or after the grace.
+    async fn recovers(&self, session: &str, waited: bool) -> anyhow::Result<()> {
+        let mut manager = self.fleet.manager("n2/g1");
+        manager.session = session.into();
+        manager.node = split_node(session).into();
+        if !waited {
+            manager.assumed_silence_ms = 0;
+        }
+        manager.ensure_predecessors_recovered().await
+    }
+}
+
+/// The process ended, and the machine ran on. The disk has every row that was
+/// acknowledged, so nobody has to wait for the follower.
+#[test]
+#[allow(clippy::disallowed_methods)] // Leaves a file of a cut write.
+fn a_node_that_was_killed_finds_its_rows_on_its_own_disk() {
+    run(async {
+        let crashed = Crashed::new().await;
+        // A write that the kill has cut never got its name.
+        std::fs::write(
+            crashed.file("c", 1, "0000000000000006-0000000000000006.ltx.tmp"),
+            b"cut",
+        )
+        .unwrap();
+        // A facet lies at the name of its cell.
+        crashed.files("c/f", 1, 1..=3);
+        crashed.recovers("n2/g1", false).await.unwrap();
+        assert!(crashed.fleet.sealed("n2").await);
+        assert_eq!(crashed.fleet.losses().await, [""; 0]);
+        assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
+        assert_eq!(crashed.fleet.restorable("c/f").await, Ok(3));
+        // From now on the disk belongs to the new session.
+        let session = crashed.fleet.manager("n2/g2").ltx.session_disk.read();
+        assert_eq!(session.unwrap().session, "n2/g1");
+    });
+}
+
+/// A disk that proves nothing: the rows that it has are kept, the follower gets
+/// its time, and the loss is on record.
+#[test]
+#[allow(clippy::disallowed_methods)] // Damages the disk of a node that is not there.
+fn an_own_disk_without_a_proof_gives_its_rows_and_the_loss_is_recorded() {
+    run(async {
+        for (what, kept) in [
+            ("no session", 5),
+            ("another session", 5),
+            ("another boot", 5),
+            ("a damaged row", 3),
+            ("a missing row", 3),
+            ("a stopped cell", 5),
+            ("no disk", 2),
+        ] {
+            let crashed = Crashed::new().await;
+            let disk = crashed.fleet.disk("cells-n2");
+            let session = disk.join("session.json");
+            let row = crashed.file("c", 1, "0000000000000004-0000000000000004.ltx");
+            match what {
+                "no session" => std::fs::remove_file(&session).unwrap(),
+                "another session" => {
+                    let before = crashed.fleet.manager("n2/g9");
+                    before.ltx.session_disk.begin("n2/g9");
+                }
+                "another boot" => {
+                    let text = std::fs::read(&session).unwrap();
+                    let mut text: serde_json::Value = serde_json::from_slice(&text).unwrap();
+                    text["boot"] = "another".into();
+                    std::fs::write(&session, text.to_string()).unwrap();
+                }
+                "a damaged row" => std::fs::write(&row, b"damaged").unwrap(),
+                "a missing row" => std::fs::remove_file(&row).unwrap(),
+                "a stopped cell" => {
+                    crashed.owner("gone", "n2", 1).await;
+                    let before = crashed.fleet.manager("n2/g0");
+                    before.ltx.session_disk.begin("n2/g0");
+                    before
+                        .ltx
+                        .session_disk
+                        .stopped(crate::session_disk::Stopped {
+                            cell: "gone".into(),
+                            epoch: 1,
+                            through: 7,
+                        });
+                }
+                _ => std::fs::remove_dir_all(&disk).unwrap(),
+            }
+            let waits = crashed.recovers("n2/g1", false).await.unwrap_err();
+            assert!(waits.to_string().contains("undecided"), "{what}: {waits:#}");
+            assert_eq!(crashed.fleet.losses().await, [""; 0], "{what}");
+            crashed.recovers("n2/g1", true).await.unwrap();
+            assert_eq!(
+                crashed.fleet.losses().await,
+                ["log/n2/g0.e1.loss.json"],
+                "{what}"
+            );
+            assert_eq!(crashed.fleet.restorable("c").await, Ok(kept), "{what}");
+            let (loss, _) = crashed
+                .fleet
+                .bucket
+                .get("log/n2/g0.e1.loss.json")
+                .await
+                .unwrap()
+                .unwrap();
+            let loss: serde_json::Value = serde_json::from_slice(&loss).unwrap();
+            assert_eq!(loss["own_disk_rows"], kept - 2, "{what}");
+        }
+    });
+}
+
+/// A stopped cell is no gap when its rows arrived since, or lie here. A cell
+/// that went on elsewhere with all its rows is none either.
+#[test]
+fn a_cell_that_left_nothing_behind_does_not_spoil_the_own_disk() {
+    run(async {
+        let crashed = Crashed::new().await;
+        let before = crashed.fleet.manager("n2/g0");
+        before.ltx.session_disk.begin("n2/g0");
+        for (cell, through) in [("arrived", 2), ("c", 5)] {
+            before
+                .ltx
+                .session_disk
+                .stopped(crate::session_disk::Stopped {
+                    cell: cell.into(),
+                    epoch: 1,
+                    through,
+                });
+        }
+        crashed.owner("given", "n3", 2).await;
+        for cell in ["arrived", "given"] {
+            crashed.fleet.foreign(cell, &[(1, 2)]).await;
+        }
+        crashed.files("given", 1, 1..=2);
+        crashed.recovers("n2/g1", false).await.unwrap();
+        assert_eq!(crashed.fleet.losses().await, [""; 0]);
+        assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
+    });
+}
+
+/// The record names another node, or a later epoch, and the bucket lacks rows.
+/// They are not added to a cell that went on, and are not passed over in
+/// silence. A cell that was released since has no other rows.
+#[test]
+fn rows_of_a_cell_that_went_on_are_a_loss_and_no_upload() {
+    run(async {
+        for (owner, epoch, taken) in [
+            ("n3", 2, false),
+            ("n3", 1, false),
+            ("n2", 2, false),
+            ("", 1, true),
+        ] {
+            let what = format!("{owner} at {epoch}");
+            let crashed = Crashed::new().await;
+            crashed.owner("moved", owner, epoch).await;
+            crashed.files("moved", 1, 1..=3);
+            let first = crashed.recovers("n2/g1", false).await;
+            assert_eq!(first.is_ok(), taken, "{what}: {first:?}");
+            if !taken {
+                crashed.recovers("n2/g1", true).await.unwrap();
+            }
+            assert_eq!(crashed.fleet.losses().await.is_empty(), taken, "{what}");
+            let keys = crashed.fleet.keys("cells/moved/ltx/").await;
+            assert_eq!(keys.is_empty(), !taken, "{what}: {keys:?}");
+            assert_eq!(crashed.fleet.restorable("c").await, Ok(5), "{what}");
+        }
+    });
+}
+
+/// The name of a node can change on the same disk. The disk names its session.
+#[test]
+fn a_node_with_a_new_name_recovers_the_last_session_of_its_disk() {
+    run(async {
+        let crashed = Crashed::new().await;
+        crashed.recovers("n9/g1", false).await.unwrap();
+        assert!(crashed.fleet.sealed("n2").await);
+        assert_eq!(crashed.fleet.losses().await, [""; 0]);
+        assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
+    });
+}

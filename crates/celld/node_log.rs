@@ -51,6 +51,7 @@ use tail_reader::{LegacyTail, TailReader};
 mod bundle_reader;
 mod fragment;
 mod last_copy;
+mod own_disk;
 mod recovery_fold;
 mod recovery_progress;
 mod recovery_spool;
@@ -4098,6 +4099,8 @@ pub struct NodeLogManager {
     follower_asks_file: Option<PathBuf>,
     /// See [`Self::with_own_address`].
     own_address: Option<String>,
+    /// What the disk of this node holds of its last session.
+    own_disk: Mutex<Option<(String, Arc<own_disk::OwnDisk>)>>,
     /// The disk that the recoveries of this node may use.
     scratch: Arc<scratch::Budget>,
     /// All silence that this process has counted. A boot that still counts
@@ -4653,6 +4656,7 @@ impl NodeLogManager {
             boot_address: Mutex::default(),
             follower_asks_file: None,
             own_address: None,
+            own_disk: Mutex::default(),
             scratch: Arc::new(scratch::Budget::from_env()),
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
             epoch_blocked_since: Mutex::default(),
@@ -4789,6 +4793,18 @@ impl NodeLogManager {
         } else if self.bucket.get(&lease_key(&self.node)).await?.is_none() {
             declare_absent_lease(&self.bucket, &self.node, &self.node).await?;
         }
+        // A node that got another name keeps its disk, and that disk can prove what
+        // the session under the old name acknowledged. Only until this process
+        // writes to it.
+        if let Some(last) = self.ltx.session_disk.read() {
+            if split_node(&last.session) != self.node {
+                info!(
+                    session = last.session,
+                    "recovering the last session of this disk"
+                );
+                self.recover_as(&last.session, RecoverMode::Boot).await?;
+            }
+        }
         // The install about to follow erases the record's only pointer to
         // the predecessor generation, and no GC path can rediscover a
         // sealed subtree with no pointer: the boot is
@@ -4798,6 +4814,10 @@ impl NodeLogManager {
         if let Err(error) = self.gc_stale_generation_bundles().await {
             warn!(%error, "stale-generation bundle GC failed; retried at the next restart");
         }
+        *self.own_disk.lock().unwrap() = None;
+        // The rows of the last session are in the bucket, and this one has
+        // opened no cell yet.
+        self.ltx.session_disk.begin(&self.session);
         self.predecessors_clean.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -5737,6 +5757,16 @@ impl NodeLogManager {
                 source.witness = false;
             }
             let copied_bytes: u64 = sources.iter().map(TailSource::copied_bytes).sum();
+            // Without a complete follower this disk decides, when the session ran
+            // on it. Then nobody has to come back.
+            let mut own_disk = None;
+            if may_have_fleet_acks && !record.ensemble.is_empty() && complete_witnesses == 0 {
+                own_disk = self.own_disk(dead, &mut beat).await?;
+                if own_disk.as_ref().is_some_and(|disk| disk.complete) {
+                    complete_witnesses += 1;
+                    unread = None;
+                }
+            }
             let members_ms = mono_ms().saturating_sub(pass_started);
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
             // credit, so this marker without a complete witness means that
@@ -5779,7 +5809,8 @@ impl NodeLogManager {
                     )
                 }
                 log_tier::FoldVerdict::DeclareLoss => {
-                    self.declare_epoch_loss(dead, &record, LossCause::Recovery)
+                    let rows = own_disk.as_ref().map_or(0, |disk| disk.rows());
+                    self.declare_epoch_loss(dead, &record, LossCause::Recovery, rows)
                         .await?;
                 }
             }
@@ -5916,6 +5947,10 @@ impl NodeLogManager {
             let has_witness = complete_witnesses > 0;
             let mut tail_parts = 0_u64;
             let mut witnessed = false;
+            if let Some(disk) = &own_disk {
+                fold.take_own_disk(disk).await?;
+                witnessed = disk.complete;
+            }
             let mut skipped = Vec::new();
             for mut source in sources {
                 if witnessed || has_witness && !source.witness {
@@ -6032,6 +6067,7 @@ impl NodeLogManager {
                     windows = window_count,
                     tail_parts,
                     copied_bytes,
+                    own_disk_rows = own_disk.map_or(0, |disk| disk.rows()),
                     gathered_bytes = fold.gathered_bytes,
                     spooled_bytes = fold.spooled_bytes,
                     bundles_ms,
@@ -7767,6 +7803,7 @@ impl NodeLogManager {
         leader: &str,
         record: &log_tier::LogRecord,
         cause: LossCause,
+        own_disk_rows: usize,
     ) -> anyhow::Result<()> {
         let (cause, note) = match cause {
             LossCause::Recovery => (
@@ -7788,6 +7825,9 @@ impl NodeLogManager {
             "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
             "cause": cause,
             "note": note,
+            // Rows that this node took from its own disk. Nothing proves that
+            // they were the last ones.
+            "own_disk_rows": own_disk_rows,
         });
         let key = format!("log/{leader}.e{}.loss.json", record.epoch);
         if !self.create_loss_record(&key, &loss).await? {
@@ -8070,7 +8110,7 @@ impl NodeLogManager {
                     }
                     shipper.retire("a fold declares the loss of the log epoch");
                 }
-                self.declare_epoch_loss(&self.session, &record, LossCause::Fold)
+                self.declare_epoch_loss(&self.session, &record, LossCause::Fold, 0)
                     .await?;
             }
         }

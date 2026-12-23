@@ -236,6 +236,18 @@ Recovery has these limits:
   Another node, a node of another fleet, or a service that is not celld can
   answer at the address of a replaced follower. celld does not take that for an
   answer of the follower, which then counts as one that it cannot reach.
+- A node that starts again on its own disk needs no follower for the log of its
+  last session when only the process ended. Each write was in a file on that
+  disk before a follower got it, and the file stays until the layout of the
+  cell in the bucket has its rows. `session.json` in the data directory names
+  the session and the boot of the machine; when both are the same, recovery
+  takes the missing rows from the disk and records no loss. After a restart of
+  the machine, with a damaged or missing file, or on a disk that an older
+  release left, nothing proves that the rows are complete: recovery waits for
+  the followers as described below, then takes the rows that the disk has, up
+  to the first gap, and records the loss with their number (`own_disk_rows`).
+  Rows of a cell that another node, or a later epoch, has since are not
+  uploaded, and when the bucket lacks them the disk proves nothing.
 - Recovery gives up on a follower that it cannot reach three lease lifetimes (at
   least 20 seconds) after the follower's lease expired. If the follower has no
   lease record, the same time counts from the expiry of the dead node's own

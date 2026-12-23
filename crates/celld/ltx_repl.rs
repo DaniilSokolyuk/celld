@@ -990,6 +990,13 @@ fn percell_coverage(handle: &Cell) -> u64 {
     )
 }
 
+/// The transactions of one cell epoch that lie on this disk, in order.
+pub(crate) struct LocalRows {
+    pub cell: String,
+    pub epoch: u64,
+    pub files: Vec<(u64, PathBuf)>,
+}
+
 /// The rows of one cell epoch that a recovery uploads: [`LtxRepl::chain_rows`].
 #[derive(Debug)]
 pub(crate) struct Chain {
@@ -1326,6 +1333,8 @@ pub async fn scan_epochs(
 pub struct LtxRepl {
     /// Local root: cell dbs live at `watch/<cell>/ltx/e<epoch>/db.sqlite`.
     watch: PathBuf,
+    /// What this disk proves about the session that runs on it.
+    pub(crate) session_disk: crate::session_disk::SessionDisk,
     /// The object-metadata name for an LTX header timestamp. Azure refuses
     /// a hyphen in a metadata name, so the fleet bucket's dialect picks it.
     timestamp_metadata_key: TimestampMetadataKey,
@@ -1691,6 +1700,7 @@ impl LtxRepl {
             region,
             credentials,
             store,
+            session_disk: crate::session_disk::SessionDisk::new(watch, ltx_host.filesystem()),
             ltx_host,
             vfs_name,
             cells,
@@ -1977,7 +1987,7 @@ impl LtxRepl {
 
     /// How far a restore of this cell epoch reaches without a break, listed
     /// now, and remembered. A failed listing is an error, not zero.
-    async fn listed_txid(&self, cell: &str, epoch: u64) -> anyhow::Result<u64> {
+    pub(crate) async fn listed_txid(&self, cell: &str, epoch: u64) -> anyhow::Result<u64> {
         let txid = self
             .client_for(cell, epoch)
             .chain_txid_all_levels()
@@ -2032,6 +2042,72 @@ impl LtxRepl {
             through: hole.after,
             hole: Some(hole),
         })
+    }
+
+    /// The rows of every cell epoch on this disk, and whether every directory
+    /// could be read. The files of a stream lie at its name, and the name of a
+    /// facet has the name of its cell before a slash.
+    pub(crate) fn local_rows(&self) -> (Vec<LocalRows>, bool) {
+        let filesystem = self.ltx_host.filesystem();
+        let mut found = Vec::new();
+        let mut readable = true;
+        let mut directories = vec![(self.watch.clone(), String::new())];
+        while let Some((directory, stream)) = directories.pop() {
+            let entries = match filesystem.read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    warn!(path = %directory.display(), %error, "a local directory cannot be read");
+                    readable = false;
+                    continue;
+                }
+            };
+            for entry in entries.into_iter().filter(|entry| entry.is_dir) {
+                let Some(name) = entry.file_name.to_str() else {
+                    continue;
+                };
+                let epoch = name.strip_prefix('e').and_then(|epoch| epoch.parse().ok());
+                let epoch = epoch.filter(|_| directory.ends_with("ltx"));
+                let cell = stream.strip_suffix("/ltx");
+                if let (Some(epoch), Some(cell)) = (epoch, cell) {
+                    let meta = Db::meta_path_for_path(entry.path.join("db.sqlite"));
+                    let level = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
+                    match filesystem.read_dir(Path::new(&level)) {
+                        Ok(files) => {
+                            let file = |file: celld_ltx::HostDirEntry| {
+                                let name = file.file_name.to_string_lossy();
+                                let (min, max) = celld_ltx::ltx::parse_filename(&name).ok()?;
+                                (min == max).then_some((max.0, file.path))
+                            };
+                            let mut files: Vec<_> = files.into_iter().filter_map(file).collect();
+                            files.sort_unstable();
+                            found.push(LocalRows {
+                                cell: cell.to_string(),
+                                epoch,
+                                files,
+                            });
+                            continue;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            warn!(path = level, %error, "a local directory cannot be read");
+                            readable = false;
+                        }
+                    }
+                }
+                // The logs of other nodes, and the metadata of a database.
+                if name.starts_with('.') || stream.is_empty() && name == "peerlog" {
+                    continue;
+                }
+                let stream = if stream.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{stream}/{name}")
+                };
+                directories.push((entry.path, stream));
+            }
+        }
+        (found, readable)
     }
 
     /// A scratch file on the disk of the cells, which ends with its handle.
@@ -3739,6 +3815,7 @@ impl LtxRepl {
     /// carried those rows, and no fold will credit it now, so the deletion
     /// credits the ending's acknowledged bound.
     fn forget_deleted_tails(&self, cell: &str) {
+        self.session_disk.deleted(cell);
         let below = format!("{cell}/");
         self.dirty_tails.lock().unwrap().retain(|stream, epochs| {
             let deleted = stream == cell || stream.starts_with(&below);
@@ -3882,6 +3959,15 @@ impl LtxRepl {
             .load(Ordering::SeqCst)
             .max(handle.durable_txid.load(Ordering::SeqCst));
         let covered = percell_coverage(handle);
+        // A round that is out can still be acknowledged, after the files are gone.
+        let through = handle.submitted_txid.load(Ordering::SeqCst).max(acked);
+        if through > covered {
+            self.session_disk.stopped(crate::session_disk::Stopped {
+                cell: cell.to_string(),
+                epoch,
+                through,
+            });
+        }
         if acked > covered {
             let mut tails = self.dirty_tails.lock().unwrap();
             let epochs = tails.entry(cell.to_string()).or_default();

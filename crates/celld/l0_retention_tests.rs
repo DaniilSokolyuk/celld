@@ -1021,6 +1021,8 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         let node = Node::start(CELL).await;
         let top = node.write(1..=3);
         let handle = node.handle();
+        // The background loop must not upload the cell first.
+        handle.syncing.store(true, Ordering::SeqCst);
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let capture = |max_bytes| {
             let work = vec![((node.cell.clone(), node.epoch), handle.clone())];
