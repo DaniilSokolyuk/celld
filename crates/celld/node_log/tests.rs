@@ -3726,3 +3726,132 @@ fn the_grace_of_a_follower_can_only_be_raised() {
         }
     });
 }
+
+/// The tail of the follower is on this node when the bucket fails, and the
+/// follower leaves. The next pass has everything that it needs.
+#[test]
+fn a_pass_that_fails_after_the_copy_does_not_need_the_follower_again() {
+    run(async {
+        let (fleet, network, manager) = disturbed(&["f1"], |_, _| true).await;
+        // The bundles are read after the copy.
+        let bundle = "log/n0/g1/bundle/e1-1.ltxb";
+        fleet.bucket.put(bundle, b"damaged".to_vec()).await.unwrap();
+        manager.ensure_recovered(Some("n0")).await.unwrap_err();
+        assert_eq!(network.parts(), [0, 1, 2, 3, 4]);
+        assert!(manager.scratch.used() > 0);
+
+        fleet.network.0.lock().unwrap().clear();
+        // A second failure costs nothing either.
+        manager.ensure_recovered(Some("n0")).await.unwrap_err();
+        fleet.bucket.delete(bundle).await.unwrap();
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(
+            network.asked.lock().unwrap().len(),
+            6,
+            "nobody was asked again"
+        );
+        // The disk is free again.
+        assert_eq!(manager.scratch.used(), 0);
+    });
+}
+
+/// The copy counts against the disk of all recoveries, so it goes when another
+/// node recovers the log, or when the log has another epoch.
+#[test]
+fn a_copy_of_a_tail_goes_when_this_node_has_no_use_for_it() {
+    run(async {
+        for what in ["sealed", "claimed", "lost beat", "epoch"] {
+            let (fleet, _, manager) = disturbed(&["f1"], |_, _| true).await;
+            let bundle = "log/n0/g1/bundle/e1-1.ltxb";
+            fleet.bucket.put(bundle, b"damaged".to_vec()).await.unwrap();
+            manager.ensure_recovered(Some("n0")).await.unwrap_err();
+            manager.drop_old_tail_copies().await;
+            assert!(
+                manager.scratch.used() > 0,
+                "{what}: this node still has the claim"
+            );
+            match what {
+                "sealed" => {
+                    fleet.bucket.delete(bundle).await.unwrap();
+                    claimed(&fleet, "n3", 60_000).await;
+                    fleet
+                        .manager("n3/g1")
+                        .ensure_recovered(Some("n0"))
+                        .await
+                        .unwrap();
+                    assert!(fleet.sealed("n0").await);
+                    manager.drop_old_tail_copies().await;
+                }
+                "claimed" => {
+                    claimed(&fleet, "n3", 0).await;
+                    manager.drop_old_tail_copies().await;
+                }
+                "lost beat" => {
+                    claimed(&fleet, "n3", 0).await;
+                    let mut beat = ClaimBeat::new();
+                    beat.due_mono_ms = 0;
+                    manager.beat_claim("n0/g1", &mut beat).await.unwrap_err();
+                }
+                _ => {
+                    let copy = manager.tail_copies.lock().unwrap().remove("n0/g1").unwrap();
+                    let mut copy = Arc::into_inner(copy).unwrap();
+                    copy.epoch = 7;
+                    let copy = Arc::new(copy);
+                    manager
+                        .tail_copies
+                        .lock()
+                        .unwrap()
+                        .insert("n0/g1".into(), copy);
+                    fleet.bucket.delete(bundle).await.unwrap();
+                    manager.ensure_recovered(Some("n0")).await.unwrap();
+                    assert_eq!(fleet.restorable("c").await, Ok(5));
+                }
+            }
+            assert_eq!(manager.scratch.used(), 0, "{what}");
+        }
+    });
+}
+
+/// One read of the copy takes longer than a heartbeat may wait.
+#[test]
+fn the_claim_is_renewed_during_a_slow_read_of_a_copy() {
+    struct Slow(celld_ltx::HostFile);
+    impl celld_ltx::HostFileIo for Slow {
+        fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(bytes)
+        }
+        fn read_exact_at(&mut self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            std::thread::sleep(RECOVERY_HEARTBEAT + std::time::Duration::from_secs(1));
+            self.0.read_exact_at(offset, len)
+        }
+        fn sync_all(&mut self) -> std::io::Result<()> {
+            self.0.sync_all()
+        }
+        fn file_len(&mut self) -> std::io::Result<u64> {
+            self.0.file_len()
+        }
+    }
+    run(async {
+        let (fleet, _, manager) = disturbed(&["f1"], |_, _| true).await;
+        claimed(&fleet, "n2", 0).await;
+        let mut reader = TailReader::new("f1", "f1:1", "n0/g1", true);
+        let mut beat = ClaimBeat::new();
+        let first = reader.next(&manager, Some(&mut beat)).await.unwrap();
+        let mut source = TailSource::new("f1", reader, first.unwrap().unwrap(), 1, true);
+        source.copy(&manager, &mut beat, 0).await.unwrap().unwrap();
+        let scratch = source.scratch.as_mut().unwrap();
+        scratch.map_file_for_test(|file| celld_ltx::HostFile::from_io(Slow(file)));
+
+        claimed(&fleet, "n2", 20_000).await;
+        beat.due_mono_ms = 0;
+        source
+            .next(&manager, Some(&mut beat))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(claim_age_ms(&fleet).await < 10_000);
+    });
+}

@@ -29,6 +29,11 @@ impl Budget {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn used(&self) -> u64 {
+        self.used.load(Ordering::SeqCst)
+    }
+
     pub(super) fn take(&self, bytes: u64, spare: u64, directory: &Path) -> std::io::Result<()> {
         let full = |why| Err(std::io::Error::new(std::io::ErrorKind::StorageFull, why));
         let limit = self.limit.saturating_sub(spare);

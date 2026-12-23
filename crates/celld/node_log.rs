@@ -45,7 +45,7 @@ use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 use bundle_reader::Footer;
-use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailSource};
+use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailCopy, TailSource};
 use tail_reader::TailReader;
 
 mod bundle_reader;
@@ -1075,6 +1075,7 @@ const APPEND_MAGIC: &[u8; 4] = b"CLA1";
 const TAIL_PART_MAGIC: &[u8; 4] = b"CLT3";
 const ENTRY_MAGIC: &[u8; 4] = b"CLE1";
 
+#[derive(Clone)]
 pub struct Entry {
     pub seq: u64,
     pub cell: String,
@@ -4051,6 +4052,9 @@ pub struct NodeLogManager {
     follower_grace_ms: u64,
     /// What the disk of this node holds of its last session.
     own_disk: Mutex<Option<(String, Arc<own_disk::OwnDisk>)>>,
+    /// The tails that a pass has copied whole, by session, until the log is
+    /// sealed or another node recovers it. They count against `scratch`.
+    tail_copies: Mutex<HashMap<String, Arc<TailCopy>>>,
     /// The disk that the recoveries of this node may use.
     scratch: Arc<scratch::Budget>,
     /// All silence that this process has counted. A boot that still counts
@@ -4608,6 +4612,7 @@ impl NodeLogManager {
             own_address: None,
             follower_grace_ms: follower_grace_setting_ms(),
             own_disk: Mutex::default(),
+            tail_copies: Mutex::default(),
             scratch: Arc::new(scratch::Budget::from_env()),
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
             epoch_blocked_since: Mutex::default(),
@@ -5289,7 +5294,33 @@ impl NodeLogManager {
                 }
             },
         };
-        self.recover_serial(dead, mode).await
+        self.recover_serial(dead, mode).await?;
+        // The log is sealed, or another node recovers it.
+        self.forget_tail_copy(dead);
+        Ok(())
+    }
+
+    fn forget_tail_copy(&self, dead: &str) {
+        self.tail_copies.lock().unwrap().remove(dead);
+    }
+
+    /// Drop the copies of logs that this node does not recover any more. No pass
+    /// comes back to a log that another node has sealed.
+    async fn drop_old_tail_copies(&self) {
+        let sessions: Vec<_> = self.tail_copies.lock().unwrap().keys().cloned().collect();
+        for dead in sessions {
+            // A store that does not answer says nothing.
+            let Ok(folded) = read_record(&self.bucket, &dead).await else {
+                continue;
+            };
+            let ours = folded.is_some_and(|folded| {
+                folded.record.state == LogState::Recovering
+                    && log_tier::recovery_claimed_by(&folded.record, &self.node)
+            });
+            if !ours {
+                self.forget_tail_copy(&dead);
+            }
+        }
     }
 
     /// The last step of a recovery that this node has the claim of. False when
@@ -5337,6 +5368,7 @@ impl NodeLogManager {
         };
         let now = crate::ownership_store::now_ms();
         let Some(refreshed) = log_tier::refresh_recovery(&folded.record, &self.node, now) else {
+            self.forget_tail_copy(dead);
             anyhow::bail!("node-log recovery for {dead} was taken over by another node");
         };
         // A lost CAS is a concurrent record write, not a lost claim; the
@@ -5554,8 +5586,19 @@ impl NodeLogManager {
             let mut asks = self.follower_asks_of(dead);
             // A member whose silence this node still counts.
             let mut counting = false;
+            let copy = self.tail_copies.lock().unwrap().get(dead).cloned();
+            let copy = copy.filter(|copy| copy.epoch == record.epoch);
+            if copy.is_none() {
+                self.forget_tail_copy(dead);
+            }
             for member in &record.ensemble {
                 self.beat_claim(dead, &mut beat).await?;
+                if let Some(copy) = copy.as_ref().filter(|copy| copy.member == *member) {
+                    info!(member, dead, "the tail of this follower is here already");
+                    complete_witnesses += 1;
+                    sources.push(TailSource::of_copy(dead, copy.clone()));
+                    continue;
+                }
                 let lease = self.ownership.read_node_lease(member).await;
                 let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
                 let expired_long_ago = lease_past_grace(&lease, now, grace_ms, absent_is_gone);
@@ -5739,6 +5782,14 @@ impl NodeLogManager {
                 source.witness = false;
             }
             let copied_bytes: u64 = sources.iter().map(TailSource::copied_bytes).sum();
+            // What fails from here on is no reason to need the follower again.
+            let away = sources.iter_mut().filter(|source| {
+                source.held_fragment_epoch == record.epoch && source.member != self.node
+            });
+            if let Some(copy) = away.filter_map(TailSource::share).next() {
+                let mut copies = self.tail_copies.lock().unwrap();
+                copies.insert(dead.to_string(), copy);
+            }
             // Without a complete follower this disk decides, when the session ran
             // on it. Then nobody has to come back.
             let mut own_disk = None;
@@ -7234,6 +7285,7 @@ impl NodeLogManager {
     /// past lease expiry. Every survivor sweeps; racing recoverers collapse
     /// onto the CAS like every other recovery race.
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
+        self.drop_old_tail_copies().await;
         let now = crate::ownership_store::now_ms();
         let records = self.bucket.list("nodes/").await?;
         let mut over = std::mem::take(&mut *self.over.lock().unwrap());
