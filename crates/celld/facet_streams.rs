@@ -23,6 +23,17 @@ use crate::ltx_replication::Replication;
 const FACET_STOP_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(50);
 const FACET_STOP_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Where a facet's database is, and how a connection opens it.
+#[derive(Debug)]
+pub struct FacetFile {
+    pub path: PathBuf,
+    /// Replication restored it from a replica.
+    pub restored: bool,
+    /// The VFS that every connection to it must use: see
+    /// `LtxRepl::activation_vfs`.
+    pub vfs: Option<String>,
+}
+
 /// A resident root object's facets.
 struct FacetRoot {
     epoch: u64,
@@ -59,7 +70,7 @@ impl FacetStreams {
     }
 
     /// Activate a facet's stream, once per root activation, and answer its
-    /// database file and whether replication restored it from a replica.
+    /// database file.
     /// `db_path` is the engine's own placement of a cell's database.
     pub(crate) async fn open(
         &self,
@@ -68,9 +79,20 @@ impl FacetStreams {
         root: &str,
         epoch: u64,
         names: &[String],
-    ) -> anyhow::Result<(PathBuf, bool)> {
+    ) -> anyhow::Result<FacetFile> {
         let facet = crate::engine_api::facet_cell(root, names);
         let path = db_path(&facet, epoch);
+        let opened = || {
+            let vfs = match replication {
+                Some(replication) => replication.ltx().activation_vfs(&facet, epoch)?,
+                None => None,
+            };
+            anyhow::Ok(FacetFile {
+                path: path.clone(),
+                restored: false,
+                vfs,
+            })
+        };
         let resident = |roots: &HashMap<String, FacetRoot>| {
             roots
                 .get(root)
@@ -88,7 +110,7 @@ impl FacetStreams {
             let roots = self.0.lock().expect("facet streams poisoned");
             let (open, _, opening) = resident(&roots)?;
             if open {
-                return Ok((path, false));
+                return opened();
             }
             opening
         };
@@ -97,11 +119,11 @@ impl FacetStreams {
             let roots = self.0.lock().expect("facet streams poisoned");
             let (open, spec, _) = resident(&roots)?;
             if open {
-                return Ok((path, false));
+                return opened();
             }
             spec
         };
-        let restored = match (replication, spec) {
+        let (restored, vfs) = match (replication, spec) {
             (Some(replication), Some(mut spec)) => {
                 // A clean reload resumes the files it closed. A facet that
                 // was not open then has none, so it restores as any facet
@@ -109,15 +131,14 @@ impl FacetStreams {
                 if spec.resume_local && crate::asyncrt::fs().metadata(&path).is_err() {
                     spec.resume_local = false;
                 }
-                let (restored_path, restored, _) =
-                    replication.restore(&facet, &spec, false).await?;
+                let (restored_path, restored, vfs) = replication.restore(&facet, &spec).await?;
                 anyhow::ensure!(
                     restored_path == path,
                     "replication restored {} instead of {}",
                     restored_path.display(),
                     path.display()
                 );
-                restored
+                (restored, vfs)
             }
             (Some(_), None) => anyhow::bail!("{root} was activated without a restore"),
             (None, _) => {
@@ -125,7 +146,7 @@ impl FacetStreams {
                 crate::asyncrt::fs()
                     .create_dir_all(parent)
                     .with_context(|| format!("create facet directory {}", parent.display()))?;
-                false
+                (false, None)
             }
         };
         let mut roots = self.0.lock().expect("facet streams poisoned");
@@ -134,7 +155,7 @@ impl FacetStreams {
             .filter(|entry| entry.epoch == epoch && !entry.stopping)
         {
             Some(entry) => {
-                entry.streams.insert(facet);
+                entry.streams.insert(facet.clone());
             }
             // The root stopped while the stream activated.
             None => {
@@ -145,7 +166,11 @@ impl FacetStreams {
                 anyhow::bail!("{root} epoch {epoch} stopped while its facet opened");
             }
         }
-        Ok((path, restored))
+        Ok(FacetFile {
+            path,
+            restored,
+            vfs,
+        })
     }
 
     /// Delete a facet's stream and every stream below it, resident or not,

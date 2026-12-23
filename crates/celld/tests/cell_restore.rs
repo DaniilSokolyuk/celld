@@ -37,8 +37,10 @@ export default {
   }
 };
 export class Child extends DurableObject {
-  say(what) {
+  say(what, fill) {
     const { sql } = this.ctx.storage;
+    sql.exec("CREATE TABLE IF NOT EXISTS large (fill BLOB)");
+    for (; fill > 0; fill--) sql.exec("INSERT INTO large VALUES (randomblob(1000000))");
     sql.exec("CREATE TABLE IF NOT EXISTS said (id INTEGER PRIMARY KEY, what TEXT)");
     if (what) sql.exec("INSERT INTO said (what) VALUES (?)", what);
     return [...sql.exec("SELECT what FROM said ORDER BY id")].map((row) => row.what).join();
@@ -58,8 +60,11 @@ export class Room {
       await this.state.storage.setAlarm(Date.now() + Number(searchParams.get("alarm")));
     }
     if (pathname === "/facet") {
-      const facet = this.state.facets.get("f", () => ({ class: this.state.exports.Child }));
-      return Response.json([this.state.id.toString(), await facet.say(what)]);
+      const name = searchParams.get("name") ?? "f";
+      if (searchParams.has("delete")) this.state.facets.delete(name);
+      const facet = this.state.facets.get(name, () => ({ class: this.state.exports.Child }));
+      const said = await facet.say(what, Number(searchParams.get("fill")));
+      return Response.json([this.state.id.toString(), said]);
     }
     if (what) this.say(what);
     const all = [...this.state.storage.sql.exec("SELECT what FROM said ORDER BY id")];
@@ -70,10 +75,15 @@ export class Room {
 
 /// The node, its public address and its internal one.
 async fn node(root: &Path) -> (Child, String, String) {
-    node_with(root, "node", "bucket").await
+    node_with(root, "node", "bucket", &[]).await
 }
 
-async fn node_with(root: &Path, name: &str, durability: &str) -> (Child, String, String) {
+async fn node_with(
+    root: &Path,
+    name: &str,
+    durability: &str,
+    env: &[(&str, &str)],
+) -> (Child, String, String) {
     let internal = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .unwrap()
@@ -88,6 +98,7 @@ async fn node_with(root: &Path, name: &str, durability: &str) -> (Child, String,
         .env("CELLD_NODE", name)
         .env("CELLD_DURABILITY", durability)
         .env("RUST_LOG", "warn")
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -242,6 +253,105 @@ async fn end(bucket: &celld::bucket::Bucket, scope: &str, epoch: u64) -> Point {
     Point { epoch, txid }
 }
 
+/// A node that took over a cell in its first second, or whose view of the fleet
+/// failed, loaded the whole database into its memory, whatever its size.
+#[test]
+fn a_new_node_pages_a_large_cell_that_it_opens_at_once() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let bucket = deploy(root).await;
+        let (first, address, _) = node(root).await;
+        let (_, scope) = said(&address, "?say=a").await;
+        stop(first).await;
+
+        rusqlite::Connection::open(root.join("objects.sqlite3"))
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM objects WHERE key = 'fleet/capacity-v1.json';
+                 CREATE TRIGGER refuse BEFORE INSERT ON objects
+                 WHEN NEW.key = 'fleet/capacity-v1.json'
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+            )
+            .unwrap();
+        // Every database is above this limit.
+        let env = [("CELLD_LTX_PAGED_MIN_MB", "0")];
+        let (_second, address, _) = node_with(root, "second", "bucket", &env).await;
+        assert_eq!(said(&address, "?say=b").await.0, "a,b");
+        assert!(is_paged(&bucket, &scope, 2).await);
+    });
+}
+
+/// Whether `epoch` goes on from the transaction where the last one ended. The
+/// epoch of a clone opens with a snapshot.
+async fn is_paged(bucket: &celld::bucket::Bucket, stream: &str, epoch: u64) -> bool {
+    let keys = keys(bucket, &format!("cells/{stream}/ltx/e{epoch}/")).await;
+    assert!(!keys.is_empty(), "{stream} has no epoch {epoch}");
+    !keys.iter().any(|key| key.contains("/0000000000000001-"))
+}
+
+async fn stop(mut node: Child) {
+    let pid = node.id().unwrap().to_string();
+    let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+    assert!(kill.unwrap().success());
+    node.wait().await.unwrap();
+}
+
+/// The database of a facet was always loaded whole. The object of this one stays
+/// below the limit.
+#[test]
+fn a_large_facet_is_paged_in() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let bucket = deploy(root).await;
+        let (first, address, _) = node(root).await;
+        let (_, scope) = said(&address, "facet?say=a&fill=3").await;
+        said(&address, "facet?name=doomed&say=a&fill=3").await;
+        stop(first).await;
+
+        // The file keeps its holes, so whoever does not know of them reads one.
+        let env = [
+            ("CELLD_LTX_PAGED_MIN_MB", "1"),
+            ("CELLD_LTX_HYDRATE_MBPS", "0"),
+        ];
+        let (mut second, address, internal) = node_with(root, "second", "bucket", &env).await;
+        assert_eq!(said(&address, "facet?say=b").await.0, "a,b");
+        assert_eq!(said(&address, "facet?name=new&say=a").await.0, "a");
+        assert_eq!(said(&address, "facet?name=doomed&say=b").await.0, "a,b");
+        let doomed = "facet?name=doomed&delete&say=c";
+        assert_eq!(said(&address, doomed).await.0, "c");
+        assert_eq!(said(&address, "?say=a").await.0, "a");
+        let facet = keys(&bucket, &format!("cells/{scope}/")).await;
+        let stream = (facet.iter())
+            .filter_map(|key| key.strip_prefix("cells/")?.split_once("/ltx/e2/"))
+            .map(|(stream, _)| stream.to_string());
+        let streams: std::collections::BTreeSet<String> = stream.collect();
+        let mut paged = Vec::new();
+        for stream in &streams {
+            if is_paged(&bucket, stream, 2).await {
+                paged.push(stream);
+            }
+        }
+        assert_eq!(
+            (streams.len(), paged.len()),
+            (4, 1),
+            "{streams:?} {paged:?}"
+        );
+
+        // A reload in place keeps the files, and this facet has only a part.
+        let url = format!("http://{internal}/shutdown?handoff=preserve");
+        let answer = reqwest::Client::new().post(url).send().await.unwrap();
+        assert!(answer.status().is_success());
+        second.wait().await.unwrap();
+        let (_second, address, _) = node_with(root, "second", "bucket", &env).await;
+        assert_eq!(said(&address, "facet?say=c").await.0, "a,b,c");
+        assert_eq!(said(&address, "facet?name=new").await.0, "a");
+        assert_eq!(said(&address, "facet?name=doomed").await.0, "c");
+        assert_eq!(said(&address, "").await.0, "a");
+    });
+}
+
 /// The databases of the facets have histories of their own, and nothing says
 /// which of their transactions belong to one of the object.
 #[test]
@@ -327,8 +437,9 @@ fn the_log_of_a_dead_owner_does_not_reach_a_restored_cell() {
     RUNTIME.block_on(async {
         let root = tempfile::tempdir().unwrap();
         let bucket = deploy(root.path()).await;
-        let (mut dead, first, first_internal) = node_with(root.path(), "first", "fleet").await;
-        let (_second, second, second_internal) = node_with(root.path(), "second", "fleet").await;
+        let (mut dead, first, first_internal) = node_with(root.path(), "first", "fleet", &[]).await;
+        let (_second, second, second_internal) =
+            node_with(root.path(), "second", "fleet", &[]).await;
         let bundles = async || keys(&bucket, "log/first/").await.len();
         let mut scope = String::new();
         for _ in 0..200 {
