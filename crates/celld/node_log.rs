@@ -545,16 +545,18 @@ enum LossCause {
 }
 
 /// Has a member's lease record been expired, or absent, for the whole grace?
-/// The caller knows since when an absent record is absent. A failed read is
-/// not an absent record: it says nothing.
+/// The grace counts from the expiry, but not from before `from_ms`: nobody
+/// could see the member then. The caller knows since when an absent record is
+/// absent. A failed read is not an absent record: it says nothing.
 fn lease_past_grace(
     lease: &anyhow::Result<Option<celld_logic::NodeLeaseRecord>>,
     now_ms: u64,
     grace_ms: u64,
+    from_ms: u64,
     absent_is_gone: bool,
 ) -> bool {
     match lease {
-        Ok(Some(lease)) => lease.expires_ms.saturating_add(grace_ms) < now_ms,
+        Ok(Some(lease)) => lease.expires_ms.max(from_ms).saturating_add(grace_ms) < now_ms,
         Ok(None) => absent_is_gone,
         Err(_) => false,
     }
@@ -4080,6 +4082,14 @@ impl FleetShipper {
 /// or left an epoch inside the grace.
 pub(crate) const EPOCH_GC_RETRY_MS: u64 = 5 * 60 * 1000;
 
+/// The passes over one activation that may decide nothing and still be
+/// followed by another at the next tick. The first pass finds that the epoch
+/// of the activation is not listed and queues the fold that lists it, so only
+/// a later pass can delete. A cell that every visit wakes for a minute or two
+/// was gone before [`EPOCH_GC_RETRY_MS`] was over, and kept each epoch it ever
+/// had.
+const EPOCH_GC_EARLY_PASSES: u32 = 2;
+
 /// The period of the node-log maintenance loop, which runs epoch GC.
 pub(crate) const LOG_MAINTENANCE_TICK_MS: u64 = 30 * 1000;
 
@@ -4095,6 +4105,14 @@ const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 /// still keeps one tick from listing the bucket thousands of times.
 pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
+/// When epoch GC looks at an activation again.
+#[derive(Clone, Copy)]
+struct EpochGcDue {
+    at_ms: u64,
+    /// The passes in a row that decided nothing.
+    undecided: u32,
+}
+
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
@@ -4106,6 +4124,9 @@ pub struct NodeLogManager {
     /// generation from the node lease record. Every self record, bundle,
     /// fragment, and loss key hangs off it.
     session: String,
+    /// When this process began, in wall-clock milliseconds. Before it, this
+    /// node was down and could not see whether a follower was up.
+    started_ms: u64,
     bucket: Arc<Bucket>,
     ownership: Arc<crate::ownership_store::BucketOwnership>,
     ltx: Arc<crate::ltx_repl::LtxRepl>,
@@ -4127,13 +4148,21 @@ pub struct NodeLogManager {
     /// record) must not cost a bundle LIST on every sweep tick forever
     /// Process-local; a restart re-confirms once.
     gc_confirmed_empty: Mutex<std::collections::HashSet<String>>,
+    /// The node records that the sweep has nothing to do with any more, by
+    /// node, each with the ETag that the listing gave it: dead, sealed, and
+    /// its subtree confirmed empty. The same ETag is the same content, so the
+    /// record is not read again. A node whose disk goes with it leaves one
+    /// such record per start, for good, and a sweep that read them all cost
+    /// a GET each on every tick of every node.
+    over: Mutex<HashMap<String, String>>,
     /// When each resident (cell, epoch) pair is next due for an epoch-GC
     /// attempt, in monotonic milliseconds. A pair enters at the time a pass
     /// first sees it, so it waits behind the overdue pairs. A
     /// pass that decides nothing (an idle cell whose opener is not listed
     /// yet, a paged cell still filling, an epoch inside the grace) waits
-    /// [`EPOCH_GC_RETRY_MS`] instead of listing the bucket every tick.
-    epoch_gc_due: Mutex<BTreeMap<(String, u64), u64>>,
+    /// [`EPOCH_GC_RETRY_MS`] instead of listing the bucket every tick, but
+    /// for the first [`EPOCH_GC_EARLY_PASSES`].
+    epoch_gc_due: Mutex<BTreeMap<(String, u64), EpochGcDue>>,
     /// Retained bundles this process has already declared unreadable. The
     /// record is the durable one; this only keeps one process from
     /// rewriting the same declaration on every scan.
@@ -4638,6 +4667,7 @@ impl NodeLogManager {
         Self {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
+            started_ms: crate::ownership_store::now_ms(),
             live_log,
             bucket,
             ownership,
@@ -4671,6 +4701,7 @@ impl NodeLogManager {
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             recovery_locks: Mutex::new(BTreeMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
+            over: Mutex::new(HashMap::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
             absent_followers: Mutex::new(BTreeMap::new()),
@@ -5412,19 +5443,31 @@ impl NodeLogManager {
             // sweep (which, under the fold, judges the record's own
             // published expiry with no grace).
             let grace_ms = self.member_grace_ms();
+            // A node that recovers its own predecessor was down too. When the
+            // store fails for longer than a lease and the grace, every node
+            // fences itself, and the grace of each of them is over before the
+            // store is back: the first one up would declare the loss of rows
+            // that are intact on the disk of the next. So here the grace
+            // counts from the start of this process. The boot tries again for
+            // longer than that, and meanwhile answers for its own fragments.
+            let own = dead
+                .split_once('/')
+                .is_some_and(|(node, _)| node == self.node);
+            let from_ms = if own { self.started_ms } else { 0 };
             // A member without a lease record has no expiry to count from:
             // the dead-node sweep deletes the record of a node that never
             // opened a log, and a replaced pod never writes it again. Its
             // grace counts from the expiry of the dead session itself. That
             // instant is in the bucket and no recovery write moves it, so a
             // restart of this node, or a takeover of the claim by another,
-            // does not start the grace again.
-            let absent_is_gone = dead_wire.expires_ms.saturating_add(grace_ms) < now;
+            // does not start the grace again, except for its own log.
+            let absent_is_gone = dead_wire.expires_ms.max(from_ms).saturating_add(grace_ms) < now;
             for member in &record.ensemble {
                 self.beat_claim(dead, &mut beat).await?;
                 let lease = self.ownership.read_node_lease(member).await;
                 let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
-                let lease_long_dead = lease_past_grace(&lease, now, grace_ms, absent_is_gone);
+                let lease_long_dead =
+                    lease_past_grace(&lease, now, grace_ms, from_ms, absent_is_gone);
                 if matches!(&lease, Ok(None)) && absent_is_gone {
                     warn!(
                         member,
@@ -6601,23 +6644,31 @@ impl NodeLogManager {
         // tick ahead of every overdue cell for as long as the arrivals lasted.
         // Stamping `now` without recording it would restart the
         // wait of an unexamined cell on every pass, so the stamp is kept.
-        let due: Vec<(String, u64)> = {
+        let first = EpochGcDue {
+            at_ms: now,
+            undecided: 0,
+        };
+        let due: Vec<((String, u64), u32)> = {
             let mut schedule = self.epoch_gc_due.lock().unwrap();
             schedule.retain(|key, _| resident.contains(key));
-            let mut due: Vec<(u64, (String, u64))> = resident
+            let mut due: Vec<(u64, (String, u64), u32)> = resident
                 .into_iter()
                 .filter(|(cell, _)| !crate::engine_api::is_facet_cell(cell))
-                .map(|key| (*schedule.entry(key.clone()).or_insert(now), key))
-                .filter(|(at, _)| *at <= now)
+                .map(|key| {
+                    let due = *schedule.entry(key.clone()).or_insert(first);
+                    (due.at_ms, key, due.undecided)
+                })
+                .filter(|(at, ..)| *at <= now)
                 .collect();
             due.sort();
             due.into_iter()
                 .take(EPOCH_GC_CELLS_PER_PASS)
-                .map(|(_, key)| key)
+                .map(|(_, key, undecided)| (key, undecided))
                 .collect()
         };
-        for (cell, epoch) in due {
-            let next = match self
+        for ((cell, epoch), before) in due {
+            let mut undecided = 0;
+            let wait_ms = match self
                 .ltx
                 .gc_superseded_epochs(&cell, epoch, grace_ms, || self.owns_epoch(&cell, epoch))
                 .await
@@ -6636,13 +6687,20 @@ impl NodeLogManager {
                     // A settled cell is looked at again later, because a
                     // recovery upload issued before the retirement can still
                     // recreate a deleted prefix.
-                    mono_ms().saturating_add(if outcome.settled {
+                    if outcome.settled {
                         EPOCH_GC_SETTLED_RETRY_MS
                     } else {
                         EPOCH_GC_RETRY_MS
-                    })
+                    }
                 }
-                Ok(None) => mono_ms().saturating_add(EPOCH_GC_RETRY_MS),
+                Ok(None) => {
+                    undecided = before + 1;
+                    if undecided <= EPOCH_GC_EARLY_PASSES {
+                        0
+                    } else {
+                        EPOCH_GC_RETRY_MS
+                    }
+                }
                 Err(error) => {
                     warn!(
                         event = "ltx_epoch_gc",
@@ -6651,13 +6709,14 @@ impl NodeLogManager {
                         %error,
                         "epoch GC pass failed"
                     );
-                    mono_ms().saturating_add(EPOCH_GC_RETRY_MS)
+                    EPOCH_GC_RETRY_MS
                 }
             };
-            self.epoch_gc_due
-                .lock()
-                .unwrap()
-                .insert((cell, epoch), next);
+            let due = EpochGcDue {
+                at_ms: mono_ms().saturating_add(wait_ms),
+                undecided,
+            };
+            self.epoch_gc_due.lock().unwrap().insert((cell, epoch), due);
         }
         Ok(())
     }
@@ -6773,7 +6832,10 @@ impl NodeLogManager {
     /// onto the CAS like every other recovery race.
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
         let now = crate::ownership_store::now_ms();
-        for meta in self.bucket.list("nodes/").await? {
+        let records = self.bucket.list("nodes/").await?;
+        let mut over = std::mem::take(&mut *self.over.lock().unwrap());
+        let mut still_over = HashMap::new();
+        for meta in records {
             let Some(node) = meta
                 .location
                 .as_ref()
@@ -6786,6 +6848,12 @@ impl NodeLogManager {
             };
             if node == self.node {
                 continue;
+            }
+            if let Some(etag) = over.remove(&node) {
+                if meta.e_tag.as_ref() == Some(&etag) {
+                    still_over.insert(node, etag);
+                    continue;
+                }
             }
             // One unreadable record must not end the sweep for every node
             // sorted after it.
@@ -6814,7 +6882,8 @@ impl NodeLogManager {
                 // log/ grows one record per restart for the fleet's
                 // lifetime, and every sweep and takeover LIST scales with
                 // restart history.
-                if dead && !self.gc_confirmed_empty.lock().unwrap().contains(&session) {
+                let confirmed = self.gc_confirmed_empty.lock().unwrap().contains(&session);
+                if dead && !confirmed {
                     match self.gc_sealed_session(&session).await {
                         Ok(empty) => {
                             if empty {
@@ -6823,6 +6892,10 @@ impl NodeLogManager {
                         }
                         Err(error) => warn!(session, %error, "sealed-session GC failed"),
                     }
+                } else if let (true, Some(etag)) = (dead, meta.e_tag) {
+                    // The ETag is older than the read. A write between the
+                    // two gives the next listing another one.
+                    still_over.insert(node, etag);
                 }
                 continue;
             }
@@ -6834,6 +6907,7 @@ impl NodeLogManager {
                 warn!(session, %error, "eager node-log recovery failed");
             }
         }
+        *self.over.lock().unwrap() = still_over;
         Ok(())
     }
 
@@ -7341,7 +7415,7 @@ impl NodeLogManager {
             }
         };
         let now = crate::ownership_store::now_ms();
-        lease_past_grace(lease, now, grace_ms, absent_is_gone)
+        lease_past_grace(lease, now, grace_ms, 0, absent_is_gone)
     }
 
     /// Wait out a bundle flush between its PUT and its index entry, so the

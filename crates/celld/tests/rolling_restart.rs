@@ -98,8 +98,33 @@ impl Store {
         );
     }
 
+    /// Refuse the rows of the cells and the bundles of the nodes' logs too: a
+    /// write is then on the disk of the other node alone.
+    fn refuse_rows(&self) {
+        self.execute(
+            "CREATE TRIGGER refuse_rows BEFORE INSERT ON objects WHEN NEW.key LIKE '%.ltx%'
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        );
+    }
+
+    fn accept_rows(&self) {
+        self.execute("DROP TRIGGER refuse_rows");
+    }
+
     fn accept_cells(&self) {
         self.execute("DROP TRIGGER refuse_cells");
+    }
+
+    /// Fail every request until `come_back`. The view keeps a node that opens
+    /// the store from a new, empty table.
+    fn go_away(&self) {
+        self.execute(
+            "ALTER TABLE objects RENAME TO away; CREATE VIEW objects AS SELECT * FROM nowhere;",
+        );
+    }
+
+    fn come_back(&self) {
+        self.execute("DROP VIEW objects; ALTER TABLE away RENAME TO objects;");
     }
 
     fn count(&self, pattern: &str) -> usize {
@@ -403,5 +428,165 @@ fn a_node_at_the_address_of_a_replaced_follower_blocks_no_recovery() {
         assert!(!second.logged("eager node-log recovery failed"));
         assert_eq!(store.count("%log/dead/g1.e1.loss.json"), 1);
         assert!(first.logged("celld listening on "));
+    });
+}
+
+/// A store that fails for longer than a lease and the grace stops every node.
+/// They come back one after the other, each on its own disk. The first one up
+/// must wait for the next, which holds the last writes of its predecessor.
+#[test]
+fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        // The shortest grace, 20 seconds, needs a lease under 7. A slow test
+        // machine must not evict the only follower.
+        let env = [
+            ("CELLD_TTL_MS", "5000"),
+            ("CELLD_LOG_EVICT_BACKSTOP_MS", "30000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+
+        store.refuse_rows();
+        // The bucket is no proof here, so a write that the follower did not
+        // take in time fails. Only a success is a promise.
+        let mut promised = Vec::new();
+        for cell in 0..CELLS {
+            let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
+            if reply.0 == 200 {
+                promised.push(cell);
+            }
+        }
+        assert!(promised.len() > CELLS / 2, "only {promised:?} were written");
+        first.kill().await;
+        second.kill().await;
+        assert_eq!(store.count("%.ltx%"), 0);
+        store.accept_rows();
+        tokio::time::sleep(Duration::from_secs(27)).await;
+
+        let (first, second) = tokio::join!(start("first"), async {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            start("second").await
+        });
+        for cell in promised {
+            first.assert_rows(cell, "a").await;
+            second.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0);
+    });
+}
+
+/// Every time a cell comes to memory it opens an epoch, and its owner deletes
+/// the old ones while the cell stays there. Under bundles its own epoch is not
+/// listed before a fold, so the first look cannot delete. A visit of a minute
+/// and a half has to be enough for the second: many cells never get a longer
+/// one.
+#[test]
+fn a_short_visit_deletes_the_epochs_that_no_restore_needs() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [
+            ("CELLD_LTX_RETENTION_SECS", "1"),
+            ("CELLD_IDLE_EVICT_S", "4"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, _second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        let epoch = |epoch| store.count(&format!("%cells/%/ltx/e{epoch}/%"));
+
+        for visit in 1..=4 {
+            let reply = first.get(&format!("/0?put={visit}")).await.unwrap();
+            assert_eq!(reply.0, 200, "{}", reply.1);
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            assert!(epoch(visit) > 0, "visit {visit} is not over");
+        }
+        assert!(epoch(1) > 0 && epoch(2) > 0 && epoch(3) > 0);
+
+        assert_eq!(first.get("/0?put=5").await.unwrap().0, 200);
+        for _ in 0..95 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            first.assert_rows(0, "1,2,3,4,5").await;
+            if epoch(1) + epoch(2) + epoch(3) == 0 {
+                break;
+            }
+        }
+        assert_eq!((epoch(1), epoch(2), epoch(3)), (0, 0, 0));
+        assert!(epoch(4) > 0, "the epoch before its own stays");
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        first.assert_rows(0, "1,2,3,4,5").await;
+    });
+}
+
+/// A supervisor restarts a node later after each exit. A node that waits for
+/// the store itself is there as soon as the store is.
+#[test]
+fn a_node_that_starts_without_the_store_waits_for_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        store.go_away();
+        let env = [("CELLD_BUCKET_WAIT_S", "60")];
+        let (node, ()) = tokio::join!(Node::start_with(root.path(), "node", &env), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            store.come_back();
+        });
+        assert!(node.logged("awaiting_bucket"));
+        assert_eq!(node.get("/0?put=a").await.unwrap().0, 200);
+    });
+}
+
+/// A whole fleet stops when its app falls asleep. Each node releases its cells
+/// in the bucket, and then nobody is there to take them.
+#[test]
+fn a_fleet_that_stops_together_does_not_wait_for_a_successor() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            // The default bound, whose wait without progress is 25 seconds.
+            ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+            // Fewer than the cells: a batch that waits holds back the rest.
+            ("CELLD_RELEASES", "8"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        second.wait_for("fleet acks enabled").await;
+        for cell in 0..2 * CELLS {
+            let node = if cell < CELLS { &first } else { &second };
+            let reply = node.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+
+        let began = Instant::now();
+        let (one, two) = tokio::join!(first.stop(), second.stop());
+        let both = began.elapsed();
+        for log in [&one, &two] {
+            assert!(!log.contains("shutdown_handoff_stalled"), "{both:?}\n{log}");
+        }
+        assert!(both < Duration::from_secs(12), "{both:?}");
+
+        // A node that is alone has nobody to wait for either.
+        let third = start("third").await;
+        for cell in 0..2 * CELLS {
+            third.assert_rows(cell, "a").await;
+        }
+        let began = Instant::now();
+        let log = third.stop().await;
+        let alone = began.elapsed();
+        assert!(
+            !log.contains("shutdown_handoff_stalled"),
+            "{alone:?}\n{log}"
+        );
+        assert!(alone < Duration::from_secs(8), "{alone:?}");
+
+        let fourth = start("fourth").await;
+        for cell in 0..2 * CELLS {
+            fourth.assert_rows(cell, "a").await;
+        }
+        println!("two nodes stopped within {both:?}, the one alone within {alone:?}");
     });
 }

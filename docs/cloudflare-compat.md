@@ -112,7 +112,10 @@ The `tail` and `email` handlers are unavailable.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A
   message larger than 1 MiB uses the complete budget.
 - If the isolate stops polling, celld discards unread frames during cleanup. A
-  later pull reports an abnormal close.
+  later pull reports an abnormal close. The end of the connection alone
+  discards nothing: the Worker reads the frames before the close, then the close.
+- `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,
+  as workerd does.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect
   with the same application operation ID.
 - A tunneled connection forwards the owner's Close without an additional Close.

@@ -11105,6 +11105,15 @@ pub struct IoContext {
     /// a service-binding dispatch or a Durable Object call gets a context of
     /// its own rather than a frame inside this one.
     sockets: Mutex<Vec<u64>>,
+    /// Input queues of the sockets that this request's response took over.
+    ///
+    /// Such a socket leaves `sockets` at the handoff, because its transport
+    /// outlives the request's retirement. Its queue outlives the transport in
+    /// turn: the frames that a peer sent before its close, and the close
+    /// itself, can still wait there when the connection ends. The pump reads
+    /// them as an op of this event, so the queues go in [`IoContext::drop`],
+    /// when no op of the event can ask for another frame.
+    socket_queues: Mutex<Vec<u64>>,
     /// HTMLRewriter instances this request created. Each holds a parked
     /// parser thread; freeing them at retirement is what reclaims the
     /// thread when a transform is abandoned unread — nothing else can,
@@ -11345,6 +11354,7 @@ impl IoContext {
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
+            socket_queues: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
@@ -11388,6 +11398,7 @@ impl IoContext {
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
+            socket_queues: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
@@ -11833,6 +11844,9 @@ impl Drop for IoContext {
         // can leave a process-wide input gate active after it is gone.
         let _ = abandon_context_input_gates(self);
         self.close_sockets();
+        for id in self.socket_queues.get_mut().unwrap().drain(..) {
+            ws_pull_unregister(id);
+        }
         let mut claims = self
             .body_streams
             .get_mut()

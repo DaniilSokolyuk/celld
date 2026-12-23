@@ -1259,20 +1259,11 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         // upgrades, the two splice and the hop copies
                         // bytes. The handshake fields are dropped because
                         // the client-facing 101 regenerates them.
-                        let response_headers = response
-                            .headers()
-                            .iter()
+                        let response_headers = header_pairs(response.headers())
                             .filter(|(header, _)| {
-                                let header = header.as_str();
                                 header != "upgrade"
                                     && header != "connection"
                                     && header != "sec-websocket-accept"
-                            })
-                            .filter_map(|(header, value)| {
-                                value
-                                    .to_str()
-                                    .ok()
-                                    .map(|value| (header.to_string(), value.to_string()))
                             })
                             .collect();
                         abort.disarm();
@@ -1308,16 +1299,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             message.to_string(),
                         )));
                     }
-                    let response_headers = response
-                        .headers()
-                        .iter()
-                        .filter_map(|(header, value)| {
-                            value
-                                .to_str()
-                                .ok()
-                                .map(|value| (header.to_string(), value.to_string()))
-                        })
-                        .collect();
+                    let response_headers = header_pairs(response.headers()).collect();
                     let stream = forwarder_response_stream(
                         peer_tunnel::response_stream(response.into_body()),
                         abort,
@@ -1549,6 +1531,17 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
     let _ = reply.send(result);
 }
 
+/// The headers as JavaScript sees them. A value is UTF-8 here, as in workerd,
+/// and a byte that is not becomes U+FFFD. HTTP allows any byte in a value, and
+/// leaving such a value out would take a header, or a whole `Cookie` with its
+/// other cookies, from the Worker without a word.
+fn header_pairs(headers: &hyper::HeaderMap) -> impl Iterator<Item = (String, String)> + '_ {
+    headers.iter().map(|(name, value)| {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        (name.to_string(), value)
+    })
+}
+
 async fn request_payload(
     request: Request<Incoming>,
     trust_forwarded_headers: bool,
@@ -1558,16 +1551,7 @@ async fn request_payload(
     let body = collect_limited_body(body, max_body_bytes)
         .await
         .map_err(|error| Box::new(body_read_error("request", error)))?;
-    let headers = parts
-        .headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
+    let headers = header_pairs(&parts.headers).collect();
     Ok((
         request_url(&parts, trust_forwarded_headers),
         parts.method.to_string(),
@@ -1757,16 +1741,7 @@ fn ingress_payload_parts(
     max_body_bytes: usize,
 ) -> Result<IngressPayloadParts, String> {
     let (parts, body) = request.into_parts();
-    let headers: Vec<(String, String)> = parts
-        .headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
+    let headers: Vec<(String, String)> = header_pairs(&parts.headers).collect();
     let url = request_url(&parts, trust_forwarded_headers);
     let method = parts.method.to_string();
     let declared = parts
@@ -2693,7 +2668,8 @@ async fn internal_handoff(request: Request<Incoming>, app: AppHandle) -> HttpRep
                 published: false,
             },
         ),
-        Ok(HandoffAttempt::Accepted(_)) | Ok(HandoffAttempt::Refused) | Err(_) => {
+        Ok(HandoffAttempt::Accepted(_) | HandoffAttempt::Refused | HandoffAttempt::Leaving)
+        | Err(_) => {
             return peer_response(response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "handoff capacity unavailable",
@@ -3099,7 +3075,8 @@ async fn handle_internal(
             if !celld_logic::cell::valid_cell_scope(cell) {
                 malformed_scope()
             } else {
-                eviction_response(app.evict(cell.to_string()).await)
+                let release = request.uri().query() == Some("release");
+                eviction_response(app.evict(cell.to_string(), release).await)
             }
         }
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
@@ -3810,7 +3787,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             if settings.control_plane {
                 fleet::validate_managed_bucket(&client).await?;
             } else {
-                fleet::validate_bucket(&client).await?;
+                let wait_s = celld::env_vars::optional::<u64>("CELLD_BUCKET_WAIT_S")?.unwrap_or(0);
+                fleet::wait_for_bucket(&client, std::time::Duration::from_secs(wait_s)).await?;
             }
             celld::wake_format::ensure_ready(&client).await?;
             // The list above proves the bucket answers; it does not prove the
@@ -4305,8 +4283,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // throughout the ladder, including retry backoffs, so a fleet
             // restart can recover without waiting for another node's lease.
             recover_with_follower_listener(&internal_listener, app.clone(), async {
+                // The four attempts take six of these. That has to outlast the
+                // grace that recovery gives a follower from the start of this
+                // process: three lease lifetimes, at least 20 seconds.
                 let ttl_backoff =
-                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(1_000));
+                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(4_000));
                 let mut recovered = Ok(());
                 // A boot waits behind a peer's live recovery claim and takes
                 // it over only once its heartbeat is stale, so one attempt

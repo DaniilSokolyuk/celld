@@ -1210,6 +1210,24 @@ pub struct EpochScan {
     pub more_below: bool,
 }
 
+/// The epochs of one stream that hold any object, ascending.
+pub(crate) async fn list_epochs(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    cell: &str,
+) -> anyhow::Result<Vec<u64>> {
+    let base = celld_ltx::object_store::path::Path::from(format!("{prefix}cells/{cell}/ltx"));
+    let mut listed: Vec<u64> = store
+        .list_with_delimiter(Some(&base))
+        .await?
+        .common_prefixes
+        .iter()
+        .filter_map(|p| p.filename()?.strip_prefix('e')?.parse().ok())
+        .collect();
+    listed.sort_unstable();
+    Ok(listed)
+}
+
 /// Scan one stream's epochs the way a restore sees them: build the restore
 /// chain over every listed epoch with the restore code, require its restore
 /// plan to resolve, and summarize each epoch below its base. `None` when the
@@ -1225,15 +1243,7 @@ pub async fn scan_epochs(
 ) -> anyhow::Result<Option<EpochScan>> {
     use celld_ltx::object_store::path::Path as ObjPath;
     use futures_util::StreamExt as _;
-    let base_path = ObjPath::from(format!("{prefix}cells/{cell}/ltx"));
-    let mut listed: Vec<u64> = store
-        .list_with_delimiter(Some(&base_path))
-        .await?
-        .common_prefixes
-        .iter()
-        .filter_map(|p| p.filename()?.strip_prefix('e')?.parse().ok())
-        .collect();
-    listed.sort_unstable();
+    let listed = list_epochs(store, prefix, cell).await?;
     let Some(&newest) = listed.last() else {
         return Ok(None);
     };
@@ -3955,6 +3965,15 @@ impl LtxRepl {
             if durable_txid == TXID(0) {
                 return Ok(None);
             }
+            // The snapshot holds every page as it is before it writes the
+            // first byte, so the bounded writer refuses a large database
+            // only after the node has paid for all of it.
+            if db.database_size()? > budget as u64 {
+                snapshot_handle
+                    .snapshot_declined
+                    .store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
             let mut data = Vec::new();
             let position = match db.snapshot_to_writer(&mut BoundedWriter {
                 data: &mut data,
@@ -4283,40 +4302,27 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
     // Tickets taken before the capture: their writes committed before
     // `db.sync` runs, so it captures them. Read before the capture so a
     // ticket taken during the sync is credited by the next one, not this.
-    type Staged = (u64, Vec<(u64, Vec<u8>)>);
     let handle_ = handle.clone();
-    let staged: Option<anyhow::Result<Staged>> = asyncrt::blocking(move || {
+    let staged: Option<anyhow::Result<(u64, u64)>> = asyncrt::blocking(move || {
         let captured = handle_.req_seq.load(Ordering::SeqCst);
         note_capture(&handle_, captured);
         let mut replica = handle_.replica.lock().unwrap();
-        let from = replica.as_mut()?.pos().txid.0 + 1;
         let db = replica.as_mut()?.db_mut()?;
         if let Err(error) = db.sync() {
             warn!(%error, "ltx wal capture failed");
             return Some(Err(anyhow::Error::new(error).context("ltx wal capture")));
         }
-        let dpos = match db.pos() {
-            Ok(pos) => pos,
+        match db.pos() {
+            Ok(pos) => Some(Ok((captured, pos.txid.0))),
             Err(error) => {
                 warn!(%error, "ltx position read failed");
-                return Some(Err(anyhow::Error::new(error).context("ltx position read")));
-            }
-        };
-        let mut files = Vec::new();
-        for txid in from..=dpos.txid.0 {
-            match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                Ok(bytes) => files.push((txid, bytes)),
-                Err(error) => {
-                    warn!(%error, txid, "read staged l0 failed");
-                    return Some(Err(anyhow::Error::new(error).context("read staged l0")));
-                }
+                Some(Err(anyhow::Error::new(error).context("ltx position read")))
             }
         }
-        Some(Ok((captured, files)))
     })
     .await
     .unwrap_or_else(|error| Some(Err(anyhow!("the capture task failed: {error}"))));
-    let (captured, files) = match staged {
+    let (captured, through) = match staged {
         None => return None,
         Some(Err(error)) => {
             handle.ready.notify_waiters();
@@ -4324,42 +4330,28 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
         }
         Some(Ok(staged)) => staged,
     };
-    let last = files.last().map(|(txid, _)| *txid);
-    // A paced fleet normally keeps this tail in node bundles instead of the
-    // per-cell prefix. A handoff must materialize that prefix before it can
-    // delete the local copy, but one PUT per transaction makes the drain cost
-    // grow with the hot cell's lifetime. Fold the contiguous tail exactly as
-    // dead-node recovery does, so the durability cut has one remote write.
-    // A malformed or discontinuous tail keeps the conservative per-row path.
-    let merged = LtxRepl::merge_l0_rows(&files);
-    let uploads: Vec<(u64, u64, &[u8])> = match (files.first(), files.last(), merged.as_ref()) {
-        (Some((min_txid, _)), Some((max_txid, _)), Some(bytes)) => {
-            vec![(*min_txid, *max_txid, bytes.as_slice())]
-        }
-        _ => files
-            .iter()
-            .map(|(txid, bytes)| (*txid, *txid, bytes.as_slice()))
-            .collect(),
-    };
-    for (min_txid, max_txid, bytes) in &uploads {
-        if let Some(compaction) = &handle.compaction {
-            compaction
-                .pending_bytes
-                .fetch_add(bytes.len() as u64, Ordering::SeqCst);
-        }
-        #[cfg(all(test, celld_internal_tests))]
-        let round_ordinal = handle.begin_upload_round_for_world(captured, *min_txid, *max_txid);
-        if let Err(error) = handle
-            .client
-            .write_ltx_file(0, TXID(*min_txid), TXID(*max_txid), bytes)
-            .await
-        {
-            #[cfg(all(test, celld_internal_tests))]
-            handle.finish_upload_round_for_world(
-                round_ordinal,
-                LtxUploadRoundStatusForWorldV1::Failed,
-            );
-            warn!(%error, min_txid, max_txid, "ltx upload failed");
+    // Under bundles the whole life of a cell can be waiting here. One window
+    // is in memory at a time, so a drain costs a window and not the database.
+    // Each window that the bucket holds moves the position, so a failed pass
+    // continues where it stopped.
+    loop {
+        let handle_ = handle.clone();
+        let window =
+            asyncrt::blocking(move || read_drain_window(&handle_, through, DRAIN_WINDOW_BYTES))
+                .await
+                .unwrap_or_else(|error| Some(Err(anyhow!("the drain task failed: {error}"))));
+        let files = match window {
+            None => return None,
+            Some(Err(error)) => {
+                handle.ready.notify_waiters();
+                return Some(Err(error));
+            }
+            Some(Ok(files)) => files,
+        };
+        let Some(last) = files.last().map(|(txid, _)| *txid) else {
+            break;
+        };
+        if let Err(error) = upload_drain_window(&handle, captured, files).await {
             handle
                 .last_sync_ms
                 .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
@@ -4368,13 +4360,6 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
             // cell's own files, and `is_device_failure` reads the chain.
             return Some(Err(anyhow!("ltx upload: {error}")));
         }
-        #[cfg(all(test, celld_internal_tests))]
-        handle.finish_upload_round_for_world(
-            round_ordinal,
-            LtxUploadRoundStatusForWorldV1::Completed,
-        );
-    }
-    if let Some(last) = last {
         // Advance the replica's uploaded watermark.
         // A close can win after staging, so credit only a still-open replica.
         // The durable watermark remains valid when the replica is closed.
@@ -4387,6 +4372,9 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
         credit_percell_upload(&handle, last);
         #[cfg(all(test, celld_internal_tests))]
         handle.pause_after_sync_credit_for_world().await;
+        if last >= through {
+            break;
+        }
     }
     handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
     maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
@@ -4396,6 +4384,90 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
     note_proof(&handle);
     handle.ready.notify_waiters();
     Some(Ok(()))
+}
+
+/// Local L0 bytes that a direct drain holds at once. A window ends with the
+/// file that reaches this size, so one larger transaction is a window of its
+/// own.
+const DRAIN_WINDOW_BYTES: usize = 16 << 20;
+
+/// The next local L0 files above the replica's position, up to `through` and
+/// to about `max_bytes`. `None` means that the replica lost its database.
+fn read_drain_window(
+    handle: &CellHandle,
+    through: u64,
+    max_bytes: usize,
+) -> Option<anyhow::Result<Vec<(u64, Vec<u8>)>>> {
+    let mut replica = handle.replica.lock().unwrap();
+    let from = replica.as_mut()?.pos().txid.0 + 1;
+    let db = replica.as_mut()?.db_mut()?;
+    let (mut files, mut bytes) = (Vec::new(), 0);
+    for txid in from..=through {
+        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
+            Ok(file) => {
+                bytes += file.len();
+                files.push((txid, file));
+            }
+            Err(error) => {
+                warn!(%error, txid, "read staged l0 failed");
+                return Some(Err(anyhow::Error::new(error).context("read staged l0")));
+            }
+        }
+        if bytes >= max_bytes {
+            break;
+        }
+    }
+    Some(Ok(files))
+}
+
+/// Upload one window of a direct drain.
+///
+/// A paced fleet normally keeps this tail in node bundles instead of the
+/// per-cell prefix. A handoff must materialize that prefix before it can
+/// delete the local copy, but one PUT per transaction makes the drain cost
+/// grow with the hot cell's lifetime. Fold the contiguous window exactly as
+/// dead-node recovery does, so it has one remote write. A malformed or
+/// discontinuous window keeps the conservative per-row path.
+async fn upload_drain_window(
+    handle: &CellHandle,
+    captured: u64,
+    files: Vec<(u64, Vec<u8>)>,
+) -> celld_ltx::Result<()> {
+    #[cfg(not(all(test, celld_internal_tests)))]
+    let _ = captured;
+    let uploads: Vec<(u64, u64, Vec<u8>)> = match LtxRepl::merge_l0_rows(&files) {
+        Some(bytes) => vec![(files[0].0, files[files.len() - 1].0, bytes)],
+        None => files
+            .into_iter()
+            .map(|(txid, bytes)| (txid, txid, bytes))
+            .collect(),
+    };
+    for (min_txid, max_txid, bytes) in &uploads {
+        if let Some(compaction) = &handle.compaction {
+            compaction
+                .pending_bytes
+                .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        }
+        #[cfg(all(test, celld_internal_tests))]
+        let round_ordinal = handle.begin_upload_round_for_world(captured, *min_txid, *max_txid);
+        let written = handle
+            .client
+            .write_ltx_file(0, TXID(*min_txid), TXID(*max_txid), bytes)
+            .await;
+        #[cfg(all(test, celld_internal_tests))]
+        handle.finish_upload_round_for_world(
+            round_ordinal,
+            match &written {
+                Ok(_) => LtxUploadRoundStatusForWorldV1::Completed,
+                Err(_) => LtxUploadRoundStatusForWorldV1::Failed,
+            },
+        );
+        if let Err(error) = written {
+            warn!(%error, min_txid, max_txid, "ltx upload failed");
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Move the position that the next direct drain starts above, never back.

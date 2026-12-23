@@ -1,0 +1,240 @@
+// The tests drive real node processes outside the execution domain.
+#![allow(clippy::disallowed_methods)]
+
+//! A cron whose handler is cut runs again for the same `scheduledTime`. The
+//! schedule of a script is one cell, and a cut says nothing to it: the budget
+//! of the handler ends, or the node dies.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use celld::deploy;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::{Child, Command};
+
+/// The deploy library runs in this process and takes one host runtime.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    celld::asyncrt::set_host_handle(runtime.handle().clone());
+    runtime
+});
+
+const CONFIG: &str = r#"{
+  "name":"cron", "main":"index.js", "no_bundle":true,
+  "compatibility_date":"2026-01-01",
+  "durable_objects":{"bindings":[{"name":"LOG","class_name":"Log"}]},
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Log"]}],
+  "triggers":{"crons":["* * * * *"]}
+}"#;
+
+/// The first run of all takes `FIRST_MS`, every other one no time.
+const FIRST_MS: u64 = 20_000;
+const WORKER: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+
+export class Log extends DurableObject {
+  note(line) {
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS log (line TEXT)");
+    if (line) this.ctx.storage.sql.exec("INSERT INTO log VALUES (?)", line);
+    return this.ctx.storage.sql.exec("SELECT line FROM log ORDER BY rowid").toArray().map((row) => row.line);
+  }
+}
+
+const log = (env) => env.LOG.get(env.LOG.idFromName("log"));
+
+export default {
+  async fetch(request, env) {
+    return new Response((await log(env).note()).join());
+  },
+  async scheduled(controller, env) {
+    const lines = await log(env).note("start " + controller.scheduledTime);
+    if (lines.length === 1) await new Promise((resolve) => setTimeout(resolve, FIRST_MS));
+    await log(env).note("end " + controller.scheduledTime);
+  },
+};
+"#;
+
+async fn deploy(root: &Path) {
+    std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
+    let worker = WORKER.replace("FIRST_MS", &FIRST_MS.to_string());
+    std::fs::write(root.join("index.js"), worker).unwrap();
+    let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
+    let built = deploy::build(&deploy::Options {
+        config: Some(root.to_owned()),
+        bucket: None,
+        endpoint: None,
+        region: None,
+        dry_run: false,
+        json: false,
+        vars: deploy::VarOverrides::None,
+        local_images: true,
+        no_activate: false,
+    })
+    .unwrap();
+    celld::wake_format::ensure_ready(&bucket).await.unwrap();
+    deploy::write(&bucket, &built).await.unwrap();
+}
+
+struct Node {
+    child: Child,
+    address: String,
+    log: Arc<Mutex<String>>,
+    client: reqwest::Client,
+}
+
+fn capture(output: impl AsyncRead + Send + Unpin + 'static, log: Arc<Mutex<String>>) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut log = log.lock().unwrap();
+            log.push_str(&line);
+            log.push('\n');
+        }
+    });
+}
+
+impl Node {
+    /// Start a node with a name, a disk and an address of its own.
+    async fn start(root: &Path, name: &str, env: &[(&str, &str)]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
+            .current_dir(root)
+            .args(["--no-control-plane", "--bucket", "celld-dev"])
+            .args(["--listen", "127.0.0.1:0"])
+            .env_clear()
+            .env("CELLD_INTERNAL_DEV_STORE", root.join("objects.sqlite3"))
+            .env("CELLD_WATCH", root.join(name))
+            .env("CELLD_NODE", name)
+            .env("RUST_LOG", "info")
+            // Pressure on the test machine must not close the ready gate.
+            .env("CELLD_MAX_RSS_MB", "0")
+            .envs(env.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let log = Arc::new(Mutex::new(String::new()));
+        capture(child.stdout.take().unwrap(), log.clone());
+        capture(child.stderr.take().unwrap(), log.clone());
+        let address = loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let log = log.lock().unwrap();
+            if let Some(line) = log
+                .lines()
+                .find_map(|line| line.strip_prefix("celld listening on "))
+            {
+                break line.split_whitespace().next().unwrap().to_owned();
+            }
+            assert!(child.try_wait().unwrap().is_none(), "{log}");
+        };
+        let node = Self {
+            child,
+            address,
+            log,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap(),
+        };
+        while node.get("/.well-known/celld/health").await.unwrap().0 != 200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        node
+    }
+
+    async fn get(&self, path: &str) -> reqwest::Result<(u16, String)> {
+        let url = format!("http://{}{path}", self.address);
+        let response = self.client.get(url).send().await?;
+        Ok((response.status().as_u16(), response.text().await?))
+    }
+
+    /// Kill the node, as an out-of-memory kill does.
+    async fn kill(mut self) {
+        self.child.kill().await.unwrap();
+    }
+
+    /// The lines of the log once there are `count`.
+    async fn lines(&self, count: usize, seconds: u64) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let reply = self.get("/").await;
+            if let Ok((200, body)) = &reply {
+                let lines: Vec<String> = body.split(',').map(Into::into).collect();
+                if !body.is_empty() && lines.len() >= count {
+                    return lines;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(seconds),
+                "{reply:?}, not {count} lines\n{}",
+                self.log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+fn run(test: impl std::future::Future<Output = ()>) {
+    RUNTIME
+        .block_on(async { tokio::time::timeout(Duration::from_secs(240), test).await })
+        .expect("the cron test timed out");
+}
+
+/// The time of a line: `start 1797987960000`.
+fn time(line: &str) -> u64 {
+    line.split_once(' ').unwrap().1.parse().unwrap()
+}
+
+#[test]
+fn a_cron_that_its_budget_cuts_runs_again_for_the_same_time() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [("CELLD_HANDLER_BUDGET_S", "4")];
+        let node = Node::start(root.path(), "node", &env).await;
+
+        let first = time(&node.lines(1, 90).await[0]);
+        assert_eq!(first % 60_000, 0);
+        let lines = node.lines(3, 30).await;
+        assert_eq!(
+            lines[..3],
+            [
+                format!("start {first}"),
+                format!("start {first}"),
+                format!("end {first}")
+            ]
+        );
+    });
+}
+
+/// Every node asks the cell to arm its schedule once it has loaded the
+/// deployment. That must not take the deadline of a run that goes on, or
+/// nobody repeats the run when its node dies.
+#[test]
+fn a_cron_survives_its_node_after_another_node_has_loaded_the_schedule() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        // A node finds what another one owed by a scan.
+        let env = [("CELLD_TTL_MS", "8000"), ("CELLD_WAKER_TICK_MS", "1000")];
+        let first = Node::start(root.path(), "first", &env).await;
+        let at = time(&first.lines(1, 90).await[0]);
+
+        let second = Node::start(root.path(), "second", &env).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        first.kill().await;
+
+        let lines = second.lines(3, 45).await;
+        assert_eq!(
+            lines[..3],
+            [
+                format!("start {at}"),
+                format!("start {at}"),
+                format!("end {at}")
+            ]
+        );
+    });
+}

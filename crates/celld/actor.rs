@@ -578,6 +578,7 @@ pub enum Message {
     },
     Evict {
         cell: String,
+        release: bool,
         reply: EvictionReply,
     },
     InvalidateRemote {
@@ -1779,10 +1780,17 @@ impl AppHandle {
     /// Try eviction now, or join the eviction already running on this node.
     /// Success confirms that operation or settled local absence; later demand
     /// can activate the cell again before the caller receives the reply.
-    pub async fn evict(&self, cell: CellId) -> Result<EvictSuccess, EvictError> {
+    ///
+    /// `release` also gives the ownership record up. That write follows the
+    /// answer: the record says when it is done.
+    pub async fn evict(&self, cell: CellId, release: bool) -> Result<EvictSuccess, EvictError> {
         let (reply, receive) = oneshot::channel();
         self.tx
-            .send(Message::Evict { cell, reply })
+            .send(Message::Evict {
+                cell,
+                release,
+                reply,
+            })
             .map_err(|_| EvictError::Failed(EvictFailure::ActorUnavailable))?;
         receive
             .await
@@ -2107,9 +2115,40 @@ struct HandoffCellTiming {
 struct HandoffDirectory {
     sampled_at_mono_ms: Option<u64>,
     peers: Vec<CapacityPeer>,
+    /// Peers whose last answer said that they leave too, or that nobody
+    /// listens at their address. A lease outlives both by its whole lifetime.
+    gone: BTreeSet<String>,
+    /// Since when no other node could take a cell, now or later.
+    alone_since_mono_ms: Option<u64>,
+}
+
+impl HandoffDirectory {
+    /// Whether a donor has nobody to wait for. A peer that is full, or speaks
+    /// another protocol, can still take a cell later, so it counts as
+    /// somebody. All cells of a donor share the answer: the ones that a drain
+    /// releases later do not wait again.
+    fn alone(&mut self, source: &str, current_ms: u64, now_mono_ms: u64) -> bool {
+        let somebody = self.peers.iter().any(|peer| {
+            peer.node != source
+                && peer.expires_ms > current_ms
+                && !peer.draining
+                && !self.gone.contains(&peer.node)
+        });
+        if somebody {
+            self.alone_since_mono_ms = None;
+            return false;
+        }
+        let since = *self.alone_since_mono_ms.get_or_insert(now_mono_ms);
+        now_mono_ms.saturating_sub(since) >= HANDOFF_ALONE_MS
+    }
 }
 
 const HANDOFF_DIRECTORY_MAX_AGE_MS: u64 = 500;
+/// How long a leaving node looks for a successor when no other node is there.
+/// It covers two or three readings of the node leases. Waiting longer helps
+/// nobody: the cells are already released in the bucket, and a node that
+/// starts later claims them there.
+const HANDOFF_ALONE_MS: u64 = 1_000;
 const HANDOFF_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A deterministic final tie-break spreads peers whose projected load is equal.
@@ -2141,7 +2180,14 @@ async fn handoff_candidates(
         .sampled_at_mono_ms
         .is_none_or(|sampled| now_mono_ms.saturating_sub(sampled) >= HANDOFF_DIRECTORY_MAX_AGE_MS);
     if stale {
-        directory.peers = ownership.read_capacity_peers().await?;
+        directory.peers = match ownership.read_capacity_peers().await {
+            Ok(peers) => peers,
+            Err(error) => {
+                // An unread directory does not say that nobody is there.
+                directory.alone_since_mono_ms = None;
+                return Err(error);
+            }
+        };
         directory.sampled_at_mono_ms = Some(now_mono_ms);
     }
     let peers = directory.peers.clone();
@@ -2254,6 +2300,22 @@ pub enum HandoffAttempt {
     Accepted(AdoptedCell),
     CurrentOwner(AdoptedCell),
     Refused,
+    /// The peer hands its own cells away and takes none.
+    Leaving,
+}
+
+/// What a node that hands its own cells away answers to an offered one.
+#[derive(serde::Deserialize)]
+struct HandoffLeaving {
+    draining: bool,
+}
+
+/// Whether an offer failed because no process has the peer's address. A
+/// timeout does not say that.
+fn nobody_listens(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|error| error.is_connect() && !error.is_timeout())
 }
 
 async fn request_peer_handoff(
@@ -2283,9 +2345,18 @@ async fn request_peer_handoff(
     let response = http.execute(request).await?;
     peer_auth::validate_response(response.headers())?;
     let status = response.status();
-    let response: HandoffResponse = match response.json().await {
+    let body = response.bytes().await?;
+    let response: HandoffResponse = match serde_json::from_slice(&body) {
         Ok(response) => response,
-        Err(_) => return Ok(HandoffAttempt::Refused),
+        Err(_) => {
+            let leaving =
+                serde_json::from_slice::<HandoffLeaving>(&body).is_ok_and(|answer| answer.draining);
+            return Ok(if leaving {
+                HandoffAttempt::Leaving
+            } else {
+                HandoffAttempt::Refused
+            });
+        }
     };
     let owner = AdoptedCell {
         node: response.node,
@@ -2348,14 +2419,34 @@ struct ActorHostServices {
 }
 
 impl Actor {
-    fn schedule_wake_maintenance(&self, cell: String, alarm: celld_logic::wake::AlarmSnapshot) {
+    /// Write what the bucket holds for the alarm of a cell: its entry, and the
+    /// certificate that retires older ones.
+    ///
+    /// The entry of a restored alarm was written by the process that armed it,
+    /// so this one first sees the alarm uncovered, and the core keeps such a
+    /// cell in memory, under pressure too. The entry is known once this is
+    /// done, but the core would hear of it only with the next request to the
+    /// cell. An object that is asked once and has its alarm tomorrow gets
+    /// none, so the core is told here.
+    fn schedule_wake_maintenance(
+        &self,
+        cell: String,
+        alarm: celld_logic::wake::AlarmSnapshot,
+        out: &mut StepOutput,
+    ) {
         let Some(host) = self.host.clone() else {
             return;
         };
         let ownership = self.ownership.clone();
         let node = self.state.node().to_string();
         let deadline = std::time::Duration::from_millis(self.operation_deadline_ms);
-        crate::asyncrt::spawn(async move {
+        // Whether the entry of this very alarm is known.
+        let covers = move |host: &CellHost, cell: &str| {
+            host.alarm_observation(cell)
+                .map(|(current, covered)| covered && current.same_installation(alarm))
+        };
+        let uncovered = alarm.at_ms().is_some() && covers(&host, &cell) == Some(false);
+        let maintenance = async move {
             match crate::asyncrt::timeout(
                 deadline,
                 crate::js::maintain_wake_entry(&cell, alarm, &host, &ownership, &node),
@@ -2366,8 +2457,26 @@ impl Actor {
                 Ok(Err(error)) => tracing::warn!(%cell, %error, "wake maintenance deferred"),
                 Err(_) => tracing::warn!(%cell, "wake maintenance timed out; a later scan retries"),
             }
-        })
-        .detach();
+            (host, cell)
+        };
+        if !uncovered {
+            crate::asyncrt::spawn(async move {
+                maintenance.await;
+            })
+            .detach();
+            return;
+        }
+        out.spawn_detached(async move {
+            let (host, cell) = maintenance.await;
+            // The core drops this if it knows a later alarm by now.
+            CompletedEffect::plain(Event::AlarmObserved {
+                covered: covers(&host, &cell) == Some(true),
+                cell,
+                alarm,
+                now_ms: now_ms(),
+                now_mono_ms: crate::asyncrt::mono_ms(),
+            })
+        });
     }
 
     pub async fn from_environment(
@@ -3076,7 +3185,7 @@ impl Actor {
             Message::MaintainWake { cell } => {
                 if let Some(host) = &self.host {
                     let alarm = host.with_alarm(&cell, |alarm, _| alarm);
-                    self.schedule_wake_maintenance(cell, alarm);
+                    self.schedule_wake_maintenance(cell, alarm, out);
                 }
             }
             Message::WakeHint { .. } if self.preserving => {}
@@ -3098,13 +3207,18 @@ impl Actor {
             Message::Evict { reply, .. } if self.preserving => {
                 let _ = reply.send(Err(EvictError::Refused(EvictRefusal::NodeUnavailable)));
             }
-            Message::Evict { cell, reply } => {
+            Message::Evict {
+                cell,
+                release,
+                reply,
+            } => {
                 let request = crate::asyncrt::next_core_request();
                 self.pending_evictions.insert(request, reply);
                 self.drive(
                     Event::EvictRequested {
                         request,
                         cell,
+                        release,
                         now_mono_ms: crate::asyncrt::mono_ms(),
                     },
                     out,
@@ -3462,7 +3576,7 @@ impl Actor {
                 });
             }
             Effect::ReconcileWakeEntry { cell, alarm } => {
-                self.schedule_wake_maintenance(cell, alarm);
+                self.schedule_wake_maintenance(cell, alarm, out);
             }
             Effect::ReleaseOwner { op, cell, epoch } => {
                 if self.handoff_timings.contains_key(&cell) {
@@ -3521,11 +3635,11 @@ impl Actor {
                     };
                     let mut attempts = 0_u64;
                     let adoption = async { loop {
-                        let peers =
+                        let scan =
                             handoff_candidates(&ownership, &directory, &source, &cell, rebalance)
-                                .await
-                                .unwrap_or_default();
-                        for peer in peers {
+                                .await;
+                        let read = scan.is_ok();
+                        for peer in scan.unwrap_or_default() {
                             let mut target = AdoptedCell {
                                 node: peer.node,
                                 addr: peer.addr,
@@ -3542,7 +3656,22 @@ impl Actor {
                                     break;
                                 }
                                 attempts = attempts.saturating_add(1);
-                                match request_peer_handoff(&http, &auth, &target, &request).await {
+                                let attempt =
+                                    request_peer_handoff(&http, &auth, &target, &request).await;
+                                let gone = match &attempt {
+                                    Ok(HandoffAttempt::Leaving) => true,
+                                    Ok(_) => false,
+                                    Err(error) => nobody_listens(error),
+                                };
+                                {
+                                    let mut directory = directory.lock().await;
+                                    if gone {
+                                        directory.gone.insert(target.node.clone());
+                                    } else {
+                                        directory.gone.remove(&target.node);
+                                    }
+                                }
+                                match attempt {
                                     Ok(HandoffAttempt::Accepted(adopted))
                                         if adopted.epoch > released_epoch =>
                                     {
@@ -3577,9 +3706,10 @@ impl Actor {
                                         );
                                         break;
                                     }
-                                    Ok(HandoffAttempt::Refused) => {
+                                    Ok(HandoffAttempt::Refused | HandoffAttempt::Leaving) => {
                                         tracing::debug!(
                                             event = "cell_handoff_refused",
+                                            leaving = gone,
                                             %cell,
                                             released_epoch,
                                             successor = %target.node,
@@ -3604,6 +3734,28 @@ impl Actor {
                                     }
                                 }
                             }
+                        }
+                        // Nobody is left to accept: the whole fleet stops, or
+                        // this node was the only one.
+                        if !rebalance
+                            && read
+                            && directory.lock().await.alone(
+                                &source,
+                                now_ms(),
+                                crate::asyncrt::mono_ms(),
+                            )
+                        {
+                            tracing::debug!(
+                                event = "cell_handoff_no_successor",
+                                %cell,
+                                released_epoch,
+                                attempts,
+                                "no other node is left to take a released cell"
+                            );
+                            return CompletedEffect::plain(Event::SuccessorAdopted {
+                                op,
+                                result: Err(Failure::Definite),
+                            });
                         }
                         // No peer can accept yet. Retain the core permit and
                         // retry until the process-wide shutdown deadline.
@@ -4471,6 +4623,88 @@ fn apply_core_event(state: &mut ActorState, event: Event) -> Vec<Effect> {
 
 #[cfg(all(test, celld_internal_tests))]
 include!(env!("CELLD_INTERNAL_ACTOR_OBSERVERS"));
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod handoff_directory_tests {
+    use super::*;
+
+    const NOW: u64 = 1_000_000;
+
+    fn peer(node: &str) -> CapacityPeer {
+        CapacityPeer {
+            node: node.into(),
+            addr: format!("{node}:8080"),
+            expires_ms: NOW + 10_000,
+            peer_protocol: peer_auth::PROTOCOL_VERSION,
+            sampled_ms: NOW,
+            owned_cells: Some(0),
+            placement_weight: None,
+            bucket_format: None,
+            resident_cells: 0,
+            host_websockets: 0,
+            rss_bytes: 1,
+            in_use_bytes: None,
+            pressured: false,
+            memory_headroom: Some(true),
+            restoring: 0,
+            paced_handoff: true,
+            rebalance_paused: false,
+            draining: false,
+        }
+    }
+
+    /// The answers at the first look and one grace later.
+    fn alone(peers: Vec<CapacityPeer>, gone: &[&str]) -> (bool, bool) {
+        let mut directory = HandoffDirectory {
+            peers,
+            gone: gone.iter().map(|node| node.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut at = |mono_ms| directory.alone("donor", NOW, mono_ms);
+        (at(50), at(50 + HANDOFF_ALONE_MS))
+    }
+
+    #[test]
+    fn a_donor_is_alone_only_among_nodes_that_left_or_leave() {
+        let expired = CapacityPeer {
+            expires_ms: NOW,
+            ..peer("expired")
+        };
+        let draining = CapacityPeer {
+            draining: true,
+            ..peer("draining")
+        };
+        let left = vec![peer("donor"), expired, draining, peer("said so")];
+        assert_eq!(alone(vec![], &[]), (false, true));
+        assert_eq!(alone(left.clone(), &["said so"]), (false, true));
+        assert_eq!(alone(left, &[]), (false, false));
+    }
+
+    #[test]
+    fn a_donor_waits_for_a_peer_that_cannot_take_a_cell_yet() {
+        let full = CapacityPeer {
+            pressured: true,
+            ..peer("full")
+        };
+        let other_protocol = CapacityPeer {
+            peer_protocol: 0,
+            ..peer("other protocol")
+        };
+        assert_eq!(alone(vec![full], &[]), (false, false));
+        assert_eq!(alone(vec![other_protocol], &[]), (false, false));
+    }
+
+    #[test]
+    fn a_peer_that_appears_starts_the_wait_again() {
+        let mut directory = HandoffDirectory::default();
+        assert!(!directory.alone("donor", NOW, 0));
+        directory.peers = vec![peer("new")];
+        assert!(!directory.alone("donor", NOW, HANDOFF_ALONE_MS));
+        directory.peers.clear();
+        assert!(!directory.alone("donor", NOW, HANDOFF_ALONE_MS + 1));
+        assert!(directory.alone("donor", NOW, 2 * HANDOFF_ALONE_MS + 1));
+    }
+}
 
 // The simulated asyncrt of an internal test build has no host handle.
 #[cfg(all(test, not(celld_internal_tests)))]
