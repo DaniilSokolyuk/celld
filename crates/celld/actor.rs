@@ -578,6 +578,7 @@ pub enum Message {
     },
     Evict {
         cell: String,
+        release: bool,
         reply: EvictionReply,
     },
     InvalidateRemote {
@@ -1779,10 +1780,17 @@ impl AppHandle {
     /// Try eviction now, or join the eviction already running on this node.
     /// Success confirms that operation or settled local absence; later demand
     /// can activate the cell again before the caller receives the reply.
-    pub async fn evict(&self, cell: CellId) -> Result<EvictSuccess, EvictError> {
+    ///
+    /// `release` also gives the ownership record up. That write follows the
+    /// answer: the record says when it is done.
+    pub async fn evict(&self, cell: CellId, release: bool) -> Result<EvictSuccess, EvictError> {
         let (reply, receive) = oneshot::channel();
         self.tx
-            .send(Message::Evict { cell, reply })
+            .send(Message::Evict {
+                cell,
+                release,
+                reply,
+            })
             .map_err(|_| EvictError::Failed(EvictFailure::ActorUnavailable))?;
         receive
             .await
@@ -3199,13 +3207,18 @@ impl Actor {
             Message::Evict { reply, .. } if self.preserving => {
                 let _ = reply.send(Err(EvictError::Refused(EvictRefusal::NodeUnavailable)));
             }
-            Message::Evict { cell, reply } => {
+            Message::Evict {
+                cell,
+                release,
+                reply,
+            } => {
                 let request = crate::asyncrt::next_core_request();
                 self.pending_evictions.insert(request, reply);
                 self.drive(
                     Event::EvictRequested {
                         request,
                         cell,
+                        release,
                         now_mono_ms: crate::asyncrt::mono_ms(),
                     },
                     out,

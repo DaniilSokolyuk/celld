@@ -5579,10 +5579,16 @@ impl State {
         let _ = self.begin_eviction(id, false, effects);
     }
 
-    fn evict_requested(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
+    fn evict_requested(
+        &mut self,
+        request: RequestId,
+        id: CellId,
+        release: bool,
+        effects: &mut Vec<Effect>,
+    ) {
         let mut admitted_effects = Vec::new();
         let result = self
-            .admit_eviction(&id, &mut admitted_effects)
+            .admit_eviction(&id, release, &mut admitted_effects)
             .map(|op| match op {
                 Some(op) => {
                     self.eviction_notifications
@@ -5615,6 +5621,7 @@ impl State {
     fn admit_eviction(
         &mut self,
         id: &str,
+        release: bool,
         effects: &mut Vec<Effect>,
     ) -> Result<Option<OpId>, EvictError> {
         let refuse = |reason| Err(EvictError::Refused(reason));
@@ -5627,12 +5634,20 @@ impl State {
         let cell = self.cells.get(id);
         let phase = cell.map(|cell| &cell.phase);
         match phase {
-            Some(Phase::EnsuringDurability { op, .. }) => return Ok(Some(*op)),
+            Some(Phase::EnsuringDurability { op, .. }) => {
+                let op = *op;
+                if release {
+                    let cell = self.cells.get_mut(id).expect("the phase came from it");
+                    cell.evict_rebalance = true;
+                }
+                return Ok(Some(op));
+            }
+            // A stop that began without the release ends without it.
             Some(Phase::Cleaning {
                 op,
-                cause: StopCause::Evict { .. },
+                cause: StopCause::Evict { rebalance },
                 ..
-            }) => return Ok(Some(*op)),
+            }) if *rebalance || !release => return Ok(Some(*op)),
             _ => {}
         }
         // A dormant phase can still owe an ownership release. The operation
@@ -5652,6 +5667,16 @@ impl State {
             return refuse(EvictRefusal::CellTransitioning);
         }
         match phase {
+            Some(Phase::Dormant { epoch }) if release => {
+                // This node's log may hold writes that only it can bring to
+                // the bucket.
+                if cell.is_some_and(Cell::keeps_record) {
+                    return refuse(EvictRefusal::CellTransitioning);
+                }
+                let epoch = *epoch;
+                self.release_dormant(id, epoch, false, effects);
+                Ok(None)
+            }
             None | Some(Phase::Inactive | Phase::Dormant { .. } | Phase::Remote { .. }) => {
                 // A wake hint can outlive a remote lookup or an eviction with
                 // a future alarm. Refusing on the hint alone would reject
@@ -5659,7 +5684,7 @@ impl State {
                 Ok(None)
             }
             Some(Phase::Resident { .. }) => self
-                .begin_eviction(id, false, effects)
+                .begin_eviction(id, release, effects)
                 .map(Some)
                 .map_err(EvictError::Refused),
             _ => refuse(EvictRefusal::CellTransitioning),
@@ -5862,16 +5887,21 @@ impl State {
             if in_flight >= self.config.max_releases {
                 return;
             }
-            self.release_dormant(&id, epoch, effects);
+            self.release_dormant(&id, epoch, !self.draining, effects);
             in_flight += 1;
         }
     }
 
     /// Release one dormant cell's record for a successor. The runtime is
     /// already stopped, so this is the record write alone.
-    fn release_dormant(&mut self, id: &str, epoch: Epoch, effects: &mut Vec<Effect>) {
+    fn release_dormant(
+        &mut self,
+        id: &str,
+        epoch: Epoch,
+        handoff: bool,
+        effects: &mut Vec<Effect>,
+    ) {
         let op = self.cell_op(id);
-        let handoff = !self.draining;
         let cell = self.cells.get_mut(id).expect("dormant cell listed above");
         cell.releasing = Some(op);
         cell.handoff = handoff;
@@ -5936,7 +5966,7 @@ impl State {
             .collect();
         dormant.sort_by(|left, right| (left.2, &left.0).cmp(&(right.2, &right.0)));
         for (id, epoch, _) in dormant.into_iter().take(budget) {
-            self.release_dormant(&id, epoch, effects);
+            self.release_dormant(&id, epoch, !self.draining, effects);
         }
     }
 
@@ -7049,9 +7079,12 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             &mut effects,
         ),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
-        Event::EvictRequested { request, cell, .. } => {
-            state.evict_requested(request, cell, &mut effects)
-        }
+        Event::EvictRequested {
+            request,
+            cell,
+            release,
+            ..
+        } => state.evict_requested(request, cell, release, &mut effects),
         Event::LoadSampled { load, now_mono_ms } => {
             state.load_sampled(load, now_mono_ms, &mut effects)
         }

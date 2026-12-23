@@ -857,9 +857,14 @@ pub enum Event {
     },
     /// Try an explicit eviction now and report admission before its effects
     /// run, so the executor can bind the caller to the accepted operation.
+    ///
+    /// With `release`, the ownership record names no node afterwards: an
+    /// operator who works on the bucket needs a cell that no node can wake
+    /// from its own disk. The answer comes before that write.
     EvictRequested {
         request: RequestId,
         cell: CellId,
+        release: bool,
         now_mono_ms: u64,
     },
     /// A periodic resource sample from the edge.
