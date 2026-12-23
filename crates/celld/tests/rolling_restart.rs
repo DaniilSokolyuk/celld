@@ -17,7 +17,8 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use celld::deploy;
+use celld::{deploy, ws_client};
+use fastwebsockets::Frame;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
@@ -47,10 +48,14 @@ const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
 export default {
-  fetch(request, env) {
+  fetch(request, env, ctx) {
     const url = new URL(request.url);
     const [, room] = url.pathname.split("/");
     const stub = env.ROOM.get(env.ROOM.idFromName(room));
+    if (url.searchParams.has("unasked")) {
+      ctx.waitUntil(stub.fetch(request).catch(() => {}));
+      return new Response("sent");
+    }
     const value = url.searchParams.get("rpc");
     if (value === null) return stub.fetch(request);
     return stub.add(value).then(
@@ -91,9 +96,20 @@ export class Room extends DurableObject {
     }
     if (params.has("delete")) this.ctx.facets.delete("f");
     const value = params.get("put");
+    if (params.has("socket")) {
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    const after = params.get("after");
+    if (after) setTimeout(() => this.sql.exec("INSERT INTO kept VALUES (?)", after), 200);
     if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
     const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
     return new Response(rows.map((row) => row.value).join());
+  }
+  webSocketMessage(socket, value) {
+    this.sql.exec("INSERT INTO kept VALUES (?)", value);
+    socket.send("kept");
   }
   async alarm() {
     await new Promise((done) => setTimeout(done, 6000));
@@ -1465,5 +1481,75 @@ fn a_caller_hears_that_the_fate_of_its_write_is_not_known() {
         assert_eq!(status, 500, "{said}");
         assert!(said.contains("durability unproven"), "{said}");
         assert!(said.contains("is not known"), "{said}");
+    });
+}
+
+/// A bucket that was away kept a full node from evicting its four cells, and four
+/// more wait for a place. One of the first has answered a message, and the reply
+/// waits for the bucket. The drain takes this cell first and cuts the reply. That
+/// ends its last work and lets the node make room, so another cell leaves while
+/// the drain still has it on its list. A cell that the drain counts twice stays in
+/// the count for good, and the stop sits out its no-progress interval.
+#[test]
+fn a_full_node_that_stops_counts_each_of_its_cells_once() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_MAX_RESIDENT_CELLS", "4"),
+            ("CELLD_OPERATION_DEADLINE_MS", "60000"),
+            // The bound of a pod: 25 seconds without progress.
+            ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+        ];
+        let node = Node::start_with(root.path(), "node", &env).await;
+        for cell in 1..4 {
+            let reply = node.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+        // The drain begins with the cell that had the most requests.
+        for _ in 0..3 {
+            assert_eq!(node.get("/0").await.unwrap(), (200, String::new()));
+        }
+        let url = format!("ws://{}/0?socket", node.address);
+        let mut client = ws_client::connect(&url, Default::default()).await;
+        let client = client.as_mut().unwrap_or_else(|error| panic!("{error}"));
+
+        // Each cell gets a row that no output waits for, so it is idle, and its
+        // eviction fails.
+        store.refuse_cells();
+        for cell in 1..4 {
+            let reply = node.get(&format!("/{cell}?after=b")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+        assert_eq!(node.get("/0?after=x").await.unwrap(), (200, String::new()));
+        for waiting in 4..8 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let sent = node.get(&format!("/{waiting}?unasked")).await.unwrap();
+            assert_eq!(sent, (200, "sent".into()));
+        }
+        let failed = "celld durability proof failed for";
+        while node.log.lock().unwrap().matches(failed).count() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let message = Frame::text(b"y".to_vec().into());
+        client.socket.write_frame(message).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let began = Instant::now();
+        let stop = tokio::spawn(node.stop());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        store.accept_cells();
+        let log = stop.await.unwrap();
+        let took = began.elapsed();
+        eprintln!("the stop took {took:?}");
+        assert!(!log.contains("shutdown_handoff_stalled"), "{took:?}: {log}");
+        assert_eq!(store.owned_by("node"), 0, "{log}");
+
+        let next = Node::start_with(root.path(), "next", &env[..1]).await;
+        for cell in 1..4 {
+            next.assert_rows(cell, "a,b").await;
+        }
+        next.assert_rows(0, "x,y").await;
     });
 }
