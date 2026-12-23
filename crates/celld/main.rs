@@ -154,6 +154,27 @@ fn exit_flushed(code: i32) -> ! {
     std::process::exit(code);
 }
 
+/// Exit on a stop signal until the node can hand off. It has nothing to hand
+/// off before that. celld is the first process of its container, and the kernel
+/// drops a signal that such a process does not handle: a stop of a node that
+/// waits for its bucket or for a follower would last until the SIGKILL.
+fn exit_on_signal_while_starting() -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    Ok(tokio::spawn(async move {
+        celld::asyncrt::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+        tracing::info!(
+            event = "stopped_while_starting",
+            "stop signal before the node served"
+        );
+        exit_flushed(0);
+    }))
+}
+
 /// Await shutdown work only while the orchestrator-compatible process budget
 /// remains. A zero budget does not poll the future, so best-effort store and
 /// diagnostic work cannot begin after the absolute deadline.
@@ -3621,6 +3642,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         }
         Action::Run(settings) => settings,
     };
+    let starting = exit_on_signal_while_starting()?;
     celld::js::init_socket_tls()?;
     celld::outbound::check_proxy_environment()?;
     // Operators need the applied worker count to verify CELLD_TOKIO_THREADS;
@@ -4730,6 +4752,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // orchestrator's ordinary stop drains and hands off instead of killing.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    starting.abort();
     let (connection_drain_tx, connection_drain) = watch::channel(false);
     let shutdown_timing = celld::env_vars::shutdown_timing()?;
     let drain_ms = shutdown_timing.drain_no_progress_ms;
