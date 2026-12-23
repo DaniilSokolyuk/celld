@@ -2625,7 +2625,7 @@ impl LogTransport for SignedPeerTransport {
             // a protocol-incapable member separately from transport failure.
             if !response.status().is_success() {
                 let status = response.status();
-                return Err(anyhow::Error::new(PeerHttpError { status })
+                return Err(anyhow::Error::new(PeerHttpError::read(response).await)
                     .context(format!("peer {node} answered {status}")));
             }
             crate::peer_auth::validate_response(response.headers())?;
@@ -2659,7 +2659,7 @@ impl LogTransport for SignedPeerTransport {
             let response = request.send().await?;
             if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
                 let status = response.status();
-                return Err(anyhow::Error::new(PeerHttpError { status })
+                return Err(anyhow::Error::new(PeerHttpError::read(response).await)
                     .context(format!("peer {node} refused the stream: {status}")));
             }
             crate::peer_auth::validate_response(response.headers())?;
@@ -2673,6 +2673,67 @@ impl LogTransport for SignedPeerTransport {
 #[derive(Debug)]
 struct PeerHttpError {
     status: reqwest::StatusCode,
+    speaker: Speaker,
+}
+
+/// Who an HTTP error at a member's address can come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Speaker {
+    /// The member, as far as the answer tells.
+    Member,
+    /// Not known to be the member: another node that refused a request which
+    /// names the member, a node that does not know the fleet key, or a service
+    /// that does not speak the peer protocol.
+    Stranger,
+}
+
+impl PeerHttpError {
+    async fn read(mut response: reqwest::Response) -> Self {
+        let status = response.status();
+        // celld marks every answer on its peer routes, errors included.
+        let celld = response
+            .headers()
+            .contains_key(crate::peer_auth::RESPONSE_VERSION_HEADER);
+        let speaker = match status {
+            _ if !celld => Speaker::Stranger,
+            reqwest::StatusCode::UNAUTHORIZED => Speaker::Stranger,
+            // The member itself refuses a replay with the same status, so the
+            // text decides. Every release writes it.
+            reqwest::StatusCode::CONFLICT => {
+                let refusal = crate::peer_auth::VerifyError::WrongTarget.message();
+                let mut body = Vec::new();
+                while body.len() <= refusal.len() {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                if body == refusal.as_bytes() {
+                    Speaker::Stranger
+                } else {
+                    Speaker::Member
+                }
+            }
+            _ => Speaker::Member,
+        };
+        Self { status, speaker }
+    }
+}
+
+/// Did the member itself answer the request that failed with `error`? Its
+/// rows can then become readable, so a gather waits for it however old its
+/// lease is. An answer of a stranger only proves that the member is not at
+/// this address now. A replaced pod is gone, but a member that moved with its
+/// disk is not, so the member then counts as unreachable: a gather gives up
+/// on it after the ordinary grace of its lease, neither earlier nor later.
+/// A member that restarted at its address under the same node name accepts
+/// the request, whatever its session, and answers from its disk.
+fn member_answered(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<PeerHttpError>()
+        .is_some_and(|http| http.speaker == Speaker::Member)
+        || error.downcast_ref::<serde_json::Error>().is_some()
+        || error.downcast_ref::<UndecodableTail>().is_some()
 }
 
 impl std::fmt::Display for PeerHttpError {
@@ -5396,9 +5457,16 @@ impl NodeLogManager {
                         // the lease. An HTTP error proves a response, not a
                         // missing fragment: a transient scan failure on an
                         // expired member must not seal away its intact rows.
-                        let answered = error.downcast_ref::<PeerHttpError>().is_some()
-                            || error.downcast_ref::<serde_json::Error>().is_some();
-                        if answered || lease_live || !lease_long_dead {
+                        let undecided = member_answered(&error) || lease_live || !lease_long_dead;
+                        warn!(
+                            member,
+                            dead,
+                            epoch = record.epoch,
+                            given_up = !undecided,
+                            %error,
+                            "recovery could not seal a member"
+                        );
+                        if undecided {
                             inconclusive += 1;
                         }
                         continue;
@@ -7380,14 +7448,7 @@ impl NodeLogManager {
                     continue;
                 }
                 Err(error) => {
-                    // An answer proves a live member, whose rows can become
-                    // readable. The one exception names another node: a new
-                    // pod can take over the address of a replaced one.
-                    let answered = error.downcast_ref::<UndecodableTail>().is_some()
-                        || error
-                            .downcast_ref::<PeerHttpError>()
-                            .is_some_and(|http| http.status != reqwest::StatusCode::CONFLICT);
-                    let given_up = given_up && !answered;
+                    let given_up = given_up && !member_answered(&error);
                     warn!(
                         cell,
                         member,
