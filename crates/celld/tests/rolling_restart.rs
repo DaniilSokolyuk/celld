@@ -67,6 +67,11 @@ export class Room extends DurableObject {
   }
   async fetch(request) {
     const params = new URL(request.url).searchParams;
+    if (params.has("alarm")) {
+      await this.ctx.storage.setAlarm(Date.now());
+      await new Promise((done) => { this.rang = done; });
+      return new Response("the alarm ended");
+    }
     if (params.has("facet")) {
       const facet = this.ctx.facets.get("f", () => ({ class: this.ctx.exports.Child }));
       await facet.put(params.get("facet"));
@@ -76,6 +81,10 @@ export class Room extends DurableObject {
     if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
     const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
     return new Response(rows.map((row) => row.value).join());
+  }
+  async alarm() {
+    await new Promise((done) => setTimeout(done, 6000));
+    this.rang();
   }
 }
 "#;
@@ -748,6 +757,77 @@ fn a_node_that_stops_refuses_requests_until_it_exits() {
         // The listener itself closes between two system calls.
         let cut = answers.get(&0).copied().unwrap_or_default();
         assert!(cut <= 1, "cut off: {answers:?}");
+    });
+}
+
+/// Clients of a node, each on its own connections, and the answers they got.
+struct Clients {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    answers: Arc<Mutex<BTreeMap<u16, usize>>>,
+}
+
+impl Clients {
+    fn of(node: &Node) -> Self {
+        let answers = Arc::<Mutex<BTreeMap<u16, usize>>>::default();
+        let client = || tokio::spawn(ask(node.address.clone(), answers.clone()));
+        let tasks = (0..4).map(|_| client()).collect();
+        Self { tasks, answers }
+    }
+
+    /// The node is gone. It refused these clients for all the time of `least`,
+    /// and cut nobody off.
+    fn assert_refused(self, least: usize) {
+        for task in self.tasks {
+            task.abort();
+        }
+        let answers = self.answers.lock().unwrap();
+        let count = |status| answers.get(&status).copied().unwrap_or_default();
+        assert!(count(503) > least, "{answers:?}");
+        // The listener itself closes between two system calls.
+        assert!(count(0) <= 1, "{answers:?}");
+    }
+}
+
+/// A request that was accepted before the stop waits for an alarm, and both end
+/// well. The clients that come meanwhile are refused at once.
+#[test]
+fn a_stop_that_waits_for_an_alarm_refuses_and_answers_what_it_accepted() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [("CELLD_SHUTDOWN_TOTAL_MS", "40000")];
+        let node = Node::start_with(root.path(), "node", &env).await;
+        let url = format!("http://{}/1?alarm", node.address);
+        let accepted = tokio::spawn(node.client.get(url).send());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let clients = Clients::of(&node);
+        let began = Instant::now();
+        let log = node.stop().await;
+        let took = began.elapsed();
+        let accepted = accepted.await.unwrap().unwrap();
+        assert_eq!(accepted.status(), 200, "{log}");
+        assert_eq!(accepted.text().await.unwrap(), "the alarm ended");
+        assert!(took > Duration::from_secs(3), "{took:?}: {log}");
+        clients.assert_refused(100);
+    });
+}
+
+/// The stop waits for the lease of a dead leader and recovers its log. The
+/// clients are refused all that time.
+#[test]
+fn a_stop_that_recovers_a_dead_log_refuses_requests() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (store, second, promised) = dead_leader(root.path(), &POD).await;
+        let clients = Clients::of(&second);
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        assert!(took > Duration::from_secs(3), "{took:?}: {log}");
+        clients.assert_refused(100);
+        let third = Node::start_with(root.path(), "third", &POD).await;
+        for cell in promised {
+            third.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
     });
 }
 
