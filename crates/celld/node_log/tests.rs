@@ -1378,7 +1378,7 @@ async fn celld_node(node: &str, key: [u8; 32], store: Arc<FollowerStore>) -> Str
                 let seal = store.seal(&serde_json::from_slice(&body).unwrap()).await;
                 serde_json::to_vec(&seal.unwrap()).unwrap()
             } else {
-                let request: TailWireReq = serde_json::from_slice(&body).unwrap();
+                let request: TailReq = serde_json::from_slice(&body).unwrap();
                 store.answer_tail(&request).await.unwrap()
             };
             (200, true, answer)
@@ -1817,14 +1817,8 @@ fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
         assert!(outage.resume(true).await);
         assert_eq!(outage.kept(), 0);
         assert_eq!(outage.ship(3, 0).await, Some(3));
-        let leader = "n0/g1".to_string();
-        let request = TailWireReq::ranged(TailReq { leader });
-        let tail = outage.follower.answer_tail(&request).await.unwrap();
-        let TailReply::Ranged(tail) = decode_tail_resp(&tail).unwrap() else {
-            panic!("a whole tail was asked for");
-        };
-        assert!(tail.range.complete);
-        let txids: Vec<u64> = tail.entries.iter().map(|entry| entry.txid).collect();
+        let tail = whole_tail(&outage.follower, "n0/g1").await;
+        let txids: Vec<u64> = tail.iter().map(|entry| entry.txid).collect();
         assert_eq!(txids, [1, 2, 3]);
 
         outage.shipper.retire("a fold declared a loss");
@@ -2162,12 +2156,7 @@ fn a_seal_after_a_restart_reads_the_fragment_once() {
         let read = disk.bytes.swap(0, Ordering::SeqCst);
         assert!(read < 11 * ROW, "the seal read {read} bytes");
 
-        let request = TailWireReq::ranged(TailReq { leader: leader() });
-        let tail = follower.answer_tail(&request).await.unwrap();
-        assert!(matches!(
-            decode_tail_resp(&tail).unwrap(),
-            TailReply::Ranged(tail) if tail.range.complete && tail.entries.len() == 10
-        ));
+        assert_eq!(whole_tail(&follower, &leader()).await.len(), 10);
         let read = disk.bytes.swap(0, Ordering::SeqCst);
         assert!(read < 11 * ROW, "the tail read {read} bytes");
 
@@ -2178,33 +2167,20 @@ fn a_seal_after_a_restart_reads_the_fragment_once() {
     });
 }
 
-/// These are the requests of older nodes, which know no other answer.
-#[test]
-fn an_older_node_gets_the_whole_tail_that_it_asks_for() {
-    run(async {
-        let fleet = Fleet::new();
-        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
-        let follower = fleet.listen("f1", "f1", "f1:1");
-        acknowledge(&follower, &[1, 2, 3]).await;
-        let ask = |request: &str| {
-            let request = serde_json::from_str(request).unwrap();
-            let follower = follower.clone();
-            async move { decode_tail_resp(&follower.answer_tail(&request).await.unwrap()) }
-        };
-        let rows = |entries: &[Entry]| entries.iter().map(|entry| entry.txid).collect::<Vec<_>>();
-        match ask(r#"{"leader":"n0/g1","tail_format":2}"#).await.unwrap() {
-            TailReply::Ranged(tail) => {
-                assert!(tail.range.complete);
-                assert_eq!((tail.range.base, tail.range.end), (0, 3));
-                assert_eq!(rows(&tail.entries), [1, 2, 3]);
-            }
-            _ => panic!("not the ranged layout"),
+/// Every row of a complete range, part by part.
+async fn whole_tail(follower: &FollowerStore, leader: &str) -> Vec<Entry> {
+    let (mut after, mut entries) = (0, Vec::new());
+    loop {
+        let request = TailReq::new(leader.into(), after, None);
+        let answer = follower.answer_tail(&request).await.unwrap();
+        let part = decode_tail_part(&answer).unwrap();
+        assert!(part.range.complete);
+        after = part.through;
+        entries.extend(part.entries);
+        if !part.more {
+            return entries;
         }
-        match ask(r#"{"leader":"n0/g1"}"#).await.unwrap() {
-            TailReply::Legacy { entries } => assert_eq!(rows(&entries), [1, 2, 3]),
-            _ => panic!("not the legacy layout"),
-        }
-    });
+    }
 }
 
 /// Runs before the nth request for a part, from 1. False loses the request.
@@ -2214,8 +2190,6 @@ type BeforePart = dyn Fn(usize) -> bool + Send + Sync;
 struct Disturbed {
     network: Arc<Network>,
     before: Box<BeforePart>,
-    /// The followers are from before the parts: they ignore the field.
-    old_followers: bool,
     /// How long each answer takes.
     pause: std::time::Duration,
     /// Who was asked, and after which row, or 0 for a seal.
@@ -2234,8 +2208,8 @@ impl LogTransport for Disturbed {
         Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut request: serde_json::Value = serde_json::from_slice(&body)?;
-            let after = request["part"]["after"].as_u64();
+            let request: serde_json::Value = serde_json::from_slice(&body)?;
+            let after = request["after"].as_u64();
             let nth = {
                 let mut asked = self.asked.lock().unwrap();
                 asked.push((format!("{path} {node}"), after.unwrap_or(0)));
@@ -2249,10 +2223,6 @@ impl LogTransport for Disturbed {
                 anyhow::ensure!((self.before)(nth), "the connection was lost");
             }
             crate::asyncrt::sleep(self.pause).await;
-            if self.old_followers {
-                request.as_object_mut().unwrap().remove("part");
-            }
-            let body = serde_json::to_vec(&request)?;
             self.network.post(node, addr, path, body, deadline).await
         })
     }
@@ -2262,7 +2232,6 @@ impl LogTransport for Disturbed {
 /// recovers it over a disturbed network.
 async fn disturbed(
     followers: &[&str],
-    old_followers: bool,
     before: impl Fn(usize, &Fleet) -> bool + Send + Sync + 'static,
 ) -> (Arc<Fleet>, Arc<Disturbed>, NodeLogManager) {
     let fleet = Arc::new(Fleet::new());
@@ -2280,7 +2249,6 @@ async fn disturbed(
     let disturbed = Arc::new(Disturbed {
         network: fleet.network.clone(),
         before: Box::new(move |nth| before(nth, &seen)),
-        old_followers,
         pause: std::time::Duration::ZERO,
         asked: Mutex::default(),
     });
@@ -2303,7 +2271,7 @@ impl Disturbed {
 #[test]
 fn a_tail_is_read_in_parts_behind_the_seal() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1"], false, |_, _| true).await;
+        let (fleet, network, manager) = disturbed(&["f1"], |_, _| true).await;
         manager.ensure_recovered(Some("n0")).await.unwrap();
         assert_eq!(network.asked.lock().unwrap()[0].0, "/peer/log/seal f1");
         assert_eq!(network.parts(), [0, 1, 2, 3, 4]);
@@ -2313,16 +2281,53 @@ fn a_tail_is_read_in_parts_behind_the_seal() {
     });
 }
 
-/// During a rollout the node that recovers knows parts, and the follower not.
+/// Followers that answer in a form that this node does not know.
+struct AnotherForm {
+    network: Arc<Network>,
+    /// What the seal says about the fragment.
+    fragment_epoch: u64,
+}
+
+impl LogTransport for AnotherForm {
+    fn post<'a>(
+        &'a self,
+        node: &'a str,
+        addr: &'a str,
+        path: &'a str,
+        body: Vec<u8>,
+        deadline: Option<std::time::Duration>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let answer = self.network.post(node, addr, path, body, deadline).await?;
+            if path == "/peer/log/tail" {
+                // No rows, in a layout from before the range.
+                return Ok(bytes::Bytes::from_static(b"CLT1\0\0\0\0"));
+            }
+            let mut seal: serde_json::Value = serde_json::from_slice(&answer)?;
+            seal["fragment_epoch"] = self.fragment_epoch.into();
+            seal["held_fragment_epoch"] = self.fragment_epoch.into();
+            Ok(serde_json::to_vec(&seal)?.into())
+        })
+    }
+}
+
+/// Such an answer is not an empty tail: the log stays as it is, whatever the
+/// seal says about the fragment, and nothing is given up.
 #[test]
-fn a_follower_that_knows_no_parts_returns_its_whole_tail() {
+fn an_answer_in_another_form_leaves_the_log_unsealed() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1"], true, |_, _| true).await;
-        manager.ensure_recovered(Some("n0")).await.unwrap();
-        assert_eq!(network.parts(), [0]);
-        assert!(fleet.sealed("n0").await);
-        assert_eq!(fleet.restorable("c").await, Ok(5));
-        assert_eq!(fleet.losses().await, [""; 0]);
+        for fragment_epoch in [1, 0] {
+            let (fleet, _, mut manager) = disturbed(&["f1"], |_, _| true).await;
+            manager.transport = Arc::new(AnotherForm {
+                network: fleet.network.clone(),
+                fragment_epoch,
+            });
+            manager.ensure_recovered(Some("n0")).await.unwrap_err();
+            assert!(!fleet.sealed("n0").await, "{fragment_epoch}");
+            assert_eq!(fleet.losses().await, [""; 0], "{fragment_epoch}");
+        }
     });
 }
 
@@ -2330,7 +2335,7 @@ fn a_follower_that_knows_no_parts_returns_its_whole_tail() {
 #[test]
 fn a_lost_part_is_asked_again_and_the_others_are_not() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, _| nth != 3).await;
+        let (fleet, network, manager) = disturbed(&["f1"], |nth, _| nth != 3).await;
         manager.ensure_recovered(Some("n0")).await.unwrap();
         assert_eq!(network.parts(), [0, 1, 2, 2, 3, 4]);
         assert_eq!(fleet.restorable("c").await, Ok(5));
@@ -2341,7 +2346,7 @@ fn a_lost_part_is_asked_again_and_the_others_are_not() {
 #[test]
 fn a_follower_that_restarts_between_two_parts_goes_on() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, fleet| {
+        let (fleet, network, manager) = disturbed(&["f1"], |nth, fleet| {
             if nth == 3 {
                 fleet.listen("f1", "f1", "f1:1");
             }
@@ -2361,7 +2366,7 @@ fn a_follower_that_restarts_between_two_parts_goes_on() {
 #[test]
 fn a_follower_that_loses_its_disk_between_two_parts_certifies_nothing() {
     run(async {
-        let (fleet, _, manager) = disturbed(&["f1"], false, |nth, fleet| {
+        let (fleet, _, manager) = disturbed(&["f1"], |nth, fleet| {
             if nth == 3 {
                 fleet.listen("f1", "empty", "f1:1");
             }
@@ -2384,7 +2389,7 @@ fn a_follower_that_loses_its_disk_between_two_parts_certifies_nothing() {
 #[test]
 fn another_witness_takes_over_in_the_middle_of_a_tail() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1", "f2"], false, |nth, fleet| {
+        let (fleet, network, manager) = disturbed(&["f1", "f2"], |nth, fleet| {
             if nth == 4 {
                 fleet.network.0.lock().unwrap().remove("f1:1");
             }
@@ -2408,7 +2413,7 @@ fn another_witness_takes_over_in_the_middle_of_a_tail() {
 #[allow(clippy::disallowed_methods)] // Damages a file of a follower's disk.
 fn a_file_that_is_damaged_between_two_parts_certifies_nothing() {
     run(async {
-        let (fleet, _, manager) = disturbed(&["f1"], false, |nth, fleet| {
+        let (fleet, _, manager) = disturbed(&["f1"], |nth, fleet| {
             if nth == 3 {
                 for path in walkdir(&fleet.disk("f1")) {
                     if path.extension().is_some_and(|ext| ext == "batch") {
@@ -2435,11 +2440,10 @@ fn a_file_that_is_damaged_between_two_parts_certifies_nothing() {
 #[test]
 fn quick_parts_do_not_starve_the_heartbeat_of_the_claim() {
     run(async {
-        let (fleet, network, mut manager) = disturbed(&["f1"], false, |_, _| true).await;
+        let (fleet, network, mut manager) = disturbed(&["f1"], |_, _| true).await;
         manager.transport = Arc::new(Disturbed {
             network: network.network.clone(),
             before: Box::new(|_| true),
-            old_followers: false,
             pause: RECOVERY_HEARTBEAT / 4,
             asked: Mutex::default(),
         });
@@ -2507,7 +2511,7 @@ fn parts_are_bounded_and_cover_a_sealed_range_once() {
             assert_eq!((range.fragment_epoch, range.base, range.end), (1, 0, 32));
             let (mut after, mut seen, mut parts) = (0, Vec::new(), 0);
             loop {
-                let request = TailWireReq::part(TailReq { leader: leader() }, after, Some(32));
+                let request = TailReq::new(leader(), after, Some(32));
                 let answer = follower.answer_tail(&request).await.unwrap();
                 // One row can be larger than a part.
                 assert!(
@@ -2515,9 +2519,7 @@ fn parts_are_bounded_and_cover_a_sealed_range_once() {
                     "{}",
                     answer.len()
                 );
-                let TailReply::Part(part) = decode_tail_resp(&answer).unwrap() else {
-                    panic!("a part is never taken for a whole tail");
-                };
+                let part = decode_tail_part(&answer).unwrap();
                 assert_eq!(part.range, range);
                 for entry in &part.entries {
                     assert_eq!(entry.bytes, vec![entry.seq as u8; 1024]);
@@ -2546,7 +2548,7 @@ fn parts_are_bounded_and_cover_a_sealed_range_once() {
 #[test]
 fn a_retried_tail_folds_behind_the_bundles() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, _| nth != 2).await;
+        let (fleet, network, manager) = disturbed(&["f1"], |nth, _| nth != 2).await;
         // The follower holds the rows 1 to 5 of `c`. This cell begins earlier.
         fleet.bundle_at("n0/g1", 1, "d", &[1, 2]).await;
         fleet.bundle_at("n0/g1", 2, "d", &[3]).await;
@@ -2600,7 +2602,7 @@ fn a_live_fold_goes_through_windows() {
 #[test]
 fn a_retried_part_stays_at_the_own_address() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, _| nth != 3).await;
+        let (fleet, network, manager) = disturbed(&["f1"], |nth, _| nth != 3).await;
         fleet.dead_lease("f1/g1", "f1:0", &[]).await;
         let mut manager = NodeLogManager {
             node: "f1".into(),
@@ -2620,7 +2622,7 @@ fn a_retried_part_stays_at_the_own_address() {
 #[test]
 fn a_retried_part_follows_a_follower_to_its_new_address() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, fleet| {
+        let (fleet, network, manager) = disturbed(&["f1"], |nth, fleet| {
             if nth == 3 {
                 fleet.network.0.lock().unwrap().remove("f1:1");
                 fleet.listen("f1", "f1", "f1:2");
@@ -2728,7 +2730,7 @@ fn a_follower_of_an_earlier_epoch_fills_a_hole() {
 #[allow(clippy::disallowed_methods)] // Damages a file of a follower's disk.
 fn a_torn_batch_above_a_sealed_end_is_no_damage_after_a_restart() {
     run(async {
-        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, fleet| {
+        let (fleet, network, manager) = disturbed(&["f1"], |nth, fleet| {
             if nth == 3 {
                 fleet.listen("f1", "f1", "f1:1");
             }
@@ -2795,7 +2797,6 @@ fn a_part_that_does_not_fit_is_an_answer() {
                 }
                 true
             }),
-            old_followers: false,
             pause: std::time::Duration::ZERO,
             asked: Mutex::default(),
         };
@@ -3184,7 +3185,7 @@ fn a_footer_is_read_in_pieces() {
 /// Recover `n0`, whose log has bundles beside the tail, and take the follower
 /// away with its disk when the first of them is in the layout of the cells.
 async fn follower_leaves_during_the_fold(limit: u64) -> (anyhow::Result<()>, Result<u64, String>) {
-    let (fleet, _, mut manager) = disturbed(&["f1"], false, |_, _| true).await;
+    let (fleet, _, mut manager) = disturbed(&["f1"], |_, _| true).await;
     for seq in 1..=30 {
         fleet
             .bundle_at("n0/g1", seq, &format!("b{seq}"), &[1])
@@ -3228,7 +3229,7 @@ fn a_follower_may_leave_when_its_tail_is_copied() {
 #[test]
 fn the_rows_of_a_follower_that_stopped_are_kept() {
     run(async {
-        let (fleet, _, manager) = disturbed(&["f1"], false, |nth, fleet| {
+        let (fleet, _, manager) = disturbed(&["f1"], |nth, fleet| {
             if nth == 4 {
                 fleet.network.0.lock().unwrap().remove("f1:1");
             }
@@ -3250,7 +3251,7 @@ fn the_rows_of_a_follower_that_stopped_are_kept() {
 #[test]
 fn the_claim_is_renewed_while_a_copy_is_folded() {
     run(async {
-        let (fleet, _, manager) = disturbed(&["f1"], false, |_, _| true).await;
+        let (fleet, _, manager) = disturbed(&["f1"], |_, _| true).await;
         claimed(&fleet, "n2", 0).await;
         let mut reader = TailReader::new("f1", "f1:1", "n0/g1", true);
         let mut beat = ClaimBeat::new();

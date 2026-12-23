@@ -266,8 +266,6 @@ Recovery has these limits:
   up.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
-- An older node's entries-only tail (`CLT1`) proves neither completeness nor
-  loss, so recovery or startup can stall during a mixed-version update.
 - A restore applies a cell's rows as one unbroken chain. If no bundle and no
   follower holds a row, recovery cannot restore the rows after it.
   [Rows past a missing one](#rows-past-a-missing-one) describes what happens to
@@ -302,8 +300,7 @@ normally a few seconds of writes, and after an outage of the store everything
 that was written in it. A transaction that is larger is a part of its own.
 Recovery waits at most 60 seconds for the first byte of a part and 10 seconds for
 the next ones. It asks for a part that is lost again for 30 seconds, and keeps
-the parts before it. A node from before the parts gets, or returns, the whole in
-one answer, and then both nodes hold it in memory.
+the parts before it.
 
 Recovery of a large dead node can take minutes. It first copies the tail of a
 follower to its own disk, unless that is the disk it lies on, because the

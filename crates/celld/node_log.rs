@@ -46,7 +46,7 @@ use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 use bundle_reader::Footer;
 use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailSource};
-use tail_reader::{LegacyTail, TailReader};
+use tail_reader::TailReader;
 
 mod bundle_reader;
 mod fragment;
@@ -1042,19 +1042,12 @@ impl LiveLogTransition<'_> {
 //
 //   append body:   "CLA1" u16 leader_len leader u64 epoch u64 truncate_to
 //                  u32 count entry*
-//   legacy tail:   "CLT1" u32 count entry*
-//   ranged tail:   "CLT2" u64 fragment_epoch u64 base u64 end
-//                  u8 complete u32 count entry*
 //   tail part:     "CLT3" u64 fragment_epoch u64 base u64 end
 //                  u8 complete u64 through u8 more u32 count entry*
 //   entry:         "CLE1" u64 seq u16 cell_len cell u64 cell_epoch
 //                  u64 txid u32 len bytes
 
 const APPEND_MAGIC: &[u8; 4] = b"CLA1";
-// Keep distinct layouts and decoded variants: reading an old peer's entries
-// does not prove that its retained range is complete.
-const LEGACY_TAIL_MAGIC: &[u8; 4] = b"CLT1";
-const TAIL_MAGIC: &[u8; 4] = b"CLT2";
 const TAIL_PART_MAGIC: &[u8; 4] = b"CLT3";
 const ENTRY_MAGIC: &[u8; 4] = b"CLE1";
 
@@ -1210,18 +1203,11 @@ fn decode_entries(buf: &mut &[u8], what: &str) -> anyhow::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
+pub fn decode_tail_part(mut body: &[u8]) -> anyhow::Result<TailPart> {
     let buf = &mut body;
-    let part = match take(buf, 4, "tail magic")? {
-        magic if magic == LEGACY_TAIL_MAGIC => {
-            return Ok(TailReply::Legacy {
-                entries: decode_entries(buf, "tail")?,
-            });
-        }
-        magic if magic == TAIL_MAGIC => false,
-        magic if magic == TAIL_PART_MAGIC => true,
-        _ => return Err(anyhow!("log wire: bad tail magic")),
-    };
+    if take(buf, 4, "tail magic")? != TAIL_PART_MAGIC {
+        return Err(anyhow!("log wire: bad tail magic"));
+    }
     let fragment_epoch = take_u64(buf, "tail fragment_epoch")?;
     let base = take_u64(buf, "tail base")?;
     let end = take_u64(buf, "tail end")?;
@@ -1237,21 +1223,14 @@ pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
         end,
         complete,
     };
-    if part {
-        let through = take_u64(buf, "tail part through")?;
-        let more = take(buf, 1, "tail part more")?[0] != 0;
-        return Ok(TailReply::Part(TailPart {
-            range,
-            through,
-            more,
-            entries: decode_entries(buf, "tail part")?,
-        }));
-    }
-    let entries = decode_entries(buf, "tail")?;
-    if range.complete && !tail_covers_sealed_range(range.base, range.end, &entries) {
-        anyhow::bail!("log wire: complete tail does not cover its range");
-    }
-    Ok(TailReply::Ranged(TailResp { range, entries }))
+    let through = take_u64(buf, "tail part through")?;
+    let more = take(buf, 1, "tail part more")?[0] != 0;
+    Ok(TailPart {
+        range,
+        through,
+        more,
+        entries: decode_entries(buf, "tail part")?,
+    })
 }
 
 /// The frames one commit may carry: consecutive stream frames of ONE
@@ -1331,58 +1310,11 @@ pub struct SealResp {
     pub held_fragment_epoch: Option<u64>,
 }
 
+/// Ask for the rows after a sequence, and not more than some bytes of them.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct TailReq {
     #[serde(deserialize_with = "deserialize_log_leader")]
     pub leader: String,
-}
-
-#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-enum TailFormat {
-    #[default]
-    Legacy,
-    Ranged,
-}
-
-impl TryFrom<u8> for TailFormat {
-    type Error = &'static str;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Legacy),
-            2 => Ok(Self::Ranged),
-            _ => Err("unsupported tail_format"),
-        }
-    }
-}
-
-impl From<TailFormat> for u8 {
-    fn from(value: TailFormat) -> Self {
-        match value {
-            TailFormat::Legacy => 1,
-            TailFormat::Ranged => 2,
-        }
-    }
-}
-
-/// The wire envelope keeps response negotiation out of internal disk reads.
-/// Old requests omit `tail_format`, so they must receive the CLT1 layout.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct TailWireReq {
-    #[serde(flatten)]
-    pub request: TailReq,
-    #[serde(default)]
-    tail_format: TailFormat,
-    /// Ask for a part. A follower that knows no parts ignores this and returns
-    /// all that it holds as `CLT2`, so one request serves both.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    part: Option<TailPartReq>,
-}
-
-/// The rows after a sequence, and not more than some bytes of them.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct TailPartReq {
     after: u64,
     /// The end of the range that the first part named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1390,23 +1322,13 @@ pub struct TailPartReq {
     max_bytes: u64,
 }
 
-impl TailWireReq {
-    pub fn ranged(request: TailReq) -> Self {
+impl TailReq {
+    fn new(leader: String, after: u64, end: Option<u64>) -> Self {
         Self {
-            request,
-            tail_format: TailFormat::Ranged,
-            part: None,
-        }
-    }
-
-    fn part(request: TailReq, after: u64, end: Option<u64>) -> Self {
-        Self {
-            part: Some(TailPartReq {
-                after,
-                end,
-                max_bytes: fragment::TAIL_PART_BYTES as u64,
-            }),
-            ..Self::ranged(request)
+            leader,
+            after,
+            end,
+            max_bytes: fragment::TAIL_PART_BYTES as u64,
         }
     }
 }
@@ -1421,11 +1343,6 @@ pub struct TailRange {
     pub complete: bool,
 }
 
-pub struct TailResp {
-    pub range: TailRange,
-    pub entries: Vec<Entry>,
-}
-
 /// Some of the rows of `range`, in order. Each part says again what the follower
 /// holds, so a reader sees when that changed between two of them.
 pub struct TailPart {
@@ -1434,14 +1351,6 @@ pub struct TailPart {
     pub through: u64,
     pub more: bool,
     pub entries: Vec<Entry>,
-}
-
-/// An old response is decodable data, not evidence of either completeness
-/// or loss. Never synthesize a retained range from its returned entries.
-pub enum TailReply {
-    Legacy { entries: Vec<Entry> },
-    Ranged(TailResp),
-    Part(TailPart),
 }
 
 // ── The follower side ───────────────────────────────────────────────────────
@@ -2394,32 +2303,6 @@ fn gather_windows(mut bundles: Vec<(String, u64)>, budget: u64) -> Vec<Vec<Strin
         }
     }
     windows
-}
-
-fn tail_covers_sealed_range(base: u64, end: u64, entries: &[Entry]) -> bool {
-    if base > end {
-        return false;
-    }
-    // `(base, end]` is empty here. `tail` can still expose an entry above
-    // `end` because an entry-file sync precedes the state commit, but that
-    // unacknowledged debris says nothing about this retained range.
-    if base == end {
-        return true;
-    }
-    let mut covered = base;
-    for entry in entries {
-        if entry.seq <= covered {
-            continue;
-        }
-        if covered.checked_add(1) != Some(entry.seq) {
-            return false;
-        }
-        covered = entry.seq;
-        if covered == end {
-            return true;
-        }
-    }
-    covered == end
 }
 
 /// How long a follower may take before the first byte of an answer. After a
@@ -5645,15 +5528,6 @@ impl NodeLogManager {
                 let first = reader.next(self, Some(&mut beat)).await?;
                 let rows = match first {
                     Ok(rows) => rows.unwrap_or_default(),
-                    // A legacy body has no retained range, even when the seal
-                    // claims an empty or different fragment. Do not turn missing
-                    // evidence into conclusive amnesia through the failed-read
-                    // classifier below.
-                    Err(error) if error.is::<LegacyTail>() => {
-                        inconclusive += 1;
-                        warn!(member, dead, epoch = record.epoch, %error, "recovery cannot use a tail");
-                        continue;
-                    }
                     Err(error) => {
                         // The seal answer and the fragment are TWO requests,
                         // and only the second carries the data. Counting the
@@ -5672,7 +5546,10 @@ impl NodeLogManager {
                             %error,
                             "recovery could not read a sealed member's tail"
                         );
-                        if held_fragment_epoch == record.epoch {
+                        // An answer in another form tells nothing about its
+                        // fragment, whatever epoch the seal has named.
+                        let undecodable = error.is::<UndecodableTail>();
+                        if undecodable || held_fragment_epoch == record.epoch {
                             inconclusive += 1;
                         }
                         continue;
@@ -8023,11 +7900,6 @@ impl NodeLogManager {
                 .await?;
             match read {
                 Ok(()) => {}
-                Err(error) if error.is::<LegacyTail>() => {
-                    warn!(cell, member, %error, "live-session fold cannot use a tail");
-                    undecided.push(member);
-                    continue;
-                }
                 Err(error) => {
                     let given_up = given_up && !member_answered(&error);
                     warn!(
