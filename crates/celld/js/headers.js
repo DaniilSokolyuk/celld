@@ -38,7 +38,9 @@ function _lower(name) {
 // whitespace (HT/LF/CR/SP) from both ends first per
 // WHATWG fetch -- trailing LF/CR are permitted input.
 function _checkValue(value) {
-  value = String(value).replace(
+  // A lone surrogate, as a cut emoji leaves, has no UTF-8. The host reads the
+  // whole list as one JSON text, so one such value would cost every header.
+  value = String(value).toWellFormed().replace(
     /^[\t\n\r ]+|[\t\n\r ]+$/g, '');
   // workerd's rule: NUL, LF and CR are invalid; any other code
   // point passes (a received value is UTF-8 with replacement).
