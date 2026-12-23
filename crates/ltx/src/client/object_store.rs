@@ -74,6 +74,76 @@ pub fn replica_retry_config() -> RetryConfig {
     }
 }
 
+/// A multipart upload that ends by `complete` or is aborted, also when a
+/// deadline drops the future that uploads. The store keeps, and bills, the
+/// parts of an upload that nobody ends.
+struct OpenUpload {
+    upload: Option<Box<dyn object_store::MultipartUpload>>,
+    /// The part on its way. The store can still take it after the abort, so
+    /// the abort waits for it.
+    part: Option<object_store::UploadPart>,
+    key: ObjPath,
+}
+
+impl OpenUpload {
+    fn new(upload: Box<dyn object_store::MultipartUpload>, key: &ObjPath) -> Self {
+        Self {
+            upload: Some(upload),
+            part: None,
+            key: key.clone(),
+        }
+    }
+
+    fn upload(&mut self) -> &mut dyn object_store::MultipartUpload {
+        self.upload.as_mut().expect("the upload is open").as_mut()
+    }
+
+    async fn put_part(&mut self, payload: PutPayload) -> object_store::Result<()> {
+        let part = self.upload().put_part(payload);
+        let result = self.part.insert(part).await;
+        self.part = None;
+        result
+    }
+
+    async fn complete(&mut self) -> object_store::Result<()> {
+        self.upload().complete().await?;
+        self.upload = None;
+        Ok(())
+    }
+
+    async fn abort(mut self) {
+        if let Some(task) = self.start_abort() {
+            let _ = task.await;
+        }
+    }
+
+    /// Abort in a task of its own, which a dropped caller does not end.
+    #[allow(clippy::disallowed_methods)] // The caller's domain can be gone.
+    fn start_abort(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let mut upload = self.upload.take()?;
+        let (part, key) = (self.part.take(), self.key.clone());
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(async move {
+            if let Some(part) = part {
+                let _ = part.await;
+            }
+            if let Err(abort_error) = upload.abort().await {
+                tracing::warn!(
+                    %abort_error,
+                    %key,
+                    "failed LTX multipart upload could not be aborted"
+                );
+            }
+        }))
+    }
+}
+
+impl Drop for OpenUpload {
+    fn drop(&mut self) {
+        self.start_abort();
+    }
+}
+
 /// The same key with an underscore, for Azure Blob Storage. An Azure blob
 /// metadata name must be a C# identifier, so it cannot hold a hyphen, and
 /// the standard key is refused there.
@@ -916,10 +986,11 @@ impl ReplicaClient for ObjectStoreClient {
                 attributes,
                 ..Default::default()
             };
-            let mut upload = store
+            let upload = store
                 .put_multipart_opts(&key, options)
                 .await
                 .map_err(|e| Error::Other(format!("replica: upload to {key}: {e}").into()))?;
+            let mut upload = OpenUpload::new(upload, &key);
             // Keep every fallible step inside one result. Otherwise, a new
             // early return can leave completed parts in the storage service.
             let upload_result: Result<()> = async {
@@ -940,13 +1011,7 @@ impl ReplicaClient for ObjectStoreClient {
             }
             .await;
             if let Err(upload_error) = upload_result {
-                if let Err(abort_error) = upload.abort().await {
-                    tracing::warn!(
-                        %abort_error,
-                        key = %key,
-                        "failed LTX multipart upload could not be aborted"
-                    );
-                }
+                upload.abort().await;
                 return Err(upload_error);
             }
         }
@@ -982,7 +1047,7 @@ impl ReplicaClient for ObjectStoreClient {
         );
         let store = self.store().await?;
         let key = ObjPath::from(self.ltx_key(level, min_txid, max_txid));
-        let mut upload = store
+        let upload = store
             .put_multipart_opts(
                 &key,
                 PutMultipartOptions {
@@ -992,6 +1057,7 @@ impl ReplicaClient for ObjectStoreClient {
             )
             .await
             .map_err(map_os_error)?;
+        let mut upload = OpenUpload::new(upload, &key);
         let upload_result: Result<()> = async {
             let mut offset = first.len() as u64;
             upload
@@ -1013,9 +1079,7 @@ impl ReplicaClient for ObjectStoreClient {
         }
         .await;
         if let Err(error) = upload_result {
-            if let Err(abort_error) = upload.abort().await {
-                tracing::warn!(%abort_error, %key, "failed LTX multipart upload could not be aborted");
-            }
+            upload.abort().await;
             return Err(error);
         }
         Ok(FileInfo {
