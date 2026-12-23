@@ -3501,3 +3501,23 @@ fn a_node_with_a_new_name_recovers_the_last_session_of_its_disk() {
         assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
     });
 }
+
+/// The setting makes the wait for a silent follower longer, and never shorter.
+#[test]
+fn the_grace_of_a_follower_can_only_be_raised() {
+    run(async {
+        for (setting, waits) in [(0, false), (1_000, false), (3_600_000, true)] {
+            let fleet = Fleet::new();
+            fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+            fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+            let mut manager = fleet.manager("n2/g1");
+            assert_eq!(manager.member_grace_ms(), 20_000);
+            manager.follower_grace_ms = setting;
+            // Silent for a minute, and its lease over for longer.
+            manager.assumed_silence_ms = 60_000;
+            let recovered = manager.ensure_recovered(Some("n0")).await;
+            assert_eq!(recovered.is_err(), waits, "{setting}: {recovered:?}");
+            assert_eq!(fleet.losses().await.is_empty(), waits, "{setting}");
+        }
+    });
+}

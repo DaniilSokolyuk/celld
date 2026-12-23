@@ -4099,6 +4099,8 @@ pub struct NodeLogManager {
     follower_asks_file: Option<PathBuf>,
     /// See [`Self::with_own_address`].
     own_address: Option<String>,
+    /// `CELLD_FOLLOWER_GRACE_S`, or 0.
+    follower_grace_ms: u64,
     /// What the disk of this node holds of its last session.
     own_disk: Mutex<Option<(String, Arc<own_disk::OwnDisk>)>>,
     /// The disk that the recoveries of this node may use.
@@ -4656,6 +4658,9 @@ impl NodeLogManager {
             boot_address: Mutex::default(),
             follower_asks_file: None,
             own_address: None,
+            // Startup reports a value that is not a number.
+            follower_grace_ms: crate::env_vars::with_default("CELLD_FOLLOWER_GRACE_S", 0_usize)
+                .map_or(0, |seconds| (seconds as u64).saturating_mul(1_000)),
             own_disk: Mutex::default(),
             scratch: Arc::new(scratch::Budget::from_env()),
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
@@ -7789,7 +7794,10 @@ impl NodeLogManager {
     /// How long a member that does not answer keeps a gather waiting, counted
     /// from the expiry of its lease.
     fn member_grace_ms(&self) -> u64 {
-        (self.ownership.lease_ttl_ms() * 3).max(20_000)
+        // It only ever waits longer: a shorter grace would give up rows for a
+        // follower that just starts again.
+        let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
+        grace_ms.max(self.follower_grace_ms)
     }
 
     /// Declare that `leader`'s log epoch `record.epoch` lost acknowledged

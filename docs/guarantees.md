@@ -249,10 +249,11 @@ Recovery has these limits:
   Rows of a cell that another node, or a later epoch, has since are not
   uploaded, and when the bucket lacks them the disk proves nothing.
 - Recovery gives up on a follower that it cannot reach three lease lifetimes (at
-  least 20 seconds) after the follower's lease expired. If the follower has no
-  lease record, the same time counts from the expiry of the dead node's own
-  lease. The node that recovers must also have asked the follower for as long,
-  every two seconds, and found it silent, because an outage of the store stops
+  least 20 seconds, and longer with `CELLD_FOLLOWER_GRACE_S`) after the
+  follower's lease expired. If the follower has no lease record, the same time
+  counts from the expiry of the dead node's own lease. The node that recovers
+  must also have asked the follower for as long, every two seconds, and found
+  it silent, because an outage of the store stops
   every node of the fleet. Time in which the store failed, in which another
   node recovered the log, or in which this node was down does not count, and a
   longer interval between two asks counts as five seconds. A node keeps this
