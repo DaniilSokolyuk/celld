@@ -46,6 +46,7 @@ pub mod cell_dispatch;
 mod cell_host;
 pub mod cell_restore;
 pub mod cell_runtime;
+mod chain_end;
 pub mod clean_reload;
 pub mod cli_options;
 pub mod cli_output;

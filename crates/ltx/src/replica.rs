@@ -451,6 +451,8 @@ pub async fn restore<C: ReplicaClient>(
 /// What a restore read: the plan's shape, for the caller's telemetry.
 #[derive(Debug, Clone)]
 pub struct RestorePlanStats {
+    /// The transaction whose state the restore wrote.
+    pub end: TXID,
     pub objects: usize,
     pub bytes: u64,
     /// Object count per compaction level, ordered by level.
@@ -606,6 +608,7 @@ async fn restore_from_plan_inner<C: ReplicaClient>(
     }
 
     let mut stats = RestorePlanStats {
+        end: slice_max_txid(&infos),
         objects: infos.len(),
         bytes: infos.iter().map(|info| info.size.max(0) as u64).sum(),
         by_level: BTreeMap::new(),

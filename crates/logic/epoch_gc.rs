@@ -6,7 +6,9 @@
 //! epochs of its chain: it walks down from the newest epoch and stops at the
 //! first span that opens at TXID 1, the chain's base. Every epoch below the
 //! base is never read again, yet nothing removed it, so a bucket grew with
-//! database size times activations (denoland/celld#240).
+//! database size times activations (denoland/celld#240). The same is true above the
+//! base of an epoch that the walk passes over: a later one holds its transactions in one
+//! object, or its owner was fenced.
 //!
 //! The decision is pure; the owner supplies the facts by I/O. The chain is the
 //! one the restore code builds (`EpochChain::spans`), over every listed epoch
@@ -32,8 +34,19 @@ pub struct ListedEpoch {
     /// The upload time of its newest object.
     pub newest_ms: u64,
     /// The upload time of the first object of the next epoch that opens at
-    /// TXID 1. Until then a restore read this epoch.
+    /// TXID 1, or, above the base, of the object that opens the next epoch of the
+    /// chain. Until then a restore read this epoch.
     pub superseded_ms: u64,
+}
+
+/// What is recorded of a stream before any of its epochs is deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mark {
+    /// The chain's base: every epoch below it is retired.
+    pub base: Epoch,
+    /// Every epoch below this one had a successor that held all its rows, whether a
+    /// restore still reads it or not. 0 if no epoch above the base was deleted.
+    pub replaced: Epoch,
 }
 
 /// What an owner does after activation.
@@ -42,11 +55,31 @@ pub struct Plan {
     /// The chain's base. Rows for epochs below it are covered by the base's
     /// image, so bundle GC and recovery may treat them as retired.
     pub retired_below: Epoch,
-    /// Whether the stream's recorded mark must be raised to `retired_below`
-    /// before any delete.
-    pub record: bool,
+    /// The mark that must be recorded before any delete, `None` if it is.
+    pub record: Option<Mark>,
     /// Epoch prefixes to delete, ascending.
     pub delete: Vec<Epoch>,
+}
+
+/// The least grace of an epoch above the base. A fold that started before can still
+/// arrive and name it, and the clock of the node can run ahead of the store's.
+pub const REPLACED_GRACE_MS: u64 = 60 * 60 * 1000;
+
+/// How old an epoch must be that no restore reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grace {
+    pub below_ms: u64,
+    /// The least above the base: [`REPLACED_GRACE_MS`], less in a test.
+    pub replaced_ms: u64,
+}
+
+impl Grace {
+    pub fn new(grace_ms: u64) -> Self {
+        Self {
+            below_ms: grace_ms,
+            replaced_ms: REPLACED_GRACE_MS,
+        }
+    }
 }
 
 /// Plans one stream's epoch GC, or `None` when nothing may be decided yet.
@@ -59,9 +92,9 @@ pub struct Plan {
 /// owner's late snapshot that ends exactly at the cut links in above the old
 /// base, when the marker at the cut names no source epoch), and deleting below
 /// the new base would remove objects the fill still reads. An epoch is deleted
-/// only when it is below the base, is neither the owner's epoch nor the one
+/// only when it is not in the chain, is neither the owner's epoch nor the one
 /// before it, and both its newest object and its successor are at least
-/// `grace_ms` old. Its own age says nothing: a cell that was idle for a month
+/// as old as `grace` says. Its own age says nothing: a cell that was idle for a month
 /// can have been superseded a second ago, by a `celld cell restore` that only
 /// this epoch can undo. The previous-epoch rule is a margin against a lagging
 /// listing, not the safety argument.
@@ -69,10 +102,10 @@ pub fn plan(
     own_epoch: Epoch,
     chain: &[Epoch],
     listed: &[ListedEpoch],
-    recorded: Option<Epoch>,
+    recorded: Option<Mark>,
     pinned_reads: bool,
     now_ms: u64,
-    grace_ms: u64,
+    grace: Grace,
 ) -> Option<Plan> {
     if pinned_reads || chain.last() != Some(&own_epoch) {
         return None;
@@ -81,18 +114,31 @@ pub fn plan(
     // A recorded mark above the base means an earlier owner saw a higher
     // base. The base never falls under a consistent listing, so this owner's
     // view is stale; it decides nothing.
-    if recorded.is_some_and(|mark| mark > base) {
+    if recorded.is_some_and(|mark| mark.base > base) {
         return None;
     }
-    let delete = listed
+    let delete: Vec<Epoch> = listed
         .iter()
-        .filter(|l| l.epoch < base && l.epoch + 1 < own_epoch)
-        .filter(|l| now_ms.saturating_sub(l.newest_ms.max(l.superseded_ms)) >= grace_ms)
+        .filter(|l| !chain.contains(&l.epoch) && l.epoch + 1 < own_epoch)
+        .filter(|l| {
+            let grace_ms = match l.epoch > base {
+                true => grace.below_ms.max(grace.replaced_ms),
+                false => grace.below_ms,
+            };
+            now_ms.saturating_sub(l.newest_ms.max(l.superseded_ms)) >= grace_ms
+        })
         .map(|l| l.epoch)
         .collect();
+    let above = delete.iter().filter(|epoch| **epoch > base).max();
+    let mark = Mark {
+        base,
+        replaced: above
+            .map_or(0, |epoch| epoch + 1)
+            .max(recorded.map_or(0, |mark| mark.replaced)),
+    };
     Some(Plan {
         retired_below: base,
-        record: recorded != Some(base),
+        record: Some(mark).filter(|mark| recorded != Some(*mark)),
         delete,
     })
 }
@@ -100,6 +146,6 @@ pub fn plan(
 /// Is a node-log row for `epoch` covered by a stream's retired mark? The mark
 /// is read per stream by its exact name; a facet nests under its root's
 /// path, and a prefix match would apply the root's mark to the facet.
-pub fn retired(epoch: Epoch, recorded: Option<Epoch>) -> bool {
-    recorded.is_some_and(|mark| epoch < mark)
+pub fn retired(epoch: Epoch, recorded: Option<Mark>) -> bool {
+    recorded.is_some_and(|mark| epoch < mark.base.max(mark.replaced))
 }

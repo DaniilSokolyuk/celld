@@ -47,6 +47,9 @@ pub struct Compactor<W, R> {
     /// The last transaction and the time of the output, when they are not
     /// those of the last input.
     last: Option<(TXID, i64)>,
+    /// The epoch that the output continues, 0 for none
+    /// ([`crate::client::epochs`]).
+    pub(crate) source: u64,
 }
 
 impl<W: Write, R: Read> Compactor<W, R> {
@@ -66,6 +69,7 @@ impl<W: Write, R: Read> Compactor<W, R> {
             header_flags: 0,
             allow_non_contiguous_txids: false,
             last: None,
+            source: 0,
         }
     }
 
@@ -172,6 +176,7 @@ impl<W: Write, R: Read> Compactor<W, R> {
             max_txid,
             timestamp,
             pre_apply_checksum: first.pre_apply_checksum,
+            node_id: self.source,
             ..Header::default()
         })?;
         self.total.store(last.commit, Ordering::Relaxed);

@@ -98,6 +98,31 @@ impl HostFile {
     }
 }
 
+/// A scratch file in memory, for a few MB when the disk has no room.
+#[derive(Default)]
+pub struct MemoryFile(Vec<u8>);
+
+impl HostFileIo for MemoryFile {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let from = usize::try_from(offset).unwrap_or(usize::MAX);
+        let bytes = from.checked_add(len).and_then(|to| self.0.get(from..to));
+        Ok(bytes.ok_or(io::ErrorKind::UnexpectedEof)?.to_vec())
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn file_len(&mut self) -> io::Result<u64> {
+        Ok(self.0.len() as u64)
+    }
+}
+
 /// The complete local-file surface used by celld and the LTX engine.
 pub trait FileSystem: Send + Sync {
     /// Opens an anonymous read/write scratch file. The handle owns its storage,

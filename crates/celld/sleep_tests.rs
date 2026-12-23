@@ -1,0 +1,1058 @@
+// Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
+
+//! A cell that sleeps leaves its database on the disk, and the next epoch opens it
+//! again. That epoch goes on where the chain in the bucket ends: the first write
+//! ships what it wrote. A wrong end of the chain is a silent corruption, so every
+//! test compares what another node restores with the database, row by row.
+
+use super::*;
+
+const MIB: u64 = 1 << 20;
+
+impl Node {
+    async fn start_with_mib(mib: u64) -> Self {
+        let node = Self::start(CELL).await;
+        node.sql(&format!(
+            "CREATE TABLE base (id INTEGER PRIMARY KEY, written INTEGER, fill BLOB);
+             WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < {mib})
+             INSERT INTO base SELECT id, 0, randomblob(1048576) FROM n;"
+        ));
+        node.write(1..=3);
+        node
+    }
+
+    /// Evict the cell and keep its database, as an idle cell is evicted.
+    async fn sleep(&self) -> EvictionRestoreArtifact {
+        let evicted = self.ltx.evict(&self.cell, self.epoch, true, None).await;
+        evicted.unwrap()
+    }
+
+    /// Open the cell again. True when the local copy was used, and not the bucket.
+    async fn wake(&mut self) -> bool {
+        self.wake_as(false).await
+    }
+
+    async fn wake_as(&mut self, took_over: bool) -> bool {
+        self.epoch += 1;
+        let before = self.store.object_reads.load(Ordering::SeqCst);
+        let options = ActivationOptions {
+            cell: &self.cell,
+            epoch: self.epoch,
+            fresh: false,
+            took_over,
+            resume_local: false,
+            prior: None,
+        };
+        self.vfs = self.ltx.activate(options).await.unwrap().vfs;
+        self.store.object_reads.load(Ordering::SeqCst) == before
+    }
+
+    /// The bytes that the captures of this epoch made for the followers and the
+    /// bucket.
+    fn captured_bytes(&self) -> u64 {
+        let meta = Db::meta_path_for_path(self.ltx.db_path(&self.cell, self.epoch));
+        std::fs::read_dir(celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum()
+    }
+}
+
+#[test]
+fn the_first_write_after_a_sleep_ships_the_row_and_not_the_database() {
+    run(async {
+        let mut node = Node::start_with_mib(40).await;
+        node.sleep().await;
+        assert!(node.wake().await, "the local copy is used");
+        node.write(4..=4);
+        let shipped = node.captured_bytes();
+        assert!(shipped < MIB, "{shipped} bytes for one row");
+        let image = node.image();
+        node.sleep().await;
+        assert_eq!(node.restored().await, image);
+    });
+}
+
+/// A chain below the size from which a cell is paged is downloaded whole.
+#[test]
+fn the_first_write_after_a_download_ships_the_row_and_not_the_database() {
+    run(async {
+        let first = Node::start_with_mib(12).await;
+        first.evict().await;
+        let directory = tempfile::tempdir().unwrap();
+        let ltx = Arc::new(start(&directory.path().join("node"), first.store.clone()));
+        let mut node = Node {
+            directory,
+            store: first.store.clone(),
+            ltx,
+            cell: CELL.into(),
+            epoch: 1,
+            vfs: None,
+        };
+        node.wake_as(true).await;
+        node.write(4..=4);
+        let shipped = node.captured_bytes();
+        assert!(shipped < MIB, "{shipped} bytes for one row");
+        let image = node.image();
+        node.evict().await;
+        assert_eq!(node.restored().await, image);
+    });
+}
+
+/// Pages of a database of [`Node::start_large`] count as a large one from here on.
+const SMALL_IMAGE: u64 = 32 << 10;
+
+impl Node {
+    fn of(&self, directory: tempfile::TempDir, ltx: LtxRepl) -> Self {
+        ltx.whole_image_bytes.store(SMALL_IMAGE, Ordering::Relaxed);
+        Self {
+            directory,
+            store: self.store.clone(),
+            ltx: Arc::new(ltx),
+            cell: self.cell.clone(),
+            epoch: self.epoch,
+            vfs: None,
+        }
+    }
+
+    async fn start_for_sleep() -> Self {
+        Self::start_for_sleep_as(CELL).await
+    }
+
+    async fn start_for_sleep_as(cell: &str) -> Self {
+        let node = Self::start_large_as(cell).await;
+        node.ltx
+            .whole_image_bytes
+            .store(SMALL_IMAGE, Ordering::Relaxed);
+        node
+    }
+
+    /// A new process on the disk of this one.
+    fn restarted(mut self) -> Self {
+        let watch = self.directory.path().join("node");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let directory = std::mem::replace(&mut self.directory, elsewhere);
+        // The first process ends before the second one opens its files.
+        let nowhere = self.directory.path().join("ended");
+        self.ltx = Arc::new(start(&nowhere, self.store.clone()));
+        let ltx = start(&watch, self.store.clone());
+        self.of(directory, ltx)
+    }
+
+    /// Another node, which has only the bucket.
+    fn elsewhere(&self, paged: bool) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let watch = directory.path().join("node");
+        let store = self.store.clone();
+        let ltx = match paged {
+            true => start_paged(&watch, store.clone(), "16"),
+            false => start(&watch, store.clone()),
+        };
+        self.of(directory, ltx)
+    }
+
+    fn evicted_file(&self) -> PathBuf {
+        let path = self.ltx.db_path(&self.cell, self.epoch);
+        path.with_extension("evicted")
+    }
+
+    /// Wait for the folds of chains that the evictions began.
+    async fn folded(&self) {
+        loop {
+            let running = {
+                let tasks = self.ltx.tasks.inner.tasks.lock().unwrap();
+                tasks.iter().any(|task| task.role == "ltx_chain_fold")
+            };
+            if !running {
+                return;
+            }
+            asyncrt::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The epochs and the objects that a restore reads.
+    async fn chain(&self) -> (Vec<u64>, usize) {
+        let chain = self.ltx.epoch_chain(&self.cell, u64::MAX).await;
+        let chain = chain.unwrap().unwrap();
+        let plan = replica::calc_restore_plan(&chain, TXID(0)).await.unwrap();
+        (chain.spans().iter().map(|(e, _)| *e).collect(), plan.len())
+    }
+}
+
+/// The same numbers on every run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+}
+
+/// One transaction of a kind that changes the pages in its own way.
+fn change(node: &Node, dice: &mut Dice, next: &mut i64) -> &'static str {
+    let row = dice.roll(60);
+    let size = dice.roll(9000);
+    match dice.roll(9) {
+        0..=2 => {
+            node.sql(&format!("INSERT INTO t VALUES ({next});"));
+            *next += 1;
+            "insert"
+        }
+        3 | 4 => {
+            node.sql(&format!(
+                "INSERT OR REPLACE INTO base VALUES ({row}, {next}, randomblob({size}));"
+            ));
+            "replace"
+        }
+        5 => {
+            node.sql(&format!("DELETE FROM base WHERE id % 7 = {};", row % 7));
+            "delete"
+        }
+        6 => {
+            node.sql(&format!(
+                "UPDATE base SET written = {next}, fill = randomblob({size}) WHERE id % 3 = 0;"
+            ));
+            "update"
+        }
+        7 => {
+            node.sql("VACUUM;");
+            "vacuum"
+        }
+        // It leaves frames behind the last commit.
+        _ => {
+            node.sql(&format!(
+                "PRAGMA cache_size = 2; BEGIN; UPDATE base SET fill = randomblob({size}); ROLLBACK;"
+            ));
+            "rollback"
+        }
+    }
+}
+
+fn sleeps_and_wakes(cell: &'static str, seed: u64) {
+    run(async move {
+        let mut dice = Dice(seed);
+        let mut next = 4;
+        let mut node = Node::start_for_sleep_as(cell).await;
+        let mut local = 0;
+        for cycle in 0..40 {
+            let mut last = "";
+            for _ in 0..dice.roll(6) {
+                last = change(&node, &mut dice, &mut next);
+                if dice.roll(3) > 0 {
+                    node.capture();
+                }
+                if dice.roll(8) == 0 {
+                    node.synced().await;
+                    node.fold().await;
+                }
+            }
+            let image = node.image();
+            node.sleep().await;
+            assert_eq!(node.restored().await, image, "seed {seed}, cycle {cycle}");
+            if dice.roll(4) > 0 {
+                node.folded().await;
+                let (epochs, objects) = node.chain().await;
+                assert!(epochs.len() <= 8, "seed {seed}, cycle {cycle}: {epochs:?}");
+                assert!(objects <= 129, "seed {seed}, cycle {cycle}: {objects}");
+                assert_eq!(node.restored().await, image, "seed {seed}, cycle {cycle}");
+            }
+            let same = !matches!(dice.roll(10), 0..=2);
+            // A paged cell leaves no copy.
+            let copy = node.vfs.is_none();
+            if !same {
+                node = match dice.roll(3) {
+                    0 => node.restarted(),
+                    1 => node.elsewhere(true),
+                    _ => node.elsewhere(false),
+                };
+            }
+            // The objects that a new base reads are not those of the wake.
+            let file = node.evicted_file();
+            let from_the_copy = node.ltx.preserved.lock().unwrap().end(&file).is_some();
+            assert_eq!(
+                from_the_copy,
+                same && copy,
+                "seed {seed}, cycle {cycle}: {last}"
+            );
+            node.wake().await;
+            local += u64::from(from_the_copy);
+            assert_eq!(node.image(), image, "seed {seed}, cycle {cycle} awake");
+        }
+        assert!(local > 5, "{local} wakes from the local copy");
+    });
+}
+
+#[test]
+fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_1() {
+    sleeps_and_wakes(CELL, 0x9e37_79b9_7f4a_7c15);
+}
+
+#[test]
+fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_2() {
+    sleeps_and_wakes(CELL, 0xd1b5_4a32_d192_ed03);
+}
+
+#[test]
+fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_3() {
+    sleeps_and_wakes(CELL, 0x94d0_49bb_1331_11eb);
+}
+
+/// The WAL of a queue is never truncated and starts over later, and its database grows
+/// and shrinks with the messages that wait.
+#[test]
+fn a_queue_that_sleeps_and_wakes_restores_to_the_same_rows() {
+    let queue = "__Queue:jobs";
+    sleeps_and_wakes(queue, 0x5851_f42d_4c95_7f2d);
+    sleeps_and_wakes(queue, 0x1405_7b7e_f767_814f);
+}
+
+/// `CELLD_SLEEP_SEEDS=40` for more of them.
+#[test]
+fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_for_more_seeds() {
+    let seeds = std::env::var("CELLD_SLEEP_SEEDS").map_or(0, |seeds| seeds.parse().unwrap());
+    for seed in 1..=seeds {
+        sleeps_and_wakes(CELL, 0x2545_f491_4f6c_dd1d_u64.wrapping_mul(seed));
+    }
+}
+
+/// A process does not know what an earlier one left, ds.4 too: the bucket decides.
+#[test]
+fn a_large_copy_without_a_proof_is_dropped() {
+    run(async {
+        for name in ["evicted", "hibernated"] {
+            let node = Node::start_for_sleep().await;
+            let image = node.image();
+            node.sleep().await;
+            let mut node = node.restarted();
+            let copy = node.evicted_file();
+            std::fs::rename(&copy, copy.with_extension(name)).unwrap();
+            assert!(!node.wake().await);
+            assert!(!copy.with_extension(name).exists());
+            assert_eq!(node.image(), image);
+            node.write(4..=4);
+            assert!(node.captured_bytes() < SMALL_IMAGE);
+            let image = node.image();
+            node.sleep().await;
+            assert_eq!(node.restored().await, image);
+        }
+    });
+}
+
+/// The file is not the one that the close left. Its rows are in no transaction of the
+/// chain, so neither they nor a page of them may come back.
+#[test]
+fn a_copy_that_changed_after_the_close_is_dropped() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        let image = node.image();
+        node.sleep().await;
+        let copy = node.evicted_file();
+        assert!(node.ltx.preserved.lock().unwrap().end(&copy).is_some());
+        let other = rusqlite::Connection::open(&copy).unwrap();
+        other
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 UPDATE base SET written = 99; INSERT INTO t VALUES (99);
+                 CREATE TABLE more AS SELECT randomblob(9000) AS fill;",
+            )
+            .unwrap();
+        drop(other);
+        assert!(node.ltx.preserved.lock().unwrap().end(&copy).is_none());
+        assert!(!node.wake().await);
+        assert_eq!(node.image(), image);
+        node.write(4..=4);
+        let image = node.image();
+        node.sleep().await;
+        assert_eq!(node.restored().await, image);
+    });
+}
+
+/// A small database opens its epoch with the whole of it, as before, also from a copy
+/// that an earlier process left.
+#[test]
+fn a_small_copy_is_used_without_a_proof_and_begins_a_chain() {
+    run(async {
+        let node = Node::start_large().await;
+        let image = node.image();
+        assert_eq!(node.sleep().await, EvictionRestoreArtifact::Snapshot);
+        let epoch = node.epoch;
+        let watch = node.directory.path().join("node");
+        let (store, directory) = (node.store.clone(), node.directory);
+        drop(node.ltx);
+        let mut node = Node {
+            ltx: Arc::new(start(&watch, store.clone())),
+            directory,
+            store,
+            cell: CELL.into(),
+            epoch,
+            vfs: None,
+        };
+        assert!(node.wake().await);
+        assert_eq!(node.image(), image);
+        node.write(4..=4);
+        node.synced().await;
+        assert_eq!(node.chain().await.0, [2]);
+        assert_eq!(node.restored().await, node.image());
+    });
+}
+
+/// The owner before was fenced, and its upload arrives after the cell went on: rows
+/// after the end that the next epoch continued from. No acknowledged row is there.
+#[test]
+fn late_rows_of_the_epoch_before_do_not_join() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        node.sleep().await;
+        let old = node.ltx.client_for(CELL, node.epoch);
+        let end = node.chain_end().await;
+        assert!(node.wake().await);
+        node.write(4..=5);
+        let image = node.image();
+        node.synced().await;
+        // The same numbers as the marker and the first row of the epoch that went on.
+        for txid in [end + 1, end + 2] {
+            let bytes = std::fs::read(node.any_local_row()).unwrap();
+            let mut late = celld_ltx::ltx::Header::parse(&bytes).unwrap();
+            (late.min_txid, late.max_txid) = (TXID(txid), TXID(txid));
+            let pages = [(2, vec![7_u8; late.page_size as usize])];
+            let late = celld_ltx::ltx::encode_file(&late, &pages, 0).unwrap();
+            old.write_ltx_file(0, TXID(txid), TXID(txid), &late)
+                .await
+                .unwrap();
+        }
+        assert_eq!(node.restored().await, image);
+        node.sleep().await;
+        assert_eq!(node.elsewhere_awake().await, image);
+    });
+}
+
+impl Node {
+    async fn chain_end(&self) -> u64 {
+        let chain = self.ltx.epoch_chain(CELL, u64::MAX).await;
+        chain.unwrap().unwrap().max_txid().0
+    }
+
+    fn any_local_row(&self) -> PathBuf {
+        let meta = Db::meta_path_for_path(self.ltx.db_path(&self.cell, self.epoch));
+        let level = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
+        let last = *self.local().last().unwrap();
+        PathBuf::from(level).join(format!("{last:016x}-{last:016x}.ltx"))
+    }
+
+    async fn elsewhere_awake(&self) -> Image {
+        let mut other = self.elsewhere(false);
+        other.wake().await;
+        other.image()
+    }
+}
+
+/// The handler of a facet keeps a connection of its own, which can commit after the
+/// facet has stopped. So the copy of a facet proves nothing, and its rows come from the
+/// bucket.
+#[test]
+fn the_copy_of_a_facet_is_no_end_of_a_chain() {
+    run(async {
+        let mut node = Node::start("Room:a/facets/f").await;
+        let whole = &node.ltx.whole_image_bytes;
+        whole.store(SMALL_IMAGE, Ordering::Relaxed);
+        node.sql("CREATE TABLE base (id INTEGER PRIMARY KEY, written INTEGER, fill BLOB);");
+        node.sql("INSERT INTO base VALUES (1, 0, randomblob(200000));");
+        node.write(1..=3);
+        let image = node.image();
+        node.ltx.release(&node.cell, node.epoch).await.unwrap();
+        let copy = node.evicted_file();
+        assert!(copy.exists());
+        assert!(node.ltx.preserved.lock().unwrap().end(&copy).is_none());
+        let late = rusqlite::Connection::open(&copy).unwrap();
+        late.execute_batch("INSERT INTO t VALUES (99);").unwrap();
+        drop(late);
+        assert!(!node.wake().await);
+        assert_eq!(node.image(), image);
+    });
+}
+
+/// The marker does not reach the bucket. The upload can still arrive later, so the
+/// epoch may not begin with the whole database instead: the wake fails, and the next one
+/// has an epoch of its own.
+#[test]
+fn a_wake_whose_marker_is_refused_leaves_the_rows_to_the_next_wake() {
+    run(async {
+        for arrives in [false, true] {
+            let mut node = Node::start_for_sleep().await;
+            let image = node.image();
+            let end = node.chain_position();
+            node.sleep().await;
+            let puts = node.store.l0_puts.load(Ordering::SeqCst);
+            node.store.refuse_l0.store(puts + 1, Ordering::SeqCst);
+            let options = ActivationOptions {
+                cell: CELL,
+                epoch: 2,
+                fresh: false,
+                took_over: false,
+                resume_local: false,
+                prior: None,
+            };
+            assert!(node.ltx.activate(options).await.is_err());
+            assert!(!node.ltx.db_path(CELL, 2).parent().unwrap().exists());
+            node.epoch = 2;
+            if arrives {
+                node.late_marker(2, end + 1, 1).await;
+            }
+            node.wake().await;
+            assert_eq!(node.epoch, 3);
+            assert_eq!(node.image(), image);
+            node.write(4..=4);
+            let image = node.image();
+            node.sleep().await;
+            assert_eq!(node.restored().await, image);
+        }
+    });
+}
+
+impl Node {
+    fn chain_position(&self) -> u64 {
+        *self.local().last().unwrap()
+    }
+
+    /// The marker of `epoch` at `txid`, which continues `source`.
+    async fn late_marker(&self, epoch: u64, txid: u64, source: u64) {
+        let row = std::fs::read(self.store_marker_template().await).unwrap();
+        let mut marker = celld_ltx::ltx::Header::parse(&row).unwrap();
+        (marker.min_txid, marker.max_txid) = (TXID(txid), TXID(txid));
+        marker.node_id = source;
+        let bytes = celld_ltx::ltx::encode_file(&marker, &[], 0).unwrap();
+        let client = self.ltx.client_for(CELL, epoch);
+        let written = client.write_ltx_file(0, TXID(txid), TXID(txid), &bytes);
+        written.await.unwrap();
+    }
+
+    /// Any object of the first epoch, for its header.
+    async fn store_marker_template(&self) -> PathBuf {
+        let client = self.ltx.client_for(CELL, 1);
+        let last = client.ltx_files(0, TXID(0)).await.unwrap();
+        let last = last.last().unwrap();
+        let bytes = client.open_ltx_file(0, last.min_txid, last.max_txid);
+        let path = self.directory.path().join("template");
+        std::fs::write(&path, bytes.await.unwrap()).unwrap();
+        path
+    }
+}
+
+/// The requests that the next owner makes after many sleeps, at every length that the
+/// chain has. `CELLD_SLEEPS=1000` for more of them.
+#[test]
+fn many_sleeps_leave_a_restore_of_a_few_requests() {
+    run(async {
+        let sleeps = std::env::var("CELLD_SLEEPS").map_or(100, |sleeps| sleeps.parse().unwrap());
+        let mut node = Node::start_for_sleep().await;
+        let (mut most, mut slowest) = (0, 0);
+        for value in 4..4 + sleeps {
+            node.write(value..=value);
+            node.sleep().await;
+            node.folded().await;
+            if value >= sleeps - 6 {
+                let before = node.store.object_reads.load(Ordering::SeqCst);
+                let started = asyncrt::mono_ms();
+                assert_eq!(node.restored().await.values, values(value));
+                most = most.max(node.store.object_reads.load(Ordering::SeqCst) - before);
+                slowest = slowest.max(asyncrt::mono_ms() - started);
+            }
+            assert!(node.wake().await, "sleep {value}");
+        }
+        let bases = node.store.bases.load(Ordering::SeqCst);
+        let sent = node.store.folded_bytes.load(Ordering::SeqCst);
+        let database = std::fs::metadata(node.ltx.db_path(CELL, node.epoch));
+        let database = database.unwrap().len();
+        eprintln!(
+            "{sleeps} sleeps: {bases} new bases, folds of {sent} bytes for a database of \
+             {database}, at most {most} requests and {slowest} ms for a restore"
+        );
+        assert!(most <= 150, "{most} requests for a restore");
+        // The rows of all these sleeps fill a few pages. They cost no copy of the rest.
+        assert!(bases <= 1 + sleeps as u64 / 300, "{bases} new bases");
+        assert!(
+            sent < database * sleeps as u64 / 50,
+            "{sent} bytes in folds"
+        );
+    });
+}
+
+/// The numbers of an epoch that goes on do not begin at one. The rows of the epochs
+/// before are folded, or never will be, so they do not make a fold due.
+#[test]
+fn a_cell_that_wakes_does_not_fold_the_rows_of_the_epochs_before() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        let end = node.write(4..=40);
+        node.sleep().await;
+        assert!(node.wake().await);
+        let row = node.write(41..=41);
+        assert_eq!(row, end + 2, "the marker and one row");
+        let handle = node.handle();
+        let compaction = handle.compaction.as_ref().unwrap();
+        assert_eq!(waiting_txids(compaction, row), 2);
+        compaction.compacted_txid.store(row, Ordering::SeqCst);
+        assert_eq!(waiting_txids(compaction, row + 3), 3);
+    });
+}
+
+/// A fold joins the transactions of many epochs, and what it joined is still there. So
+/// every point that a restore could name before can be named after it.
+#[test]
+fn every_transaction_can_be_restored_after_the_folds() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        let mut points = Vec::new();
+        for turn in 0..24_i64 {
+            for value in [10 * turn + 4, 10 * turn + 5] {
+                node.sql(&format!(
+                    "UPDATE base SET written = {value}, fill = randomblob(2500)
+                     WHERE id = {};",
+                    value % 40
+                ));
+                let txid = node.write(value..=value);
+                // Rows that wait for the sleep become one object, with one point.
+                node.synced().await;
+                points.push((node.epoch, txid, node.image()));
+            }
+            node.sleep().await;
+            node.folded().await;
+            node.wake().await;
+        }
+        let folds = node
+            .objects_at(celld_ltx::replica::SNAPSHOT_LEVEL - 1)
+            .await;
+        let bases = node.store.bases.load(Ordering::SeqCst);
+        assert!(folds > 0 && bases > 0, "{folds} folds, {bases} new bases");
+        for (epoch, txid, image) in points {
+            let restored = node.restored_to(epoch, txid).await;
+            assert_eq!(restored, image, "e{epoch} t{txid}");
+        }
+    });
+}
+
+impl Node {
+    /// The objects of all epochs at one level.
+    async fn objects_at(&self, level: i32) -> usize {
+        let mut objects = 0;
+        for epoch in 1..=self.epoch {
+            let client = self.ltx.client_for(&self.cell, epoch);
+            objects += client.ltx_files(level, TXID(0)).await.unwrap().len();
+        }
+        objects
+    }
+
+    /// The database as `celld cell restore` reads it for a point.
+    async fn restored_to(&self, epoch: u64, txid: u64) -> Image {
+        let clients = (1..=epoch).map(|e| (e, self.ltx.client_for(&self.cell, e)));
+        let chain = EpochChain::build_until(clients.collect(), TXID(txid)).await;
+        let chain = chain.unwrap();
+        assert_eq!(chain.spans().last().unwrap().0, epoch);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("restored");
+        replica::restore(&chain, &path, TXID(txid)).await.unwrap();
+        read_image(&rusqlite::Connection::open(path).unwrap())
+    }
+}
+
+/// A small limit makes the base join: every fold is then the whole database.
+fn bases_only(node: &Node) {
+    let small = &node.ltx.whole_image_bytes;
+    small.store(100 << 10, Ordering::Relaxed);
+}
+
+const FACET: &str = "Room:a/facets/f";
+
+/// A facet that is not open uploads nothing. Another node can have its root by then and
+/// delete it, and an object that arrives later would bring it back, or break it when the
+/// epoch that it continues is gone.
+#[test]
+fn a_facet_makes_its_chain_shorter_only_while_it_opens() {
+    run(async {
+        for paged in [false, true] {
+            let mut node = Node::start_for_sleep_as(FACET).await;
+            let mut longest = 0;
+            for value in 4..34 {
+                node.write(value..=value);
+                let image = node.image();
+                let evicted = node.ltx.evict(FACET, node.epoch, false, None).await;
+                evicted.unwrap();
+                assert!(node.ltx.chain_folds.lock().unwrap().is_empty());
+                if paged {
+                    node = node.elsewhere(true);
+                }
+                let objects = node.store.object_puts.load(Ordering::SeqCst);
+                asyncrt::sleep(Duration::from_millis(5)).await;
+                assert_eq!(node.store.object_puts.load(Ordering::SeqCst), objects);
+                node.wake_as(true).await;
+                assert_eq!(node.vfs.is_some(), paged);
+                assert_eq!(node.image(), image);
+                let (epochs, _) = node.chain().await;
+                longest = longest.max(epochs.len());
+                assert_eq!(node.handle().below.size().epochs, epochs.len() as u64);
+                assert!(
+                    node.captured_bytes() < SMALL_IMAGE,
+                    "the first write is small"
+                );
+            }
+            assert!((5..=8).contains(&longest), "paged {paged}: {longest}");
+            assert_eq!(node.store.bases.load(Ordering::SeqCst), 0);
+            assert_eq!(node.restored().await.values, values(33));
+
+            // The next owner deletes it, and nobody has an upload under way.
+            node.ltx
+                .evict(FACET, node.epoch, false, None)
+                .await
+                .unwrap();
+            let mut other = node.elsewhere(paged);
+            other.wake_as(true).await;
+            other.ltx.delete_local(FACET, other.epoch);
+            other.ltx.delete_streams(FACET).await.unwrap();
+            let left: Vec<_> = node.store.inner.list(None).try_collect().await.unwrap();
+            assert_eq!(left.len(), 0, "{left:?}");
+        }
+    });
+}
+
+/// The facet was never closed for long: one epoch, and an object for each of its rows. To
+/// make that shorter takes the whole database, and a request waits.
+#[test]
+fn a_facet_never_uploads_its_whole_database_while_it_opens() {
+    run(async {
+        let mut node = Node::start_for_sleep_as(FACET).await;
+        for value in 4..150 {
+            node.write(value..=value);
+            node.synced().await;
+        }
+        let image = node.image();
+        node.ltx.evict(FACET, 1, false, None).await.unwrap();
+        assert!(node.chain().await.1 > 128);
+        node.wake_as(true).await;
+        assert_eq!(node.image(), image);
+        assert_eq!(node.folds().await, 0);
+    });
+}
+
+/// S3 does not answer the upload that would make the chain shorter. The facet opens
+/// without it, and the next opening tries again.
+#[test]
+fn a_facet_opens_while_its_fold_hangs() {
+    run(async {
+        let mut node = Node::start_for_sleep_as(FACET).await;
+        node.store.hang_folds.store(true, Ordering::SeqCst);
+        let mut slowest = 0;
+        for value in 4..15 {
+            node.write(value..=value);
+            node.ltx
+                .evict(FACET, node.epoch, false, None)
+                .await
+                .unwrap();
+            let started = asyncrt::mono_ms();
+            node.wake_as(true).await;
+            slowest = slowest.max(asyncrt::mono_ms() - started);
+        }
+        assert!((1_500..6_000).contains(&slowest), "{slowest} ms");
+        assert_eq!(node.image().values, values(14));
+        assert!(node.chain().await.0.len() > 8);
+        node.store.hang_folds.store(false, Ordering::SeqCst);
+        node.ltx
+            .evict(FACET, node.epoch, false, None)
+            .await
+            .unwrap();
+        node.wake_as(true).await;
+        assert!(node.chain().await.0.len() <= 8);
+        assert_eq!(node.image().values, values(14));
+    });
+}
+
+/// Two owners fold at the same time. The base of the first one arrives, epoch GC deletes
+/// what lies below it, and then the fold of the second one arrives, which goes on from
+/// the old base.
+#[test]
+fn a_late_fold_of_a_base_that_is_gone_is_left_out() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        let turn = node.ltx.fold_turn.clone().acquire_owned().await.unwrap();
+        let mut ends = Vec::new();
+        for value in 4..12 {
+            node.write(value..=value);
+            node.sleep().await;
+            ends.push((node.epoch, TXID(node.chain_end().await)));
+            assert!(node.wake().await);
+        }
+        node.write(12..=12);
+        let image = node.image();
+        node.sleep().await;
+        ends.push((node.epoch, TXID(node.chain_end().await)));
+        let (client, room) = (node.ltx.clients_of(CELL), node.ltx.fold_room());
+        let fold = async |at, base| {
+            let store = node.store.as_ref();
+            let listed = chain_end::Listed::read(store, "", CELL, at, &client).await;
+            let rule = chain_end::Rule {
+                database: 1 << 30,
+                small: if base { 1 << 30 } else { 0 },
+                base,
+            };
+            let fold = listed.unwrap().fold(rule, &client, &room).await;
+            fold.unwrap().expect("the chain is long")
+        };
+        let [.., first, second] = ends[..] else {
+            unreachable!()
+        };
+        let base = fold(first, true).await;
+        let late = fold(second, false).await;
+        base.publish(client(first.0)).await.unwrap();
+        for epoch in 1..first.0 {
+            client(epoch).delete_all().await.unwrap();
+        }
+        late.publish(client(second.0)).await.unwrap();
+
+        assert_eq!(node.chain().await.0, [first.0, second.0]);
+        assert_eq!(node.restored().await, image);
+        for paged in [false, true] {
+            let mut other = node.elsewhere(paged);
+            other.epoch += usize::from(paged) as u64;
+            other.wake_as(true).await;
+            assert_eq!(other.image(), image);
+        }
+        drop(turn);
+    });
+}
+
+/// A stream that is deleted has no use for a fold.
+#[test]
+fn a_deletion_begins_no_fold() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        for value in 4..10 {
+            node.write(value..=value);
+            node.sleep().await;
+            assert!(node.wake().await);
+        }
+        for discard in [false, true] {
+            node.write(10..=10);
+            node.synced().await;
+            assert!(node.ltx.chain_folds.lock().unwrap().is_empty());
+            match discard {
+                false => node.ltx.delete_local(CELL, node.epoch),
+                true => node.ltx.discard(CELL, node.epoch),
+            }
+            assert!(node.ltx.chain_folds.lock().unwrap().is_empty());
+            node.wake().await;
+        }
+    });
+}
+
+/// The cell sleeps again and again while the fold of another one has the turn.
+#[test]
+fn sleeps_that_wait_for_a_turn_make_one_fold() {
+    run(async {
+        for whole in [false, true] {
+            let mut node = Node::start_for_sleep().await;
+            if whole {
+                bases_only(&node);
+            }
+            let turn = node.ltx.fold_turn.clone().acquire_owned().await.unwrap();
+            for value in 4..20 {
+                node.write(value..=value);
+                node.sleep().await;
+                assert!(node.wake().await);
+            }
+            assert_eq!(node.ltx.chain_folds.lock().unwrap().len(), 1);
+            drop(turn);
+            node.folded().await;
+            assert_eq!(node.folds().await, 1, "whole {whole}");
+            // The next ones look at the chain as it is now.
+            for value in 20..24 {
+                node.write(value..=value);
+                node.sleep().await;
+                node.folded().await;
+                assert!(node.wake().await);
+            }
+            assert!(node.chain().await.0.len() <= 8);
+            assert_eq!(node.folds().await, 2, "whole {whole}");
+            node.sleep().await;
+            assert_eq!(node.restored().await.values, values(23));
+        }
+    });
+}
+
+/// The cell slept twice while its fold waited, and these epochs still count the chain
+/// that was. The bucket says what it is, so the next sleep needs no fold.
+#[test]
+fn a_fold_that_another_one_made_needless_is_not_made() {
+    run(async {
+        for whole in [false, true] {
+            let mut node = Node::start_for_sleep().await;
+            if whole {
+                bases_only(&node);
+            }
+            let turn = node.ltx.fold_turn.clone().acquire_owned().await.unwrap();
+            let mut value = 4;
+            let mut after = 0;
+            while after < 2 {
+                node.write(value..=value);
+                node.sleep().await;
+                assert!(node.wake().await);
+                value += 1;
+                after += usize::from(!node.ltx.chain_folds.lock().unwrap().is_empty());
+            }
+            drop(turn);
+            node.folded().await;
+            let folds = node.folds().await;
+            node.write(value..=value);
+            node.sleep().await;
+            assert!(!node.ltx.chain_folds.lock().unwrap().is_empty(), "it looks");
+            node.folded().await;
+            assert_eq!((folds, node.folds().await), (1, 1), "whole {whole}");
+            assert!(node.wake().await);
+            assert_eq!(
+                node.handle().below.size().epochs,
+                node.chain().await.0.len() as u64
+            );
+        }
+    });
+}
+
+impl Node {
+    async fn folds(&self) -> usize {
+        let top = celld_ltx::replica::SNAPSHOT_LEVEL;
+        self.objects_at(top).await + self.objects_at(top - 1).await
+    }
+}
+
+/// The files of an epoch that goes on do not say where it begins. The process that opens
+/// them again would fold from transaction 1 and fail each time.
+#[test]
+fn a_clean_reload_leaves_an_epoch_that_goes_on_to_the_bucket() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        for value in 4..7 {
+            node.write(value..=value);
+            node.sleep().await;
+            assert!(node.wake().await);
+        }
+        node.write(7..=9);
+        let image = node.image();
+        node.ltx
+            .close_for_reload(CELL, node.epoch, true)
+            .await
+            .unwrap();
+        assert!(!node.ltx.db_path(CELL, node.epoch).exists());
+        let mut node = node.restarted();
+        assert!(!node.wake().await);
+        assert_eq!(node.image(), image);
+        let end = node.write(10..=12);
+        node.synced().await;
+        assert_eq!(node.fold().await, CompactionOutcome::Advanced);
+        assert_eq!(node.local(), [end]);
+        assert_eq!(node.handle().below.size().epochs, 5);
+        assert_eq!(node.chain().await.0.len(), 5);
+    });
+}
+
+/// The object of a fold is on the disk of the cells until it is uploaded. Without room
+/// for a new base the base stays, and without any room the small epochs are joined in
+/// memory: how often a cell slept never makes its chain long.
+#[test]
+fn a_disk_without_room_makes_no_chain_long() {
+    run(async {
+        for room in [100 << 10, 0] {
+            let mut node = Node::start_for_sleep().await;
+            let mut disk = crate::node_log::scratch::Budget::from_env();
+            (disk.limit, disk.free) = (room, 0);
+            Arc::get_mut(&mut node.ltx).unwrap().scratch_budget = Arc::new(disk);
+            bases_only(&node);
+            for value in 4..44 {
+                node.write(value..=value);
+                node.sleep().await;
+                node.folded().await;
+                assert!(node.chain().await.0.len() <= 8, "{room} bytes of room");
+                assert!(node.wake().await);
+            }
+            assert!(node.folds().await > 2);
+            assert_eq!(node.store.bases.load(Ordering::SeqCst), 0);
+            node.sleep().await;
+            assert_eq!(node.restored().await.values, values(43));
+        }
+    });
+}
+
+/// The epochs that a fold has joined are of no use to a restore of the cell as it is.
+/// The owner pays for them, so they go after the grace, as those below a base do.
+#[test]
+fn epoch_gc_deletes_what_a_fold_has_joined() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        for value in 4..64 {
+            node.write(value..=value);
+            node.sleep().await;
+            node.folded().await;
+            assert!(node.wake().await);
+        }
+        node.write(64..=64);
+        node.synced().await;
+        let image = node.image();
+        let listed = async || list_epochs(node.store.as_ref(), "", CELL).await.unwrap();
+        assert_eq!(listed().await.len(), 61);
+        let collect = async |grace| {
+            let owner = || async { Ok(true) };
+            let pass = node.ltx.gc_superseded_epochs(CELL, 61, grace, owner);
+            pass.await.unwrap().unwrap()
+        };
+        // A fold that was under way can still arrive, so an hour at least.
+        assert!(collect(0).await.deleted.is_empty());
+        let least = &node.ltx.replaced_grace_ms;
+        least.store(0, Ordering::Relaxed);
+        let outcome = collect(0).await;
+        assert!(outcome.settled && outcome.retired_below == 1, "{outcome:?}");
+        let (chain, _) = node.chain().await;
+        assert!(listed().await.len() <= chain.len() + 1, "{chain:?}");
+        assert_eq!(node.restored().await, image);
+
+        // A log of one of these epochs is recovered later. Its rows are not missing.
+        let mark = node.ltx.retired_mark(CELL).await;
+        let last = *outcome.deleted.last().unwrap();
+        assert!(celld_logic::epoch_gc::retired(last, mark));
+        assert!(!celld_logic::epoch_gc::retired(60, mark));
+        let rows = node.ltx.chain_rows(CELL, last, vec![(9_999, vec![1])]);
+        let rows = rows.await.unwrap();
+        assert!(rows.rows.is_empty() && rows.hole.is_none());
+
+        node.sleep().await;
+        let mut other = node.elsewhere(false);
+        other.wake_as(true).await;
+        assert_eq!(other.image(), image);
+    });
+}
+
+/// A thousand sleeps would make a chain of a thousand epochs, and a paged cell did.
+#[test]
+fn the_chain_of_a_cell_that_sleeps_often_stays_short() {
+    run(async {
+        for paged in [false, true] {
+            let mut node = Node::start_for_sleep().await;
+            if paged {
+                node.sleep().await;
+                node.folded().await;
+                node = node.elsewhere(true);
+                node.wake().await;
+            }
+            let mut longest = 0;
+            for value in 4..34 {
+                node.write(value..=value);
+                node.sleep().await;
+                node.folded().await;
+                longest = longest.max(node.chain().await.0.len());
+                assert_eq!(node.wake().await, !paged);
+            }
+            assert!((2..=8).contains(&longest), "paged {paged}: {longest}");
+            assert_eq!(node.image().values, values(33));
+            node.sleep().await;
+            assert_eq!(node.restored().await.values, values(33));
+        }
+    });
+}

@@ -104,7 +104,11 @@ impl World {
                 let grace_ms = self.config.epoch_gc_grace_ms.expect("epoch GC runs");
                 let now_ms = self.wall(node);
                 let pinned = self.filling(node, &cell, epoch);
-                let plan = epoch_gc::plan(epoch, &chain, &listed, None, pinned, now_ms, grace_ms);
+                let grace = epoch_gc::Grace {
+                    below_ms: grace_ms,
+                    replaced_ms: grace_ms,
+                };
+                let plan = epoch_gc::plan(epoch, &chain, &listed, None, pinned, now_ms, grace);
                 if let Some(plan) = plan.filter(|plan| !plan.delete.is_empty()) {
                     let call = GcCall::ReadOwner {
                         delete: plan.delete,

@@ -55,7 +55,7 @@ mod own_disk;
 mod recovery_fold;
 mod recovery_progress;
 mod recovery_spool;
-mod scratch;
+pub(crate) mod scratch;
 mod tail_reader;
 #[cfg(test)]
 mod tests;
@@ -4642,7 +4642,7 @@ impl NodeLogManager {
             follower_grace_ms: follower_grace_setting_ms(),
             own_disk: Mutex::default(),
             tail_copies: Mutex::default(),
-            scratch: Arc::new(scratch::Budget::from_env()),
+            scratch: ltx.scratch_budget.clone(),
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
             epoch_blocked_since: Mutex::default(),
             #[cfg(test)]

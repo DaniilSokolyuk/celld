@@ -509,7 +509,7 @@ async fn cell_epochs(
         recorded,
         false,
         now_ms,
-        grace_ms,
+        celld_logic::epoch_gc::Grace::new(grace_ms),
     ) else {
         return Ok(None);
     };

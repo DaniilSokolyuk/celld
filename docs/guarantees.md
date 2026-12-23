@@ -383,10 +383,38 @@ unless the session has already recorded a loss.
 ### Epoch-chain restore
 
 A restore chains the epoch prefixes that contain LTX data, from the newest down
-to an epoch that opened with a whole-database snapshot. An epoch that paged in
-continues its predecessor from the cut it paged from, and a predecessor that
-does not end exactly at that cut is not part of the chain. A legacy
-`e<epoch>.seal.json` object does not limit the chain.
+to an epoch that opened with a whole-database snapshot. Such a snapshot opens an
+epoch when the database is new or has at most 4 MiB. Every other epoch continues
+its predecessor from the cut where it was paged in, downloaded, or left on the
+disk, and a predecessor that does not end exactly at that cut is not part of the
+chain. A legacy `e<epoch>.seal.json` object does not limit the chain.
+
+A cell that is evicted leaves its database on the disk, and its next epoch on
+the same node opens that file. For a database of more than 4 MiB celld does so
+only if the process that closed the file proved that it is the end of the chain:
+the last capture saw every commit, the cell's prefix holds every transaction,
+SQLite moved the whole WAL into the file, and the file has not changed since.
+celld deletes a larger file without that proof, for example one from before a
+restart or one of a facet, and reads the bucket.
+
+Each epoch that continues makes the chain longer. When a cell stops and its chain
+has 8 epochs, more than 128 objects, or more than twice the bytes of the
+database, the node joins the last epochs into one object under the newest of
+them, which names the epoch that it continues. How far back it goes depends on
+what was written and not on how often the cell slept: the whole-database snapshot
+is made again only when half of its size was written since, or when it is small.
+The node reads the objects from the bucket and works on the disk, for one cell at a
+time, within `CELLD_RECOVERY_SCRATCH_MB`, of which a quarter stays free for recoveries.
+Without room for the snapshot it joins only the epochs above it, and without any
+room it joins up to 4 MiB of them in memory. If that fails, the chain stays as it
+is and the next stop tries again. A facet joins its epochs while it opens, and never
+makes the snapshot again: a facet that is not open can be deleted, and an upload that
+arrived later would bring it back. One such upload remains: the last rows of a facet
+that its owner sent before it stopped, and that the store carries out only after
+another node has deleted the facet. A facet made again under that name can then find
+them. The objects that were joined stay until
+[epoch GC](#epoch-gc) deletes them, so each of their transactions is still a point for
+`celld cell restore`.
 
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
@@ -404,12 +432,13 @@ epoch prefixes that no restore reads, in both `CELLD_DURABILITY` modes:
    owner restores from a base at the same epoch or higher.
 2. A paged cell waits until its local file is complete.
 3. It continues only when the ownership record names this node at this epoch.
-4. It writes `retired.json` with the base and deletes the prefixes below it,
-   keeping its own epoch, the one before, and each epoch that was written or
-   superseded within the configured time.
+4. It writes `retired.json` and deletes the prefixes that are not in the chain:
+   those below the base, and those whose transactions a later epoch holds in one
+   object. It keeps its own epoch, the one before, and each epoch that was written
+   or superseded within the configured time.
 
 The order matters: otherwise a fenced owner could delete its successor's base.
-A late delete is safe because an epoch below the base never rejoins a chain.
+A late delete is safe because an epoch that the chain passes over never rejoins it.
 This relies on list-after-write consistency.
 
 A fenced node can append an unacknowledged tail to an older prefix. After a

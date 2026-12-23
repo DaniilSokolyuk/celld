@@ -1137,12 +1137,12 @@ impl RuntimeManager {
             .replication
             .as_ref()
             .context("clean reload requires replication")?;
-        let keep: BTreeSet<_> = cells
+        let resident: BTreeSet<_> = cells
             .iter()
             .map(|cell| (cell.id.clone(), cell.epoch))
             .collect();
         anyhow::ensure!(
-            keep.len() == cells.len(),
+            resident.len() == cells.len(),
             "clean reload resident inventory contains duplicates"
         );
         let mut closes = futures_util::stream::iter(cells.iter().cloned())
@@ -1155,12 +1155,14 @@ impl RuntimeManager {
                     // stopped database position present in the bucket.
                     runtime.swap_out_cell(&cell.id, cell.epoch).await?;
                     let facets = runtime.facets.stopping(&cell.id, cell.epoch);
-                    // A paged facet keeps no file, and it cannot be restored at
-                    // the epoch that it wrote. A root that resumed would keep
-                    // that epoch, so then the whole cell moves to the next one.
+                    // A database that is paged, or that goes on with a chain, keeps
+                    // no file, and it cannot be restored at the epoch that it wrote.
+                    // A part that resumed would keep that epoch, so then the whole
+                    // cell moves to the next one.
                     let ltx = replication.ltx();
                     let resumes = (facets.iter())
-                        .all(|facet| ltx.paged_vfs_name(facet, cell.epoch).is_none());
+                        .chain([&cell.id])
+                        .all(|stream| ltx.resumes_in_place(stream, cell.epoch));
                     for facet in facets {
                         replication
                             .close_for_reload(&facet, cell.epoch, resumes)
@@ -1171,12 +1173,14 @@ impl RuntimeManager {
                         .close_for_reload(&cell.id, cell.epoch, resumes)
                         .await?;
                     runtime.facets.forget(&cell.id, cell.epoch);
-                    anyhow::Ok(())
+                    anyhow::Ok(resumes.then_some((cell.id, cell.epoch)))
                 }
             })
             .buffer_unordered(128);
-        while let Some(result) = closes.next().await {
-            result?;
+        // The next process opens a cell that keeps no file as any other cell.
+        let mut keep = BTreeSet::new();
+        while let Some(kept) = closes.next().await {
+            keep.extend(kept?);
         }
         let pruned = replication.prune_stale_live(&keep)?;
         Ok(pruned)
