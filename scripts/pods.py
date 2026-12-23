@@ -74,10 +74,14 @@ class S3(http.server.BaseHTTPRequestHandler):
         if self.headers.get("transfer-encoding", "").lower() == "chunked":
             out = b""
             while True:
-                n = int(self.rfile.readline().split(b";")[0], 16)
-                out += self.rfile.read(n); self.rfile.readline()
+                n = int(self.rfile.readline().split(b";")[0], 16); part = self.rfile.read(n)
+                if len(part) < n or not self.rfile.readline(): raise ConnectionResetError("the body was cut")
+                out += part
                 if n == 0: return out
-        return self.rfile.read(int(self.headers.get("content-length") or 0))
+        size = int(self.headers.get("content-length") or 0); out = self.rfile.read(size)
+        # A node that is killed in the middle of an upload: S3 stores nothing of it.
+        if len(out) < size: raise ConnectionResetError("the body was cut")
+        return out
     def go(self):
         body = self.body(); path = urllib.parse.unquote(self.path)
         time.sleep(S3.latency if not SLOW else 3 if random.random() < 0.02 else 0.4)
