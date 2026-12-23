@@ -285,3 +285,38 @@ async fn object_on_another_node_gets_every_header() {
     drop(second);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The values of `_headers`, straight to a client and through the binding.
+#[test]
+fn an_asset_keeps_its_headers() {
+    run(asset_keeps_its_headers());
+}
+
+async fn asset_keeps_its_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let config = r#"{
+      "name":"assets", "main":"index.js", "no_bundle":true,
+      "compatibility_date":"2026-01-01",
+      "assets":{"directory":"public","binding":"ASSETS"}
+    }"#;
+    let worker = r#"export default {
+      async fetch(request, env) {
+        const asset = await env.ASSETS.fetch(new URL("/a.txt", request.url));
+        return new Response(asset.headers.get("x-word"));
+      },
+    };"#;
+    std::fs::create_dir(root.join("public")).unwrap();
+    std::fs::write(root.join("public/a.txt"), "a").unwrap();
+    let rules = "/*\n  X-Word: й\n/a.txt\n  X-Word: ж\n";
+    std::fs::write(root.join("public/_headers"), rules).unwrap();
+    deploy(root, config, worker).await;
+    let (_node, address) = node(root, "node").await;
+    let direct = reqwest::get(format!("http://{address}/a.txt"))
+        .await
+        .unwrap();
+    let direct = String::from_utf8_lossy(direct.headers()["x-word"].as_bytes()).into_owned();
+    let url = format!("http://{address}/binding");
+    let bound = reqwest::get(url).await.unwrap().text().await.unwrap();
+    assert_eq!((direct.as_str(), bound.as_str()), ("й, ж", "й, ж"));
+}
