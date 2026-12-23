@@ -2759,3 +2759,39 @@ fn a_seal_over_damaged_rows_proves_nothing_after_a_restart() {
         }
     });
 }
+
+/// A follower whose lease ended long ago answers, and then a part of it does not
+/// fit. It is there, so a fold waits for it and declares no loss.
+#[test]
+fn a_part_that_does_not_fit_is_an_answer() {
+    run(async {
+        let mut leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        let fleet = &leader.fleet;
+        fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        acknowledge(&follower, &[3, 4, 5]).await;
+        let empty = Arc::new(FollowerStore::new(
+            &fleet.disk("empty"),
+            Some(fleet.bucket.clone()),
+            "f1",
+        ));
+        let network = fleet.network.clone();
+        let disturbed = Disturbed {
+            network: network.clone(),
+            before: Box::new(move |nth| {
+                if nth == 2 {
+                    let empty = ("f1".into(), empty.clone());
+                    network.0.lock().unwrap().insert("f1:1".into(), empty);
+                }
+                true
+            }),
+            old_followers: false,
+            pause: std::time::Duration::ZERO,
+            asked: Mutex::default(),
+        };
+        leader.manager.transport = Arc::new(disturbed);
+        let error = leader.manager.fold_cell("c").await.unwrap_err();
+        assert!(error.to_string().contains("no final answer"), "{error:#}");
+        assert_eq!(leader.fleet.losses().await, [""; 0]);
+    });
+}

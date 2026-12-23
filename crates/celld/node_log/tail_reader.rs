@@ -84,7 +84,8 @@ impl TailReader {
                     if let Some(beat) = claim {
                         manager.beat_claim(&leader, beat).await?;
                     }
-                    return Ok(self.accept(part).map(Some));
+                    // A part that does not fit is still an answer.
+                    return Ok(self.accept(part).map(Some).context(UndecodableTail));
                 }
                 Err(error) => error,
             };
