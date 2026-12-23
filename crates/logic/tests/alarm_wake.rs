@@ -10,6 +10,7 @@ use celld_logic::{
 use std::collections::VecDeque;
 
 const WALL_MS: u64 = 1_800_000_000_000;
+const HOUR_MS: u64 = 3_600_000;
 const CELL: &str = "cell";
 
 fn config() -> Config {
@@ -131,6 +132,39 @@ fn due(timer: Timer, in_ms: u64) -> Event {
         now_ms: WALL_MS + in_ms,
         now_mono_ms: 10 + in_ms,
     }
+}
+
+/// Report an alarm while an eviction proves the cell. Returns whether the
+/// eviction still ends.
+fn evicts_past_a_report(in_ms: u64, covered: bool) -> bool {
+    let mut state = node();
+    settle(&mut state, observed(2 * HOUR_MS, true), nothing);
+    let evict = Event::Evict { cell: CELL.into() };
+    let effects = settle(&mut state, evict, |effect| {
+        matches!(effect, Effect::EnsureDurable { .. })
+    });
+    let proof = effects.iter().find_map(|effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    settle(&mut state, observed(in_ms, covered), nothing);
+    let proved = Event::DurabilityChecked {
+        op: proof.expect("the eviction proves the cell"),
+        result: Ok(()),
+    };
+    settle(&mut state, proved, nothing);
+    matches!(state.phase(CELL), Some(Phase::Dormant { .. }))
+}
+
+#[test]
+fn a_report_that_only_confirms_the_alarm_does_not_cancel_an_eviction() {
+    assert!(evicts_past_a_report(2 * HOUR_MS, true));
+}
+
+#[test]
+fn a_new_alarm_or_a_lost_entry_cancels_an_eviction() {
+    assert!(!evicts_past_a_report(3 * HOUR_MS, true));
+    assert!(!evicts_past_a_report(2 * HOUR_MS, false));
 }
 
 /// The deadline of an operation says nothing about a handler that runs.
