@@ -7,7 +7,7 @@
 
 use super::*;
 use celld_ltx::object_store::{self, memory::InMemory, path::Path as ObjPath};
-use futures_util::stream::BoxStream;
+use futures_util::{stream::BoxStream, TryStreamExt};
 use std::future::Future;
 
 const CELL: &str = "Room:a";
@@ -16,12 +16,17 @@ fn run(test: impl Future<Output = ()>) {
     asyncrt::unit_test_runtime().block_on(test);
 }
 
-/// A bucket that can refuse every L1 object, or hold one L0 upload.
+/// A bucket that can refuse every L1 object or one L0 object, or hold one L0
+/// upload.
 #[derive(Debug, Default)]
 struct Store {
     inner: InMemory,
     refuse_l1: AtomicBool,
     hold_l0: AtomicBool,
+    /// The L0 upload that fails, counted from 1. 0 refuses none.
+    refuse_l0: AtomicU64,
+    /// The L0 uploads so far, refused ones too.
+    l0_puts: AtomicU64,
     held: Notify,
     release: Notify,
 }
@@ -29,6 +34,23 @@ struct Store {
 impl std::fmt::Display for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("test store")
+    }
+}
+
+impl Store {
+    /// Count an L0 upload, and refuse it when the test asked for that.
+    fn count_l0(&self, location: &ObjPath) -> object_store::Result<()> {
+        if !location.to_string().contains("/0000/") {
+            return Ok(());
+        }
+        let upload = self.l0_puts.fetch_add(1, Ordering::SeqCst) + 1;
+        if upload == self.refuse_l0.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "refused".into(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -47,6 +69,7 @@ impl ObjectStore for Store {
                 source: "refused".into(),
             });
         }
+        self.count_l0(location)?;
         if key.contains("/0000/") && self.hold_l0.swap(false, Ordering::SeqCst) {
             self.held.notify_one();
             self.release.notified().await;
@@ -59,6 +82,7 @@ impl ObjectStore for Store {
         location: &ObjPath,
         options: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.count_l0(location)?;
         self.inner.put_multipart_opts(location, options).await
     }
 
@@ -414,6 +438,44 @@ fn a_snapshot_is_declined_by_the_size_of_the_database_and_not_of_the_image() {
         node.capture();
         node.write(1..=2);
         assert_eq!(node.hand_off_with_budget(4 << 20).await, values(2));
+    });
+}
+
+/// Under bundles a handoff finds the whole life of the cell undrained. It
+/// must not hold all of it in memory, nor upload one object per transaction,
+/// nor start again after a refused upload.
+#[test]
+fn a_long_drain_goes_in_windows_and_continues_after_a_refused_one() {
+    const FILE: usize = 3 << 20;
+    run(async {
+        let node = Node::start(CELL).await;
+        node.sql("CREATE TABLE b (bytes BLOB);");
+        node.write(1..=2);
+        for _ in 0..16 {
+            node.sql(&format!("INSERT INTO b VALUES (randomblob({FILE}));"));
+            node.capture();
+        }
+        node.write(3..=4);
+
+        let before = node.store.l0_puts.load(Ordering::SeqCst);
+        // The second window fails once.
+        node.store.refuse_l0.store(before + 2, Ordering::SeqCst);
+        assert!(matches!(sync_cell(node.handle()).await, Some(Err(_))));
+        assert!(matches!(sync_cell(node.handle()).await, Some(Ok(()))));
+
+        let objects: Vec<_> = node.store.inner.list(None).try_collect().await.unwrap();
+        let sizes: Vec<u64> = objects
+            .iter()
+            .filter(|object| object.location.to_string().contains("/0000/"))
+            .map(|object| object.size)
+            .collect();
+        let window = (DRAIN_WINDOW_BYTES + 2 * FILE) as u64;
+        assert!(sizes.iter().all(|size| *size < window), "{sizes:?}");
+        assert!((3..=5).contains(&sizes.len()), "{sizes:?}");
+        // Only the refused window went up twice.
+        let uploads = node.store.l0_puts.load(Ordering::SeqCst) - before;
+        assert_eq!(uploads, sizes.len() as u64 + 1);
+        assert_eq!(node.hand_off().await, values(4));
     });
 }
 
