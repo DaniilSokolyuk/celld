@@ -185,7 +185,8 @@ impl Node {
         Self::start_with(root, name, &[]).await
     }
 
-    async fn start_with(root: &Path, name: &str, env: &[(&str, &str)]) -> Self {
+    /// Start the process of a node, which writes its output to the log.
+    fn spawn(root: &Path, name: &str, env: &[(&str, &str)]) -> (Child, Arc<Mutex<String>>) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
             .current_dir(root)
             .args(["--no-control-plane", "--bucket", "celld-dev"])
@@ -206,6 +207,11 @@ impl Node {
         let log = Arc::new(Mutex::new(String::new()));
         capture(child.stdout.take().unwrap(), log.clone());
         capture(child.stderr.take().unwrap(), log.clone());
+        (child, log)
+    }
+
+    async fn start_with(root: &Path, name: &str, env: &[(&str, &str)]) -> Self {
+        let (mut child, log) = Self::spawn(root, name, env);
         let address = loop {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let log = log.lock().unwrap();
@@ -422,10 +428,16 @@ fn a_node_at_the_address_of_a_replaced_follower_blocks_no_recovery() {
             bucket.put(&key, record).await.unwrap();
         }
 
-        // A new node sweeps dead sessions as soon as it runs.
+        // Both nodes sweep dead sessions. The one whose own grace for the
+        // follower ends first, 30 seconds after its start, seals the log.
         let second = Node::start(root.path(), "second").await;
-        second.wait_for("node log recovered and sealed").await;
-        assert!(!second.logged("eager node-log recovery failed"));
+        let started = Instant::now();
+        while !first.logged("node log recovered and sealed")
+            && !second.logged("node log recovered and sealed")
+        {
+            assert!(started.elapsed() < Duration::from_secs(75));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(store.count("%log/dead/g1.e1.loss.json"), 1);
         assert!(first.logged("celld listening on "));
     });
