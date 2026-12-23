@@ -67,7 +67,7 @@ fn start(html_handling: &str) -> (Node, u16, tempfile::TempDir) {
             .expect("start celld dev"),
     );
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !get(port, "/").is_ok_and(|response| response.starts_with("HTTP/1.1 200")) {
+    while !get(port, "/").is_ok_and(|response| response.starts_with("HTTP/1.1 ")) {
         assert!(Instant::now() < deadline, "celld dev did not serve");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -96,7 +96,16 @@ fn a_trailing_slash_names_a_directory_page() {
     assert_eq!(answer(port, "/docs/"), page("200", "docs"));
     assert_eq!(answer(port, "/docs/index.html"), moved("/docs/"));
     assert_eq!(answer(port, "/about/"), moved("/about"));
+    assert_eq!(answer(port, "/about"), page("200", "about"));
+    for path in ["/about.html", "/about/index", "/about/index.html"] {
+        assert_eq!(answer(port, path), moved("/about"), "{path}");
+    }
+    for path in ["/docs.html", "/docs/index"] {
+        assert_eq!(answer(port, path), moved("/docs/"), "{path}");
+    }
     assert_eq!(answer(port, "/no/such/"), page("404", "nothing here"));
+    assert_eq!(answer(port, "/no.html"), page("404", "nothing here"));
+    assert_eq!(answer(port, "/index"), moved("/"));
     let docs = get(port, "/docs/").expect("the page");
     assert!(docs.contains("x-page: docs"), "{docs}");
     let old = answer(port, "/old/");
@@ -109,8 +118,21 @@ fn a_trailing_slash_names_a_directory_page() {
     let (_node, port, _project) = start("force-trailing-slash");
     assert_eq!(answer(port, "/about"), moved("/about/"));
     assert_eq!(answer(port, "/about/"), page("200", "about"));
+    assert_eq!(answer(port, "/docs/"), page("200", "docs"));
+    for path in ["/docs", "/docs.html", "/docs/index", "/docs/index.html"] {
+        assert_eq!(answer(port, path), moved("/docs/"), "{path}");
+    }
 
     let (_node, port, _project) = start("drop-trailing-slash");
     assert_eq!(answer(port, "/docs/"), moved("/docs"));
     assert_eq!(answer(port, "/docs"), page("200", "docs"));
+    assert_eq!(answer(port, "/about/"), moved("/about"));
+    assert_eq!(answer(port, "/docs.html"), moved("/docs"));
+
+    let (_node, port, _project) = start("none");
+    assert_eq!(answer(port, "/about.html"), page("200", "about"));
+    assert_eq!(answer(port, "/docs/index.html"), page("200", "docs"));
+    for path in ["/about", "/about/", "/docs", "/docs/", "/docs.html"] {
+        assert_eq!(answer(port, path), page("404", "nothing here"), "{path}");
+    }
 }

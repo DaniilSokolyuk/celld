@@ -1090,10 +1090,17 @@ fn html_asset<'a>(
     path: &str,
 ) -> Option<(String, &'a AssetEntry)> {
     let mut candidates = Vec::with_capacity(3);
-    if path.ends_with(".html") {
+    // The other name of a page also leads to it: `/docs.html` to
+    // `docs/index.html`, and `/about/index` to `about.html`.
+    if let Some(page) = path.strip_suffix(".html") {
         candidates.push(path.to_string());
-    } else if path.ends_with("/index") {
+        candidates.push(match page.strip_suffix("/index") {
+            Some(directory) => format!("{directory}.html"),
+            None => format!("{page}/index.html"),
+        });
+    } else if let Some(directory) = path.strip_suffix("/index") {
         candidates.push(format!("{path}.html"));
+        candidates.push(format!("{directory}.html"));
     } else if path.ends_with('/') {
         candidates.push(format!("{path}index.html"));
         if path != "/" {
