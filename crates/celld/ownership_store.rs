@@ -1237,6 +1237,48 @@ pub async fn fleet_class_instances(bucket: &Bucket, class: &str, exclude_node: &
         .sum()
 }
 
+/// The ownership record of a cell, for a command that works on a cell nobody
+/// has open.
+pub(crate) enum FreeOwner {
+    /// No node has the cell; the next owner takes the epoch above this one.
+    Free {
+        epoch: u64,
+        etag: String,
+    },
+    Held {
+        node: String,
+    },
+    Absent,
+}
+
+pub(crate) async fn read_free_owner(bucket: &Bucket, cell: &str) -> anyhow::Result<FreeOwner> {
+    let key = format!("cells/{cell}/own.json");
+    let Some((owner, etag)) = load_json::<OwnerWireOwned>(bucket, &key).await? else {
+        return Ok(FreeOwner::Absent);
+    };
+    Ok(match owner.node.is_empty() {
+        true => FreeOwner::Free {
+            epoch: owner.epoch,
+            etag,
+        },
+        false => FreeOwner::Held { node: owner.node },
+    })
+}
+
+/// Takes `epoch` for the caller and leaves the cell free, if the record is
+/// still the one that `etag` names. A claim never uses an epoch at or below the
+/// record's, so no owner writes in this one.
+pub(crate) async fn take_free_epoch(
+    bucket: &Bucket,
+    cell: &str,
+    epoch: u64,
+    etag: &str,
+) -> anyhow::Result<bool> {
+    let key = format!("cells/{cell}/own.json");
+    let body = serde_json::to_vec(&OwnerWire { node: "", epoch })?;
+    Ok(bucket.put_cas(&key, body, Some(etag)).await?.is_some())
+}
+
 async fn load_json<T: for<'de> Deserialize<'de>>(
     bucket: &Bucket,
     key: &str,

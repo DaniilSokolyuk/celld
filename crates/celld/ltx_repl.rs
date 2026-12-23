@@ -1210,6 +1210,24 @@ pub struct EpochScan {
     pub more_below: bool,
 }
 
+/// The epochs of one stream that hold any object, ascending.
+pub(crate) async fn list_epochs(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    cell: &str,
+) -> anyhow::Result<Vec<u64>> {
+    let base = celld_ltx::object_store::path::Path::from(format!("{prefix}cells/{cell}/ltx"));
+    let mut listed: Vec<u64> = store
+        .list_with_delimiter(Some(&base))
+        .await?
+        .common_prefixes
+        .iter()
+        .filter_map(|p| p.filename()?.strip_prefix('e')?.parse().ok())
+        .collect();
+    listed.sort_unstable();
+    Ok(listed)
+}
+
 /// Scan one stream's epochs the way a restore sees them: build the restore
 /// chain over every listed epoch with the restore code, require its restore
 /// plan to resolve, and summarize each epoch below its base. `None` when the
@@ -1225,15 +1243,7 @@ pub async fn scan_epochs(
 ) -> anyhow::Result<Option<EpochScan>> {
     use celld_ltx::object_store::path::Path as ObjPath;
     use futures_util::StreamExt as _;
-    let base_path = ObjPath::from(format!("{prefix}cells/{cell}/ltx"));
-    let mut listed: Vec<u64> = store
-        .list_with_delimiter(Some(&base_path))
-        .await?
-        .common_prefixes
-        .iter()
-        .filter_map(|p| p.filename()?.strip_prefix('e')?.parse().ok())
-        .collect();
-    listed.sort_unstable();
+    let listed = list_epochs(store, prefix, cell).await?;
     let Some(&newest) = listed.last() else {
         return Ok(None);
     };
