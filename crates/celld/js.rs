@@ -9408,11 +9408,14 @@ fn op_fetch(
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
-        let fetch_timeout = crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
-            .expect("validated CELLD_FETCH_TIMEOUT_S");
-        let mut rb = client
-            .request(m, &url)
-            .timeout(std::time::Duration::from_secs(fetch_timeout));
+        // It is for the wait until the head, and then for each wait for more of
+        // the body. The one of reqwest is for all of it together, and would cut
+        // a body that still comes.
+        let fetch_timeout = std::time::Duration::from_secs(
+            crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
+                .expect("validated CELLD_FETCH_TIMEOUT_S"),
+        );
+        let mut rb = client.request(m, &url);
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
         // `None`. Install the zero length here unless the Worker supplied a
@@ -9447,14 +9450,23 @@ fn op_fetch(
         // connection, which is what tells the upstream to stop producing. After
         // this point the response body is a registered stream, and
         // `__http_stream_cancel` is what ends it.
+        let send = async {
+            match crate::asyncrt::timeout(fetch_timeout, rb.send()).await {
+                Ok(sent) => sent.map_err(|error| fetch_request_error(&error)),
+                Err(_) => Err(format!(
+                    "fetch: no response within {} s",
+                    fetch_timeout.as_secs()
+                )),
+            }
+        };
         let sent = match cancel {
             Some(cancel) => crate::asyncrt::select_biased! {
                 "a cancel that is ready wins a tie, so an aborted request never \
                  hands back a response and never leaves a body stream nobody reads";
                 _ = cancel => None,
-                result = rb.send() => Some(result),
+                result = send => Some(result),
             },
-            None => Some(rb.send().await),
+            None => Some(send.await),
         };
         let Some(sent) = sent else {
             let error = "fetch: the request was aborted".to_string();
@@ -9476,9 +9488,9 @@ fn op_fetch(
                         )
                     })
                     .collect::<Vec<_>>();
-                let Some(stream_id) =
-                    stream_service.register_source(HttpStreamSource::Response(resp))
-                else {
+                let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(
+                    crate::http_streams::fetch_body_stream(resp, fetch_timeout),
+                )) else {
                     let error = format!("fetch: {HTTP_STREAM_REGISTRATION_CLOSED}");
                     finish(false, Some(status), Some(error.clone()));
                     return Err(error);
@@ -9489,8 +9501,7 @@ fn op_fetch(
                 })
                 .to_string())
             }
-            Err(e) => {
-                let error = fetch_request_error(&e);
+            Err(error) => {
                 finish(false, None, Some(error.clone()));
                 Err(error)
             }
