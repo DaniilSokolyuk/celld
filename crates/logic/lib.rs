@@ -676,6 +676,9 @@ struct ShedCut {
     bytes: u64,
     /// The residency the cut was taken at.
     cells: usize,
+    /// Of those, the cells still on their way in (`unweighed_cells`), whose
+    /// memory `bytes` does not hold yet.
+    unweighed: usize,
 }
 
 /// All authoritative coordination state for the first vertical slice.
@@ -6473,7 +6476,17 @@ impl State {
             // fresh baseline. The band absorbs the jitter of a live sample and
             // decides nothing about what a cut must achieve.
             let rose = sample_bytes > cut.bytes.saturating_add(cut.bytes / 100);
-            if cut_landed && !rose && !self.shedding_can_reach_resume_line(cut, sample_bytes) {
+            // A cell that was on its way in at the cut and has landed since
+            // hides what the cut gave back: one cell left, one came, and the
+            // sample is flat. Such a cut says nothing about the yield, so take
+            // a fresh one. Admission is closed while latched, so this happens
+            // only as often as the cells already in flight land.
+            let landed_since = self.unweighed_cells() < cut.unweighed;
+            if cut_landed
+                && !rose
+                && !landed_since
+                && !self.shedding_can_reach_resume_line(cut, sample_bytes)
+            {
                 return;
             }
         }
@@ -6485,8 +6498,25 @@ impl State {
             metric,
             bytes: sample_bytes,
             cells: load.resident_cells,
+            unweighed: self.unweighed_cells(),
         });
         self.shed_toward_floor(effects);
+    }
+
+    /// The cells that count as occupied but whose database and heap are not
+    /// open yet, so that no memory sample holds anything of theirs.
+    fn unweighed_cells(&self) -> usize {
+        (self.cells.values())
+            .filter(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::Acquiring { .. }
+                        | Phase::ReconcilingAcquire { .. }
+                        | Phase::Restoring { .. }
+                        | Phase::Starting { .. }
+                )
+            })
+            .count()
     }
 
     /// Is there a heap this walk down can still take back whole?
