@@ -1708,7 +1708,6 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result
     require_sql_healthy(scope)?;
     let run = with(scope, |c| {
         as_user_sql(|| {
-            let _limited = statement_limit::start();
             let changes_before = total_changes(c);
             if binds.is_empty() && query.matches(';').count() > 1 {
                 c.execute_batch(query).map_err(|e| e.to_string())?;
@@ -1821,7 +1820,7 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
                         ));
                     }
 
-                    let limited = statement_limit::start();
+                    let limited = statement_limit::start(statement);
                     loop {
                         let step = rusqlite::ffi::sqlite3_step(statement);
                         match step {
@@ -2243,7 +2242,7 @@ pub(crate) fn sql_cursor_start_values(
                                 "Wrong number of parameter bindings for SQL query."
                             ));
                         }
-                        let limited = statement_limit::start();
+                        let limited = statement_limit::start(statement);
                         loop {
                             let step = rusqlite::ffi::sqlite3_step(statement);
                             match step {
@@ -2286,7 +2285,7 @@ pub(crate) fn sql_cursor_start_values(
                     if cache_query.is_none() && !cache_busy && !saw_prefix {
                         cache_query = register_cached_sql_statement(scope, query, statement);
                     }
-                    let limited = statement_limit::start();
+                    let limited = statement_limit::start(statement);
                     let step = rusqlite::ffi::sqlite3_step(statement);
                     drop(limited);
                     return match step {
@@ -2381,7 +2380,7 @@ pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<SqlValue>>, u64), S
         // live until the cursor is removed.
         let started_in_transaction =
             unsafe { rusqlite::ffi::sqlite3_get_autocommit(cursor.database) == 0 };
-        let limited = statement_limit::start();
+        let limited = statement_limit::start(cursor.statement);
         let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
         drop(limited);
         match step {
@@ -2786,7 +2785,7 @@ unsafe fn d1_step_to_done(
         rows_read: 0,
         over: None,
     };
-    let limited = statement_limit::start();
+    let limited = statement_limit::start(statement);
     loop {
         match rusqlite::ffi::sqlite3_step(statement) {
             rusqlite::ffi::SQLITE_ROW => {
