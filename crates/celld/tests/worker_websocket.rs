@@ -28,6 +28,7 @@ export default {
     const url = new URL(request.url);
     const name = url.searchParams.get("n");
     if (url.pathname === "/heard") return told(env, name).fetch(request);
+    if (url.pathname === "/greeted") return told(env, name).fetch(request);
     if (url.pathname === "/talk") {
       // The Worker keeps the client's end of an object's socket.
       const count = Number(url.searchParams.get("count"));
@@ -69,6 +70,21 @@ export class Room {
   constructor(state) { this.state = state; }
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/greeted") {
+      // An object dials a server that speaks first, and accepts late.
+      const answer = await fetch("http://" + url.searchParams.get("host"), {
+        headers: { Upgrade: "websocket" },
+      });
+      const socket = answer.webSocket, heard = [];
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      socket.accept();
+      await null;
+      socket.addEventListener("message", (event) => heard.push(event.data.slice(0, 5)));
+      socket.addEventListener("close", (event) =>
+        this.state.storage.put("told", [...heard, event.code].join()));
+      // The event ends here, before anything is delivered.
+      return new Response();
+    }
     if (request.headers.get("upgrade") === "websocket") {
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
@@ -297,5 +313,61 @@ async fn listener_that_throws() {
             "heard": 1, "last": "throw", "code": 1006, "reason": "Error: stop", "wasClean": false,
         });
         assert_eq!(told, all, "{name}");
+    }
+}
+
+/// A server that greets its client and leaves at once.
+async fn greeter(messages: usize, size: usize) -> std::net::SocketAddr {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let service = hyper::service::service_fn(move |mut request| async move {
+        let (answer, upgrade) = fastwebsockets::upgrade::upgrade(&mut request).unwrap();
+        tokio::spawn(async move {
+            let mut socket = upgrade.await.unwrap();
+            for i in 0..messages {
+                let mut text = i.to_string().into_bytes();
+                text.resize(size, b' ');
+                if socket.write_frame(Frame::text(text.into())).await.is_err() {
+                    return;
+                }
+            }
+            let _ = socket.write_frame(Frame::close(4001, b"all")).await;
+            let _ = socket.read_frame().await;
+        });
+        Ok::<_, std::convert::Infallible>(answer)
+    });
+    tokio::spawn(async move {
+        let (stream, _) = server.accept().await.unwrap();
+        let stream = hyper_util::rt::TokioIo::new(stream);
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(stream, service)
+            .with_upgrades()
+            .await;
+    });
+    address
+}
+
+#[test]
+fn an_object_hears_what_a_server_said_before_accept() {
+    run(said_before_accept());
+}
+
+async fn said_before_accept() {
+    let root = tempfile::tempdir().unwrap();
+    deploy(root.path()).await;
+    let (_node, address) = node(root.path()).await;
+    // One message above the budget of the queue (1 MiB) is still taken; what
+    // comes behind it is not, and ends the socket.
+    let large = 2 * 1024 * 1024;
+    for (name, messages, size, all) in [
+        ("greeted", 3, 5, "0    ,1    ,2    ,4001"),
+        ("large", 1, large, "0    ,4001"),
+        ("too-much", 3, large, "0    ,1009"),
+    ] {
+        let host = greeter(messages, size).await;
+        let url = format!("http://{address}/greeted?n={name}&host={host}");
+        let status = reqwest::get(url).await.unwrap().status();
+        assert_eq!(status, 200, "{name}");
+        assert_eq!(heard(&address, name).await, all, "{name}");
     }
 }
