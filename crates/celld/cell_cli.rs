@@ -148,7 +148,8 @@ pub(crate) fn help_text() -> String {
 USAGE:
   celld cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
 
-Run `celld cell gc --help` for the report of superseded epochs.
+Run `celld cell gc --help` for the report of superseded epochs, and
+`celld cell restore --help` to put a cell back to one of its transactions.
 
 The listing is bounded by default, because a fleet can hold far more cells
 than an operator wants to read and each request returns at most {page}
@@ -195,10 +196,13 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     match arguments.next().as_deref() {
         Some("list") => run_list(arguments.collect()).await,
         Some("gc") => run_gc(arguments.collect()).await,
+        Some("restore") => crate::cell_restore::run(arguments.collect()).await,
         None | Some("-h") | Some("--help") | Some("help") => {
             Output::new(Format::Text).help(&help_text())
         }
-        Some(other) => bail!("unknown cell command: {other}; use celld cell list or celld cell gc"),
+        Some(other) => bail!(
+            "unknown cell command: {other}; use celld cell list, celld cell gc or celld cell restore"
+        ),
     }
 }
 

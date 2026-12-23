@@ -44,6 +44,9 @@ pub struct Compactor<W, R> {
     pub header_flags: u32,
     /// Allows gaps in the ordered input transaction ranges.
     pub allow_non_contiguous_txids: bool,
+    /// The last transaction and the time of the output, when they are not
+    /// those of the last input.
+    last: Option<(TXID, i64)>,
 }
 
 impl<W: Write, R: Read> Compactor<W, R> {
@@ -62,6 +65,7 @@ impl<W: Write, R: Read> Compactor<W, R> {
             total: AtomicU32::new(0),
             header_flags: 0,
             allow_non_contiguous_txids: false,
+            last: None,
         }
     }
 
@@ -104,6 +108,17 @@ impl<W: Write, R: Read> Compactor<W, R> {
         self.compact_inner(Some((min, ranges)))
     }
 
+    /// Merges the inputs into an output that ends with `max` at `timestamp`:
+    /// the same database, written by a later transaction. The output has no
+    /// checksums, whatever the inputs have.
+    pub(crate) fn compact_as(&mut self, max: TXID, timestamp: i64) -> Result<()> {
+        if self.header_flags & crate::ltx::HEADER_FLAG_NO_CHECKSUM == 0 {
+            return Err(Error::LTXCorrupted);
+        }
+        self.last = Some((max, timestamp));
+        self.compact_inner(None)
+    }
+
     fn compact_inner(&mut self, range: Option<(TXID, &[(TXID, TXID)])>) -> Result<()> {
         if self.inputs.is_empty() {
             return Err(Error::LTXCorrupted);
@@ -144,14 +159,18 @@ impl<W: Write, R: Read> Compactor<W, R> {
 
         let first = self.inputs[0].decoder.header;
         let last = self.inputs[self.inputs.len() - 1].decoder.header;
+        let (max_txid, timestamp) = self.last.unwrap_or((last.max_txid, last.timestamp));
+        if max_txid < last.max_txid {
+            return Err(Error::LTXCorrupted);
+        }
         self.encoder.encode_header(Header {
             version: VERSION,
             flags: self.header_flags,
             page_size: first.page_size,
             commit: last.commit,
             min_txid: range.map_or(first.min_txid, |(min, _)| min),
-            max_txid: last.max_txid,
-            timestamp: last.timestamp,
+            max_txid,
+            timestamp,
             pre_apply_checksum: first.pre_apply_checksum,
             ..Header::default()
         })?;
@@ -173,10 +192,17 @@ impl<W: Write, R: Read> Compactor<W, R> {
             input.decoder.close()?;
         }
 
-        let post_apply_checksum = self.inputs[self.inputs.len() - 1]
-            .decoder
-            .trailer
-            .post_apply_checksum;
+        // A snapshot of an open database has a checksum even where the rest of
+        // the history has none.
+        let post_apply_checksum = match self.last {
+            Some(_) => 0,
+            None => {
+                self.inputs[self.inputs.len() - 1]
+                    .decoder
+                    .trailer
+                    .post_apply_checksum
+            }
+        };
         self.encoder.close(post_apply_checksum)
     }
 

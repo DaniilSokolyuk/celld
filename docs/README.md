@@ -658,6 +658,31 @@ activation has a write and, if paged, after its local file is complete.
 With `CELLD_LTX_COMPACTION=0`, a cell on a fleet node waits for a handoff
 snapshot. One pass deletes at most 64 epochs of a cell.
 
+`celld cell restore` puts the database of one cell back to an earlier
+transaction. A point is an epoch and a transaction, as they stand in the names
+of the objects under `cells/SCOPE/ltx/`: `e2/0000/…-0000000000000007.ltx` ends
+with transaction 7 of epoch 2.
+
+```sh
+curl -X POST "http://$NODE_INTERNAL/evict/$SCOPE?release"
+celld cell restore "$SCOPE" --epoch 2 --txid 7 --bucket "$CELLD_BUCKET"
+```
+
+The eviction must release the ownership record, so ask the node that has the
+cell; an ordinary eviction keeps it. The command merges the history up to the
+point into one snapshot and writes it as an epoch of its own, above every other,
+with which the next owner starts. It deletes nothing: the command prints the
+point before the restore, and a restore to that point undoes it, for as long as
+epoch GC keeps those objects.
+
+If the cell is opened while the command works, the command fails and says
+whether anything changed. If the command stops half way, the cell opens as it
+was. The memory of the command does not depend on the size of the database; it
+needs room for the compressed database twice in the temporary directory. The
+alarm of a Durable Object is part of its database, but the bucket's index of
+alarms is not restored with it: a request must open the cell before a restored
+alarm can run.
+
 ## Hot-cell overload
 
 celld admits at most 64 concurrent fetch events for one Durable Object
