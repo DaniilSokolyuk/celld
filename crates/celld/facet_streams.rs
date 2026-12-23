@@ -223,7 +223,10 @@ impl FacetStreams {
     /// it succeeds instead of returning: the facet's handoff snapshot is what
     /// carries its acknowledged tail into the bucket, and a stop that failed
     /// would let the caller restart a root whose stream is gone. The actor's
-    /// release loop has no overall timeout for the same reason.
+    /// release loop has no overall timeout for the same reason. Only a
+    /// cleanup that cannot read a facet's database returns, because every
+    /// attempt fails the same way. The core answers with a reset, whose stop
+    /// skips the stopped root and discards the facets that remain.
     pub(crate) async fn stop_root<R, F, FF>(
         &self,
         root: &str,
@@ -247,6 +250,9 @@ impl FacetStreams {
         for facet in self.stopping(root, epoch) {
             let mut delay = FACET_STOP_RETRY_FIRST;
             while let Err(error) = stop_facet(facet.clone()).await {
+                if error.is::<crate::replication::DatabaseUnreadable>() {
+                    return Err(error);
+                }
                 tracing::warn!(
                     root,
                     epoch,
