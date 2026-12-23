@@ -129,6 +129,12 @@ pub struct Claim {
 /// not about to start answering.
 pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 
+/// How long the activity of a broken instance may take to answer, before it is
+/// cancelled for the next one.
+const BROKEN_ACTIVITY_MS: u64 = 1_000;
+/// The least time between two replacements of the runtime of one cell.
+const BROKEN_AGAIN_MS: u64 = 5_000;
+
 /// How long the alarm of a cell waits after its runtime has failed to start:
 /// about as long as a scan of the wake entries takes to come round.
 const FAILED_START_ALARM_MS: u64 = 60_000;
@@ -499,6 +505,11 @@ struct Cell {
     swapping: bool,
     /// A forced swap already cancelled this cell's activity. It asks once.
     swap_cancelled: bool,
+    /// Since when the instance is of no use (`Event::RuntimeBroken`).
+    broken_mono_ms: Option<u64>,
+    /// When the runtime started, and when a broken one was last replaced.
+    started_mono_ms: u64,
+    replaced_mono_ms: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
     /// carrying any other generation has been outlived and expires nothing.
     queued_generation: Option<u64>,
@@ -653,6 +664,9 @@ impl Default for Cell {
             generation: 0,
             swapping: false,
             swap_cancelled: false,
+            broken_mono_ms: None,
+            started_mono_ms: 0,
+            replaced_mono_ms: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
             last_used_mono_ms: 0,
@@ -3383,8 +3397,10 @@ impl State {
             // covered for the successor; the timer below keeps it live should
             // the cell stay after all. A cell that is not in memory waits for
             // the drain, which gives its record away.
+            //
+            // A broken instance would only fail it too, and use up a retry.
             Phase::Resident { .. } | Phase::EnsuringDurability { .. }
-                if self.alarms_held.is_some() =>
+                if self.alarms_held.is_some() || cell.broken_mono_ms.is_some() =>
             {
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
@@ -4970,6 +4986,7 @@ impl State {
             Ok(()) => {
                 cell.isolate = isolate;
                 cell.generation = generation;
+                cell.started_mono_ms = self.now_mono_ms;
                 let next = self.cell_op(&id);
                 set_phase(
                     &mut self.occupied,
@@ -5497,20 +5514,32 @@ impl State {
     /// once when its class is eager: its activity is cancelled, which is what
     /// a Cloudflare deployment does to every object unconditionally. The
     /// hibernatable sockets survive either way.
+    ///
+    /// A cell whose instance is broken takes the same way, on any generation:
+    /// the new runtime opens the database again, at the same epoch, and what was
+    /// acknowledged is untouched. Its activity gets one second to answer, and
+    /// not the maximum age. These cells have a bound of their own, because a
+    /// cell that waits for its age can hold a place of the other bound for long.
     fn pump_swap(&mut self, effects: &mut Vec<Effect>) {
-        if self.current_generation == 0
-            || self.draining
-            || self.fenced
-            || !self.node_authoritative()
-        {
+        if self.draining || self.fenced || !self.node_authoritative() {
             return;
         }
         let current = self.current_generation;
-        let forced_by_age = self
-            .now_mono_ms
-            .saturating_sub(self.generation_changed_mono_ms)
-            >= self.swap_max_age_ms;
-        let in_flight = self.cells.values().filter(|cell| cell.swapping).count();
+        self.replace_broken_runtimes();
+        // Before the first announcement no cell is stale.
+        if current == 0 && self.quiescing_cells.is_empty() {
+            return;
+        }
+        let forced_by_age = current != 0
+            && self
+                .now_mono_ms
+                .saturating_sub(self.generation_changed_mono_ms)
+                >= self.swap_max_age_ms;
+        let in_flight = self
+            .cells
+            .values()
+            .filter(|cell| cell.swapping && cell.broken_mono_ms.is_none())
+            .count();
         let room = self.config.max_releases.saturating_sub(in_flight);
         let stale: Vec<CellId> = self
             .cells
@@ -5520,6 +5549,8 @@ impl State {
                     && !cell.swapping
                     && !cell.quiescing
                     && cell.releasing.is_none()
+                    && cell.broken_mono_ms.is_none()
+                    && current != 0
                     && cell.generation != current
             })
             .map(|(id, _)| id.clone())
@@ -5546,7 +5577,10 @@ impl State {
                     Some(AlarmState::Firing { op, .. }) => Some(op),
                     _ => None,
                 };
-                if !(forced_by_age || eager) || cell.swap_cancelled {
+                let broken = cell.broken_mono_ms.is_some_and(|since| {
+                    self.now_mono_ms.saturating_sub(since) >= BROKEN_ACTIVITY_MS
+                });
+                if !(forced_by_age || eager || broken) || cell.swap_cancelled {
                     continue;
                 }
                 let requests = self
@@ -5599,6 +5633,51 @@ impl State {
                 cause: StopCause::Swap,
                 bounded: false,
             });
+        }
+    }
+
+    /// Begin to replace the runtimes that are of no use, at most `max_releases`
+    /// at a time, and each at most once in `BROKEN_AGAIN_MS`: a disk that stays
+    /// full breaks the next one too.
+    fn replace_broken_runtimes(&mut self) {
+        let now = self.now_mono_ms;
+        let mut room = self.config.max_releases.saturating_sub(
+            self.cells
+                .values()
+                .filter(|cell| cell.swapping && cell.broken_mono_ms.is_some())
+                .count(),
+        );
+        for (id, cell) in &mut self.cells {
+            let waits = cell
+                .replaced_mono_ms
+                .is_some_and(|last| now.saturating_sub(last) < BROKEN_AGAIN_MS);
+            if room > 0
+                && !waits
+                && cell.broken_mono_ms.is_some()
+                && matches!(cell.phase, Phase::Resident { .. })
+                && !cell.swapping
+                && !cell.quiescing
+                && cell.releasing.is_none()
+            {
+                room -= 1;
+                cell.swapping = true;
+                cell.quiescing = true;
+                cell.replaced_mono_ms = Some(now);
+                self.quiescing_cells.insert(id.clone());
+            }
+        }
+    }
+
+    fn runtime_broken(&mut self, id: &str, at_mono_ms: u64) {
+        if let Some(cell) = self.cells.get_mut(id) {
+            // An eviction can still give up and keep the instance.
+            let lives = matches!(
+                cell.phase,
+                Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+            );
+            if lives && at_mono_ms >= cell.started_mono_ms {
+                cell.broken_mono_ms.get_or_insert(at_mono_ms);
+            }
         }
     }
 
@@ -7221,6 +7300,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             EvictError::Cancelled(EvictCancellation::Activity),
             &mut effects,
         ),
+        Event::RuntimeBroken { cell, at_mono_ms } => state.runtime_broken(&cell, at_mono_ms),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
         Event::EvictRequested {
             request,
@@ -7365,6 +7445,13 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     ) {
         cell.swapping = false;
         cell.swap_cancelled = false;
+    }
+    // The next runtime opens the database again.
+    if !matches!(
+        &phase,
+        Phase::Resident { .. } | Phase::EnsuringDurability { .. } | Phase::Cleaning { .. }
+    ) {
+        cell.broken_mono_ms = None;
     }
     match (
         phase_occupies_capacity(&cell.phase),

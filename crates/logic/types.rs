@@ -814,6 +814,13 @@ pub enum Event {
         generation: u64,
         result: Result<(), Failure>,
     },
+    /// An error of the storage engine ended a transaction of the cell, and every
+    /// later call on this instance fails: a full disk, an I/O or a memory error.
+    RuntimeBroken {
+        cell: CellId,
+        /// When. A report can arrive after the instance is gone.
+        at_mono_ms: u64,
+    },
     /// The node adopted a new application generation. Every resident cell on
     /// an older generation moves to it at a safe point, or by force once
     /// `max_age_ms` has passed since this event. A resident cell whose class

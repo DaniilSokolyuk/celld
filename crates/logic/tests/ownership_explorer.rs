@@ -81,6 +81,16 @@ fn pass_configs() -> Vec<(&'static str, ModelConfig)> {
             },
         ),
         (
+            "a runtime that breaks, mixed proofs, one eviction",
+            ModelConfig {
+                breaks: 1,
+                crashes: 0,
+                evicts: 1,
+                ambiguous: 0,
+                ..config(2, 1)
+            },
+        ),
+        (
             "preserved restart of the owner, mixed proofs",
             ModelConfig {
                 preserved: 1,
@@ -123,6 +133,7 @@ const REQUIRED_LABELS: &[&str] = &[
     "log_recovered",
     "preserved_restart",
     "released",
+    "replaced",
     "restart",
     "resumed",
     "takeover_applied",
