@@ -42,18 +42,6 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
 - `lost-write` after an in-place restart (`POST /shutdown?handoff=preserve`)
   with fleet durability: the replacement claims nothing, and a peer can already
   own the cell.
-- `evicted-pinned`: a reset ends the runtime but not the sockets that it held.
-- `uncovered-alarm`: work after a request sets an alarm between the proof of an
-  eviction and its answer.
-- `exceeds release ceiling`: `/evict?release` of a dormant cell during a drain
-  takes no place in it. One more record write at a time, no other effect.
-
-- `left the owner read in Inactive`: the last request for a cell is cancelled
-  while a restarted node still confirms that it owns the cell.
-
-In 198,000 seeds two more runs failed `liveness`, and the night reports such a
-run as `NEW`: two nodes that took the recovery of one log from each other
-(38500), and a node that kept shedding without relief (133631).
 
 ## What it cannot see
 

@@ -287,6 +287,11 @@ impl World {
             false,
         );
         if verdict == FoldVerdict::Refuse {
+            // The claim lives on while this node counts a silence, which ends.
+            if self.counting(by, session, &gone) {
+                let (me, now) = (self.machines[by].name.clone(), self.wall(by));
+                self.store.beat_recovery(owner, session, &me, now);
+            }
             self.schedule_ask(by, owner, session);
             return Err(Failure::Ambiguous);
         }
