@@ -6656,6 +6656,8 @@ impl State {
             // its reservation with residency, or the stale index consumes
             // a drain handoff slot even after the runtime is gone.
             self.quiescing_cells.remove(id);
+            // The sockets go with the runtime that holds them.
+            cell.websockets.clear();
             set_phase(
                 &mut self.occupied,
                 cell,
