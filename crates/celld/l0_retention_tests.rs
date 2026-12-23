@@ -18,9 +18,14 @@ fn run(test: impl Future<Output = ()>) {
 
 /// A bucket that can refuse every L1 object or one L0 object, or hold one L0
 /// upload.
-#[derive(Debug, Default)]
+///
+/// `CELLD_TEST_S3=http://127.0.0.1:9000` puts the objects of each test into a bucket of
+/// its own behind that address. The memory answers in one place what S3 answers in
+/// another: a listing, a range, an upload in parts.
+#[derive(Debug)]
 struct Store {
-    inner: InMemory,
+    inner: Arc<dyn ObjectStore>,
+    s3: Option<S3>,
     refuse_l1: AtomicBool,
     hold_l0: AtomicBool,
     /// The L0 upload that fails, counted from 1. 0 refuses none.
@@ -37,7 +42,57 @@ struct Store {
 
 impl std::fmt::Display for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("test store")
+        // A paged read asks for this name, and signs its own requests to S3.
+        self.inner.fmt(f)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct S3 {
+    endpoint: String,
+    bucket: String,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        static BUCKETS: AtomicU64 = AtomicU64::new(0);
+        let s3 = std::env::var("CELLD_TEST_S3").ok().map(|endpoint| S3 {
+            endpoint,
+            bucket: format!(
+                "test-{}-{}",
+                std::process::id(),
+                BUCKETS.fetch_add(1, Ordering::Relaxed)
+            ),
+        });
+        let inner: Arc<dyn ObjectStore> = match &s3 {
+            None => Arc::new(InMemory::new()),
+            Some(s3) => {
+                let key = Some(test_credentials());
+                node_config(&s3.bucket, Some(&s3.endpoint), "us-east-1", key.as_ref())
+                    .build_store()
+                    .unwrap()
+            }
+        };
+        Self {
+            inner,
+            s3,
+            refuse_l1: Default::default(),
+            hold_l0: Default::default(),
+            refuse_l0: Default::default(),
+            l0_puts: Default::default(),
+            object_reads: Default::default(),
+            bases: Default::default(),
+            held: Default::default(),
+            release: Default::default(),
+        }
+    }
+}
+
+fn test_credentials() -> StorageCredentials {
+    StorageCredentials {
+        access_key_id: "test".into(),
+        secret_access_key: "test".into(),
+        session_token: None,
     }
 }
 
@@ -164,15 +219,16 @@ fn start_with(
     store: Arc<Store>,
     env: impl Fn(&str) -> anyhow::Result<Option<String>>,
 ) -> LtxRepl {
+    let s3 = store.s3.clone();
     LtxRepl::assemble(
         watch,
         store,
         TimestampMetadataKey::default(),
-        "test".into(),
+        s3.as_ref().map_or("test", |s3| &s3.bucket).into(),
         String::new(),
-        None,
-        "auto".into(),
-        None,
+        s3.as_ref().map(|s3| s3.endpoint.clone()),
+        s3.as_ref().map_or("auto", |_| "us-east-1").into(),
+        s3.as_ref().map(|_| test_credentials()),
         Some(CompactionConfig {
             min_txids: u64::MAX,
             min_bytes: u64::MAX,
@@ -777,7 +833,11 @@ struct Image {
 impl Node {
     /// Epoch 1 of a database of many pages, with values 1 to 3.
     async fn start_large() -> Self {
-        let node = Self::start(CELL).await;
+        Self::start_large_as(CELL).await
+    }
+
+    async fn start_large_as(cell: &str) -> Self {
+        let node = Self::start(cell).await;
         node.sql(
             "CREATE TABLE base (id INTEGER PRIMARY KEY, written INTEGER, fill BLOB);
              WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 40)

@@ -103,20 +103,24 @@ fn the_first_write_after_a_download_ships_the_row_and_not_the_database() {
 const SMALL_IMAGE: u64 = 64 << 10;
 
 impl Node {
-    fn of(directory: tempfile::TempDir, store: Arc<Store>, ltx: LtxRepl, epoch: u64) -> Self {
+    fn of(&self, directory: tempfile::TempDir, ltx: LtxRepl) -> Self {
         ltx.whole_image_bytes.store(SMALL_IMAGE, Ordering::Relaxed);
         Self {
             directory,
-            store,
+            store: self.store.clone(),
             ltx: Arc::new(ltx),
-            cell: CELL.into(),
-            epoch,
+            cell: self.cell.clone(),
+            epoch: self.epoch,
             vfs: None,
         }
     }
 
     async fn start_for_sleep() -> Self {
-        let node = Self::start_large().await;
+        Self::start_for_sleep_as(CELL).await
+    }
+
+    async fn start_for_sleep_as(cell: &str) -> Self {
+        let node = Self::start_large_as(cell).await;
         node.ltx
             .whole_image_bytes
             .store(SMALL_IMAGE, Ordering::Relaxed);
@@ -124,12 +128,15 @@ impl Node {
     }
 
     /// A new process on the disk of this one.
-    fn restarted(self) -> Self {
+    fn restarted(mut self) -> Self {
         let watch = self.directory.path().join("node");
-        let (store, epoch, directory) = (self.store.clone(), self.epoch, self.directory);
-        drop(self.ltx);
-        let ltx = start(&watch, store.clone());
-        Self::of(directory, store, ltx, epoch)
+        let elsewhere = tempfile::tempdir().unwrap();
+        let directory = std::mem::replace(&mut self.directory, elsewhere);
+        // The first process ends before the second one opens its files.
+        let nowhere = self.directory.path().join("ended");
+        self.ltx = Arc::new(start(&nowhere, self.store.clone()));
+        let ltx = start(&watch, self.store.clone());
+        self.of(directory, ltx)
     }
 
     /// Another node, which has only the bucket.
@@ -141,7 +148,7 @@ impl Node {
             true => start_paged(&watch, store.clone(), "16"),
             false => start(&watch, store.clone()),
         };
-        Self::of(directory, store, ltx, self.epoch)
+        self.of(directory, ltx)
     }
 
     fn evicted_file(&self) -> PathBuf {
@@ -224,11 +231,11 @@ fn change(node: &Node, dice: &mut Dice, next: &mut i64) -> &'static str {
     }
 }
 
-fn sleeps_and_wakes(seed: u64) {
+fn sleeps_and_wakes(cell: &'static str, seed: u64) {
     run(async move {
         let mut dice = Dice(seed);
         let mut next = 4;
-        let mut node = Node::start_for_sleep().await;
+        let mut node = Node::start_for_sleep_as(cell).await;
         let mut local = 0;
         for cycle in 0..40 {
             let mut last = "";
@@ -280,17 +287,26 @@ fn sleeps_and_wakes(seed: u64) {
 
 #[test]
 fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_1() {
-    sleeps_and_wakes(0x9e37_79b9_7f4a_7c15);
+    sleeps_and_wakes(CELL, 0x9e37_79b9_7f4a_7c15);
 }
 
 #[test]
 fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_2() {
-    sleeps_and_wakes(0xd1b5_4a32_d192_ed03);
+    sleeps_and_wakes(CELL, 0xd1b5_4a32_d192_ed03);
 }
 
 #[test]
 fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_3() {
-    sleeps_and_wakes(0x94d0_49bb_1331_11eb);
+    sleeps_and_wakes(CELL, 0x94d0_49bb_1331_11eb);
+}
+
+/// The WAL of a queue is never truncated and starts over later, and its database grows
+/// and shrinks with the messages that wait.
+#[test]
+fn a_queue_that_sleeps_and_wakes_restores_to_the_same_rows() {
+    let queue = "__Queue:jobs";
+    sleeps_and_wakes(queue, 0x5851_f42d_4c95_7f2d);
+    sleeps_and_wakes(queue, 0x1405_7b7e_f767_814f);
 }
 
 /// `CELLD_SLEEP_SEEDS=40` for more of them.
@@ -298,7 +314,7 @@ fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_3() {
 fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_for_more_seeds() {
     let seeds = std::env::var("CELLD_SLEEP_SEEDS").map_or(0, |seeds| seeds.parse().unwrap());
     for seed in 1..=seeds {
-        sleeps_and_wakes(0x2545_f491_4f6c_dd1d_u64.wrapping_mul(seed));
+        sleeps_and_wakes(CELL, 0x2545_f491_4f6c_dd1d_u64.wrapping_mul(seed));
     }
 }
 
@@ -420,7 +436,7 @@ impl Node {
     }
 
     fn any_local_row(&self) -> PathBuf {
-        let meta = Db::meta_path_for_path(self.ltx.db_path(CELL, self.epoch));
+        let meta = Db::meta_path_for_path(self.ltx.db_path(&self.cell, self.epoch));
         let level = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
         let last = *self.local().last().unwrap();
         PathBuf::from(level).join(format!("{last:016x}-{last:016x}.ltx"))
