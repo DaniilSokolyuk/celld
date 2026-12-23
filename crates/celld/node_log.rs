@@ -2697,8 +2697,20 @@ fn tail_covers_sealed_range(base: u64, end: u64, entries: &[Entry]) -> bool {
     covered == end
 }
 
+/// How long a follower may take before the first byte of an answer. After a
+/// restart it reads all that it holds before it answers a seal, and it does so
+/// for each tail. A follower that is not there refuses the connection, or
+/// fails the connect timeout.
+const PEER_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the next bytes of an answer may take. The whole answer has no
+/// limit: a tail holds every row that the bucket has not, which after an
+/// outage of the store is all that was written in it.
+const PEER_PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The signed production implementation. It preserves the previous request
-/// construction, authentication, response validation, and timeout behavior.
+/// construction, authentication and response validation. A request without a
+/// deadline of its own lasts as long as the answer makes progress.
 struct SignedPeerTransport {
     http: reqwest::Client,
     auth: Arc<PeerAuth>,
@@ -2708,7 +2720,7 @@ impl SignedPeerTransport {
     fn new(auth: Arc<PeerAuth>) -> Self {
         Self {
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(std::time::Duration::from_secs(5))
                 .tcp_nodelay(true)
                 .build()
                 .expect("build log peer client"),
@@ -2734,17 +2746,32 @@ impl LogTransport for SignedPeerTransport {
                 builder = builder.timeout(deadline);
             }
             let request = self.auth.sign(builder, "POST", path, &body, node)?;
-            let response = request.body(body).send().await?;
+            let answer = request.body(body).send();
+            let mut response = crate::asyncrt::timeout(PEER_ANSWER_TIMEOUT, answer)
+                .await
+                .map_err(|_| anyhow!("no answer for {PEER_ANSWER_TIMEOUT:?}"))??;
             // Status before response-auth: an older peer can answer an
             // unsigned route error, and callers need that status to classify
             // a protocol-incapable member separately from transport failure.
             if !response.status().is_success() {
                 let status = response.status();
-                return Err(anyhow::Error::new(PeerHttpError::read(response).await)
-                    .context(format!("peer {node} answered {status}")));
+                let error = PeerHttpError::read(response);
+                let error = crate::asyncrt::timeout(PEER_PROGRESS_TIMEOUT, error)
+                    .await
+                    .map_err(|_| anyhow!("peer {node} answered {status} and stalled"))?;
+                return Err(
+                    anyhow::Error::new(error).context(format!("peer {node} answered {status}"))
+                );
             }
             crate::peer_auth::validate_response(response.headers())?;
-            Ok(response.bytes().await?)
+            let mut answer = Vec::new();
+            while let Some(bytes) = crate::asyncrt::timeout(PEER_PROGRESS_TIMEOUT, response.chunk())
+                .await
+                .map_err(|_| anyhow!("the answer stalled after {} bytes", answer.len()))??
+            {
+                answer.extend_from_slice(&bytes);
+            }
+            Ok(answer.into())
         })
     }
 
@@ -2767,8 +2794,7 @@ impl LogTransport for SignedPeerTransport {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<LogStreamIo>> + Send + 'a>>
     {
         Box::pin(async move {
-            // A dedicated client: the shared one carries a 10 s whole-request
-            // timeout that would sever a healthy long-lived stream. The
+            // A dedicated client, for one long-lived stream. The
             // handshake is authenticated both ways — the request by the
             // peer HMAC, the 101 by the response validation — and the
             // upgraded byte channel inherits that establishment, which is
@@ -5477,6 +5503,26 @@ impl NodeLogManager {
         Ok(())
     }
 
+    /// Wait for a request to a follower, which can take minutes, and hold the
+    /// claim meanwhile. Another node would else take the claim over, and ask
+    /// the same follower for the same answer.
+    async fn under_claim<T>(
+        &self,
+        dead: &str,
+        beat: &mut ClaimBeat,
+        request: impl std::future::Future<Output = T>,
+    ) -> anyhow::Result<T> {
+        tokio::pin!(request);
+        loop {
+            crate::asyncrt::select_biased! {
+                "an answer that arrives with the heartbeat is taken; the next step beats";
+                answer = &mut request => return Ok(answer),
+                _ = crate::asyncrt::sleep(RECOVERY_HEARTBEAT) => {}
+            }
+            self.beat_claim(dead, beat).await?;
+        }
+    }
+
     async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
         let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
         // Only a pass that gets to the end of the asking puts these back.
@@ -5696,10 +5742,8 @@ impl NodeLogManager {
                     leader: dead.to_string(),
                     epoch: record.epoch,
                 };
-                let sealed = match self
-                    .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
-                    .await
-                {
+                let request = self.post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal);
+                let sealed = match self.under_claim(dead, &mut beat, request).await? {
                     Ok(sealed) => {
                         asks.heard(member);
                         sealed
@@ -5733,7 +5777,8 @@ impl NodeLogManager {
                 let tail = TailReq {
                     leader: dead.to_string(),
                 };
-                let mut tail = match self.post_tail(member, &addr, &tail).await {
+                let request = self.post_tail(member, &addr, &tail);
+                let mut tail = match self.under_claim(dead, &mut beat, request).await? {
                     Ok(TailReply::Ranged(tail)) => tail,
                     Ok(TailReply::Legacy { .. }) => {
                         // A legacy body has no retained range, even when the

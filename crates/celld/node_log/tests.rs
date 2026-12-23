@@ -1672,3 +1672,120 @@ fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
         assert!(!resume(live.clone()).await);
     });
 }
+
+/// Seconds before each of twelve pieces of an answer.
+type Pace = [u64; 12];
+
+/// A link to `target` that delivers the answer of its first connection at the
+/// first pace, and so on. Later ones are fast.
+#[allow(clippy::disallowed_methods)] // The link lives outside the node's domain.
+async fn slow_link(target: String, paces: Vec<Pace>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let mut paces = paces.into_iter();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let pace = paces.next().unwrap_or_default();
+            let target = target.clone();
+            tokio::spawn(async move {
+                let (mut from_client, mut to_client) = client.into_split();
+                let server = tokio::net::TcpStream::connect(target).await.unwrap();
+                let (mut from_server, mut to_server) = server.into_split();
+                let request = async {
+                    tokio::io::copy(&mut from_client, &mut to_server)
+                        .await
+                        .is_ok()
+                };
+                let answer = async {
+                    let mut answer = Vec::new();
+                    from_server.read_to_end(&mut answer).await.unwrap();
+                    for (piece, seconds) in answer.chunks(answer.len().div_ceil(12)).zip(pace) {
+                        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                        if to_client.write_all(piece).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                // The answer ends the exchange. The client can stay open.
+                tokio::select! {
+                    _ = answer => {}
+                    _ = async { request.await; std::future::pending::<()>().await } => {}
+                }
+            });
+        }
+    });
+    address
+}
+
+/// The dead session `n0/g1`, whose rows only the follower `f1` holds, behind a
+/// link with these paces: the seal is asked first, then the tail.
+async fn behind_a_slow_link(paces: Vec<Pace>) -> Fleet {
+    let fleet = Fleet::over_http();
+    fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+    let bucket = Some(fleet.bucket.clone());
+    let follower = Arc::new(FollowerStore::new(&fleet.disk("f1"), bucket, "f1"));
+    acknowledge(&follower, &[1, 2]).await;
+    let address = celld_node("f1", FLEET_KEY, follower).await;
+    let address = slow_link(address, paces).await;
+    fleet.dead_lease("f1/g1", &address, &[]).await;
+    fleet
+}
+
+/// A tail holds every row that the bucket has not, so it can take longer than
+/// any fixed time. While it arrives, this node holds the claim.
+#[test]
+fn a_tail_that_arrives_slowly_is_read_under_the_claim() {
+    run(async {
+        let fleet = behind_a_slow_link(vec![[0; 12], [1; 12]]).await;
+        let peer = fleet.manager("n2/g1");
+        let started = crate::ownership_store::now_ms();
+        let claimed_after = async {
+            crate::asyncrt::sleep(std::time::Duration::from_secs(9)).await;
+            let folded = read_record(&fleet.bucket, "n0").await.unwrap().unwrap();
+            folded.record.claimed_ms.unwrap() - started
+        };
+        let recovery = peer.ensure_recovered(Some("n0"));
+        let (recovered, claimed_after) = futures_util::join!(recovery, claimed_after);
+        recovered.unwrap();
+        assert!(claimed_after >= 4_000, "{claimed_after}");
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// A follower that has restarted reads all that it holds before its first
+/// answer. That is no silence.
+#[test]
+fn a_follower_that_reads_its_disk_first_is_waited_for() {
+    run(async {
+        let mut first = [0; 12];
+        first[0] = 11;
+        let fleet = behind_a_slow_link(vec![first, first]).await;
+        let peer = fleet.manager("n2/g1");
+        peer.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(peer.silence_counted_ms(), 0);
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// A tail that stops in the middle ends the pass, and decides nothing.
+#[test]
+fn a_tail_that_stalls_ends_the_pass_without_a_loss() {
+    run(async {
+        let mut stalls = [0; 12];
+        stalls[6] = 3_600;
+        let fleet = behind_a_slow_link(vec![[0; 12], stalls]).await;
+        let peer = fleet.manager("n2/g1");
+        let recovery = peer.ensure_recovered(Some("n0"));
+        let limit = std::time::Duration::from_secs(20);
+        let error = crate::asyncrt::timeout(limit, recovery).await;
+        let error = error.expect("the read has no end").unwrap_err();
+        assert!(error.to_string().contains("undecided"), "{error:#}");
+        assert_eq!(fleet.losses().await, [""; 0]);
+        // The next pass has a link that works.
+        peer.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
