@@ -36,12 +36,14 @@ const RECOVERY_LIMIT: Duration = Duration::from_secs(60);
 
 const CONFIG: &str = r#"{
   "name":"rolling", "main":"index.js", "no_bundle":true,
-  "compatibility_date":"2026-01-01",
+  "compatibility_date":"2026-01-01", "compatibility_flags":["enable_ctx_exports"],
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
   "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
 }"#;
 
 const WORKER: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+
 export default {
   fetch(request, env) {
     const [, room] = new URL(request.url).pathname.split("/");
@@ -49,13 +51,26 @@ export default {
   },
 };
 
-export class Room {
-  constructor(state) {
+export class Child extends DurableObject {
+  put(value) {
+    this.ctx.storage.kv.put("value", value);
+  }
+}
+
+export class Room extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS kept (value TEXT)");
   }
-  fetch(request) {
-    const value = new URL(request.url).searchParams.get("put");
+  async fetch(request) {
+    const params = new URL(request.url).searchParams;
+    if (params.has("facet")) {
+      const facet = this.ctx.facets.get("f", () => ({ class: this.ctx.exports.Child }));
+      await facet.put(params.get("facet"));
+    }
+    if (params.has("delete")) this.ctx.facets.delete("f");
+    const value = params.get("put");
     if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
     const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
     return new Response(rows.map((row) => row.value).join());
@@ -142,6 +157,10 @@ fn capture(output: impl AsyncRead + Send + Unpin + 'static, log: Arc<Mutex<Strin
 impl Node {
     /// Start a node with a name, a disk and an address of its own.
     async fn start(root: &Path, name: &str) -> Self {
+        Self::start_with(root, name, &[]).await
+    }
+
+    async fn start_with(root: &Path, name: &str, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
             .current_dir(root)
             .args(["--no-control-plane", "--bucket", "celld-dev"])
@@ -153,6 +172,7 @@ impl Node {
             // The no-progress interval is five eighths of this.
             .env("CELLD_SHUTDOWN_TOTAL_MS", "8000")
             .env("RUST_LOG", "info")
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -199,15 +219,24 @@ impl Node {
     }
 
     async fn wait_for(&self, text: &str) {
+        self.wait_within(text, 30).await;
+    }
+
+    async fn wait_within(&self, text: &str, seconds: u64) {
         let started = Instant::now();
         while !self.logged(text) {
             assert!(
-                started.elapsed() < Duration::from_secs(30),
+                started.elapsed() < Duration::from_secs(seconds),
                 "no {text:?} in\n{}",
                 self.log.lock().unwrap()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Kill the node, as an out-of-memory kill does.
+    async fn kill(mut self) {
+        self.child.kill().await.unwrap();
     }
 
     /// Stop the node as a rolling restart does, and return its log.
@@ -279,5 +308,63 @@ fn a_donor_that_cannot_evict_does_not_release_its_cells() {
         for cell in 0..CELLS {
             third.assert_rows(cell, "a,b").await;
         }
+    });
+}
+
+/// `ctx.facets.delete()` removes the bucket prefix of a facet and leaves its
+/// newer rows in the node's log. The rows before them are gone then. If the
+/// node dies, its other cells must still open on a peer.
+#[test]
+fn a_deleted_facet_does_not_hold_back_the_cells_of_a_dead_node() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let folds = [("CELLD_LTX_COMPACTION_MIN_TXIDS", "2")];
+        let (first, second) = tokio::join!(
+            Node::start_with(root.path(), "first", &folds),
+            Node::start(root.path(), "second")
+        );
+        first.wait_for("fleet acks enabled").await;
+
+        // The first rows of the facet and of its root reach their prefixes.
+        let started = Instant::now();
+        let mut writes = 0;
+        while store.count("%cells/%/facets/%/ltx/%") == 0 || writes < 6 {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            let reply = first
+                .get(&format!("/owner?facet={writes}&put=x"))
+                .await
+                .unwrap();
+            assert_eq!(reply.0, 200, "{reply:?}");
+            writes += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The bundles that carried these rows go, up to a maintenance tick
+        // later, and the prefix is then their only copy.
+        first.wait_within("drained bundles deleted", 45).await;
+        // From here every write is in the node log alone.
+        store.refuse_cells();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for cell in 0..CELLS {
+            let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+        assert_eq!(first.get("/owner?facet=last").await.unwrap().0, 200);
+        assert_eq!(first.get("/owner?delete").await.unwrap().0, 200);
+        let started = Instant::now();
+        while store.count("%cells/%/facets/%/ltx/%") > 0 {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        first.kill().await;
+        store.accept_cells();
+
+        for cell in 0..CELLS {
+            second.assert_rows(cell, "a").await;
+        }
+        second.wait_for("if the application deleted it").await;
+        assert_eq!(store.count("%log/first/%.hole-%.ltxb"), 1);
+        assert_eq!(store.count("%log/first/%.hole-%.loss.json"), 1);
+        assert_eq!(store.count("%cells/%/facets/%/ltx/%"), 0);
     });
 }

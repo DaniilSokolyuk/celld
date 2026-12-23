@@ -1003,12 +1003,11 @@ pub(crate) struct Chain {
 }
 
 /// A break in a cell epoch's chain: no row continues it past `after`, and
-/// the `discarded` gathered rows from `next` on lie beyond it.
+/// the gathered `rows`, ascending and never empty, lie beyond it.
 #[derive(Debug)]
 pub(crate) struct Hole {
     pub(crate) after: u64,
-    pub(crate) next: u64,
-    pub(crate) discarded: usize,
+    pub(crate) rows: Vec<(u64, Vec<u8>)>,
 }
 
 /// How many of `rows`, ascending by txid, continue a chain that runs
@@ -1973,12 +1972,11 @@ impl LtxRepl {
         if celld_logic::epoch_gc::retired(epoch, self.retired_mark(cell).await) {
             return Ok(whole(Vec::new()));
         }
+        let past = rows.split_off(kept);
         let hole = Hole {
-            after: rows[..kept].last().map_or(end, |(txid, _)| *txid),
-            next: rows[kept].0,
-            discarded: rows.len() - kept,
+            after: rows.last().map_or(end, |(txid, _)| *txid),
+            rows: past,
         };
-        rows.truncate(kept);
         Ok(Chain {
             rows,
             through: hole.after,

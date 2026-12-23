@@ -159,6 +159,10 @@ impl Fleet {
 
     /// A bundle of `session` that holds these rows of `cell` at epoch 1.
     async fn bundle(&self, session: &str, cell: &str, txids: &[u64]) {
+        self.bundle_at(session, 1, cell, txids).await;
+    }
+
+    async fn bundle_at(&self, session: &str, seq: u64, cell: &str, txids: &[u64]) {
         let rows: Vec<_> = txids
             .iter()
             .map(|txid| celld_ltx::bundle::BundleEntry {
@@ -170,7 +174,7 @@ impl Fleet {
             .collect();
         self.bucket
             .put(
-                &format!("log/{session}/bundle/e1-00000001.ltxb"),
+                &format!("log/{session}/bundle/e1-{seq:08}.ltxb"),
                 celld_ltx::bundle::encode(&rows).unwrap(),
             )
             .await
@@ -199,6 +203,36 @@ impl Fleet {
         let mut keys = self.keys("log/").await;
         keys.retain(|key| key.ends_with(".loss.json"));
         keys
+    }
+
+    /// The txids that a recovery of `session` kept aside for `cell`.
+    async fn kept_aside(&self, session: &str, cell: &str) -> Vec<u64> {
+        let mut txids = Vec::new();
+        for key in self.keys("log/").await {
+            if !key.starts_with(&format!("log/{session}.hole-")) || !key.ends_with(".ltxb") {
+                continue;
+            }
+            let (bytes, _) = self.bucket.get(&key).await.unwrap().unwrap();
+            for kept in celld_ltx::bundle::decode_rows(&bytes).unwrap() {
+                let payload = celld_ltx::bundle::slice(&bytes, &kept).unwrap();
+                assert_eq!(payload, row(kept.txid, kept.txid));
+                assert_eq!(kept.cell, cell);
+                txids.push(kept.txid);
+            }
+        }
+        txids
+    }
+
+    /// The loss record that names `cell`, if one does.
+    async fn hole_record(&self, cell: &str) -> Option<serde_json::Value> {
+        for key in self.losses().await {
+            let (bytes, _) = self.bucket.get(&key).await.unwrap().unwrap();
+            let loss: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if loss["cell"] == cell {
+                return Some(loss);
+            }
+        }
+        None
     }
 
     async fn sealed(&self, node: &str) -> bool {
@@ -353,8 +387,14 @@ fn a_cell_stays_restorable_after_a_loss_inside_its_chain() {
         fleet.manager("n0/g2").recover_self().await.unwrap();
 
         assert!(fleet.sealed("n0").await);
-        assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
+        assert!(fleet
+            .losses()
+            .await
+            .contains(&"log/n0/g1.e1.loss.json".into()));
         assert_eq!(fleet.restorable("c").await, Ok(2));
+        // The rows past the loss are kept, and a record names them.
+        assert_eq!(fleet.kept_aside("n0/g1", "c").await, [5, 6]);
+        assert!(fleet.hole_record("c").await.is_some());
     });
 }
 
@@ -363,7 +403,10 @@ fn recovery_uploads_only_rows_that_continue_the_chain() {
     run(async {
         let fleet = Fleet::new();
         let manager = fleet.manager("n0/g1");
-        let upload = |cell, txids: &[u64]| manager.upload_gathered(gathered(cell, txids), None);
+        let upload = |cell, txids: &[u64]| {
+            let upload = manager.upload_gathered(gathered(cell, txids), None);
+            async move { upload.await.map(|uploaded| uploaded.count) }
+        };
 
         // This node remembers the chain through 2, and another node has
         // uploaded 3-4 since: 5 and 6 are no hole.
@@ -385,42 +428,163 @@ fn recovery_uploads_only_rows_that_continue_the_chain() {
     });
 }
 
-/// Rows past a hole are discarded only under a loss that their session
-/// recorded, and the recovery's progress record does not call them covered.
+/// `ctx.facets.delete()` removes the bucket prefix of a facet and leaves its
+/// newer rows in the node's bundles. The rows before them are gone then, and
+/// the recovery of the dead node must not fail on that hole.
 #[test]
-fn a_hole_without_a_recorded_loss_discards_nothing() {
+fn a_deleted_facet_holds_back_no_other_cell_of_a_dead_node() {
     run(async {
         let fleet = Fleet::new();
-        let manager = fleet.manager("n0/g1");
-        fleet.foreign("c", &[(1, 2)]).await;
-        for other in ["log/n0/g10.e1.loss.json", "log/n1/g1.e1.loss.json"] {
-            fleet.bucket.put(other, b"{}".to_vec()).await.unwrap();
-        }
-        let error = manager
-            .upload_gathered(gathered("c", &[3, 5, 6]), None)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("recorded no loss"), "{error:#}");
-        assert_eq!(fleet.keys("cells/c/").await, [ltx_key("c", 1, 2)]);
-
-        let chain = manager
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        let facet = crate::engine_api::facet_cell("root", &["f".into()]);
+        fleet.foreign(&facet, &[(1, 1), (2, 2)]).await;
+        fleet.bundle_at("n0/g1", 1, &facet, &[3, 4]).await;
+        fleet.bundle_at("n0/g1", 2, "root", &[1, 2]).await;
+        fleet.bundle_at("n0/g1", 3, "z", &[1]).await;
+        fleet
+            .manager("n0/g1")
             .ltx
-            .chain_rows("c", 1, vec![(3, row(3, 3)), (5, row(5, 5))])
+            .delete_streams(&facet)
             .await
             .unwrap();
-        assert_eq!(chain.through, 3);
 
+        let peer = fleet.manager("n2/g1");
+        for owner in ["n0", "n0"] {
+            peer.ensure_recovered(Some(owner)).await.unwrap();
+        }
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.restorable("root").await, Ok(2));
+        assert_eq!(fleet.restorable("z").await, Ok(1));
+        assert_eq!(fleet.keys(&format!("cells/{facet}/")).await, [""; 0]);
+
+        let loss = fleet.hole_record(&facet).await.unwrap();
+        assert_eq!(loss["facet"], true);
+        assert!(loss["note"].as_str().unwrap().contains("nothing is lost"));
+        // The sweep deletes the sealed session's bundles and no kept row.
+        peer.sweep_dead_leaders().await.unwrap();
+        assert_eq!(fleet.bundles("n0/g1").await, 0);
+        fleet.manager("n0/g2").recover_self().await.unwrap();
+        crate::dead_node_gc::DeadNodeGc::default()
+            .run_elected_pass(&fleet.bucket, "n2", 1_000)
+            .await
+            .unwrap();
+        assert_eq!(fleet.kept_aside("n0/g1", &facet).await, [3, 4]);
+        assert!(fleet.hole_record(&facet).await.is_some());
+    });
+}
+
+/// The rows of one stream can come in any bundle order.
+#[test]
+fn a_later_window_can_still_fill_a_hole() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        fleet.bundle_at("n0/g1", 1, "c", &[1, 2, 5, 6]).await;
+        fleet.bundle_at("n0/g1", 2, "c", &[3, 4]).await;
+        let peer = fleet.manager("n2/g1");
+        peer.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.restorable("c").await, Ok(6));
+        assert!(fleet.hole_record("c").await.is_none());
+    });
+}
+
+/// A follower whose fate is open can hold the rows of a hole, also in a log
+/// epoch without fleet acknowledgements, which needs no witness.
+#[test]
+fn a_hole_waits_for_an_undecided_follower() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        let (bytes, _) = fleet.bucket.get(&lease_key("n0")).await.unwrap().unwrap();
+        let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+        lease.log.as_mut().unwrap().may_have_fleet_acks = false;
+        let body = serde_json::to_vec(&lease).unwrap();
+        fleet.bucket.put(&lease_key("n0"), body).await.unwrap();
+        fleet.bundle("n0/g1", "c", &[1, 2, 5]).await;
+        let unreadable = b"not json".to_vec();
         fleet
             .bucket
-            .put("log/n0/g1.e1.loss.json", b"{}".to_vec())
+            .put(&lease_key("n1"), unreadable)
             .await
             .unwrap();
-        let uploaded = manager
-            .upload_gathered(gathered("c", &[3, 5, 6]), None)
+
+        let peer = fleet.manager("n2/g1");
+        let error = peer.ensure_recovered(Some("n0")).await.unwrap_err();
+        assert!(error.to_string().contains("undecided"), "{error:#}");
+        assert!(!fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.kept_aside("n0/g1", "c").await, [0; 0]);
+
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        peer.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.kept_aside("n0/g1", "c").await, [5]);
+    });
+}
+
+/// Nothing is sealed or declared before the kept rows are durable.
+#[test]
+fn a_session_stays_open_until_the_kept_rows_are_durable() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        fleet.foreign("c", &[(1, 1)]).await;
+        fleet.bundle("n0/g1", "c", &[3]).await;
+        let peer = fleet.manager("n2/g1");
+        // An object that no pass can extend stands for a write that fails.
+        let stranded = Stranded {
+            cell: "c".into(),
+            epoch: 1,
+            after: 1,
+            rows: vec![(3, row(3, 3))],
+        };
+        peer.set_aside("probe/g1", &stranded).await.unwrap();
+        let probe = fleet.keys("log/").await;
+        let probe = probe
+            .iter()
+            .find(|key| key.ends_with(".ltxb") && key.contains("probe"));
+        let key = probe.unwrap().replace("probe/g1", "n0/g1");
+        fleet.bucket.put(&key, b"broken".to_vec()).await.unwrap();
+
+        assert!(peer.ensure_recovered(Some("n0")).await.is_err());
+        assert!(!fleet.sealed("n0").await);
+        assert_eq!(fleet.bundles("n0/g1").await, 1);
+        assert!(!fleet
+            .losses()
             .await
-            .unwrap();
-        assert_eq!(uploaded, 1);
-        assert_eq!(fleet.restorable("c").await, Ok(3));
+            .iter()
+            .any(|key| key.contains("n0/g1.hole")));
+
+        fleet.bucket.delete(&key).await.unwrap();
+        peer.ensure_recovered(Some("n0")).await.unwrap();
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.kept_aside("n0/g1", "c").await, [3]);
+    });
+}
+
+#[test]
+fn a_repeated_pass_adds_kept_rows_and_removes_none() {
+    run(async {
+        let fleet = Fleet::new();
+        let (one, two) = (fleet.manager("n1/g1"), fleet.manager("n2/g1"));
+        let stranded = |txids: &[u64]| Stranded {
+            cell: "c".into(),
+            epoch: 1,
+            after: 2,
+            rows: txids.iter().map(|&txid| (txid, row(txid, txid))).collect(),
+        };
+        let (left, right) = (stranded(&[5, 6]), stranded(&[6, 7]));
+        let (left, right) = tokio::join!(
+            one.set_aside("n0/g1", &left),
+            two.set_aside("n0/g1", &right)
+        );
+        left.and(right).unwrap();
+        assert_eq!(fleet.kept_aside("n0/g1", "c").await, [5, 6, 7]);
+        one.set_aside("n0/g1", &stranded(&[6])).await.unwrap();
+        assert_eq!(fleet.kept_aside("n0/g1", "c").await, [5, 6, 7]);
+        assert_eq!(fleet.losses().await.len(), 1);
     });
 }
 
@@ -789,5 +953,46 @@ fn a_fold_declares_no_loss_for_a_log_epoch_that_closed() {
         log.epoch = 2;
         leader.manager.ownership.set_own_log(Some(log));
         leader.refuses().await;
+    });
+}
+
+/// In a live process a hole can be rows that the fold did not see, so the
+/// cell opens over one only under a loss that the session recorded.
+#[test]
+fn a_fold_opens_no_cell_over_an_unexplained_hole() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2, 5]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        let follower = leader.fleet.listen("f1", "f1", "f1:1");
+        acknowledge(&follower, &[5, 6]).await;
+        for other in ["log/n0/g10.e1.loss.json", "log/n1/g1.e1.loss.json"] {
+            let bucket = &leader.fleet.bucket;
+            bucket.put(other, b"{}".to_vec()).await.unwrap();
+        }
+        let error = leader.manager.fold_cell("c").await.unwrap_err();
+        assert!(error.to_string().contains("recorded no loss"), "{error:#}");
+        assert_eq!(leader.fleet.kept_aside("n0/g1", "c").await, [0; 0]);
+        assert_eq!(leader.fleet.restorable("c").await, Ok(2));
+
+        // The follower is lost with the rows of the hole, or so it seems
+        // while a bundle flush is still out.
+        leader.fleet.network.0.lock().unwrap().clear();
+        let flush = &leader.manager.flush_in_flight;
+        leader
+            .fleet
+            .bucket
+            .put(FOLD_LOSS, b"{}".to_vec())
+            .await
+            .unwrap();
+        flush.store(true, Ordering::SeqCst);
+        let settled = async {
+            crate::asyncrt::sleep(std::time::Duration::from_millis(150)).await;
+            assert_eq!(leader.fleet.kept_aside("n0/g1", "c").await, [0; 0]);
+            flush.store(false, Ordering::SeqCst);
+        };
+        let (folded, ()) = tokio::join!(leader.manager.fold_cell("c"), settled);
+        folded.unwrap();
+        assert_eq!(leader.fleet.kept_aside("n0/g1", "c").await, [5]);
+        assert_eq!(leader.fleet.restorable("c").await, Ok(2));
     });
 }

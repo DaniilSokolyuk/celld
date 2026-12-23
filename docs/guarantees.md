@@ -227,13 +227,10 @@ Recovery has these limits:
   until valid data covers it.
 - An older node's entries-only tail (`CLT1`) proves neither completeness nor
   loss, so recovery or startup can stall during a mixed-version update.
-- A restore applies a cell's rows as one unbroken chain. If the session recorded
-  a loss, recovery discards the rows of a cell past a missing one and logs an
-  error. If rows are missing and the session has no loss record, recovery fails
-  with `recorded no loss`. To permit the discard, write any JSON object that
-  states your reason to `log/<node>/<generation>.e<epoch>.loss.json`, with the
-  session and the epoch that the error and the record in `nodes/<node>.json`
-  name.
+- A restore applies a cell's rows as one unbroken chain. If no bundle and no
+  follower holds a row, recovery cannot restore the rows after it.
+  [Rows past a missing one](#rows-past-a-missing-one) describes what happens to
+  them.
 - Do not delete `nodes/<node>.json` of a dead node: no recovery then reads the
   node's bundles or followers. If the record is gone and `log/<node>/` still
   holds bundles or recovery checkpoints of a session, celld writes
@@ -257,6 +254,57 @@ receives one object per window. A failed or timed-out attempt does not fail
 waiting requests: the cell retries with a backoff (`CELLD_RECOVERY_RETRY_MS`,
 default 1000), and the requests fail with a resolve error only after
 `CELLD_RECOVERY_RETRIES` (default 240) attempts.
+
+### Rows past a missing one
+
+When a recovery has read every bundle, and every follower has answered or is
+given up, a missing row will not come back. The recovery restores the cell up to
+that row and keeps the rows after it. It writes them to
+`log/<session>.hole-<id>.ltxb`, records the loss in
+`log/<session>.hole-<id>.loss.json`, logs one error, and goes on with the other
+cells of the node. celld never deletes these two objects. Until then, for example
+while the lease record of a follower cannot be read, the recovery fails and is
+tried again.
+
+Read the loss record first. `cell` and `cell_epoch` name the stream,
+`chain_ends_at_txid` is the last transaction that a restore applies, and
+`first_kept_txid` and `last_kept_txid` bound the kept ones.
+
+- If `facet` is `true`, find out if the application called
+  `ctx.facets.delete()` for this facet. The call deletes the facet's own objects
+  but not its rows in the node's bundles, so the remaining rows look like rows past
+  a missing one. In that case nothing is lost, and you can delete both objects.
+  If the application did not delete the facet, acknowledged writes are missing.
+- If `facet` is `false`, acknowledged writes are missing. The cell serves its
+  state at `chain_ends_at_txid`.
+
+The kept object is a bundle: the LTX files of the transactions one after the
+other, then an index. The last 4 bytes are `CLB1`, and the 4 bytes before them
+are the length of the index. Each index entry is a 2-byte length and the stream
+name, then the cell epoch, the transaction, the offset of its file, and the
+length of its file, each of 8 bytes. All numbers are little-endian. This script
+writes each file under the name that Litestream tools use:
+
+```python
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+assert data[-4:] == b"CLB1"
+index = data[-8 - struct.unpack("<I", data[-8:-4])[0] : -8]
+while index:
+    size = struct.unpack("<H", index[:2])[0]
+    epoch, txid, offset, length = struct.unpack("<4Q", index[2 + size : 34 + size])
+    open(f"{txid:016x}-{txid:016x}.ltx", "wb").write(data[offset : offset + length])
+    index = index[34 + size :]
+```
+
+Each file holds the database pages that its transaction changed. The pages from
+the missing transactions are not in them, so do not upload the files to the
+cell's prefix: every restore of the cell would then fail. Use them to read the
+values of single rows.
+
+When a running node restores a cell from its own log, a missing row can also be
+one that this attempt did not find. The cell then stays closed and is tried again,
+unless the session has already recorded a loss.
 
 ### Epoch-chain restore
 
