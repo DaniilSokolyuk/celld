@@ -569,6 +569,10 @@ impl BucketOwnership {
         self.bucket.clone()
     }
 
+    pub(crate) fn bucket_ref(&self) -> &Bucket {
+        &self.bucket
+    }
+
     /// The counters this node publishes to its peers.
     pub fn live(&self) -> Arc<LiveLoad> {
         self.live.clone()

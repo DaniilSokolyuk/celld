@@ -163,6 +163,15 @@ pub(crate) async fn probe_entries(
     hinted
 }
 
+/// What the peer surface tells the wake scan, so that it does not wait for its
+/// next tick.
+#[derive(Default)]
+pub struct ScanRequests {
+    /// A peer stopped. It gave the waker role back, and nobody may know the
+    /// alarms that it leaves behind.
+    pub peer_left: tokio::sync::Notify,
+}
+
 /// Run the periodic wake scan after node authority and the boot scan complete.
 /// The interval, election, store reads, and Actor hints stay in one path so a
 /// caller cannot run a scan without delivering the entries it discovers.
@@ -172,32 +181,44 @@ pub async fn run_periodic(
     node: String,
     actor: tokio::sync::mpsc::UnboundedSender<crate::actor::Message>,
     tick_ms: u64,
+    requests: std::sync::Arc<ScanRequests>,
     leaving: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     // A node that leaves starts no alarm. It must not hold the waker role
     // either while it waits for a handler, so that another node can take it.
+    // Both loops end first, because each of them would take the role again.
     let leaves = async {
         while !leaving.load(std::sync::atomic::Ordering::Relaxed) {
             crate::asyncrt::sleep(Duration::from_millis(250)).await;
         }
     };
-    let scans = async {
-        tokio::join!(
-            run_due_scans(
-                bucket.clone(),
-                ownership.clone(),
-                node.clone(),
-                actor.clone(),
-                tick_ms
-            ),
-            run_cleanup(bucket, ownership, node, actor, tick_ms),
-        )
-    };
-    crate::asyncrt::select_biased! {
-        "a stop ends the scans";
-        _ = leaves => {},
-        _ = scans => {},
+    {
+        let scans = async {
+            tokio::join!(
+                run_due_scans(
+                    bucket.clone(),
+                    ownership.clone(),
+                    node.clone(),
+                    actor.clone(),
+                    tick_ms,
+                    &requests,
+                ),
+                run_cleanup(
+                    bucket.clone(),
+                    ownership.clone(),
+                    node.clone(),
+                    actor.clone(),
+                    tick_ms
+                ),
+            )
+        };
+        crate::asyncrt::select_biased! {
+            "a stop ends the scans";
+            _ = leaves => {},
+            _ = scans => {},
+        }
     }
+    release_waker(&bucket, &node).await;
 }
 
 async fn run_cleanup(
@@ -266,13 +287,17 @@ async fn run_due_scans(
     node: String,
     actor: tokio::sync::mpsc::UnboundedSender<crate::actor::Message>,
     tick_ms: u64,
+    requests: &ScanRequests,
 ) {
     let mut tick = crate::asyncrt::interval(Duration::from_millis(tick_ms));
     tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
     tick.tick().await;
     let mut dead_node_gc = crate::dead_node_gc::DeadNodeGc::default();
     loop {
-        tick.tick().await;
+        crate::asyncrt::select! {
+            _ = tick.tick() => {},
+            _ = requests.peer_left.notified() => {},
+        }
         let elected = dead_node_gc.run_elected_pass(&bucket, &node, tick_ms).await;
         let due = due_scan(&bucket, crate::asyncrt::wall_ms()).await;
         let (scope, due) = match elected {
@@ -303,8 +328,10 @@ struct WakerRoleLease {
     expires_ms: i64,
 }
 
+const WAKER_KEY: &str = "wake/waker.json";
+
 async fn same_node_still_holds_waker(bucket: &Bucket, node: &str) -> bool {
-    let Ok(Some((bytes, _))) = bucket.get("wake/waker.json").await else {
+    let Ok(Some((bytes, _))) = bucket.get(WAKER_KEY).await else {
         return false;
     };
     let Ok(lease) = serde_json::from_slice::<WakerRoleLease>(&bytes) else {
@@ -317,10 +344,9 @@ async fn same_node_still_holds_waker(bucket: &Bucket, node: &str) -> bool {
 /// Correctness never depends on it — concurrent wakers race activation CAS
 /// harmlessly — so a caller skips the tick when another node holds the role.
 pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i64) -> bool {
-    const KEY: &str = "wake/waker.json";
     let body =
         |expires: i64| format!("{{\"node\":{node:?},\"expires_ms\":{expires}}}").into_bytes();
-    let token = match bucket.get(KEY).await {
+    let token = match bucket.get(WAKER_KEY).await {
         // absent (or unreadable): claim if absent
         Ok(None) | Err(_) => None,
         Ok(Some((bytes, etag))) => {
@@ -334,7 +360,7 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
         }
     };
     match bucket
-        .put_cas(KEY, body(now_ms + ttl_ms), token.as_deref())
+        .put_cas(WAKER_KEY, body(now_ms + ttl_ms), token.as_deref())
         .await
     {
         Ok(Some(_)) => true,
@@ -343,6 +369,107 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
         // before cancelling a GC pass and repeating its fleet-wide LIST.
         Ok(None) => same_node_still_holds_waker(bucket, node).await,
         Err(_) => false,
+    }
+}
+
+/// Give the waker role back, so that another node may take it at once and not
+/// when it expires, three ticks later.
+///
+/// Only a record that names this node is written, and only over the version
+/// that was read. A renewal that was on its way when the scans ended is
+/// conditional too: it lands before this write, which then reads it and tries
+/// again, or it finds another version and changes nothing. `released_ms` makes
+/// each release another version, also for a store whose tag is a hash of the
+/// body, so a renewal that read an older release cannot follow this one.
+///
+/// Nothing depends on the outcome: the role that is not given back expires.
+async fn release_waker(bucket: &Bucket, node: &str) {
+    for _ in 0..3 {
+        let (bytes, token) = match bucket.get(WAKER_KEY).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(%error, "could not read the waker role to give it back");
+                return;
+            }
+        };
+        let lease = serde_json::from_slice::<WakerRoleLease>(&bytes);
+        if !lease.is_ok_and(|lease| lease.node == node) {
+            return;
+        }
+        let released_ms = crate::asyncrt::wall_ms();
+        let body = format!("{{\"node\":{node:?},\"expires_ms\":0,\"released_ms\":{released_ms}}}");
+        match bucket
+            .put_cas(WAKER_KEY, body.into_bytes(), Some(&token))
+            .await
+        {
+            Ok(Some(_)) => {
+                tracing::info!(event = "waker_role_released");
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(%error, "could not give the waker role back");
+                return;
+            }
+        }
+    }
+}
+
+/// The path on which a node that stops asks a peer to scan now.
+pub const PEER_LEFT_PATH: &str = "/peer/left";
+
+/// Ask one peer to look for the alarms that this node leaves behind. It has
+/// given its cells and the waker role away, but the others see that only at
+/// their next tick, and until then nobody rings an alarm that comes due.
+///
+/// One peer is enough, and more would scan for nothing: the one that holds the
+/// role, or any other, which then takes it.
+pub async fn tell_a_peer(
+    ownership: &BucketOwnership,
+    http: &reqwest::Client,
+    auth: &crate::peer_auth::PeerAuth,
+    node: &str,
+) {
+    const PEER_ANSWERS: Duration = Duration::from_millis(500);
+    let (view, role) = tokio::join!(
+        ownership.read_shared_capacity_view(),
+        ownership.bucket_ref().get(WAKER_KEY)
+    );
+    let Ok((view_ms, mut peers)) = view else {
+        return;
+    };
+    let now_ms = crate::asyncrt::wall_ms();
+    let holder = role
+        .ok()
+        .flatten()
+        .and_then(|(bytes, _)| serde_json::from_slice::<WakerRoleLease>(&bytes).ok())
+        .filter(|lease| lease.expires_ms > now_ms)
+        .map(|lease| lease.node);
+    peers.retain(|peer| {
+        peer.node != node
+            && peer.expires_ms > view_ms
+            && !peer.draining
+            && !peer.addr.is_empty()
+            && peer.peer_protocol == crate::peer_auth::PROTOCOL_VERSION
+    });
+    peers.sort_by_key(|peer| (Some(&peer.node) != holder.as_ref(), peer.node.clone()));
+    for peer in peers {
+        let asked = async {
+            let request = auth.sign(
+                http.post(format!("http://{}{PEER_LEFT_PATH}", peer.addr)),
+                "POST",
+                PEER_LEFT_PATH,
+                &[],
+                &peer.node,
+            )?;
+            let answer = request.body(Vec::new()).send().await?;
+            anyhow::Ok(answer.status().is_success())
+        };
+        if let Ok(Ok(true)) = crate::asyncrt::timeout(PEER_ANSWERS, asked).await {
+            tracing::info!(event = "wake_scan_handed_over", peer = %peer.node);
+            return;
+        }
     }
 }
 
@@ -684,5 +811,53 @@ impl Collector {
         }
         self.cursor = page.page_token;
         Ok(refresh)
+    }
+}
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod waker_role_tests {
+    use super::*;
+
+    fn with_bucket(test: impl AsyncFnOnce(Bucket)) {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = Bucket::open_dev(&root.path().join("objects.sqlite3")).unwrap();
+        crate::asyncrt::unit_test_runtime().block_on(test(bucket));
+    }
+
+    #[test]
+    fn a_node_gives_back_only_its_own_role() {
+        with_bucket(async |bucket| {
+            let now = crate::asyncrt::wall_ms();
+            release_waker(&bucket, "a").await;
+            assert!(bucket.get(WAKER_KEY).await.unwrap().is_none());
+
+            assert!(try_hold_waker(&bucket, "a", now, 60_000).await);
+            release_waker(&bucket, "b").await;
+            assert!(!try_hold_waker(&bucket, "b", now, 60_000).await);
+
+            release_waker(&bucket, "a").await;
+            assert!(try_hold_waker(&bucket, "b", now, 60_000).await);
+            release_waker(&bucket, "a").await;
+            assert!(!try_hold_waker(&bucket, "a", now, 60_000).await);
+        });
+    }
+
+    /// The scans end while a renewal can be on its way. The store can apply it
+    /// after the release.
+    #[test]
+    fn a_renewal_that_lands_late_does_not_take_the_role_again() {
+        with_bucket(async |bucket| {
+            let now = crate::asyncrt::wall_ms();
+            assert!(try_hold_waker(&bucket, "a", now, 60_000).await);
+            let (_, read_before) = bucket.get(WAKER_KEY).await.unwrap().unwrap();
+            release_waker(&bucket, "a").await;
+
+            let renewal = format!("{{\"node\":\"a\",\"expires_ms\":{}}}", now + 60_000);
+            let late = bucket
+                .put_cas(WAKER_KEY, renewal.into_bytes(), Some(&read_before))
+                .await;
+            assert!(late.unwrap().is_none());
+            assert!(try_hold_waker(&bucket, "b", now, 60_000).await);
+        });
     }
 }
