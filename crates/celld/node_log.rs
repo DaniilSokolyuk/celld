@@ -5443,24 +5443,23 @@ impl NodeLogManager {
             // sweep (which, under the fold, judges the record's own
             // published expiry with no grace).
             let grace_ms = self.member_grace_ms();
-            // A node that recovers its own predecessor was down too. When the
-            // store fails for longer than a lease and the grace, every node
-            // fences itself, and the grace of each of them is over before the
-            // store is back: the first one up would declare the loss of rows
-            // that are intact on the disk of the next. So here the grace
-            // counts from the start of this process. The boot tries again for
-            // longer than that, and meanwhile answers for its own fragments.
-            let own = dead
-                .split_once('/')
-                .is_some_and(|(node, _)| node == self.node);
-            let from_ms = if own { self.started_ms } else { 0 };
+            // When the store fails for longer than a lease and the grace,
+            // every node fences itself, and the grace of each of them is over
+            // before the store is back: the first one up would declare the
+            // loss of rows that are intact on the disk of the next. So the
+            // grace counts from the start of this process at the earliest,
+            // for the log of its predecessor and for that of another node. A
+            // process that is older than the grace saw the member absent for
+            // all of it. The boot tries again for longer than the grace, and
+            // meanwhile answers for its own fragments.
+            let from_ms = self.started_ms;
             // A member without a lease record has no expiry to count from:
             // the dead-node sweep deletes the record of a node that never
             // opened a log, and a replaced pod never writes it again. Its
             // grace counts from the expiry of the dead session itself. That
             // instant is in the bucket and no recovery write moves it, so a
-            // restart of this node, or a takeover of the claim by another,
-            // does not start the grace again, except for its own log.
+            // takeover of the claim by another node does not start the grace
+            // again. A restart does, as for every member.
             let absent_is_gone = dead_wire.expires_ms.max(from_ms).saturating_add(grace_ms) < now;
             for member in &record.ensemble {
                 self.beat_claim(dead, &mut beat).await?;
