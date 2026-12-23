@@ -4,8 +4,8 @@
 use celld_logic::pressure::PressureConfig;
 use celld_logic::wake::AlarmSnapshot;
 use celld_logic::{
-    on_event, CasOutcome, Config, Effect, Event, Failure, OwnershipOnEvict, Phase, RestoreOutcome,
-    State, Timer, WakeHintScope,
+    on_event, AdoptedCell, CasOutcome, Config, Effect, Event, Failure, OwnershipOnEvict, Phase,
+    RestoreOutcome, State, Timer, WakeHintScope,
 };
 use std::collections::VecDeque;
 
@@ -292,4 +292,32 @@ fn an_alarm_waits_for_the_move_of_its_cell() {
         let effects = settle(&mut state, failed, nothing);
         assert!(starts_activation(&effects), "{effects:?}");
     }
+}
+
+/// The node that gave a cell away has no alarm to fire for it.
+#[test]
+fn a_moved_cell_leaves_no_alarm_behind() {
+    let (mut state, timer, op) = moving();
+    let released = Event::OwnerReleased {
+        op,
+        result: Ok(CasOutcome::Applied),
+    };
+    let effects = settle(&mut state, released, nothing);
+    let adopt = effects.iter().find_map(|effect| match effect {
+        Effect::AdoptReleased { op, .. } => Some(*op),
+        _ => None,
+    });
+    let adopted = Event::SuccessorAdopted {
+        op: adopt.expect("a peer is asked to take the cell"),
+        result: Ok(AdoptedCell {
+            node: "peer".into(),
+            addr: "peer:1".into(),
+            epoch: 2,
+            peer_protocol: 1,
+        }),
+    };
+    settle(&mut state, adopted, nothing);
+    assert!(matches!(state.phase(CELL), Some(Phase::Remote { .. })));
+    let effects = settle(&mut state, due(timer, HOUR_MS), nothing);
+    assert!(effects.is_empty(), "{effects:?}");
 }
