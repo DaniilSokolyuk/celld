@@ -253,6 +253,105 @@ fn a_second_release_retires_the_one_still_in_flight() {
     assert!(matches!(shell.state.phase("a"), Some(Phase::Inactive)));
 }
 
+#[test]
+fn fencing_settles_a_cell_that_is_still_confirming() {
+    let mut shell = Shell::leased(config());
+    shell.local_cells(&[("a", 3)]);
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::ReadingOwner { .. })
+    ));
+    assert!(!shell.state.ownership_confirmed());
+
+    let effects = shell.send(Event::NodeFenced);
+
+    assert!(effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Halt { .. })));
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Fenced)));
+    assert!(shell.state.ownership_confirmed());
+}
+
+#[test]
+fn fencing_settles_a_confirmation_that_waits_for_an_activation_permit() {
+    let config = Config {
+        max_activations: 1,
+        ..config()
+    };
+    let mut shell = Shell::leased(config);
+    shell.local_cells(&[("a", 3), ("b", 4)]);
+    assert!(matches!(
+        shell.state.phase("b"),
+        Some(Phase::WaitingActivation)
+    ));
+
+    shell.send(Event::NodeFenced);
+
+    assert!(shell.state.ownership_confirmed());
+}
+
+/// Leave "a" dormant with its release in flight, as a balancing move does.
+fn balancing_move(shell: &mut Shell) -> OpId {
+    let request = shell.request("a");
+    shell.finish(request);
+    shell.send(Event::Evict { cell: "a".into() });
+    shell.finish_eviction("a");
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Dormant { .. })
+    ));
+    shell.send(Event::Rebalance { cells: 1 });
+    shell.expect("the balancing release", |effect| match effect {
+        Effect::ReleaseOwner { op, cell, .. } if cell == "a" => Some(*op),
+        _ => None,
+    })
+}
+
+#[test]
+fn fencing_ends_a_balancing_move() {
+    let mut shell = Shell::new(config());
+    balancing_move(&mut shell);
+
+    shell.send(Event::NodeFenced);
+
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Fenced)));
+}
+
+#[test]
+fn a_wake_hint_waits_out_a_balancing_move() {
+    let mut shell = Shell::new(config());
+    let release = balancing_move(&mut shell);
+
+    shell.send(Event::WakeHint {
+        cell: "a".into(),
+        entry_ms: 0,
+        scope: WakeHintScope::Owned,
+    });
+
+    assert!(
+        !shell
+            .inbox
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReadOwner { .. })),
+        "the hint woke a cell that is being handed away"
+    );
+    shell.send(Event::OwnerReleased {
+        op: release,
+        result: Ok(CasOutcome::Applied),
+    });
+}
+
+#[test]
+fn preserving_settles_a_confirming_read() {
+    let mut shell = Shell::leased(config());
+    shell.local_cells(&[("a", 3)]);
+
+    shell.send(Event::BeginPreserve);
+
+    assert!(shell.state.ownership_confirmed());
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Inactive)));
+}
+
 /// The cell comes back at a new epoch while its release is in flight, and its
 /// next eviction keeps the record. The answer of the release is about the
 /// earlier epoch, so it says nothing about the record that the node holds now.
