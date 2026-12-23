@@ -1776,7 +1776,17 @@ impl FollowerStore {
         if let Some(loaded) = self.logs.lock().unwrap().get(leader) {
             return Ok(loaded.state);
         }
-        let seed = self.stored_state(leader).unwrap_or_default();
+        let seed = match self.stored_state(leader) {
+            // Without its state a fragment looks like none at all.
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(fragment::is_short_of_resources) =>
+            {
+                return Err(error)
+            }
+            state => state.unwrap_or_default(),
+        };
         let loaded = self.recover_from_disk(leader, seed)?;
         self.logs.lock().unwrap().insert(leader.to_string(), loaded);
         Ok(loaded.state)

@@ -51,6 +51,17 @@ impl Piece {
     }
 }
 
+/// Did a read fail for want of something that this process or its host can have
+/// again in a moment, a descriptor or memory? That says nothing about the file.
+/// Taken for damage, it makes a fragment incomplete that is whole, and a recovery
+/// then records a loss and lets the last copy go.
+pub(super) fn is_short_of_resources(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EAGAIN | libc::EINTR)
+    )
+}
+
 fn check(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(bytes);
@@ -404,7 +415,10 @@ impl FollowerStore {
                 });
                 continue;
             }
-            let bytes = self.filesystem.read(&item.path);
+            let bytes = match self.filesystem.read(&item.path) {
+                Err(error) if is_short_of_resources(&error) => return Err(error.into()),
+                bytes => bytes,
+            };
             crate::memory::large_buffers_freed(bytes.as_ref().map_or(0, Vec::len));
             crate::memory::drop_file_cache(&item.path);
             if kind == Kind::Batch {

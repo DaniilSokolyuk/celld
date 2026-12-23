@@ -2015,6 +2015,8 @@ fn a_tail_that_stalls_ends_the_pass_without_a_loss() {
 struct CountingDisk {
     listings: std::sync::atomic::AtomicUsize,
     bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// The reads after which the process has no descriptor left, or 0.
+    descriptors: std::sync::atomic::AtomicUsize,
 }
 
 struct CountingFile(celld_ltx::HostFile, Arc<std::sync::atomic::AtomicUsize>);
@@ -2037,6 +2039,13 @@ impl celld_ltx::HostFileIo for CountingFile {
 
 impl celld_ltx::FileSystem for CountingDisk {
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let left = self.descriptors.load(Ordering::SeqCst);
+        if left > 0 {
+            self.descriptors.store(left.max(2) - 1, Ordering::SeqCst);
+            if left == 1 {
+                return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+            }
+        }
         let bytes = celld_ltx::DirectFileSystem.read(path)?;
         self.bytes.fetch_add(bytes.len(), Ordering::SeqCst);
         Ok(bytes)
@@ -2974,5 +2983,33 @@ fn a_recovery_goes_on_without_the_disk() {
         let (objects, spooled) = folded_on(fleet, 10, 8, 7, sizes).await;
         assert_eq!(spooled, 0);
         assert!(objects > 2 * 10, "{objects} objects");
+    });
+}
+
+/// A node without a free descriptor cannot read the log that it holds. That is no
+/// damage: the seal fails, nothing is decided, and the next one finds every row.
+#[test]
+fn a_log_that_cannot_be_opened_for_a_moment_is_not_damaged() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let (follower, _) = counted(&fleet);
+        for seq in 1..=4 {
+            append(&follower, seq, 0, 10).await;
+        }
+        // One is left for the first, the second read, and so on: the state file
+        // comes first, and then the batches.
+        for free in 1..=5 {
+            let (follower, disk) = counted(&fleet);
+            let seal = SealReq {
+                leader: "n0/g1".into(),
+                epoch: 1,
+            };
+            disk.descriptors.store(free, Ordering::SeqCst);
+            assert!(follower.seal(&seal).await.is_err(), "{free}");
+            disk.descriptors.store(0, Ordering::SeqCst);
+            let sealed = follower.seal(&seal).await.unwrap();
+            assert_eq!((sealed.fragment_epoch, sealed.end), (1, 4), "{free}");
+        }
     });
 }
