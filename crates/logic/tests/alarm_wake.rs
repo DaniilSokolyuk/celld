@@ -295,6 +295,34 @@ fn an_alarm_waits_for_the_move_of_its_cell() {
     }
 }
 
+/// The scan looks ahead. A cell that left memory here has a timer, and stays out
+/// until it ends. The entry of another alarm can be news: another node set it.
+#[test]
+fn a_hint_ahead_of_time_does_not_start_a_cell_that_has_a_timer() {
+    let hint = |entry_ms: u64| Event::WakeHint {
+        cell: CELL.into(),
+        entry_ms: entry_ms as i64,
+        scope: WakeHintScope::Fleet,
+    };
+    let evicted = || {
+        let mut state = node();
+        let armed = settle(&mut state, observed(HOUR_MS + 30_000, true), nothing);
+        settle(&mut state, Event::Evict { cell: CELL.into() }, nothing);
+        assert!(matches!(state.phase(CELL), Some(Phase::Dormant { .. })));
+        (state, alarm_timer(&armed))
+    };
+
+    let (mut state, timer) = evicted();
+    let effects = settle(&mut state, hint(WALL_MS + HOUR_MS), nothing);
+    assert!(!starts_activation(&effects), "{effects:?}");
+    let effects = settle(&mut state, due(timer, HOUR_MS + 30_000), nothing);
+    assert!(starts_activation(&effects), "{effects:?}");
+
+    let (mut state, _) = evicted();
+    let effects = settle(&mut state, hint(WALL_MS + HOUR_MS - 60_000), nothing);
+    assert!(starts_activation(&effects), "{effects:?}");
+}
+
 /// The node that gave a cell away has no alarm to fire for it.
 #[test]
 fn a_moved_cell_leaves_no_alarm_behind() {

@@ -7,7 +7,9 @@
 //! `entry_key` writes, and `L-2W` matched twice in August 2026.
 
 use celld_logic::cron::{matches, next_after, parse};
-use celld_logic::wake::{entry_key, migration_seed_key, parse_entry_key, PublicationId};
+use celld_logic::wake::{
+    entry_key, migration_seed_key, next_scan_ms, parse_entry_key, scan_horizon_ms, PublicationId,
+};
 use celld_logic::Ms;
 
 const ID: PublicationId = PublicationId {
@@ -236,4 +238,40 @@ fn month_len(year: i64, month: u32) -> u32 {
             }
         }
     }
+}
+
+/// Every alarm belongs to a scan that lists its minute before it begins, and no
+/// minute is opened by two scans.
+#[test]
+fn the_scans_of_the_default_tick_open_each_minute_once_and_ahead() {
+    const MINUTE: i64 = 60_000;
+    let start = 29_967_340 * MINUTE;
+    for node in [
+        "a",
+        "node-1",
+        "node-2",
+        "a-long-name-of-a-pod-7d9f8b6c5-x2x4z",
+    ] {
+        for offset in (0..MINUTE).step_by(499) {
+            let mut now = start + offset;
+            let mut next = next_scan_ms(node, now, MINUTE);
+            assert!(next - now >= 1_000 && next - now < MINUTE + 1_000);
+            // What the scan at the start opened, and what each later one adds.
+            let mut opened = scan_horizon_ms(next).div_euclid(MINUTE);
+            for _ in 0..3 {
+                now = next;
+                next = next_scan_ms(node, now, MINUTE);
+                assert_eq!(next - now, MINUTE);
+                // A timer that ends early or late does not move the scans.
+                assert_eq!(next_scan_ms(node, now - 3, MINUTE), next);
+                assert_eq!(next_scan_ms(node, now + 900, MINUTE), next);
+                let horizon = scan_horizon_ms(next).div_euclid(MINUTE);
+                assert_eq!(horizon, opened + 1);
+                let early = horizon * MINUTE - now;
+                assert!((5_000..15_000).contains(&early), "{early}");
+                opened = horizon;
+            }
+        }
+    }
+    assert_eq!(next_scan_ms("a", start, 1_000), start + 1_000);
 }

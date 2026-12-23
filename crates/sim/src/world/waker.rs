@@ -5,10 +5,10 @@
 //! - The role is `wake/waker.json`, a lease whose holder renews it each tick
 //!   (`try_hold_waker`). Correctness never depends on it: two holders only
 //!   hint the same cells twice, and none only delays a hint.
-//! - The due scan lists the due entries. A process that holds the role reads
-//!   the node leases and each due cell's owner record, and hints the cells
-//!   a live owner will not wake itself (`elected_due`), keeping an entry
-//!   whose read failed. Any other process hints every due entry, which the
+//! - The due scan lists the entries that come due before the next one has run
+//!   (`scan_horizon_ms`). A process that holds the role reads the node leases
+//!   and each due cell's owner record, and hints the cells a live owner will
+//!   not wake itself (`elected_due`), keeping an entry whose read failed. Any other process hints every due entry, which the
 //!   core takes only for cells it owns.
 //! - The cleanup pass (`Collector::pass`) lists every entry, reads each
 //!   cell's retirement certificate, deletes the entries it retires, and
@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use celld_logic::wake::{elected_hint_needed, PublicationId};
+use celld_logic::wake::{elected_hint_needed, next_scan_ms, scan_horizon_ms, PublicationId};
 use celld_logic::{Event, WakeHintScope};
 
 use super::bucket::StoreReq;
@@ -280,7 +280,10 @@ impl World {
             },
             WakerReq::ListDue { live } => WakerWork::Due {
                 live,
-                due: self.store.wake_due(now_ms as i64),
+                due: {
+                    let next_ms = next_scan_ms(&me, now_ms as i64, WAKE_TICK_MS as i64);
+                    self.store.wake_due(scan_horizon_ms(next_ms))
+                },
             },
             WakerReq::Probe {
                 cell,

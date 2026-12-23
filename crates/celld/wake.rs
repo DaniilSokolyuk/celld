@@ -14,7 +14,7 @@ use celld_logic::wake::parse_entry_key;
 use celld_logic::wake::WakeCore;
 use celld_logic::wake::{AlarmSnapshot, PublicationId, Retirement, ENTRY_PREFIX};
 use futures_util::stream::{self, StreamExt as _};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 use tracing::warn;
@@ -30,17 +30,20 @@ pub fn resident_ms() -> i64 {
     })
 }
 
-/// Scan the due wake buckets: used by the boot-time orphan scan and the
-/// periodic waker tick.
+/// Scan the wake buckets of every minute up to `until_ms`: used by the
+/// boot-time orphan scan and the periodic waker tick. Both look ahead to the
+/// scan that follows (`scan_horizon_ms`), or an alarm that comes due between
+/// the two would wait for the second. A cell that is started ahead waits for
+/// its time on its own timer.
 ///
-/// A delimiter listing enumerates armed minutes, then opens only due minutes.
+/// A delimiter listing enumerates armed minutes, then opens only those.
 /// Cleanup separately pages through all publications, including future ones.
 /// Parsing every prefix avoids relying on provider ordering for discovery.
 ///
 /// The returned minute bounds an Actor wake hint; SQLite supplies the actual
 /// deadline and delivery authority. Malformed entries cannot reach ownership
 /// or cleanup, because deleting an unclassified name could destroy live work.
-pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
+pub async fn due_scan(bucket: &Bucket, until_ms: i64) -> Vec<(String, i64)> {
     /// Bounded like every other fan-out against the store: a long outage can
     /// leave one due bucket per minute of backlog, and opening them all at
     /// once is the thundering herd the eviction bound exists to prevent.
@@ -57,7 +60,7 @@ pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
     let overdue: Vec<String> = minutes
         .into_iter()
         .filter(|minute| {
-            celld_logic::wake::parse_minute_prefix(minute).is_some_and(|ms| ms <= now_ms)
+            celld_logic::wake::parse_minute_prefix(minute).is_some_and(|ms| ms <= until_ms)
         })
         .collect();
 
@@ -77,7 +80,7 @@ pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
         };
         for object in objects {
             if let Some(entry) = parse_entry_key(object.location.as_ref()) {
-                if entry.minute_ms <= now_ms {
+                if entry.minute_ms <= until_ms {
                     due.push((entry.cell, entry.minute_ms));
                 }
             }
@@ -106,13 +109,93 @@ const ELECTED_PROBE_CONCURRENCY: usize = 32;
 /// themselves. A read that fails keeps its entry, because the core's own
 /// resolution is the authority and an entry dropped here on a transient
 /// error would wait a whole tick.
+///
+/// A scan that looks ahead sees every alarm of the fleet before it rings, and
+/// not only those that nobody rang. `owners` keeps a periodic alarm from
+/// costing a read each time: while the owner that the last pass found is live,
+/// it is not read again for an alarm that is still to come. That owner rings it
+/// even if it gave the cell up since, because it keeps the timer. Once the
+/// minute has begun the record is read as before.
 pub async fn elected_due(
     ownership: &BucketOwnership,
     node: &str,
     live: &BTreeSet<String>,
     due: Vec<(String, i64)>,
+    now_ms: i64,
+    owners: &mut KnownOwners,
 ) -> Vec<(String, i64)> {
-    probe_entries(ownership, node, live, true, due).await
+    let (known, unread) = owners.split(node, live, due, now_ms);
+    let probed = read_owners(ownership, unread).await;
+    owners.learn(&probed);
+    let mut hinted = needing_hint(node, live, true, probed);
+    hinted.extend(known);
+    hinted.sort();
+    hinted
+}
+
+/// The owner of each cell in the last pass of the elected waker, and of no
+/// other cell, so that it cannot grow beyond one pass.
+#[derive(Default)]
+pub struct KnownOwners(HashMap<String, String>);
+
+impl KnownOwners {
+    /// The entries to hint without a read, and those whose owner must be read.
+    /// An entry that a live peer rings is in neither.
+    fn split(
+        &mut self,
+        node: &str,
+        live: &BTreeSet<String>,
+        due: Vec<(String, i64)>,
+        now_ms: i64,
+    ) -> (Entries, Entries) {
+        let mut last = std::mem::take(&mut self.0);
+        let (mut known, mut unread) = (Vec::new(), Vec::new());
+        for (cell, entry_ms) in due {
+            let owner = last
+                .remove(&cell)
+                .filter(|owner| entry_ms > now_ms && (owner == node || live.contains(owner)));
+            let Some(owner) = owner else {
+                unread.push((cell, entry_ms));
+                continue;
+            };
+            if owner == node {
+                known.push((cell.clone(), entry_ms));
+            }
+            self.0.insert(cell, owner);
+        }
+        (known, unread)
+    }
+
+    fn learn(&mut self, probed: &[ProbedEntry]) {
+        for (cell, _, owner) in probed {
+            if let Ok(Some(celld_logic::OwnerRecord {
+                node: Some(node), ..
+            })) = owner
+            {
+                self.0.insert(cell.clone(), node.clone());
+            }
+        }
+    }
+}
+
+/// Cells, each with the minute of its entry.
+type Entries = Vec<(String, i64)>;
+
+type ProbedEntry = (
+    String,
+    i64,
+    anyhow::Result<Option<celld_logic::OwnerRecord>>,
+);
+
+async fn read_owners(ownership: &BucketOwnership, entries: Vec<(String, i64)>) -> Vec<ProbedEntry> {
+    stream::iter(entries)
+        .map(|(cell, entry_ms)| async move {
+            let owner = ownership.read_owner(&cell).await;
+            (cell, entry_ms, owner)
+        })
+        .buffer_unordered(ELECTED_PROBE_CONCURRENCY)
+        .collect()
+        .await
 }
 
 /// Keep a persisted local owner even when this process has lost its in-memory
@@ -125,18 +208,15 @@ pub(crate) async fn probe_entries(
     elected: bool,
     entries: Vec<(String, i64)>,
 ) -> Vec<(String, i64)> {
-    let probed: Vec<(
-        String,
-        i64,
-        anyhow::Result<Option<celld_logic::OwnerRecord>>,
-    )> = stream::iter(entries)
-        .map(|(cell, entry_ms)| async move {
-            let owner = ownership.read_owner(&cell).await;
-            (cell, entry_ms, owner)
-        })
-        .buffer_unordered(ELECTED_PROBE_CONCURRENCY)
-        .collect()
-        .await;
+    needing_hint(node, live, elected, read_owners(ownership, entries).await)
+}
+
+fn needing_hint(
+    node: &str,
+    live: &BTreeSet<String>,
+    elected: bool,
+    probed: Vec<ProbedEntry>,
+) -> Vec<(String, i64)> {
     let mut failed = 0usize;
     let mut hinted: Vec<(String, i64)> = probed
         .into_iter()
@@ -170,6 +250,21 @@ pub struct ScanRequests {
     /// A peer stopped. It gave the waker role back, and nobody may know the
     /// alarms that it leaves behind.
     pub peer_left: tokio::sync::Notify,
+    /// This node took a cell from a peer. It stays out of memory, and nobody
+    /// here knows whether it has an alarm before the next tick.
+    pub cell_adopted: tokio::sync::Notify,
+}
+
+/// A peer hands its cells over one after another. This is how long the scan for
+/// them waits, so that it does not run for each.
+const ADOPTION_GATHERS: Duration = Duration::from_secs(1);
+
+/// When the periodic scan runs: the boot scan looks ahead to the first one, so
+/// both must mean the same instant.
+#[derive(Clone, Copy)]
+pub struct ScanTimes {
+    pub tick_ms: u64,
+    pub first_ms: i64,
 }
 
 /// Run the periodic wake scan after node authority and the boot scan complete.
@@ -180,7 +275,7 @@ pub async fn run_periodic(
     ownership: std::sync::Arc<BucketOwnership>,
     node: String,
     actor: tokio::sync::mpsc::UnboundedSender<crate::actor::Message>,
-    tick_ms: u64,
+    times: ScanTimes,
     requests: std::sync::Arc<ScanRequests>,
     leaving: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -200,7 +295,7 @@ pub async fn run_periodic(
                     ownership.clone(),
                     node.clone(),
                     actor.clone(),
-                    tick_ms,
+                    times,
                     &requests,
                 ),
                 run_cleanup(
@@ -208,7 +303,7 @@ pub async fn run_periodic(
                     ownership.clone(),
                     node.clone(),
                     actor.clone(),
-                    tick_ms
+                    times.tick_ms
                 ),
             )
         };
@@ -286,24 +381,43 @@ async fn run_due_scans(
     ownership: std::sync::Arc<BucketOwnership>,
     node: String,
     actor: tokio::sync::mpsc::UnboundedSender<crate::actor::Message>,
-    tick_ms: u64,
+    times: ScanTimes,
     requests: &ScanRequests,
 ) {
-    let mut tick = crate::asyncrt::interval(Duration::from_millis(tick_ms));
-    tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
-    tick.tick().await;
+    let tick_ms = times.tick_ms;
+    let after_ms = |at_ms: i64| {
+        let wait_ms = at_ms.saturating_sub(crate::asyncrt::wall_ms()).max(0) as u64;
+        crate::asyncrt::mono_ms().saturating_add(wait_ms)
+    };
     let mut dead_node_gc = crate::dead_node_gc::DeadNodeGc::default();
+    let mut owners = KnownOwners::default();
+    let mut next_scan_ms = times.first_ms;
+    let mut next_scan_mono_ms = after_ms(next_scan_ms);
     loop {
-        crate::asyncrt::select! {
-            _ = tick.tick() => {},
-            _ = requests.peer_left.notified() => {},
+        let for_the_fleet = crate::asyncrt::select! {
+            _ = crate::asyncrt::sleep_until(next_scan_mono_ms) => true,
+            _ = requests.peer_left.notified() => true,
+            _ = requests.cell_adopted.notified() => {
+                crate::asyncrt::sleep(ADOPTION_GATHERS).await;
+                false
+            },
+        };
+        // The cells that this node took are its own, whoever holds the role.
+        let elected = if for_the_fleet {
+            dead_node_gc.run_elected_pass(&bucket, &node, tick_ms).await
+        } else {
+            None
+        };
+        let now_ms = crate::asyncrt::wall_ms();
+        if for_the_fleet {
+            next_scan_ms = celld_logic::wake::next_scan_ms(&node, now_ms, tick_ms as i64);
+            next_scan_mono_ms = after_ms(next_scan_ms);
         }
-        let elected = dead_node_gc.run_elected_pass(&bucket, &node, tick_ms).await;
-        let due = due_scan(&bucket, crate::asyncrt::wall_ms()).await;
+        let due = due_scan(&bucket, celld_logic::wake::scan_horizon_ms(next_scan_ms)).await;
         let (scope, due) = match elected {
             Some(live) => (
                 celld_logic::WakeHintScope::Fleet,
-                elected_due(&ownership, &node, &live, due).await,
+                elected_due(&ownership, &node, &live, due, now_ms, &mut owners).await,
             ),
             None => (celld_logic::WakeHintScope::Owned, due),
         };
@@ -859,5 +973,44 @@ mod waker_role_tests {
             assert!(late.unwrap().is_none());
             assert!(try_hold_waker(&bucket, "b", now, 60_000).await);
         });
+    }
+}
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod known_owners_tests {
+    use super::*;
+
+    /// A periodic alarm of a live node costs the elected waker no read before it
+    /// rings. One that is late, or whose owner has died, is read again.
+    #[test]
+    fn an_owner_is_read_again_when_its_node_died_or_its_alarm_is_late() {
+        const NOW: i64 = 120_000;
+        let entries = |ms| {
+            ["mine", "theirs"]
+                .map(|cell| (cell.to_string(), ms))
+                .to_vec()
+        };
+        let live = |nodes: &[&str]| nodes.iter().map(|node| node.to_string()).collect();
+        let both: BTreeSet<_> = live(&["me", "peer"]);
+        let known = || {
+            let owners = [("mine", "me"), ("theirs", "peer")];
+            KnownOwners(owners.map(|(cell, node)| (cell.into(), node.into())).into())
+        };
+
+        let mut owners = known();
+        for _ in 0..3 {
+            let (hint, read) = owners.split("me", &both, entries(NOW + 1), NOW);
+            assert_eq!(hint, [("mine".to_string(), NOW + 1)]);
+            assert_eq!(read, []);
+        }
+        let (hint, read) = owners.split("me", &both, entries(NOW), NOW);
+        assert_eq!((hint, read), (vec![], entries(NOW)));
+
+        let (_, read) = known().split("me", &live(&["me"]), entries(NOW + 1), NOW);
+        assert_eq!(read, [("theirs".to_string(), NOW + 1)]);
+        // A cell without an entry in one pass is forgotten.
+        let mut owners = known();
+        owners.split("me", &both, Vec::new(), NOW);
+        assert_eq!(owners.split("me", &both, entries(NOW + 1), NOW).1.len(), 2);
     }
 }

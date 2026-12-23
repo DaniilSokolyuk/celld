@@ -1,7 +1,8 @@
 // The tests drive real node processes outside the execution domain.
 #![allow(clippy::disallowed_methods)]
 
-//! The alarms that a node leaves behind when it stops.
+//! The alarms that a node leaves behind when it stops, and what it takes for the
+//! next node to ring them on time.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -23,13 +24,58 @@ const CONFIG: &str = r#"{
   "name":"alarms", "main":"index.js", "no_bundle":true,
   "compatibility_date":"2026-01-01",
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
-  "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}],
+  "triggers":{"crons":["* * * * *"]},
+  "queues":{
+    "producers":[{"binding":"JOBS","queue":"jobs"}],
+    "consumers":[{"queue":"jobs","max_batch_timeout":0}]
+  },
+  "workflows":[{"binding":"NAP","name":"nap","class_name":"Nap"}]
 }"#;
 
+/// Whatever has a time says in the log of its node how late it came.
 const WORKER: &str = r#"
-import { DurableObject } from "cloudflare:workers";
-export class Room extends DurableObject {}
-export default { fetch() { return new Response("ok"); } };
+import { DurableObject, WorkflowEntrypoint } from "cloudflare:workers";
+
+const rang = (name, at) => console.log(`rang ${name} ${Date.now() - at} late`);
+
+export class Room extends DurableObject {
+  async arm(name, at) {
+    await this.ctx.storage.put({ name, at });
+    await this.ctx.storage.setAlarm(at);
+  }
+  async alarm() {
+    const stored = await this.ctx.storage.get(["name", "at"]);
+    rang(stored.get("name"), stored.get("at"));
+  }
+}
+
+export class Nap extends WorkflowEntrypoint {
+  async run(event, step) {
+    await step.sleepUntil("nap", event.payload.at);
+    await step.do("wake", async () => rang("workflow", event.payload.at));
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/arm") return new Response("ok");
+    const [name, at] = [url.searchParams.get("name"), Number(url.searchParams.get("at"))];
+    if (name === "workflow") await env.NAP.create({ params: { at } });
+    else if (name === "queue") {
+      const delaySeconds = Math.ceil((at - Date.now()) / 1000);
+      await env.JOBS.send(Date.now() + delaySeconds * 1000, { delaySeconds });
+    } else await env.ROOM.getByName(name).arm(name, at);
+    return new Response("armed");
+  },
+  queue(batch) {
+    rang("queue", batch.messages[0].body);
+  },
+  scheduled(controller) {
+    rang("cron", controller.scheduledTime);
+  },
+};
 "#;
 
 async fn deploy(root: &Path) {
@@ -55,6 +101,7 @@ async fn deploy(root: &Path) {
 struct Node {
     child: Child,
     address: String,
+    log: Arc<Mutex<String>>,
     client: reqwest::Client,
 }
 
@@ -111,6 +158,7 @@ impl Node {
         let node = Self {
             child,
             address,
+            log,
             client,
         };
         while node.get("/.well-known/celld/health").await.0 != 200 {
@@ -123,6 +171,33 @@ impl Node {
         let url = format!("http://{}{path}", self.address);
         let response = self.client.get(url).send().await.unwrap();
         (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    async fn arm(&self, name: &str, at_ms: u64) {
+        let reply = self.get(&format!("/arm?name={name}&at={at_ms}")).await;
+        assert_eq!(reply, (200, "armed".into()));
+    }
+
+    /// How late the alarm of `name` rang, in milliseconds.
+    fn rang(&self, name: &str) -> Option<i64> {
+        let log = self.log.lock().unwrap();
+        let (_, after) = log.split_once(&format!("rang {name} "))?;
+        after.split(' ').next()?.parse().ok()
+    }
+
+    async fn late(&self, name: &str, seconds: u64) -> i64 {
+        let started = Instant::now();
+        loop {
+            if let Some(late) = self.rang(name) {
+                return late;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(seconds),
+                "{name} did not ring\n{}",
+                self.log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Stop the node as an orchestrator does.
@@ -143,6 +218,94 @@ fn run(test: impl std::future::Future<Output = ()>) {
     RUNTIME
         .block_on(async { tokio::time::timeout(Duration::from_secs(300), test).await })
         .expect("the alarm test timed out");
+}
+
+/// Nothing rings early, and a start of the cell is all that it may be late.
+fn assert_on_time(name: &str, late_ms: i64) {
+    assert!((0..2_000).contains(&late_ms), "{name} rang {late_ms} late");
+}
+
+/// Two seconds after the next minute that begins in `least_s` seconds or later.
+/// A scan finds an alarm by its minute, so none finds this one before then
+/// unless it looks ahead.
+fn in_a_later_minute(least_s: u64) -> u64 {
+    (now_ms() + least_s * 1_000).next_multiple_of(60_000) + 2_000
+}
+
+/// The scan of a new node knew only what was due already, and the next one came
+/// a minute later. Until then nobody knew the alarm of a node that stopped.
+#[test]
+fn an_alarm_that_is_due_soon_after_a_start_rings_on_time() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let first = Node::start(root.path(), "first", &[]).await;
+        let at_ms = in_a_later_minute(15);
+        let names = ["alarm", "queue", "workflow"];
+        for name in names {
+            first.arm(name, at_ms).await;
+        }
+        first.stop().await;
+
+        let second = Node::start(root.path(), "second", &[]).await;
+        assert!(now_ms() + 3_000 < at_ms, "the machine is too slow");
+        for name in names.into_iter().chain(["cron"]) {
+            assert_on_time(name, second.late(name, 90).await);
+        }
+    });
+}
+
+/// The cell that the scan starts ahead is idle until its alarm. Here it leaves
+/// memory again, and the node still has its timer.
+#[test]
+fn a_cell_that_is_started_ahead_and_leaves_again_rings_on_time() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let first = Node::start(root.path(), "first", &[]).await;
+        let at_ms = in_a_later_minute(20) + 10_000;
+        first.arm("alarm", at_ms).await;
+        first.stop().await;
+
+        let env = [
+            ("CELLD_IDLE_EVICT_S", "1"),
+            ("CELLD_ALARM_RESIDENT_MS", "1000"),
+        ];
+        let second = Node::start(root.path(), "second", &env).await;
+        assert_on_time("alarm", second.late("alarm", 100).await);
+        let log = second.log.lock().unwrap();
+        assert_eq!(log.matches("rang alarm").count(), 1, "{log}");
+    });
+}
+
+/// A peer takes the cells of a node that stops and leaves them out of memory. The
+/// one that is asked to look for the alarms of the fleet can be another peer, and
+/// that one leaves the cells of a live node alone.
+#[test]
+fn an_alarm_rings_on_time_on_a_peer_of_a_node_that_stops() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let first = Node::start(root.path(), "first", &[]).await;
+        let second = Node::start(root.path(), "second", &[]).await;
+        let third = Node::start(root.path(), "third", &[]).await;
+        // The minute of the alarms has begun, so no scan of it is to come.
+        let minute_ms = (now_ms() + 1_000).next_multiple_of(60_000);
+        tokio::time::sleep(Duration::from_millis(minute_ms + 1_000 - now_ms())).await;
+        let at_ms = now_ms() + 12_000;
+        let names: Vec<_> = (0..12).map(|room| format!("alarm-{room}")).collect();
+        for name in &names {
+            first.arm(name, at_ms).await;
+        }
+        first.stop().await;
+        for name in &names {
+            let late = celld::asyncrt::select! {
+                late = second.late(name, 90) => late,
+                late = third.late(name, 90) => late,
+            };
+            assert_on_time(name, late);
+        }
+    });
 }
 
 /// The node that looks for the alarms of the whole fleet, and until when.

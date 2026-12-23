@@ -2725,6 +2725,9 @@ async fn internal_handoff(request: Request<Incoming>, app: AppHandle) -> HttpRep
                 .await;
         }
     }
+    if matches!(attempt, Ok(HandoffAttempt::Accepted(_))) {
+        app.wake_scans.cell_adopted.notify_one();
+    }
     let (status, result) = match attempt {
         Ok(HandoffAttempt::Accepted(owner)) if owner.epoch > request.released_epoch => (
             StatusCode::OK,
@@ -4883,10 +4886,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // due while nothing was watching. It probes like the elected waker
         // does, so a rolling restart does not send every node the whole
         // fleet's due set once each.
+        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
         let boot_ms = now_ms();
+        let first_scan_ms = celld_logic::wake::next_scan_ms(&node, boot_ms as i64, tick_ms as i64);
         let live = celld::dead_node_gc::live_nodes(&client, boot_ms).await;
-        let due = celld::wake::due_scan(&client, boot_ms as i64).await;
-        for (cell, entry_ms) in celld::wake::elected_due(&ownership, &node, &live, due).await {
+        let due =
+            celld::wake::due_scan(&client, celld_logic::wake::scan_horizon_ms(first_scan_ms)).await;
+        let due = celld::wake::elected_due(
+            &ownership,
+            &node,
+            &live,
+            due,
+            boot_ms as i64,
+            &mut Default::default(),
+        )
+        .await;
+        for (cell, entry_ms) in due {
             let _ = app.tx.send(Message::WakeHint {
                 cell,
                 entry_ms,
@@ -4918,13 +4933,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // hint for a cell this node already serves is ignored, and one for a
         // cell with a live owner elsewhere resolves to that owner rather
         // than stealing it.
-        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
         let scans = celld::asyncrt::spawn(celld::wake::run_periodic(
             client,
             ownership.clone(),
             node.clone(),
             app.tx.clone(),
-            tick_ms,
+            celld::wake::ScanTimes {
+                tick_ms,
+                first_ms: first_scan_ms,
+            },
             app.wake_scans.clone(),
             app.draining.clone(),
         ));

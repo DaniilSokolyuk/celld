@@ -3984,7 +3984,7 @@ impl State {
     fn wake_hint_authorized(
         &mut self,
         id: CellId,
-        _entry_ms: i64,
+        entry_ms: i64,
         scope: WakeHintScope,
         effects: &mut Vec<Effect>,
     ) {
@@ -4003,6 +4003,20 @@ impl State {
             )
         {
             return;
+        }
+        // The scan looks ahead, and a cell that left memory here keeps the timer
+        // of its alarm. Without this no cell with an alarm in each minute could
+        // stay out of memory. A cell that is on its way to another node can lose
+        // the timer, so there the hint counts.
+        if let Some(cell) = self.cells.get(&id).filter(|cell| !self.hands_off(cell)) {
+            let covered = matches!(
+                cell.alarm,
+                Some(AlarmState::Armed { at_ms, .. })
+                    if wake::timer_covers_entry(at_ms, entry_ms, self.now_ms as i64)
+            );
+            if covered && matches!(cell.phase, Phase::Dormant { .. } | Phase::Inactive) {
+                return;
+            }
         }
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         cell.alarm_wake = true;

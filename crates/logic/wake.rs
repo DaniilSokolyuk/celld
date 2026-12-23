@@ -304,6 +304,51 @@ pub fn parse_minute_prefix(prefix: &str) -> Option<i64> {
     parse_minute(prefix.strip_prefix(ENTRY_PREFIX)?.trim_end_matches('/'))
 }
 
+const MINUTE_MS: Ms = 60_000;
+
+/// When the wake scan of `node` runs next.
+///
+/// Entries are filed under the minute in which they come due. With a tick of
+/// whole minutes, as the default is, the scan runs shortly before a minute
+/// begins, so that one listing of that minute finds every alarm in it before it
+/// is due. The time that it is early covers the scan and the start of the
+/// cells, and differs from node to node, so that a fleet does not list at once.
+pub fn next_scan_ms(node: &str, now_ms: Ms, tick_ms: Ms) -> Ms {
+    if tick_ms % MINUTE_MS != 0 {
+        return now_ms.saturating_add(tick_ms);
+    }
+    let spread = node.bytes().fold(0_i64, |spread, byte| {
+        (spread * 31 + i64::from(byte)) % SCAN_SPREAD_MS
+    });
+    let early = SCAN_EARLY_MS + spread;
+    let next = ((now_ms + early).div_euclid(tick_ms) + 1)
+        .saturating_mul(tick_ms)
+        .saturating_sub(early);
+    // A timer can end a moment early, and must not run the same scan again.
+    if next - now_ms < 1_000 {
+        next.saturating_add(tick_ms)
+    } else {
+        next
+    }
+}
+
+const SCAN_EARLY_MS: Ms = 5_000;
+const SCAN_SPREAD_MS: Ms = 10_000;
+
+/// The last minute that a scan opens when the next one runs at `next_scan_ms`:
+/// whatever comes due before that one has listed its entries belongs to this
+/// one. Less than [`SCAN_EARLY_MS`], or each minute would be opened twice.
+pub fn scan_horizon_ms(next_scan_ms: Ms) -> Ms {
+    next_scan_ms.saturating_add(2_000)
+}
+
+/// Whether an alarm at `at_ms`, for which a node holds a timer, needs no hint
+/// for the entry of `entry_ms`. The timer rings it within the minute of the
+/// entry, and a hint would only start the cell earlier.
+pub fn timer_covers_entry(at_ms: Ms, entry_ms: Ms, now_ms: Ms) -> bool {
+    at_ms > now_ms && at_ms < entry_ms.saturating_add(MINUTE_MS)
+}
+
 /// May this node take the singleton waker-role lease — because it already holds
 /// it, or the current holder's lease has expired? An exactly-expired lease MUST
 /// be claimable (`<=`, not `<`): the waker is a SINGLE role, so a claim that
