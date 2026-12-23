@@ -1084,3 +1084,12 @@ fn a_small_chain_of_a_large_database_is_paged_in() {
         }
     });
 }
+
+#[test]
+fn a_small_container_makes_small_handoff_snapshots() {
+    let mib = |count: u64| count << 20;
+    let uploads = 10_000 * SNAPSHOT_BYTES_PER_MS;
+    for (memory, budget) in [(None, uploads), (Some(256), mib(16)), (Some(4096), uploads)] {
+        assert_eq!(snapshot_budget(10_000, memory.map(mib)), budget);
+    }
+}

@@ -518,7 +518,8 @@ cancels the alarms that still run (the successor retries them), proves the data
 durable, publishes a final snapshot, and releases each ownership record to
 a peer. The peer keeps the cell dormant until a request arrives. A
 database larger than the durability deadline can upload (80 MiB at the
-default 10 seconds) hands off without the snapshot. Busy cells move first.
+default 10 seconds), or than 1/16 of the memory of the container, hands off
+without the snapshot. Busy cells move first.
 `POST /shutdown` on the internal listener starts the same handoff.
 
 | variable | default | effect |

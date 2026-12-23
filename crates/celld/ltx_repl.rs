@@ -665,12 +665,17 @@ pub(crate) struct LtxConfig {
     /// The checkpoint threshold of a non-Queue cell, 0 for the one of `Db` and no
     /// truncation (`CELLD_LTX_TRUNCATE_PAGES`).
     pub(crate) truncate_pages: u32,
+    /// The memory that the process may use, if it is known.
+    memory_bytes: Option<u64>,
 }
 
 impl LtxConfig {
     /// Read the settings from the process environment.
     pub(crate) fn from_env() -> Self {
-        Self::from_lookup(crate::env_vars::value)
+        Self {
+            memory_bytes: crate::machine::total_memory_bytes(),
+            ..Self::from_lookup(crate::env_vars::value)
+        }
     }
 
     /// Read the settings through `lookup`, which answers like
@@ -712,6 +717,7 @@ impl LtxConfig {
                 .ok()
                 .flatten()
                 .unwrap_or(DEFAULT_TRUNCATE_PAGES),
+            memory_bytes: None,
         }
     }
 }
@@ -1097,6 +1103,14 @@ impl std::io::Write for BoundedWriter<'_> {
 /// through its L0 chain. Without this bound a 120 MB cell built its image,
 /// timed out, and retried forever, unreachable, on the 2026-09-03 fleet.
 const SNAPSHOT_BYTES_PER_MS: u64 = 8 * 1024;
+
+/// The largest database that a handoff makes a snapshot of. The snapshot holds
+/// the pages and the encoded file at once, and a node that stops hands many cells
+/// off together, so in a small container the memory is the bound: 16 MiB of 256.
+fn snapshot_budget(deadline_ms: u64, memory_bytes: Option<u64>) -> u64 {
+    let uploads = deadline_ms.saturating_mul(SNAPSHOT_BYTES_PER_MS);
+    memory_bytes.map_or(uploads, |memory| uploads.min(memory / 16))
+}
 
 /// The default deadline for one durability proof, in seconds. A sustained
 /// write burst (a large upload landing in one cell) can legitimately need
@@ -1720,9 +1734,10 @@ impl LtxRepl {
             panic_next_release_close: AtomicBool::new(false),
             durability_timeout_ms,
             node_proof_ms: Arc::new(AtomicU64::new(0)),
-            snapshot_budget_bytes: AtomicU64::new(
-                durability_timeout_ms.saturating_mul(SNAPSHOT_BYTES_PER_MS),
-            ),
+            snapshot_budget_bytes: AtomicU64::new(snapshot_budget(
+                durability_timeout_ms,
+                config.memory_bytes,
+            )),
             covered_by_cell: Mutex::new(BTreeMap::new()),
             retired_marks: Mutex::new(BTreeMap::new()),
             epoch_gc_grace_ms: config.epoch_gc_grace_ms,
