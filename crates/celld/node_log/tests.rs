@@ -1761,7 +1761,12 @@ impl Outage {
     /// One pass after the bucket has taken nothing for long. `live` is whether
     /// the follower has a lease.
     async fn resume(&self, live: bool) -> bool {
-        let live = live.then(|| ("n1".to_string(), "n1:1".to_string()));
+        self.resume_with(live.then_some("n1:1")).await
+    }
+
+    /// The same, with the address in the lease of the follower.
+    async fn resume_with(&self, address: Option<&str>) -> bool {
+        let live = address.map(|address| ("n1".to_string(), address.to_string()));
         let manager = &self.leader.manager;
         *manager.epoch_blocked_since.lock().unwrap() = Some(0);
         let transition = manager.live_log.lock().await;
@@ -1803,6 +1808,37 @@ fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
 
         outage.shipper.retire("a fold declared a loss");
         assert!(!outage.resume(true).await);
+    });
+}
+
+/// The write of a newer epoch failed, and its outcome is not known. The record
+/// can already name that epoch, so the old one must not acknowledge again.
+#[test]
+fn a_record_ahead_of_the_epoch_keeps_it_from_a_resume() {
+    run(async {
+        let outage = Outage::new().await;
+        outage.shipper.degrade("the test");
+        let ownership = &outage.leader.manager.ownership;
+        let mut newer = outage.shipper.record.clone();
+        newer.epoch += 1;
+        ownership.set_own_log(Some(log_to_wire(&newer, false)));
+        assert!(!outage.resume(true).await);
+
+        let same = log_to_wire(&outage.shipper.record, true);
+        ownership.set_own_log(Some(same));
+        assert!(outage.resume(true).await);
+    });
+}
+
+/// The lanes of an epoch dial the address that the follower had when the epoch
+/// opened. One that restarted elsewhere under its name needs a new epoch.
+#[test]
+fn a_follower_at_a_new_address_keeps_the_epoch_from_a_resume() {
+    run(async {
+        let outage = Outage::new().await;
+        outage.shipper.degrade("the test");
+        assert!(!outage.resume_with(Some("n1:2")).await);
+        assert!(outage.resume_with(Some("n1:1")).await);
     });
 }
 

@@ -702,6 +702,22 @@ fn a_pair_that_comes_back_at_new_addresses_one_by_one_loses_nothing() {
     });
 }
 
+/// An outage of 45 seconds, after which the second node starts 35 seconds later
+/// than the first. That is longer than the grace of 30 seconds for a lease of
+/// 10, so the first one gives up on rows that are intact.
+#[test]
+#[ignore = "the grace is shorter than that; how long to wait is an open decision"]
+fn a_neighbour_that_comes_back_after_the_grace_loses_nothing() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = &KEEP_FOLLOWER[..];
+        let pair = KilledPair::new(root.path(), env).await;
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        pair.comes_back(root.path(), [env, env], Duration::from_secs(35))
+            .await;
+    });
+}
+
 /// A boot that is killed after it has published its address leaves one where
 /// nobody answers. The next one starts at another address again.
 #[test]
