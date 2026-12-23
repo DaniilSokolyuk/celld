@@ -912,8 +912,11 @@ impl World {
         let published = (replica.stop.as_ref())
             .filter(|stop| stop.publishing())
             .filter(|_| uploaded >= replica.content.len() as u64)
-            .map(|stop| (stop.op, stop.snapshot, stop.step));
-        if let Some((op, snapshot, step)) = published {
+            .map(|stop| (stop.op, stop.snapshot, stop.step, stop.evict));
+        if let Some((op, snapshot, step, evict)) = published {
+            if evict {
+                self.judge_evicted(node, cell, epoch);
+            }
             settled.extend(step);
             let replica = self.machines[node]
                 .proc_mut()
