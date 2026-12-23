@@ -450,7 +450,7 @@ impl AssetResolver {
                 .map(|(name, value)| {
                     (
                         name.as_str().to_string(),
-                        value.to_str().unwrap_or_default().to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
                     )
                 })
                 .collect(),
@@ -482,9 +482,11 @@ impl AssetResolver {
                         if custom.insert(name.clone()) {
                             headers.remove(name);
                         }
-                        let combined = match headers.get(name).and_then(|value| value.to_str().ok())
-                        {
-                            Some(previous) => format!("{previous}, {value}"),
+                        let combined = match headers.get(name) {
+                            Some(previous) => {
+                                let previous = String::from_utf8_lossy(previous.as_bytes());
+                                format!("{previous}, {value}")
+                            }
                             None => value,
                         };
                         headers.insert(

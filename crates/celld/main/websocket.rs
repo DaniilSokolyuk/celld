@@ -618,16 +618,7 @@ pub(crate) async fn outbound_websocket_task(
         Ok(Err(celld::ws_client::Error::Declined(declined))) if want_response => {
             let declined = celld::js::DeclinedUpgrade {
                 status: declined.status.as_u16(),
-                headers: declined
-                    .headers
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.as_str().to_string(),
-                            value.to_str().unwrap_or_default().to_string(),
-                        )
-                    })
-                    .collect(),
+                headers: super::header_pairs(&declined.headers).collect(),
                 body: declined.body,
             };
             let _ = reply.send(Ok(celld::js::OutboundWsOpen {
@@ -1051,20 +1042,21 @@ pub(super) async fn websocket_task<S>(
 /// set in kj's `acceptWebSocket`: it forces the three handshake fields, drops
 /// the obsolete or request-only fields, and drops `Sec-WebSocket-Extensions`.
 fn forwards_worker_websocket_header(name: &str) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "upgrade"
-            | "sec-websocket-accept"
-            | "keep-alive"
-            | "te"
-            | "trailer"
-            | "content-length"
-            | "transfer-encoding"
-            | "sec-websocket-key"
-            | "sec-websocket-version"
-            | "sec-websocket-extensions"
-    )
+    !is_peer_mark(name)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "connection"
+                | "upgrade"
+                | "sec-websocket-accept"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "content-length"
+                | "transfer-encoding"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "sec-websocket-extensions"
+        )
 }
 
 pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> HttpReply {

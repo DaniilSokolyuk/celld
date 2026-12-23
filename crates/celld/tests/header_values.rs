@@ -8,6 +8,8 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use celld::deploy;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -25,7 +27,7 @@ export default {
 };
 "#;
 
-async fn node(root: &Path) -> (Child, String) {
+async fn node(root: &Path, name: &str) -> (Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
         .current_dir(root)
         .args([
@@ -37,8 +39,8 @@ async fn node(root: &Path) -> (Child, String) {
         ])
         .env_clear()
         .env("CELLD_INTERNAL_DEV_STORE", root.join("objects.sqlite3"))
-        .env("CELLD_WATCH", root.join("node"))
-        .env("CELLD_NODE", "node")
+        .env("CELLD_WATCH", root.join(name))
+        .env("CELLD_NODE", name)
         .env("RUST_LOG", "warn")
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -53,17 +55,22 @@ async fn node(root: &Path) -> (Child, String) {
     panic!("the node exited before listening");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_worker_gets_every_header() {
-    celld::asyncrt::set_host_handle(tokio::runtime::Handle::current());
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
-    std::fs::write(
-        root.join("wrangler.json"),
-        r#"{"name":"headers","main":"index.js","no_bundle":true,"compatibility_date":"2026-01-01"}"#,
-    )
-    .unwrap();
-    std::fs::write(root.join("index.js"), WORKER).unwrap();
+/// The deploy library runs in this process and takes one host runtime.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    celld::asyncrt::set_host_handle(runtime.handle().clone());
+    runtime
+});
+
+fn run(test: impl std::future::Future<Output = ()>) {
+    RUNTIME
+        .block_on(async { tokio::time::timeout(Duration::from_secs(60), test).await })
+        .expect("the header test timed out");
+}
+
+async fn deploy(root: &Path, config: &str, worker: &str) {
+    std::fs::write(root.join("wrangler.json"), config).unwrap();
+    std::fs::write(root.join("index.js"), worker).unwrap();
     let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
     let built = deploy::build(&deploy::Options {
         config: Some(root.to_owned()),
@@ -79,7 +86,19 @@ async fn a_worker_gets_every_header() {
     .unwrap();
     celld::wake_format::ensure_ready(&bucket).await.unwrap();
     deploy::write(&bucket, &built).await.unwrap();
-    let (_node, address) = node(root).await;
+}
+
+#[test]
+fn a_worker_gets_every_header() {
+    run(worker_gets_every_header());
+}
+
+async fn worker_gets_every_header() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let config = r#"{"name":"headers","main":"index.js","no_bundle":true,"compatibility_date":"2026-01-01"}"#;
+    deploy(root, config, WORKER).await;
+    let (_node, address) = node(root, "node").await;
 
     // A small body comes as bytes, one without a length as a stream.
     for (method, framing, body) in [
@@ -105,4 +124,199 @@ async fn a_worker_gets_every_header() {
         assert!(reply.contains(&seen.to_string()), "{method}: {reply}");
         assert!(reply.contains("x-back: й\r\n"), "{method}: {reply}");
     }
+}
+
+/// An object says what it was given, in the body and in headers of its own.
+const ROOM_WORKER: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/anew") {
+      // The first node gives up an instance that it made without the name.
+      const id = env.ROOM.idFromName("другая").toString();
+      const room = env.ROOM.get(env.ROOM.idFromString(id));
+      return new Response(await room.stop().catch((error) => String(error)));
+    }
+    if (url.pathname === "/other") return env.ROOM.getByName("другая").fetch(request);
+    if (url.pathname === "/cut") {
+      // An emoji cut in half.
+      return new Response("", { headers: { "x-cut": "😀".slice(0, 1), "x-back": "й" } });
+    }
+    const room = env.ROOM.getByName("комната");
+    if (url.pathname === "/rpc") return new Response(await room["имя"]("ж"));
+    if (url.pathname !== "/declined") return room.fetch(request);
+    const target = "http://" + url.searchParams.get("host");
+    const declined = await fetch(target, { headers: { Upgrade: "websocket" } });
+    return Response.json([
+      declined.status, declined.headers.get("x-back"), declined.headers.getSetCookie(),
+    ]);
+  },
+};
+export class Room extends DurableObject {
+  stop() { this.ctx.abort("anew"); }
+  ["имя"](word) { return this.ctx.id.name + " " + word; }
+  fetch(request) {
+    const names = ["cookie", "x-utf8", "x-latin1", "x-ascii", "x-cells-scope"];
+    const seen = [...names.map((name) => request.headers.get(name)), this.ctx.id.name];
+    const headers = new Headers({ "x-back": "й", "x-seen": JSON.stringify(seen) });
+    headers.append("Set-Cookie", "a=й");
+    headers.append("Set-Cookie", "b=2");
+    // The marks that one node puts on its answer to another are not for these.
+    headers.set("x-cells-route-error", "stale-owner");
+    headers.set("x-cells-handler-failure", "1");
+    if (request.headers.get("upgrade") !== "websocket") return new Response("", { headers });
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    return new Response(null, { status: 101, webSocket: client, headers });
+  }
+}
+"#;
+
+/// The head of the answer to `request`, whose connection can stay open.
+async fn head(address: &str, request: &[u8]) -> String {
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    socket.write_all(request).await.unwrap();
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"\r\n\r\n") {
+        reply.push(socket.read_u8().await.unwrap());
+    }
+    String::from_utf8(reply).unwrap()
+}
+
+#[test]
+fn an_object_on_another_node_gets_every_header() {
+    run(object_on_another_node_gets_every_header());
+}
+
+async fn object_on_another_node_gets_every_header() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let config = r#"{
+      "name":"headers", "main":"index.js", "no_bundle":true,
+      "compatibility_date":"2026-01-01",
+      "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
+      "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
+    }"#;
+    deploy(root, config, ROOM_WORKER).await;
+    let (_owner, first) = node(root, "owner").await;
+    let get = async |address: &str, path: &str| {
+        let url = format!("http://{address}{path}");
+        reqwest::get(url).await.unwrap().text().await.unwrap()
+    };
+    // The first call gives the object to the first node.
+    let mut failures = Vec::new();
+    let mut check = |what: String, ok: bool, got: &str| {
+        if !ok {
+            failures.push(format!("{what}: {got}"));
+        }
+    };
+    let mut second = None;
+    let mut peer = String::new();
+    for side in ["owner", "peer"] {
+        let address = if side == "owner" {
+            first.clone()
+        } else {
+            let (child, address) = node(root, "peer").await;
+            second = Some(child);
+            peer = address.clone();
+            address
+        };
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                       Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        for (kind, framing) in [("fetch", ""), ("upgrade", upgrade)] {
+            let mut request = format!("GET / HTTP/1.1\r\nHost: h\r\n{framing}").into_bytes();
+            request.extend("Cookie: a=1; b=й; c=2\r\nX-Utf8: й\r\nX-Latin1: ".bytes());
+            request.extend(b"\xe9\r\nX-Ascii: plain\r\nX-Cells-Scope: mine\r\n\r\n");
+            let reply = head(&address, &request).await;
+            // The name that the tunnel keeps for itself is the one exception.
+            let scope = (side == "owner").then_some("mine");
+            let seen =
+                serde_json::json!(["a=1; b=й; c=2", "й", "\u{fffd}", "plain", scope, "комната"]);
+            check(
+                format!("{side} {kind} marks"),
+                !reply.contains("x-cells-"),
+                &reply,
+            );
+            for wanted in [
+                format!("x-seen: {seen}\r\n"),
+                "x-back: й\r\n".into(),
+                "set-cookie: a=й\r\nset-cookie: b=2\r\n".into(),
+            ] {
+                check(
+                    format!("{side} {kind} {wanted:?}"),
+                    reply.contains(&wanted),
+                    &reply,
+                );
+            }
+        }
+        let named = get(&address, "/rpc").await;
+        check(format!("{side} rpc"), named == "комната ж", &named);
+    }
+
+    // The first node keeps the object, and hears its name from the second.
+    get(&first, "/anew").await;
+    let other = head(&peer, b"GET /other HTTP/1.1\r\nHost: h\r\n\r\n").await;
+    check("name".into(), other.contains(r#""другая"]"#), &other);
+
+    let cut = head(&first, b"GET /cut HTTP/1.1\r\nHost: h\r\n\r\n").await;
+    let whole = cut.contains("x-cut: \u{fffd}\r\n") && cut.contains("x-back: й\r\n");
+    check("cut".into(), whole, &cut);
+
+    // A server that answers an upgrade with an ordinary response.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let answer = "HTTP/1.1 403 Forbidden\r\nX-Back: й\r\nSet-Cookie: a=й\r\n\
+                      Set-Cookie: b=2\r\nContent-Length: 0\r\n\r\n";
+        socket.write_all(answer.as_bytes()).await.unwrap();
+    });
+    let declined = get(&first, &format!("/declined?host={host}")).await;
+    check(
+        "declined upgrade".into(),
+        declined == r#"[403,"й",["a=й","b=2"]]"#,
+        &declined,
+    );
+    drop(second);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The values of `_headers`, straight to a client and through the binding.
+#[test]
+fn an_asset_keeps_its_headers() {
+    run(asset_keeps_its_headers());
+}
+
+async fn asset_keeps_its_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let config = r#"{
+      "name":"assets", "main":"index.js", "no_bundle":true,
+      "compatibility_date":"2026-01-01",
+      "assets":{"directory":"public","binding":"ASSETS"}
+    }"#;
+    let worker = r#"export default {
+      async fetch(request, env) {
+        const asset = await env.ASSETS.fetch(new URL("/a.txt", request.url));
+        return new Response(asset.headers.get("x-word"));
+      },
+    };"#;
+    std::fs::create_dir(root.join("public")).unwrap();
+    std::fs::write(root.join("public/a.txt"), "a").unwrap();
+    let rules = "/*\n  X-Word: й\n/a.txt\n  X-Word: ж\n";
+    std::fs::write(root.join("public/_headers"), rules).unwrap();
+    deploy(root, config, worker).await;
+    let (_node, address) = node(root, "node").await;
+    let direct = reqwest::get(format!("http://{address}/a.txt"))
+        .await
+        .unwrap();
+    let direct = String::from_utf8_lossy(direct.headers()["x-word"].as_bytes()).into_owned();
+    let url = format!("http://{address}/binding");
+    let bound = reqwest::get(url).await.unwrap().text().await.unwrap();
+    assert_eq!((direct.as_str(), bound.as_str()), ("й, ж", "й, ж"));
 }
