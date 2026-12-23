@@ -205,8 +205,13 @@ into the per-cell prefixes, and mark the record sealed.
 A cell can stop while its node session stays open; its next activation gathers
 any acknowledged tail outside its per-cell prefix. Once the log epoch is
 active (before its first fleet proof), at least one current follower must
-return its complete retained range, or the activation fails and keeps the
-recovery requirement.
+return its complete retained range, or the activation fails and is tried again.
+celld gives up on a follower that it cannot reach after the time that the list
+below names. If the follower has no lease record, that time counts from the
+first activation that found none. When no follower is left that can answer, the
+node ends the log epoch, records the bounded loss
+(`log/<session>.e<epoch>.loss.json`), and activates the cell from what the bucket
+and the followers still hold.
 
 Recovery has these limits:
 

@@ -359,6 +359,46 @@ pub fn fragment_closed(record: &LogRecord, fragment_epoch: Epoch) -> bool {
         || (record.epoch == fragment_epoch && record.state == LogState::Sealed)
 }
 
+/// What a gather of a log epoch's tail may do, from what the members of
+/// the record's epoch answered: a live session's fold of one cell, or a
+/// recovery of a dead session's whole log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldVerdict {
+    /// Fold what the bundles and the followers hold.
+    Fold,
+    /// Fail the fold or the recovery: acknowledged rows may be missing, and
+    /// a member's answer may still change.
+    Refuse,
+    /// Every member's fate is final and none holds the epoch whole: declare
+    /// the bounded loss, then fold.
+    DeclareLoss,
+}
+
+/// The verdict for `fold_cell` and node-log recovery. An epoch without
+/// fleet acknowledgements folds whatever the followers hold: a bundle PUT
+/// can credit it with no follower appended to. One that may have them needs
+/// a complete witness, a member holding every sequence of the epoch.
+/// Without one, the gather waits while any answer can change: an undecided
+/// member may still hold the rows, and a member that answered may still
+/// receive them while the leader ships at the epoch (it has not degraded,
+/// or a round is still out; a dead leader never ships). Only the leader
+/// appends to its own log, so once it does not, and no member is undecided,
+/// the rows are lost for good. Refusing then would refuse forever.
+pub fn fold_verdict(
+    may_have_fleet_acks: bool,
+    complete_witness: bool,
+    undecided: bool,
+    shipping: bool,
+) -> FoldVerdict {
+    if !may_have_fleet_acks || complete_witness {
+        FoldVerdict::Fold
+    } else if undecided || shipping {
+        FoldVerdict::Refuse
+    } else {
+        FoldVerdict::DeclareLoss
+    }
+}
+
 /// maintain()'s reconfiguration barrier: the epoch may step only when no
 /// batch sits between capture and credit (its frames are invisible to the
 /// coverage counters) and every fleet-shipped frame is bucket-covered —

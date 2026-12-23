@@ -13,7 +13,11 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 /// What listens where: the follower routes a booting node already serves
 /// while it recovers its own predecessor.
 #[derive(Default)]
-struct Network(Mutex<BTreeMap<String, (String, Arc<FollowerStore>)>>);
+struct Network(
+    Mutex<BTreeMap<String, (String, Arc<FollowerStore>)>>,
+    /// Addresses that answer every request with this HTTP error.
+    Mutex<BTreeMap<String, reqwest::StatusCode>>,
+);
 
 impl LogTransport for Network {
     fn post<'a>(
@@ -27,6 +31,9 @@ impl LogTransport for Network {
         Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if let Some(status) = self.1.lock().unwrap().get(addr) {
+                return Err(anyhow::Error::new(PeerHttpError { status: *status }));
+            }
             let listening = self.0.lock().unwrap().get(addr).cloned();
             let (name, store) = listening.ok_or_else(|| anyhow!("connection refused: {addr}"))?;
             anyhow::ensure!(name == node, "{addr} is {name}, not {node}");
@@ -472,5 +479,315 @@ fn a_boot_after_a_deleted_lease_keeps_the_unrecovered_bundles() {
         assert_eq!(fleet.bundles("n0/g2").await, 0);
         assert_eq!(fleet.bundles("n0/g1").await, 1);
         assert_eq!(fleet.losses().await, ["log/n0/g1.loss.json"]);
+    });
+}
+
+/// A live leader, session `n0/g1`, that acknowledged writes on `ensemble` in
+/// log epoch 1, and whose cell `c` left rows outside its per-cell prefix.
+struct Leader {
+    fleet: Fleet,
+    manager: NodeLogManager,
+    shipper: Arc<FleetShipper>,
+}
+
+const FOLD_LOSS: &str = "log/n0/g1.e1.loss.json";
+
+impl Leader {
+    async fn new(ensemble: &[&str]) -> Self {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", ensemble).await;
+        fleet.expire("n0", u64::MAX / 2).await;
+        let manager = fleet.manager("n0/g1");
+        let folded = read_record(&fleet.bucket, "n0").await.unwrap().unwrap();
+        manager.ownership.set_own_log(folded.wire.log.clone());
+        let shipper = Arc::new(FleetShipper {
+            node: "n0/g1".into(),
+            transport: fleet.network.clone(),
+            live_log: manager.live_log.clone(),
+            record: folded.record,
+            activated: Arc::new(true.into()),
+            epoch: 1,
+            members: Vec::new(),
+            lanes: Vec::new(),
+            pipeline: 1,
+            seq: 0.into(),
+            degraded: Arc::new(false.into()),
+            outstanding: Arc::new(0.into()),
+            policy: manager.policy.clone(),
+            stream: None,
+        });
+        *manager.inner.lock().unwrap() = Some(shipper.clone());
+        Leader {
+            fleet,
+            manager,
+            shipper,
+        }
+    }
+
+    /// Rows of `c` in a bundle that this process wrote.
+    async fn bundled(self, txids: &[u64]) -> Self {
+        self.fleet.bundle("n0/g1", "c", txids).await;
+        let key = "log/n0/g1/bundle/e1-00000001.ltxb";
+        let (bytes, _) = self.fleet.bucket.get(key).await.unwrap().unwrap();
+        let rows = celld_ltx::bundle::decode_rows(&bytes).unwrap();
+        self.manager
+            .bundle_index
+            .lock()
+            .unwrap()
+            .insert(key.into(), rows);
+        self
+    }
+
+    /// The fold fails, declares nothing, and uploads nothing.
+    async fn refuses(&self) {
+        let error = self.manager.fold_cell("c").await.unwrap_err();
+        assert!(
+            error.to_string().contains("no complete follower tail"),
+            "{error:#}"
+        );
+        assert_eq!(self.fleet.losses().await, [""; 0]);
+        assert_eq!(self.fleet.keys("cells/c/").await, [""; 0]);
+    }
+
+    /// The fold declares the loss and the cell restores through `txid`.
+    async fn declares_and_restores(&self, txid: u64) {
+        self.manager.fold_cell("c").await.unwrap();
+        assert_eq!(self.fleet.losses().await, [FOLD_LOSS]);
+        assert_eq!(self.fleet.restorable("c").await, Ok(txid));
+        assert!(!self.shipper.is_active());
+    }
+
+    fn pass_the_grace_of_absent_followers(&self) {
+        let mut absent = self.manager.absent_followers.lock().unwrap();
+        assert!(!absent.is_empty());
+        absent.values_mut().for_each(|until| *until = 0);
+    }
+}
+
+/// Fsync rows of `c` on a follower, as an acknowledged fleet write.
+async fn acknowledge(follower: &FollowerStore, txids: &[u64]) {
+    let entries = txids
+        .iter()
+        .zip(1..)
+        .map(|(txid, seq)| Entry {
+            seq,
+            cell: "c".into(),
+            cell_epoch: 1,
+            txid: *txid,
+            bytes: row(*txid, *txid),
+        })
+        .collect();
+    let answer = follower
+        .append(AppendReq {
+            leader: "n0/g1".into(),
+            epoch: 1,
+            truncate_to: 0,
+            entries,
+        })
+        .await;
+    assert!(answer.ok);
+}
+
+/// The only follower of a live leader was replaced by a pod with another name
+/// and an empty disk. No write tells the shipper, and the leader keeps its
+/// lease, so no recovery ever decides: the fold must.
+#[test]
+fn a_fold_gives_up_on_a_follower_that_was_replaced() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+
+        leader.declares_and_restores(2).await;
+        let first = leader.fleet.bucket.get(FOLD_LOSS).await.unwrap().unwrap().0;
+        let loss: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(loss["cause"], "fold");
+
+        // A later fold, or the recovery of this session, keeps the record.
+        leader.manager.fold_cell("c").await.unwrap();
+        leader.fleet.expire("n0", 1).await;
+        let successor = leader.fleet.manager("n2/g1");
+        successor.ensure_recovered(Some("n0")).await.unwrap();
+        let again = leader.fleet.bucket.get(FOLD_LOSS).await.unwrap().unwrap().0;
+        assert_eq!(first, again);
+    });
+}
+
+#[test]
+fn a_fold_waits_for_a_silent_follower_through_the_grace() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        let now = crate::ownership_store::now_ms();
+        for expires_ms in [now + 60_000, now - 1_000] {
+            leader.fleet.expire("f1", expires_ms).await;
+            leader.refuses().await;
+        }
+        // Waiting for a follower is no reason to stop shipping to it.
+        assert!(leader.shipper.is_active());
+
+        leader.fleet.expire("f1", now - 21_000).await;
+        leader.declares_and_restores(2).await;
+    });
+}
+
+/// The dead-node sweep can delete the record of a replaced follower. The
+/// grace then counts from the first fold that finds it absent.
+#[test]
+fn a_retry_does_not_restart_the_grace_of_an_absent_follower() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        let began = mono_ms();
+        leader.refuses().await;
+        let first = leader.manager.absent_followers.lock().unwrap().clone();
+        let until = first[&(1, "f1".to_string())];
+        assert!((began + 20_000..=mono_ms() + 20_000).contains(&until));
+        crate::asyncrt::sleep(std::time::Duration::from_millis(20)).await;
+        leader.refuses().await;
+        assert_eq!(*leader.manager.absent_followers.lock().unwrap(), first);
+
+        leader.pass_the_grace_of_absent_followers();
+        leader.declares_and_restores(2).await;
+    });
+}
+
+#[test]
+fn a_fold_never_gives_up_on_a_lease_that_it_cannot_read() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        leader.refuses().await;
+        leader.pass_the_grace_of_absent_followers();
+        let unreadable = b"not json".to_vec();
+        leader
+            .fleet
+            .bucket
+            .put(&lease_key("f1"), unreadable)
+            .await
+            .unwrap();
+        leader.refuses().await;
+    });
+}
+
+/// A round that is still out can reach a follower after it answered.
+#[test]
+fn a_fold_declares_no_loss_while_a_round_is_out() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        leader.shipper.outstanding.store(1, Ordering::SeqCst);
+        leader.refuses().await;
+
+        leader.shipper.outstanding.store(0, Ordering::SeqCst);
+        leader.declares_and_restores(2).await;
+    });
+}
+
+/// A lease that expired long ago says nothing about a follower that answers.
+#[test]
+fn a_fold_takes_every_row_of_a_follower_that_still_answers() {
+    run(async {
+        let leader = Leader::new(&["f1", "f2"]).await.bundled(&[1, 2]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        leader.fleet.dead_lease("f2/g1", "f2:1", &[]).await;
+        // An HTTP error comes from a live follower, whose rows can become
+        // readable.
+        let refused = |status| {
+            let mut refusals = leader.fleet.network.1.lock().unwrap();
+            refusals.insert("f2:1".into(), status);
+        };
+        refused(reqwest::StatusCode::BAD_REQUEST);
+        leader.refuses().await;
+
+        leader.fleet.network.1.lock().unwrap().clear();
+        let follower = leader.fleet.listen("f2", "f2", "f2:1");
+        acknowledge(&follower, &[2, 3, 4]).await;
+        leader.manager.fold_cell("c").await.unwrap();
+        assert_eq!(leader.fleet.losses().await, [""; 0]);
+        assert_eq!(leader.fleet.restorable("c").await, Ok(4));
+        assert!(leader.shipper.is_active());
+    });
+}
+
+/// A new pod can get the address of the replaced one. It refuses the request
+/// as meant for another node, which is no answer of the follower.
+#[test]
+fn a_new_node_at_the_old_address_does_not_speak_for_the_follower() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        let wrong_target = reqwest::StatusCode::CONFLICT;
+        assert_eq!(
+            crate::peer_auth::VerifyError::WrongTarget.status(),
+            wrong_target
+        );
+        let refusals = &leader.fleet.network.1;
+        refusals.lock().unwrap().insert("f1:1".into(), wrong_target);
+        leader.declares_and_restores(2).await;
+    });
+}
+
+/// A follower with a damaged batch lost a part of its fragment. The part that
+/// it still holds is folded under the declared loss.
+#[test]
+#[allow(clippy::disallowed_methods)] // Damages a file of a follower's disk.
+fn a_fold_under_a_loss_keeps_the_rows_that_are_left() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        leader.fleet.expire("f1", u64::MAX / 2).await;
+        // Two appends, of which the second file is damaged.
+        let follower = leader.fleet.listen("f1", "f1", "f1:1");
+        acknowledge(&follower, &[3]).await;
+        let second = follower
+            .append(AppendReq {
+                leader: "n0/g1".into(),
+                epoch: 1,
+                truncate_to: 0,
+                entries: vec![Entry {
+                    seq: 2,
+                    cell: "c".into(),
+                    cell_epoch: 1,
+                    txid: 4,
+                    bytes: row(4, 4),
+                }],
+            })
+            .await;
+        assert!(second.ok);
+        let last = walkdir(&leader.fleet.disk("f1"))
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "batch"))
+            .max()
+            .unwrap();
+        std::fs::write(&last, b"damaged").unwrap();
+        leader.fleet.listen("f1", "f1", "f1:1");
+
+        leader.declares_and_restores(3).await;
+    });
+}
+
+#[allow(clippy::disallowed_methods)] // Reads a follower's disk from outside.
+fn walkdir(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walkdir(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// An epoch that closed while the fold read its followers had every row in
+/// the bucket, and its followers drop their fragments.
+#[test]
+fn a_fold_declares_no_loss_for_a_log_epoch_that_closed() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        let mut log = leader.manager.ownership.own_log().unwrap();
+        log.epoch = 2;
+        leader.manager.ownership.set_own_log(Some(log));
+        leader.refuses().await;
     });
 }
