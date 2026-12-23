@@ -2824,6 +2824,14 @@ impl Actor {
         };
         let now_mono_ms = crate::asyncrt::mono_ms();
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
+        let heaps = self
+            .host
+            .as_ref()
+            .map(CellHost::condemned_heaps)
+            .unwrap_or_default();
+        if !heaps.is_empty() {
+            self.drive(Event::HeapsCondemned { heaps, now_mono_ms }, out);
+        }
         // Report a change of shed reason once. `rss-hard` retains its
         // established name, but in a Linux cgroup it says
         // `memory.current` crossed the absolute cap.
