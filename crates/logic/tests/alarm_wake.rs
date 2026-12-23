@@ -5,7 +5,7 @@ use celld_logic::pressure::PressureConfig;
 use celld_logic::wake::AlarmSnapshot;
 use celld_logic::{
     on_event, CasOutcome, Config, Effect, Event, Failure, OwnershipOnEvict, Phase, RestoreOutcome,
-    State, Timer,
+    State, Timer, WakeHintScope,
 };
 use std::collections::VecDeque;
 
@@ -134,6 +134,12 @@ fn due(timer: Timer, in_ms: u64) -> Event {
     }
 }
 
+fn starts_activation(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::ReadOwner { .. }))
+}
+
 /// Report an alarm while an eviction proves the cell. Returns whether the
 /// eviction still ends.
 fn evicts_past_a_report(in_ms: u64, covered: bool) -> bool {
@@ -220,5 +226,70 @@ fn an_alarm_that_runs_has_no_operation_deadline() {
             let effects = settle(&mut state, due(timer, at_mono_ms), nothing);
             assert!(effects.is_empty(), "{effects:?}");
         }
+    }
+}
+
+/// A dormant cell with an alarm, whose record a move is giving to another node.
+/// Returns the alarm's timer and the operation of the release.
+fn moving() -> (State, Timer, u64) {
+    let mut state = node();
+    let armed = settle(&mut state, observed(HOUR_MS, true), nothing);
+    settle(&mut state, Event::Evict { cell: CELL.into() }, nothing);
+    let effects = settle(&mut state, Event::Rebalance { cells: 1 }, nothing);
+    let release = effects.iter().find_map(|effect| match effect {
+        Effect::ReleaseOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    let release = release.expect("the move releases the record");
+    (state, alarm_timer(&armed), release)
+}
+
+fn hint(scope: WakeHintScope) -> Event {
+    Event::WakeHint {
+        cell: CELL.into(),
+        entry_ms: (WALL_MS + HOUR_MS) as i64,
+        scope,
+    }
+}
+
+/// An alarm that comes due inside a move waits for its end, as a request does.
+/// The late reply of the release otherwise lands on the activation.
+#[test]
+fn an_alarm_waits_for_the_move_of_its_cell() {
+    let wakes: [fn(Timer) -> Event; 3] = [
+        |timer| due(timer, HOUR_MS),
+        |_| hint(WakeHintScope::Owned),
+        |_| hint(WakeHintScope::Fleet),
+    ];
+    for wake in wakes {
+        // The record leaves, but no node takes it.
+        let (mut state, timer, op) = moving();
+        let effects = settle(&mut state, wake(timer), nothing);
+        assert!(!starts_activation(&effects), "{effects:?}");
+        let released = Event::OwnerReleased {
+            op,
+            result: Ok(CasOutcome::Applied),
+        };
+        let effects = settle(&mut state, released, nothing);
+        let adopt = effects.iter().find_map(|effect| match effect {
+            Effect::AdoptReleased { op, .. } => Some(*op),
+            _ => None,
+        });
+        let failed = Event::SuccessorAdopted {
+            op: adopt.expect("a peer is asked to take the cell"),
+            result: Err(Failure::Definite),
+        };
+        let effects = settle(&mut state, failed, nothing);
+        assert!(starts_activation(&effects), "{effects:?}");
+
+        // The record does not leave.
+        let (mut state, timer, op) = moving();
+        settle(&mut state, wake(timer), nothing);
+        let failed = Event::OwnerReleased {
+            op,
+            result: Err(Failure::Definite),
+        };
+        let effects = settle(&mut state, failed, nothing);
+        assert!(starts_activation(&effects), "{effects:?}");
     }
 }
