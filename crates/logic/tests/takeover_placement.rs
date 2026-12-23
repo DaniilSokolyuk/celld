@@ -247,3 +247,24 @@ fn a_takeover_does_not_go_round_between_two_full_nodes() {
         }
     }
 }
+
+/// A peer that drains refuses every new cell, so it is no place for one,
+/// however empty it looks.
+#[test]
+fn a_draining_peer_is_not_a_place_for_a_cell() {
+    let mut shell = full("a");
+    let event = from_client(&shell);
+    ask(&mut shell, event, LogState::Sealed);
+    let draining = CapacityPeer {
+        draining: true,
+        ..peer("b", shell.now)
+    };
+    let busy = CapacityPeer {
+        resident_cells: 10,
+        ..peer("c", shell.now)
+    };
+    assert_eq!(
+        placed_on(&mut shell, vec![draining, busy]).as_deref(),
+        Some("c")
+    );
+}
