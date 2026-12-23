@@ -339,6 +339,29 @@ impl State {
         });
     }
 
+    /// End what is left of requests whose answer has gone, on a cell that waits
+    /// for its handoff. The drain spared them when it cut the other requests of
+    /// the cell (`cancel_cell_outputs`). A body that still streams would hold
+    /// the cell until its end.
+    fn cut_answered(&mut self, id: &str, answered: Vec<RequestId>, effects: &mut Vec<Effect>) {
+        if !self.draining || !self.quiescing_cells.contains(id) {
+            return;
+        }
+        let requests: Vec<RequestId> = answered
+            .into_iter()
+            .filter(|request| self.active_requests.contains_key(request))
+            .collect();
+        if !requests.is_empty() {
+            effects.push(Effect::CancelCellActivity {
+                cell: id.to_string(),
+                requests,
+                websockets: Vec::new(),
+                alarm: None,
+                keep_hibernatable: true,
+            });
+        }
+    }
+
     fn settle_gate(&mut self, op: OpId, proven: bool, effects: &mut Vec<Effect>) {
         let Some(gate) = self.barriers.remove(&op) else {
             return;
@@ -349,6 +372,15 @@ impl State {
         } else {
             Err(RequestError::DurabilityUnproven)
         };
+        let answered = match &gate.owner {
+            GateOwner::Output(held) => Some(held),
+            GateOwner::Alarm { .. } => None,
+        }
+        .into_iter()
+        .chain(&gate.followers)
+        .filter(|held| held.is_answer())
+        .map(|held| held.request)
+        .collect();
         match gate.owner {
             // Unpin before releasing: the cleanup this ends -- shedding,
             // eviction -- is queued ahead of the response, so a caller that
@@ -386,8 +418,11 @@ impl State {
         }
         // A follower is always an output: an alarm opens a barrier, it never
         // trails one.
-        for held in gate.followers {
-            self.release_held(held, result, effects);
+        for held in &gate.followers {
+            self.release_held(*held, result, effects);
+        }
+        if proven {
+            self.cut_answered(&gate.cell, answered, effects);
         }
         if !proven {
             let (id, epoch) = (gate.cell.clone(), gate.epoch);

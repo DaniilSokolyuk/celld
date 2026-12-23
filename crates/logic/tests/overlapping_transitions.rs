@@ -607,7 +607,7 @@ fn a_drain_reserves_no_cell_that_left_while_it_reserved_another() {
     shell.request("c");
     shell.send(Event::OutputAt {
         request: b,
-        channel: Channel::Response,
+        channel: Channel::Fetch,
         position: Some(1),
         observed: None,
         epoch: None,

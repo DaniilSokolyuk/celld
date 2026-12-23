@@ -1983,3 +1983,90 @@ fn a_node_whose_descriptors_are_all_taken_goes_on() {
         assert_eq!(kept, (200, rows.join(",")));
     });
 }
+
+/// Both nodes stop under load, and a new one takes over. The bucket is slow at
+/// that moment, so writes that have run wait for their proof when their cells
+/// are handed off. A client that gets an error writes again, so there must be
+/// no error for a write that is kept, and no success for one that is not.
+#[test]
+fn a_stop_answers_the_writes_that_it_keeps() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        for cell in 0..4 {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
+
+        // The writes come through the other node, as behind a load balancer. The
+        // node that a client talks to waits for its requests before it hands off,
+        // and the owner of the cell does not know how many are on their way.
+        let address = Arc::new(Mutex::new(caller.address.clone()));
+        let client = caller.client.clone();
+        let writes = tokio::spawn({
+            let address = address.clone();
+            async move {
+                let mut writes = Vec::new();
+                for value in 0..40 {
+                    let node = address.lock().unwrap().clone();
+                    let url = format!("http://{node}/{}?put={value}", value % 4);
+                    let sent = client.get(url).send();
+                    writes.push(tokio::spawn(async move {
+                        match sent.await {
+                            Ok(reply) => {
+                                let status = reply.status().as_u16();
+                                (status, reply.text().await.unwrap_or_else(|e| e.to_string()))
+                            }
+                            Err(error) => (0, format!("{error:?}")),
+                        }
+                    }));
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                futures_util::future::join_all(writes).await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        store.refuse_cells();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stops = async { tokio::join!(owner.stop(), caller.stop()) };
+        let new = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            store.accept_cells();
+            let new = start("new").await;
+            *address.lock().unwrap() = new.address.clone();
+            new
+        };
+        let (_, new) = tokio::join!(stops, new);
+
+        // The writes go on to the new node, so the rows are read after the last.
+        let writes = writes.await.unwrap();
+        let mut kept = Vec::new();
+        for cell in 0..4 {
+            let started = Instant::now();
+            let rows = loop {
+                match new.get(&format!("/{cell}")).await {
+                    Ok((200, rows)) => break rows,
+                    reply => assert!(started.elapsed() < RECOVERY_LIMIT, "{reply:?}"),
+                }
+            };
+            kept.extend(rows.split(',').map(str::to_owned));
+        }
+        let mut answered = 0;
+        for (value, reply) in writes.into_iter().enumerate() {
+            let (status, body) = reply.unwrap();
+            let rows = kept.iter().filter(|row| **row == value.to_string());
+            let expected = usize::from(status == 200);
+            assert_eq!(rows.count(), expected, "write {value}: {status} {body}");
+            if status == 200 {
+                assert!(body.ends_with(&value.to_string()), "write {value}: {body}");
+                answered += 1;
+            }
+        }
+        assert!(answered > 10, "only {answered} writes were answered");
+    });
+}
