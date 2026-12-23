@@ -4173,6 +4173,12 @@ fn operation_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
 /// Enter a critical section with its gate owner and operation driver bound
 /// together. Only the callback's continuations inherit the pair; restoring
 /// the previous slot leaves the caller's subsequent work with its own event.
+///
+/// The second argument is the scope of the object, when the block is for its
+/// running instance. Work that an event of it left behind goes on when the event
+/// has ended, and then no event can claim the gate for the block. The event that
+/// drives this turn does it if it is one of the same object: the block and all
+/// that it stores are then its own. An event of another object cannot.
 fn op_with_input_gate_context(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4187,7 +4193,15 @@ fn op_with_input_gate_context(
     // runs the checkpoint. A new block uses the entry driving this turn.
     if !token.is_array() {
         if let Some(origin) = reaction_continuation_id(scope) {
-            let driver = current_context().continuation_id().unwrap_or(origin);
+            let current = current_context();
+            let driver = current.continuation_id().unwrap_or(origin);
+            let ended = current_reaction_io_context(scope)
+                .is_none_or(|context| !context.accepts_cross_entry_gates());
+            let same_object = args.get(1).is_string() && {
+                let object = args.get(1).to_rust_string_lossy(scope);
+                current_cell_event(&current).is_some_and(|event| event.storage == object)
+            };
+            let origin = if ended && same_object { driver } else { origin };
             let origin = v8::BigInt::new_from_u64(scope, origin);
             let driver = v8::BigInt::new_from_u64(scope, driver);
             let pair = v8::Array::new_with_elements(scope, &[origin.into(), driver.into()]);
