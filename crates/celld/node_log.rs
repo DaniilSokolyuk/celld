@@ -2191,13 +2191,11 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let end = log.seal(req.epoch);
-        self.persist(
-            &req.leader,
-            FollowerState {
-                sealed_to: log.sealed_to,
-                ..state
-            },
-        )?;
+        let sealed = FollowerState {
+            sealed_to: log.sealed_to,
+            ..state
+        };
+        self.persist(&req.leader, sealed)?;
         // `fragment_epoch` is the field that older recovery callers already
         // use as their certificate. Inspect the frozen tail before returning
         // it, so a torn current fragment fails closed even when the caller
@@ -2211,14 +2209,14 @@ impl FollowerStore {
                 fragment_epoch = state.fragment_epoch,
                 base = state.base,
                 end,
+                "sealed follower cannot certify its incomplete retained range"
+            );
         } else if !sealed.proven && sealed.sealed_to >= sealed.fragment_epoch {
             let proven = FollowerState {
                 proven: true,
                 ..sealed
             };
             self.persist(&req.leader, proven)?;
-                "sealed follower cannot certify its incomplete retained range"
-            );
         }
         Ok(SealResp {
             end,
@@ -2284,9 +2282,9 @@ impl FollowerStore {
                     FollowerState {
                         fragment_epoch: state.fragment_epoch,
                         base: state.end,
-                        proven: state.proven,
                         end: state.end,
                         sealed_to: state.sealed_to.max(state.fragment_epoch),
+                        proven: state.proven,
                     },
                 )
                 .is_ok()
@@ -5816,6 +5814,8 @@ impl NodeLogManager {
             let has_witness = complete_witnesses > 0;
             let mut tail_parts = 0_u64;
             let mut unread = None;
+            let mut witnessed = false;
+            let mut skipped = Vec::new();
             for mut source in sources {
                 if witnessed || has_witness && !source.witness {
                     skipped.push(source);
@@ -5829,8 +5829,6 @@ impl NodeLogManager {
                         witnessed = true;
                     }
                     continue;
-            let mut witnessed = false;
-            let mut skipped = Vec::new();
                 };
                 warn!(
                     member = source.member,

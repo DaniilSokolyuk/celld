@@ -133,7 +133,6 @@ impl<'a> RecoveryFold<'a> {
             }
         }
         self.carried = self.held;
-        Ok(())
     }
 
     /// Fold the last window. What it returns waits for rows that nobody has.
