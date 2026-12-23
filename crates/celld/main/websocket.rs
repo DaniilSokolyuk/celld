@@ -618,16 +618,7 @@ pub(crate) async fn outbound_websocket_task(
         Ok(Err(celld::ws_client::Error::Declined(declined))) if want_response => {
             let declined = celld::js::DeclinedUpgrade {
                 status: declined.status.as_u16(),
-                headers: declined
-                    .headers
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.as_str().to_string(),
-                            value.to_str().unwrap_or_default().to_string(),
-                        )
-                    })
-                    .collect(),
+                headers: super::header_pairs(&declined.headers).collect(),
                 body: declined.body,
             };
             let _ = reply.send(Ok(celld::js::OutboundWsOpen {
