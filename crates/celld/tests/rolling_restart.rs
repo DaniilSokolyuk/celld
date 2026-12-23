@@ -749,7 +749,6 @@ fn a_node_that_stops_refuses_requests_until_it_exits() {
             }
         }
         let answers = answers.lock().unwrap();
-        println!("answers by status, 0 is none: {answers:?}");
         assert!(
             answers[&503] > 0,
             "nobody came while it stopped: {answers:?}"
