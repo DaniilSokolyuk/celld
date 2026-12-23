@@ -286,6 +286,47 @@ async fn object_on_another_node_gets_every_header() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A proxy can tell the answer for a Worker that failed from an answer that the
+/// Worker wrote, also when there is no body to read.
+#[test]
+fn a_failed_worker_is_marked() {
+    run(failed_worker_is_marked());
+}
+
+async fn failed_worker_is_marked() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let config =
+        r#"{"name":"failed","main":"index.js","no_bundle":true,"compatibility_date":"2026-01-01"}"#;
+    let worker = r#"export default {
+      async fetch(request) {
+        if (new URL(request.url).pathname === "/throw") throw new Error("no");
+        if (new URL(request.url).pathname === "/socket") {
+          const [client, server] = Object.values(new WebSocketPair());
+          server.accept();
+          return new Response(null, { status: 101, webSocket: client });
+        }
+        return new Response("Worker failed: my own", { status: 500 });
+      },
+    };"#;
+    deploy(root, config, worker).await;
+    let (_node, address) = node(root, "node").await;
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for (request, marked) in [
+        ("GET /throw HTTP/1.1\r\nHost: h\r\n".to_owned(), true),
+        ("HEAD /throw HTTP/1.1\r\nHost: h\r\n".to_owned(), true),
+        (format!("GET /throw HTTP/1.1\r\nHost: h\r\n{upgrade}"), true),
+        ("GET /socket HTTP/1.1\r\nHost: h\r\n".to_owned(), true),
+        ("GET /own HTTP/1.1\r\nHost: h\r\n".to_owned(), false),
+    ] {
+        let reply = head(&address, format!("{request}\r\n").as_bytes()).await;
+        assert!(reply.starts_with("HTTP/1.1 500"), "{request}: {reply}");
+        let seen = reply.contains("x-celld-error: worker\r\n");
+        assert_eq!(seen, marked, "{request}: {reply}");
+    }
+}
+
 /// The values of `_headers`, straight to a client and through the binding.
 #[test]
 fn an_asset_keeps_its_headers() {
