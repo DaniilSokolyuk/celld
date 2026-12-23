@@ -2071,6 +2071,7 @@ impl FollowerStore {
                     );
                     commit_ok = false;
                 }
+                crate::memory::drop_file_cache(&path);
                 entry_directory_us = mono_us().saturating_sub(directory_started);
             }
         }

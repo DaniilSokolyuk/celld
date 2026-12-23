@@ -335,6 +335,26 @@ pub fn tune_allocator() {
     }
 }
 
+/// Take a file that is on the disk out of the file cache. Nobody reads the log of
+/// a neighbour while that one lives, and an outage of the store leaves hundreds
+/// of MB of it. They fill the cgroup up to its limit, and then the node sheds its
+/// cells and takes no others, with 27 MB in use.
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // Advice about the cache of the host, best effort.
+pub(crate) fn drop_file_cache(path: &std::path::Path) {
+    use std::os::fd::AsRawFd as _;
+    if let Ok(file) = std::fs::File::open(path) {
+        // SAFETY: the descriptor is open for the whole call. The advice changes
+        // no data, and pages that are not written back stay.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn drop_file_cache(_: &std::path::Path) {}
+
 /// Say that buffers of `bytes` together were freed, or are about to be, by code
 /// that goes through many large ones: the rows of a node log. When they add up to
 /// a window of a recovery, the pages that jemalloc keeps go back to the kernel.

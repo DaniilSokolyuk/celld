@@ -404,6 +404,7 @@ impl FollowerStore {
             }
             let bytes = self.filesystem.read(&item.path);
             crate::memory::large_buffers_freed(bytes.as_ref().map_or(0, Vec::len));
+            crate::memory::drop_file_cache(&item.path);
             if kind == Kind::Batch {
                 match bytes
                     .map_err(anyhow::Error::from)
@@ -542,6 +543,7 @@ impl FollowerStore {
                 .filesystem
                 .open(&path)
                 .and_then(|mut file| file.read_exact_at(piece.offset, piece.len as usize))?;
+            crate::memory::drop_file_cache(&path);
             anyhow::ensure!(
                 check(&bytes) == piece.check,
                 "a follower file changed after it was proved"
