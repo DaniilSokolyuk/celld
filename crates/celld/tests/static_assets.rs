@@ -1,0 +1,116 @@
+// Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
+
+// A black-box runner: it boots the binary and polls TCP with wall-clock
+// deadlines, outside the node's injected clock and filesystem.
+#![allow(clippy::disallowed_methods)]
+
+//! A path that ends with a slash names a directory's page, as on Cloudflare:
+//! `/docs/` is `docs/index.html`, and `/docs` redirects there.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Node(Child);
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn get(port: u16, path: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+fn start(html_handling: &str) -> (Node, u16, tempfile::TempDir) {
+    let project = tempfile::tempdir().expect("project dir");
+    let config = format!(
+        r#"{{"name": "site", "assets": {{"directory": "public",
+            "html_handling": "{html_handling}", "not_found_handling": "404-page"}}}}"#
+    );
+    for (file, text) in [
+        ("wrangler.jsonc", config.as_str()),
+        ("public/index.html", "home"),
+        ("public/about.html", "about"),
+        ("public/docs/index.html", "docs"),
+        ("public/404.html", "nothing here"),
+        ("public/_headers", "/docs/\n  X-Page: docs\n"),
+        ("public/_redirects", "/old/ /docs/ 301\n"),
+    ] {
+        let path = project.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create a directory");
+        std::fs::write(path, text).expect("write a file");
+    }
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port")
+        .port();
+    let node = Node(
+        Command::new(env!("CARGO_BIN_EXE_celld"))
+            .arg("dev")
+            .arg(project.path())
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start celld dev"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !get(port, "/").is_ok_and(|response| response.starts_with("HTTP/1.1 200")) {
+        assert!(Instant::now() < deadline, "celld dev did not serve");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (node, port, project)
+}
+
+/// The status, the redirect's target, and the page.
+fn answer(port: u16, path: &str) -> (String, String, String) {
+    let response = get(port, path).expect("an answer");
+    let (head, body) = response.split_once("\r\n\r\n").expect("a head");
+    let status = head.split(' ').nth(1).expect("a status").to_string();
+    let location = head
+        .lines()
+        .find_map(|line| line.strip_prefix("location: "))
+        .unwrap_or_default();
+    (status, location.to_string(), body.to_string())
+}
+
+#[test]
+fn a_trailing_slash_names_a_directory_page() {
+    let page = |status: &str, body: &str| (status.to_string(), String::new(), body.to_string());
+    let moved = |to: &str| ("307".to_string(), to.to_string(), String::new());
+
+    let (_node, port, _project) = start("auto-trailing-slash");
+    assert_eq!(answer(port, "/docs"), moved("/docs/"));
+    assert_eq!(answer(port, "/docs/"), page("200", "docs"));
+    assert_eq!(answer(port, "/docs/index.html"), moved("/docs/"));
+    assert_eq!(answer(port, "/about/"), moved("/about"));
+    assert_eq!(answer(port, "/no/such/"), page("404", "nothing here"));
+    let docs = get(port, "/docs/").expect("the page");
+    assert!(docs.contains("x-page: docs"), "{docs}");
+    let old = answer(port, "/old/");
+    assert_eq!((old.0.as_str(), old.1.as_str()), ("301", "/docs/"));
+    // An empty segment is still nobody's path.
+    for path in ["//docs/", "/docs//", "/docs/../docs/"] {
+        assert_eq!(answer(port, path).0, "404", "{path}");
+    }
+
+    let (_node, port, _project) = start("force-trailing-slash");
+    assert_eq!(answer(port, "/about"), moved("/about/"));
+    assert_eq!(answer(port, "/about/"), page("200", "about"));
+
+    let (_node, port, _project) = start("drop-trailing-slash");
+    assert_eq!(answer(port, "/docs/"), moved("/docs"));
+    assert_eq!(answer(port, "/docs"), page("200", "docs"));
+}
