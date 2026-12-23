@@ -1083,8 +1083,13 @@ fn a_node_that_does_not_answer_is_no_follower() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         deploy(root.path()).await;
-        // The lease and the backstop leave the time for a write to be held.
-        let env = [("CELLD_LOG_EVICT_BACKSTOP_MS", "8000")];
+        // The backstop leaves the time for a write to be held. The lease lasts
+        // for as long as the node is silent, also on a slow machine: a node that
+        // wakes up after its lease ends itself, and nobody is left for the pair.
+        let env = [
+            ("CELLD_LOG_EVICT_BACKSTOP_MS", "8000"),
+            ("CELLD_TTL_MS", "60000"),
+        ];
         let start = |name| Node::start_with(root.path(), name, &env);
         let gone = start("gone").await;
         let pid = gone.child.id().unwrap().to_string();
