@@ -6549,6 +6549,28 @@ impl State {
                 });
             }
         }
+        // A handler that still runs has opened no barrier, so the loop above
+        // does not reach its alarm. It settles as the gated one does. The
+        // handler itself has to end: the next activation fires the alarm again,
+        // and from then on the calls of the old copy leave the node too.
+        if let Some(AlarmState::Firing { op, .. }) =
+            self.cells.get(id).and_then(|cell| cell.alarm.as_ref())
+        {
+            let op = *op;
+            let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+            effects.push(Effect::AbortAlarm {
+                op,
+                cell: id.to_string(),
+            });
+            self.alarm_finished(
+                op,
+                (id.to_string(), epoch),
+                now_ms,
+                now_mono_ms,
+                Err(Failure::Ambiguous),
+                effects,
+            );
+        }
         // Requests already running against this runtime lose it here, exactly
         // as a fence does. Leaving them in `active_requests` would leave the
         // core believing a stopped cell is still serving, which its own
