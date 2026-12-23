@@ -83,6 +83,10 @@ impl ObjectStore for Store {
         options: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         self.count_l0(location)?;
+        if location.to_string().contains("/0000/") && self.hold_l0.swap(false, Ordering::SeqCst) {
+            self.held.notify_one();
+            self.release.notified().await;
+        }
         self.inner.put_multipart_opts(location, options).await
     }
 
@@ -476,6 +480,73 @@ fn a_long_drain_goes_in_windows_and_continues_after_a_refused_one() {
         let uploads = node.store.l0_puts.load(Ordering::SeqCst) - before;
         assert_eq!(uploads, sizes.len() as u64 + 1);
         assert_eq!(node.hand_off().await, values(4));
+    });
+}
+
+/// Rows for three windows, and the drain of them, held in its first upload.
+async fn held_in_the_first_window() -> (Node, u64, asyncrt::TaskHandle<Drained>) {
+    let node = Node::start(CELL).await;
+    node.sql("CREATE TABLE b (bytes BLOB);");
+    node.write(1..=2);
+    for _ in 0..15 {
+        node.sql("INSERT INTO b VALUES (randomblob(3 << 20));");
+        node.capture();
+    }
+    let top = node.write(3..=3);
+    node.store.hold_l0.store(true, Ordering::SeqCst);
+    let drain = asyncrt::spawn(sync_cell(node.handle()));
+    node.store.held.notified().await;
+    (node, top, drain)
+}
+
+type Drained = Option<anyhow::Result<()>>;
+
+/// The replica is free between two windows. A fold that deletes the files of
+/// the next window, and a commit, must not break the drain.
+#[test]
+fn a_fold_between_two_windows_takes_nothing_from_the_drain() {
+    run(async {
+        let (node, top, drain) = held_in_the_first_window().await;
+        // The bucket holds a part of the second window, and L1 covers it.
+        let folded = top - 6;
+        node.tiered(1..=folded).await;
+        node.credit(folded);
+        assert_eq!(node.fold().await, CompactionOutcome::Advanced);
+        assert!(!node.local().contains(&(folded - 1)));
+        node.write(4..=5);
+        node.store.release.notify_one();
+        assert!(matches!(drain.await.unwrap(), Some(Ok(()))));
+        assert!(node.handle().durable_txid.load(Ordering::SeqCst) >= top);
+        assert_eq!(node.hand_off().await, values(5));
+    });
+}
+
+/// Another drain of the same cell, a commit and an eviction run while the
+/// first drain is between two windows. Windows of the two can overlap.
+#[test]
+fn an_eviction_between_two_windows_hands_off_every_row() {
+    run(async {
+        let (node, _, drain) = held_in_the_first_window().await;
+        node.write(4..=5);
+        assert_eq!(node.hand_off().await, values(5));
+        // The eviction closed the replica, so the first drain proves nothing.
+        node.store.release.notify_one();
+        assert!(drain.await.unwrap().is_none());
+    });
+}
+
+/// A close between two windows ends the drain without a proof of the rest.
+#[test]
+fn a_close_between_two_windows_credits_only_what_the_bucket_holds() {
+    run(async {
+        let (node, top, drain) = held_in_the_first_window().await;
+        let handle = node.handle();
+        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        close_replica(&handle).unwrap();
+        node.store.release.notify_one();
+        assert!(drain.await.unwrap().is_none());
+        assert!(handle.durable_txid.load(Ordering::SeqCst) < top);
+        assert!(handle.synced_seq.load(Ordering::SeqCst) < ticket);
     });
 }
 
