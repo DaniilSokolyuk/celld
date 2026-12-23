@@ -18,17 +18,6 @@ pub struct Replication {
 }
 
 impl Replication {
-    /// See `LtxRepl::set_paged_fleet`: the fleet sampler's answer to whether
-    /// every live lease reads a paged epoch.
-    pub fn set_paged_fleet(&self, ready: bool) -> bool {
-        self.ltx.set_paged_fleet(ready)
-    }
-
-    /// Whether this node would page a large takeover now.
-    pub fn paged_fleet(&self) -> bool {
-        self.ltx.paged_fleet()
-    }
-
     pub fn start(
         bucket: crate::bucket::Bucket,
         watch: &Path,
@@ -63,7 +52,6 @@ impl Replication {
         &self,
         cell: &str,
         spec: &celld_logic::RestoreSpec,
-        allow_paged: bool,
     ) -> anyhow::Result<(PathBuf, bool, Option<String>)> {
         let options = ActivationOptions {
             cell,
@@ -73,7 +61,7 @@ impl Replication {
             resume_local: spec.resume_local,
             prior: spec.prior.clone(),
         };
-        let activated = self.ltx.activate_with(options, allow_paged).await?;
+        let activated = self.ltx.activate(options).await?;
         Ok((activated.path, activated.restored, activated.vfs))
     }
 
@@ -89,8 +77,13 @@ impl Replication {
         self.ltx.prune_local_cache(max_bytes)
     }
 
-    pub async fn close_for_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
-        self.ltx.close_for_reload(cell, epoch).await
+    pub async fn close_for_reload(
+        &self,
+        cell: &str,
+        epoch: u64,
+        resumes: bool,
+    ) -> anyhow::Result<()> {
+        self.ltx.close_for_reload(cell, epoch, resumes).await
     }
 
     pub fn local_cells(&self) -> Vec<celld_logic::LocalCell> {

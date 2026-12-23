@@ -17,7 +17,6 @@ pub mod dead_node_reconciliation;
 pub mod drain;
 pub mod durability;
 pub mod epoch_gc;
-pub mod format;
 pub mod gate;
 pub mod http;
 pub mod isolate;

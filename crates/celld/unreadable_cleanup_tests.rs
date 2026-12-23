@@ -113,7 +113,7 @@ impl Node {
         let spec = spec(EPOCH, true);
         let facets = FacetStreams::default();
         facets.register(ROOT, &spec);
-        replication.restore(ROOT, &spec, true).await.unwrap();
+        replication.restore(ROOT, &spec).await.unwrap();
         let names = ["facet".to_string()];
         facets
             .open(
@@ -227,7 +227,7 @@ fn an_unreadable_root_ends_its_cleanup_and_keeps_its_tail() {
         assert!(!ltx.all_tails_tiered(), "the node must not seal its log");
         // This node has no log to fold, so the activation must fail. An empty
         // database in its place would lose the acknowledged row.
-        let opened = node.replication.restore(ROOT, &spec(2, false), true).await;
+        let opened = node.replication.restore(ROOT, &spec(2, false)).await;
         let error = opened.map(|_| ()).expect_err("the tail was not folded");
         assert!(error.to_string().contains("un-drained bundle tail"));
     });

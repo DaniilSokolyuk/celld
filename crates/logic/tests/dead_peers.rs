@@ -12,7 +12,6 @@ fn peer(node: &str, expires_ms: u64) -> CapacityPeer {
         sampled_ms: 1,
         owned_cells: None,
         placement_weight: None,
-        bucket_format: None,
         resident_cells: 0,
         host_websockets: 0,
         rss_bytes: 0,

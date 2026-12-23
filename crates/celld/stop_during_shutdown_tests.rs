@@ -45,10 +45,10 @@ impl Node {
         };
         let facets = FacetStreams::default();
         facets.register(ROOT, &spec);
-        let (root_path, ..) = replication.restore(ROOT, &spec, true).await.unwrap();
+        let (root_path, ..) = replication.restore(ROOT, &spec).await.unwrap();
         let ltx = replication.ltx();
         let names = ["facet".to_string()];
-        let (facet_path, _) = facets
+        let facet = facets
             .open(
                 Some(&replication),
                 |cell, epoch| ltx.db_path(cell, epoch),
@@ -58,7 +58,7 @@ impl Node {
             )
             .await
             .unwrap();
-        for path in [root_path, facet_path] {
+        for path in [root_path, facet.path] {
             rusqlite::Connection::open(path)
                 .unwrap()
                 .execute_batch("CREATE TABLE kept (value); INSERT INTO kept VALUES (1);")

@@ -3779,9 +3779,9 @@ const LOAD_SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_secs(1
 /// How often the sampler looks whether the memory still has room, between two
 /// full samples.
 const MEMORY_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
-/// How often a node with balancing off samples the fleet leases for the
-/// bucket-format gate: the balancing default, one shared fleet sample.
-const FORMAT_GATE_SAMPLE_MS: u64 = 5_000;
+/// How often a node with balancing off samples the fleet leases, to see a peer
+/// that died: the balancing default, one shared fleet sample.
+const FLEET_SAMPLE_MS: u64 = 5_000;
 /// One lease renewal plus one load sample bound how stale a peer's count is,
 /// so a batch every five seconds sees its predecessor before it plans.
 const DEFAULT_REBALANCE_INTERVAL_MS: u64 = 5_000;
@@ -4139,12 +4139,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let rebalance_interval_ms = celld::env_vars::optional::<u64>("CELLD_REBALANCE_INTERVAL_MS")?
         .unwrap_or(DEFAULT_REBALANCE_INTERVAL_MS);
     // The shared fleet sample's interval: the balancing interval, or the
-    // format gate's when balancing is off. Every reader of the sample, the
+    // default when balancing is off. Every reader of the sample, the
     // balancing tick, placement and recruitment, judges freshness by it.
     let fleet_sample_ms = if rebalance_interval_ms > 0 {
         rebalance_interval_ms
     } else {
-        FORMAT_GATE_SAMPLE_MS
+        FLEET_SAMPLE_MS
     };
     let max_releases = celld::env_vars::positive::<usize>("CELLD_RELEASES")?
         .unwrap_or(DEFAULT_MAX_CONCURRENT_RELEASES);
@@ -4969,17 +4969,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // load-sample period to reach them, so no plan mixes counts from before
     // a batch with counts from after it.
     //
-    // The same lease sample carries the bucket-format gate
-    // (celld_logic::format): a node pages a large takeover only while every
-    // live lease reads a paged epoch. The loop therefore runs even with
-    // balancing off, at the balancing interval or FORMAT_GATE_SAMPLE_MS, and
-    // the gate is judged before any balancing condition can skip the tick.
-    // Off until the first sample, so a takeover in the first seconds of a
-    // process clones, which is always safe.
+    // The same lease sample shows a peer that died. The loop therefore runs
+    // even with balancing off, at the balancing interval or FLEET_SAMPLE_MS,
+    // and looks for the dead before any balancing condition can skip the tick.
     if let Some(ownership) = ready_ownership.clone() {
         let app = app.clone();
         let node = node.clone();
-        let replication = explorer_replication.clone();
         let sample_ms = fleet_sample_ms;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(sample_ms));
@@ -4993,8 +4988,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 // Its leases are copies that age while the real nodes renew,
                 // and nodes started together renew in lock-step, so judged
                 // at this node's clock a view a few seconds old shows every
-                // lease dead at once: on the 2026-09-05 fleet that closed the
-                // gate and skipped balancing on a third of the ticks.
+                // lease dead at once: on the 2026-09-05 fleet that skipped
+                // balancing on a third of the ticks.
                 let (view_ms, peers) = match ownership.read_shared_capacity_peers(sample_ms).await {
                     Ok((view_ms, peers)) => {
                         // A node that is killed tells nobody. Its alarms would
@@ -5020,28 +5015,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         (view_ms, peers)
                     }
                     Err(error) => {
-                        // At info with the chain: a failed tick closes the
-                        // format gate, and a fleet run has to say why.
+                        // At info with the chain: a failed tick skips
+                        // balancing, and a fleet run has to say why.
                         tracing::info!(event = "fleet_sample_failed", error = format!("{error:#}"));
-                        // A missing or in-flight refresh cannot keep granting
-                        // format permission from an earlier fleet membership.
-                        (now_ms, Vec::new())
+                        continue;
                     }
                 };
-                if let Some(replication) = &replication {
-                    let format = celld_logic::format::BUCKET_FORMAT;
-                    let open = celld_logic::format::fleet_reads(&peers, view_ms, format);
-                    if replication.set_paged_fleet(open) != open {
-                        tracing::info!(
-                            event = "paged_gate",
-                            open,
-                            format,
-                            live_leases = peers.iter().filter(|p| p.expires_ms > view_ms).count(),
-                            view_age_ms = now_ms.saturating_sub(view_ms),
-                            "every live lease reads a paged epoch, or one does not"
-                        );
-                    }
-                }
                 if rebalance_interval_ms == 0 {
                     continue;
                 }

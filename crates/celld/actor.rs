@@ -255,7 +255,7 @@ impl Ownership {
         // still serves would become a second writer. Failing the read writes
         // nothing: each claim fails until an operator restores the record and
         // the hold ends.
-        // A refusal in `LtxRepl::activate_with` comes too late, because the
+        // A refusal in `LtxRepl::activate` comes too late, because the
         // claim has already written a record at epoch one. Each later wake
         // then advances one epoch, and a wake without a takeover can reuse a
         // stale local eviction snapshot, which skips the used-epoch check.
@@ -4784,7 +4784,6 @@ mod handoff_directory_tests {
             sampled_ms: NOW,
             owned_cells: Some(0),
             placement_weight: None,
-            bucket_format: None,
             resident_cells: 0,
             host_websockets: 0,
             rss_bytes: 1,

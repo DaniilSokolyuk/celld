@@ -1072,7 +1072,7 @@ impl RuntimeManager {
         let path = self.db_path(cell, spec.epoch);
         self.facets.register(cell, spec);
         if let Some(replication) = &self.replication {
-            let (restored_path, restored, vfs) = replication.restore(cell, spec, true).await?;
+            let (restored_path, restored, vfs) = replication.restore(cell, spec).await?;
             if restored_path != path {
                 return Err(anyhow!(
                     "replication restored {} instead of {}",
@@ -1154,11 +1154,22 @@ impl RuntimeManager {
                     // Keep it registered until the final capture proves the
                     // stopped database position present in the bucket.
                     runtime.swap_out_cell(&cell.id, cell.epoch).await?;
-                    for facet in runtime.facets.stopping(&cell.id, cell.epoch) {
-                        replication.close_for_reload(&facet, cell.epoch).await?;
+                    let facets = runtime.facets.stopping(&cell.id, cell.epoch);
+                    // A paged facet keeps no file, and it cannot be restored at
+                    // the epoch that it wrote. A root that resumed would keep
+                    // that epoch, so then the whole cell moves to the next one.
+                    let ltx = replication.ltx();
+                    let resumes = (facets.iter())
+                        .all(|facet| ltx.paged_vfs_name(facet, cell.epoch).is_none());
+                    for facet in facets {
+                        replication
+                            .close_for_reload(&facet, cell.epoch, resumes)
+                            .await?;
                         runtime.facets.stopped(&cell.id, cell.epoch, &facet);
                     }
-                    replication.close_for_reload(&cell.id, cell.epoch).await?;
+                    replication
+                        .close_for_reload(&cell.id, cell.epoch, resumes)
+                        .await?;
                     runtime.facets.forget(&cell.id, cell.epoch);
                     anyhow::Ok(())
                 }

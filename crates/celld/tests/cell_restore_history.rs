@@ -53,7 +53,7 @@ impl Fleet {
     fn node(&self, name: &str, paged: bool) -> Replication {
         let (bucket, disk) = (self.bucket.clone(), self.root.path().join(name));
         let node = Replication::start(bucket, &disk, None, "auto".into(), None).unwrap();
-        node.set_paged_fleet(paged);
+        node.ltx().set_paged_restore(paged);
         node
     }
 
@@ -129,7 +129,10 @@ async fn open(node: &Replication, epoch: u64) -> Active {
         prior: None,
     };
     let active = node.ltx().activate(options).await.unwrap();
-    assert_eq!(active.vfs.is_some(), node.paged_fleet() && epoch > 1);
+    assert_eq!(
+        active.vfs.is_some(),
+        node.ltx().paged_restore() && epoch > 1
+    );
     let flags = OpenFlags::default();
     let db = match &active.vfs {
         Some(vfs) => Connection::open_with_flags_and_vfs(&active.path, flags, vfs.as_str()),
