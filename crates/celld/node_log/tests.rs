@@ -424,6 +424,107 @@ fn a_node_that_has_just_started_gives_up_on_no_follower_of_another() {
     });
 }
 
+/// The lease record of `node`, as the bucket has it.
+async fn lease_of(fleet: &Fleet, node: &str) -> serde_json::Value {
+    let (bytes, _) = fleet.bucket.get(&lease_key(node)).await.unwrap().unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// A node that boots at a new address says so in the record of its dead
+/// session, where every release looks for it. Nothing else changes there.
+#[test]
+fn a_boot_publishes_its_address_and_no_lease() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &["n0"]).await;
+        let before = lease_of(&fleet, "n0").await;
+        let boot = |address: &str| {
+            let mut manager = fleet.manager("n0/g2").with_boot_address(address);
+            manager.assumed_silence_ms = 0;
+            manager
+        };
+
+        // This boot ends while it waits for n1.
+        boot("n0:2").recover_self().await.unwrap_err();
+        let after = lease_of(&fleet, "n0").await;
+        assert_eq!(after["addr"], "n0:2");
+        for field in ["expires_ms", "ownership_index_generation", "node"] {
+            assert_eq!(after[field], before[field], "{field}");
+        }
+        for field in ["epoch", "ensemble", "tiered", "active"] {
+            assert_eq!(after["log"][field], before["log"][field], "{field}");
+        }
+        let owner = fleet.manager("n2/g1").ownership.clone();
+        let lease = owner.read_node_lease("n0").await.unwrap().unwrap();
+        assert!(lease.expires_ms < crate::ownership_store::now_ms());
+
+        // The next one replaces what it left, also with the first address.
+        boot("n0:1").recover_self().await.unwrap_err();
+        assert_eq!(lease_of(&fleet, "n0").await["addr"], "n0:1");
+    });
+}
+
+/// The record of a process that can still renew its lease is not touched, nor
+/// the one of this session after a clean reload.
+#[test]
+fn a_boot_publishes_no_address_over_a_live_lease() {
+    run(async {
+        let fleet = Fleet::new();
+        let live = crate::ownership_store::now_ms() + 60_000;
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.expire("n0", live).await;
+        let next = fleet.manager("n0/g2").with_boot_address("n0:2");
+        let error = next.recover_self().await.unwrap_err();
+        assert!(error.to_string().contains("lease is live"), "{error:#}");
+        let reloaded = fleet.manager("n0/g1").with_boot_address("n0:2");
+        reloaded.recover_self().await.unwrap();
+        assert_eq!(lease_of(&fleet, "n0").await["addr"], "n0:1");
+
+        fleet.expire("n0", 1).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        next.recover_self().await.unwrap();
+        assert_eq!(lease_of(&fleet, "n0").await["addr"], "n0:2");
+    });
+}
+
+/// The follower comes back at a new address just before the grace of the old
+/// one ends, and does not answer the first ask there. Its silence at the old
+/// address says nothing about the new one. A node that got the old address is
+/// not the follower.
+#[test]
+fn silence_at_the_old_address_of_a_follower_does_not_count_at_the_new_one() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &["n0"]).await;
+        fleet.listen("stranger", "other", "n1:1");
+        let mut waits = fleet.manager("n0/g2");
+        waits.assumed_silence_ms = 0;
+        waits.recover_self().await.unwrap_err();
+        let grace = waits.member_grace_ms();
+        let silent = |ms| {
+            let mut asks = waits.follower_asks.lock().unwrap();
+            asks.get_mut("n0/g1")
+                .unwrap()
+                .silent_ms
+                .insert("n1".into(), ms);
+        };
+        silent(grace);
+
+        let mut comes = fleet.manager("n1/g2").with_boot_address("n1:2");
+        comes.assumed_silence_ms = 0;
+        comes.recover_self().await.unwrap_err();
+        waits.recover_self().await.unwrap_err();
+        assert_eq!(fleet.losses().await, [""; 0]);
+
+        // At the new address the silence ends the wait as at any other.
+        silent(grace);
+        waits.recover_self().await.unwrap();
+        assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
+    });
+}
+
 /// Only an interval between two asks in a row counts, and a long one counts as
 /// a short one. A follower that answers starts again.
 #[test]
@@ -1660,7 +1761,12 @@ impl Outage {
     /// One pass after the bucket has taken nothing for long. `live` is whether
     /// the follower has a lease.
     async fn resume(&self, live: bool) -> bool {
-        let live = live.then(|| ("n1".to_string(), "n1:1".to_string()));
+        self.resume_with(live.then_some("n1:1")).await
+    }
+
+    /// The same, with the address in the lease of the follower.
+    async fn resume_with(&self, address: Option<&str>) -> bool {
+        let live = address.map(|address| ("n1".to_string(), address.to_string()));
         let manager = &self.leader.manager;
         *manager.epoch_blocked_since.lock().unwrap() = Some(0);
         let transition = manager.live_log.lock().await;
@@ -1702,6 +1808,37 @@ fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
 
         outage.shipper.retire("a fold declared a loss");
         assert!(!outage.resume(true).await);
+    });
+}
+
+/// The write of a newer epoch failed, and its outcome is not known. The record
+/// can already name that epoch, so the old one must not acknowledge again.
+#[test]
+fn a_record_ahead_of_the_epoch_keeps_it_from_a_resume() {
+    run(async {
+        let outage = Outage::new().await;
+        outage.shipper.degrade("the test");
+        let ownership = &outage.leader.manager.ownership;
+        let mut newer = outage.shipper.record.clone();
+        newer.epoch += 1;
+        ownership.set_own_log(Some(log_to_wire(&newer, false)));
+        assert!(!outage.resume(true).await);
+
+        let same = log_to_wire(&outage.shipper.record, true);
+        ownership.set_own_log(Some(same));
+        assert!(outage.resume(true).await);
+    });
+}
+
+/// The lanes of an epoch dial the address that the follower had when the epoch
+/// opened. One that restarted elsewhere under its name needs a new epoch.
+#[test]
+fn a_follower_at_a_new_address_keeps_the_epoch_from_a_resume() {
+    run(async {
+        let outage = Outage::new().await;
+        outage.shipper.degrade("the test");
+        assert!(!outage.resume_with(Some("n1:2")).await);
+        assert!(outage.resume_with(Some("n1:1")).await);
     });
 }
 

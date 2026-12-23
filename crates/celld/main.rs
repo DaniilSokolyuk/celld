@@ -4441,7 +4441,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 app.peer_auth.clone(),
                 celld::node_log::eviction_policy_from_env()?,
             );
-            let manager = Arc::new(manager.with_follower_asks_in(&data_dir));
+            let manager = manager
+                .with_follower_asks_in(&data_dir)
+                .with_boot_address(&advertise);
+            let manager = Arc::new(manager);
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             log_manager = Some(manager.clone());
             if let Some(follower) = &follower {

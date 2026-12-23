@@ -275,6 +275,15 @@ its own predecessor recovery completes, so nodes that restart together can
 recover acknowledged writes from surviving follower disks. It accepts
 application requests and new follower appends only after startup completes.
 
+A node that restarts on its own disk under the same `CELLD_NODE` can have a new
+internal address. Before it recovers its predecessor, it writes that address
+into its own expired lease record, `nodes/<node>.json`, and changes nothing else
+there. The record is still no lease. The other nodes, also those of an older
+release, ask a follower at the address in this record. The wait for a silent
+follower starts again when its address changes. A node of an older release does
+not publish its address during startup: if both nodes of a pair get new
+addresses at once, at least one of them needs this release.
+
 A follower returns all that it holds of the dead node in one answer: normally a
 few seconds of writes, and after an outage of the store everything that was
 written in it. Recovery waits at most 60 seconds for the first byte and 10

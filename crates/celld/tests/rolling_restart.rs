@@ -379,15 +379,19 @@ impl Node {
         log
     }
 
-    /// Read a cell until it answers. An error is a cell that is still being
-    /// recovered. A success with other rows is a lost write.
+    /// A success with other rows is a lost write.
     async fn assert_rows(&self, cell: usize, rows: &str) {
+        assert_eq!(self.rows(cell).await, rows, "cell {cell}");
+    }
+
+    /// Read a cell until it answers. An error is a cell that is still being
+    /// recovered.
+    async fn rows(&self, cell: usize) -> String {
         let started = Instant::now();
         loop {
             let reply = self.get(&format!("/{cell}")).await;
-            if let Ok((200, body)) = &reply {
-                assert_eq!(body, rows, "cell {cell}");
-                return;
+            if let Ok((200, body)) = reply {
+                return body;
             }
             assert!(started.elapsed() < RECOVERY_LIMIT, "cell {cell}: {reply:?}");
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -586,6 +590,190 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
             second.assert_rows(cell, "a").await;
         }
         assert_eq!(store.count("%.loss.json"), 0);
+    });
+}
+
+/// An address that no other process of this test run listens on, unless the
+/// caller gives it to one.
+fn free_address() -> String {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    free.local_addr().unwrap().to_string()
+}
+
+/// A pair in which each node acknowledged writes that only the disk of the
+/// other one has, killed at one moment.
+struct KilledPair {
+    store: Store,
+    /// Where the other nodes reached each of them.
+    addresses: [String; 2],
+    promised: Vec<usize>,
+}
+
+impl KilledPair {
+    async fn new(root: &Path, env: &[(&str, &str)]) -> Self {
+        let store = deploy(root).await;
+        let addresses = [free_address(), free_address()];
+        let at = |address| [env, &[("CELLD_INTERNAL_ADDR", address)]].concat();
+        let (envs, names) = (
+            addresses.each_ref().map(|address| at(address)),
+            ["first", "second"],
+        );
+        let (first, second) = tokio::join!(
+            Node::start_with(root, names[0], &envs[0]),
+            Node::start_with(root, names[1], &envs[1])
+        );
+        first.wait_for("fleet acks enabled").await;
+        second.wait_for("fleet acks enabled").await;
+        store.refuse_rows();
+        // The bucket is no proof here, so only a success is a promise.
+        let mut promised = Vec::new();
+        for (node, cells) in [(&first, 0..CELLS), (&second, CELLS..2 * CELLS)] {
+            let before = promised.len();
+            for cell in cells {
+                if node.get(&format!("/{cell}?put=a")).await.unwrap().0 == 200 {
+                    promised.push(cell);
+                }
+            }
+            assert!(promised.len() - before > CELLS / 2, "{promised:?}");
+        }
+        assert!(store.owned_by("first") > 0 && store.owned_by("second") > 0);
+        tokio::join!(first.kill(), second.kill());
+        assert_eq!(store.count("%.ltx%"), 0);
+        store.accept_rows();
+        Self {
+            store,
+            addresses,
+            promised,
+        }
+    }
+
+    /// Start both again on their disks, the second one `apart` later, and
+    /// expect every write.
+    async fn comes_back(&self, root: &Path, envs: [&[(&str, &str)]; 2], apart: Duration) {
+        let (first, second) = tokio::join!(Node::start_with(root, "first", envs[0]), async {
+            tokio::time::sleep(apart).await;
+            Node::start_with(root, "second", envs[1]).await
+        });
+        let mut lost = Vec::new();
+        for cell in &self.promised {
+            if first.rows(*cell).await != "a" || second.rows(*cell).await != "a" {
+                lost.push(cell);
+            }
+        }
+        let promised = self.promised.len();
+        assert!(
+            lost.is_empty(),
+            "lost {} of {promised}: {lost:?}",
+            lost.len()
+        );
+        assert_eq!(self.store.count("%.loss.json"), 0);
+    }
+}
+
+/// The shortest grace, 20 seconds, needs a lease under 7.
+fn short_lease() -> Vec<(&'static str, &'static str)> {
+    [&[("CELLD_TTL_MS", "5000")], &KEEP_FOLLOWER[..]].concat()
+}
+
+/// Both nodes of a pair die at one moment and start again on their own disks,
+/// but at other addresses. Each needs rows that only the other one has, and
+/// neither can publish a lease before it has them.
+#[test]
+fn a_pair_that_comes_back_at_new_addresses_loses_nothing() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = short_lease();
+        let pair = KilledPair::new(root.path(), &env).await;
+        pair.comes_back(root.path(), [&env, &env], Duration::ZERO)
+            .await;
+    });
+}
+
+/// The first one waits for the second as long as for one at its old address.
+#[test]
+fn a_pair_that_comes_back_at_new_addresses_one_by_one_loses_nothing() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        // The lease of 10 seconds, whose grace is 30.
+        let env = &KEEP_FOLLOWER[..];
+        let pair = KilledPair::new(root.path(), env).await;
+        pair.comes_back(root.path(), [env, env], Duration::from_secs(20))
+            .await;
+    });
+}
+
+/// An outage of 45 seconds, after which the second node starts 35 seconds later
+/// than the first. That is longer than the grace of 30 seconds for a lease of
+/// 10, so the first one gives up on rows that are intact.
+#[test]
+#[ignore = "the grace is shorter than that; how long to wait is an open decision"]
+fn a_neighbour_that_comes_back_after_the_grace_loses_nothing() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = &KEEP_FOLLOWER[..];
+        let pair = KilledPair::new(root.path(), env).await;
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        pair.comes_back(root.path(), [env, env], Duration::from_secs(35))
+            .await;
+    });
+}
+
+/// A boot that is killed after it has published its address leaves one where
+/// nobody answers. The next one starts at another address again.
+#[test]
+fn a_boot_that_ends_half_way_does_not_mislead_the_next_one() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = short_lease();
+        let pair = KilledPair::new(root.path(), &env).await;
+        for name in ["first", "second"] {
+            let (mut child, log) = Node::spawn(root.path(), name, &env);
+            logged_within(&log, "publishing the address of this boot", 30).await;
+            logged_within(&log, "1 member(s) undecided", 30).await;
+            child.kill().await.unwrap();
+        }
+        pair.comes_back(root.path(), [&env, &env], Duration::ZERO)
+            .await;
+    });
+}
+
+#[test]
+fn a_pair_of_which_one_comes_back_at_its_old_address_loses_nothing() {
+    run(async {
+        for apart in [0, 10] {
+            let root = tempfile::tempdir().unwrap();
+            let env = short_lease();
+            let pair = KilledPair::new(root.path(), &env).await;
+            let old = [&env[..], &[("CELLD_INTERNAL_ADDR", &pair.addresses[0])]].concat();
+            pair.comes_back(root.path(), [&old, &env], Duration::from_secs(apart))
+                .await;
+        }
+    });
+}
+
+/// The other node never comes, and a node with another name has got its
+/// address. That one is not taken for it, and the wait ends after the grace.
+#[test]
+fn a_node_at_a_new_address_does_not_wait_for_ever_for_the_other_one() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = short_lease();
+        let pair = KilledPair::new(root.path(), &env).await;
+        let taken = [&env[..], &[("CELLD_INTERNAL_ADDR", &pair.addresses[1])]].concat();
+        let started = Instant::now();
+        let (first, _stranger) = tokio::join!(
+            Node::start_with(root.path(), "first", &env),
+            Node::start_with(root.path(), "stranger", &taken)
+        );
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(20), "{took:?}");
+        assert!(took < Duration::from_secs(90), "{took:?}");
+        assert_eq!(pair.store.count("%log/first/%.loss.json"), 1);
+        // The rows of the other one are on the disk of this one.
+        for cell in pair.promised.iter().filter(|cell| **cell >= CELLS) {
+            first.assert_rows(*cell, "a").await;
+        }
+        assert_eq!(pair.store.count("%log/second/%.loss.json"), 0);
     });
 }
 
@@ -1414,9 +1602,7 @@ fn a_pod_that_stops_waits_for_a_leader_that_answers_during_its_boot() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let store = deploy(root).await;
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = free.local_addr().unwrap().to_string();
-        drop(free);
+        let address = free_address();
         let fixed = [&POD[..], &[("CELLD_INTERNAL_ADDR", address.as_str())]].concat();
         let (first, second) = tokio::join!(
             Node::start_with(root, "first", &fixed),
