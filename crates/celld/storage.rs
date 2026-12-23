@@ -22,6 +22,8 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::statement_limit;
+
 pub(crate) mod wake_record;
 
 /// Read the alarm and its identity before releasing the source's SQLite lock.
@@ -1109,6 +1111,7 @@ fn finish_open(
         }
     }
     install_sql_authorizer(&mut c)?;
+    statement_limit::install(&mut c)?;
     // rusqlite's default holds 16 statements; the KV texts plus a cell's
     // few hot user statements fit in 64 without evicting each other.
     c.set_prepared_statement_cache_capacity(64);
@@ -1705,6 +1708,7 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result
     require_sql_healthy(scope)?;
     let run = with(scope, |c| {
         as_user_sql(|| {
+            let _limited = statement_limit::start();
             let changes_before = total_changes(c);
             if binds.is_empty() && query.matches(';').count() > 1 {
                 c.execute_batch(query).map_err(|e| e.to_string())?;
@@ -1817,6 +1821,7 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
                         ));
                     }
 
+                    let limited = statement_limit::start();
                     loop {
                         let step = rusqlite::ffi::sqlite3_step(statement);
                         match step {
@@ -1835,6 +1840,7 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
                             }
                         }
                     }
+                    drop(limited);
                     rusqlite::ffi::sqlite3_finalize(statement);
                     statement_count += 1;
                     source = tail;
@@ -2237,6 +2243,7 @@ pub(crate) fn sql_cursor_start_values(
                                 "Wrong number of parameter bindings for SQL query."
                             ));
                         }
+                        let limited = statement_limit::start();
                         loop {
                             let step = rusqlite::ffi::sqlite3_step(statement);
                             match step {
@@ -2255,6 +2262,7 @@ pub(crate) fn sql_cursor_start_values(
                                 }
                             }
                         }
+                        drop(limited);
                         rusqlite::ffi::sqlite3_finalize(statement);
                         source = tail;
                         saw_prefix = true;
@@ -2278,7 +2286,9 @@ pub(crate) fn sql_cursor_start_values(
                     if cache_query.is_none() && !cache_busy && !saw_prefix {
                         cache_query = register_cached_sql_statement(scope, query, statement);
                     }
+                    let limited = statement_limit::start();
                     let step = rusqlite::ffi::sqlite3_step(statement);
+                    drop(limited);
                     return match step {
                         rusqlite::ffi::SQLITE_ROW => {
                             // Read metadata after the first step so SQLite has
@@ -2371,7 +2381,9 @@ pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<SqlValue>>, u64), S
         // live until the cursor is removed.
         let started_in_transaction =
             unsafe { rusqlite::ffi::sqlite3_get_autocommit(cursor.database) == 0 };
+        let limited = statement_limit::start();
         let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
+        drop(limited);
         match step {
             rusqlite::ffi::SQLITE_ROW => Ok((Some(unsafe { sql_cursor_row(cursor.statement) }), 0)),
             rusqlite::ffi::SQLITE_DONE => {
@@ -2774,6 +2786,7 @@ unsafe fn d1_step_to_done(
         rows_read: 0,
         over: None,
     };
+    let limited = statement_limit::start();
     loop {
         match rusqlite::ffi::sqlite3_step(statement) {
             rusqlite::ffi::SQLITE_ROW => {
@@ -2821,12 +2834,13 @@ unsafe fn d1_step_to_done(
             }
             rusqlite::ffi::SQLITE_DONE => return Ok(stepped),
             code => {
+                drop(limited);
                 return Err(d1_sqlite_failure(
                     scope,
                     database,
                     started_in_transaction,
                     code,
-                ))
+                ));
             }
         }
     }
@@ -2866,7 +2880,15 @@ fn d1_sqlite_failure(
     started_in_transaction: bool,
     result_code: i32,
 ) -> String {
+    let limit = statement_limit::failure(result_code);
+    // The limit ended a statement of a batch, whose transaction is not the
+    // application's. The caller rolls it back and says that the batch failed,
+    // so the database need not start again.
+    let started_in_transaction = started_in_transaction && limit.is_none();
     let _ = sqlite_operation_failure(scope, database, started_in_transaction, result_code, "d1");
+    if let Some(limit) = limit {
+        return limit;
+    }
     // SAFETY: database is the live handle owned by the scope's Connection.
     unsafe {
         CStr::from_ptr(rusqlite::ffi::sqlite3_errmsg(database))
@@ -3986,12 +4008,16 @@ fn list_query(
 
 fn sqlite_failure(database: *mut rusqlite::ffi::sqlite3, operation: &str) -> anyhow::Error {
     // SAFETY: database is the live handle owned by the scope's Connection.
-    let detail = unsafe {
-        CStr::from_ptr(rusqlite::ffi::sqlite3_errmsg(database))
-            .to_string_lossy()
-            .into_owned()
+    let (code, detail) = unsafe {
+        (
+            rusqlite::ffi::sqlite3_errcode(database),
+            CStr::from_ptr(rusqlite::ffi::sqlite3_errmsg(database)).to_string_lossy(),
+        )
     };
-    anyhow::anyhow!("{operation}: {detail}")
+    match statement_limit::failure(code) {
+        Some(limit) => anyhow::anyhow!("{operation}: {limit}"),
+        None => anyhow::anyhow!("{operation}: {detail}"),
+    }
 }
 
 pub fn sql_critical_error(scope: &str) -> Option<String> {
