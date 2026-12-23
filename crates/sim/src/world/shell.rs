@@ -180,7 +180,7 @@ impl World {
                 self.alarm_gates_closed(node, &cell, epoch);
                 let evict = matches!(cause, StopCause::Evict { .. });
                 if evict {
-                    self.judge_eviction(node, &cell, epoch);
+                    self.judge_eviction(node, &cell);
                 }
                 // Production drops the runtime from its registry in the
                 // same step. The planted bug leaves an evicted one there.
@@ -190,6 +190,11 @@ impl World {
                 if cause != StopCause::Swap {
                     let p = self.machines[node].proc_mut();
                     p.watch.stopped.push(cell.clone());
+                }
+                if cause == StopCause::Reset {
+                    // The core has forgotten them, and hears of no close.
+                    let sockets = &mut self.machines[node].proc_mut().sockets;
+                    sockets.retain(|_, socket| socket.cell != cell);
                 }
                 // The realm leaves its heap as the runtime closes.
                 self.machines[node].proc_mut().isolates.unplace(&cell);
@@ -475,6 +480,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::NodeFenced
         | Event::ReleaseAll
         | Event::HoldAlarms { .. }
+        | Event::HeapsCondemned { .. }
         | Event::Rebalance { .. } => {}
     }
 }

@@ -907,11 +907,7 @@ impl Checker {
     /// **An open transport pins its cell.** A regular or outbound WebSocket
     /// cannot move with ownership, so the core must not evict a cell that
     /// holds one open; a handoff closes them first.
-    ///
-    /// **An evicted alarm can be found.** A cell given up with an armed
-    /// alarm must have a wake entry for it in the bucket, or no node will
-    /// wake it when it comes due.
-    pub fn evicting(&mut self, t: u64, who: &str, cell: &str, pinned: bool, uncovered: bool) {
+    pub fn evicting(&mut self, t: u64, who: &str, cell: &str, pinned: bool) {
         if pinned {
             self.violation(
                 t,
@@ -919,13 +915,17 @@ impl Checker {
                 format!("{who} evicted {cell} with a regular or outbound WebSocket open"),
             );
         }
-        if uncovered {
-            self.violation(
-                t,
-                "uncovered-alarm",
-                format!("{who} evicted {cell} with an armed alarm and no wake entry due by then"),
-            );
-        }
+    }
+
+    /// **An evicted alarm can be found.** A cell given up with an armed
+    /// alarm must have a wake entry for it in the bucket, or no node will
+    /// wake it when it comes due.
+    pub fn evicted_uncovered(&mut self, t: u64, who: &str, cell: &str) {
+        self.violation(
+            t,
+            "uncovered-alarm",
+            format!("{who} evicted {cell} with an armed alarm and no wake entry due by then"),
+        );
     }
 
     /// **Every durable alarm fires.** Once faults heal, an alarm the bucket

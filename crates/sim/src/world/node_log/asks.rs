@@ -72,6 +72,13 @@ impl World {
         gone
     }
 
+    /// Whether the last pass of `by` found a follower silent whose grace is not
+    /// over.
+    pub(super) fn counting(&self, by: usize, session: &str, gone: &[usize]) -> bool {
+        (self.asks.get(&(by, session.to_string())))
+            .is_some_and(|asks| asks.last.keys().any(|member| !gone.contains(member)))
+    }
+
     /// The pass left a silent follower: a running process asks again. A boot
     /// does so by its own retries.
     pub(super) fn schedule_ask(&mut self, by: usize, owner: &str, session: &str) {
