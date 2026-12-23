@@ -453,7 +453,7 @@ impl Db {
         let meta_path = Self::meta_path_for(&path);
 
         let open = |path: &Path| match vfs {
-            Some(vfs) => Connection::open_with_flags_and_vfs(path, OpenFlags::default(), vfs),
+            Some(vfs) => crate::paged_vfs::connect(path, OpenFlags::default(), vfs),
             None => Connection::open(path),
         };
         let conn = open(&path).map_err(sql_err)?;
