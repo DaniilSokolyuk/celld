@@ -1507,12 +1507,16 @@ fn a_record_that_is_over_is_not_read_again() {
     });
 }
 
-/// A bucket that refuses rows holds back a new epoch. The old one goes on, and
-/// the follower gets the batch it missed before the next, or it refuses that.
-/// An epoch that a fold has ended stays ended.
-#[test]
-fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
-    run(async {
+/// A leader in log epoch 1 whose only follower `n1` runs, over a bucket that
+/// takes no row.
+struct Outage {
+    leader: Leader,
+    shipper: Arc<FleetShipper>,
+    follower: Arc<FollowerStore>,
+}
+
+impl Outage {
+    async fn new() -> Self {
         let fleet = Fleet::new();
         let follower = fleet.listen("n1", "disk", "n1:1");
         fleet.dead_lease("n1/g1", "n1:1", &[]).await;
@@ -1535,7 +1539,7 @@ fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
             member_lane(lane_member, transport, policy, health, tuning, jobs, stop).await
         })
         .detach();
-        let shipper = &FleetShipper {
+        let shipper = Arc::new(FleetShipper {
             node: "n0/g1".into(),
             transport: fleet.transport.clone(),
             live_log: manager.live_log.clone(),
@@ -1552,54 +1556,118 @@ fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
             outstanding: Arc::new(0.into()),
             policy: manager.policy.clone(),
             stream: None,
-        };
-        let ship = |txid| {
-            let entry = ShipEntry {
-                cell: "c".into(),
-                epoch: 1,
-                txid,
-                bytes: row(txid, txid),
-            };
-            let round = shipper.ship_batch(vec![entry], 0);
-            async move { round.await.last_seq() }
-        };
-        let live = BTreeSet::from([("n1".to_string(), "n1:1".to_string())]);
-        let resume = |live: BTreeSet<(String, String)>| async move {
-            // The bucket has taken nothing for long.
-            *manager.epoch_blocked_since.lock().unwrap() = Some(0);
-            let transition = manager.live_log.lock().await;
-            manager.resume_blocked_epoch(shipper, &live, &transition);
-            shipper.is_active()
-        };
+        });
+        // The clock of the process has to be past the wait for the bucket.
         crate::asyncrt::sleep(std::time::Duration::from_millis(RESUME_AFTER_MS)).await;
+        Self {
+            leader,
+            shipper,
+            follower,
+        }
+    }
 
-        assert_eq!(ship(1).await, Some(1));
-        let listening = fleet.network.0.lock().unwrap().remove("n1:1").unwrap();
-        assert_eq!(ship(2).await, None);
-        assert!(!shipper.is_active());
-        // The follower is not there yet.
-        assert!(!resume(BTreeSet::new()).await);
+    /// Ship one row of this many bytes. Returns the last confirmed sequence.
+    async fn ship(&self, txid: u64, bytes: usize) -> Option<u64> {
+        let mut row = row(txid, txid);
+        row.resize(row.len().max(bytes), 0);
+        let entry = ShipEntry {
+            cell: "c".into(),
+            epoch: 1,
+            txid,
+            bytes: row,
+        };
+        self.shipper.ship_batch(vec![entry], 0).await.last_seq()
+    }
 
-        fleet
-            .network
-            .0
-            .lock()
-            .unwrap()
-            .insert("n1:1".into(), listening);
-        assert!(resume(live.clone()).await);
-        assert_eq!(ship(3).await, Some(3));
-        let leader_name = "n0/g1".to_string();
-        let tail = follower
-            .tail(&TailReq {
-                leader: leader_name,
-            })
+    fn listening(&self, on: bool) {
+        let mut network = self.leader.fleet.network.0.lock().unwrap();
+        if on {
+            network.insert("n1:1".into(), ("n1".into(), self.follower.clone()));
+        } else {
+            network.remove("n1:1");
+        }
+    }
+
+    /// One pass after the bucket has taken nothing for long. `live` is whether
+    /// the follower has a lease.
+    async fn resume(&self, live: bool) -> bool {
+        let live = live.then(|| ("n1".to_string(), "n1:1".to_string()));
+        let manager = &self.leader.manager;
+        *manager.epoch_blocked_since.lock().unwrap() = Some(0);
+        let transition = manager.live_log.lock().await;
+        manager
+            .resume_blocked_epoch(&self.shipper, &live.into_iter().collect(), &transition)
             .await;
-        let tail = tail.unwrap();
+        self.shipper.is_active()
+    }
+
+    fn kept(&self) -> usize {
+        self.shipper.unconfirmed.lock().unwrap().len()
+    }
+}
+
+/// A bucket that refuses rows holds back a new epoch. The old one goes on, and
+/// the follower gets the batch it missed before the next, or it refuses that.
+/// An epoch that a fold has ended stays ended.
+#[test]
+fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
+    run(async {
+        let outage = Outage::new().await;
+        assert_eq!(outage.ship(1, 0).await, Some(1));
+        outage.listening(false);
+        assert_eq!(outage.ship(2, 0).await, None);
+        assert!(!outage.shipper.is_active());
+        assert_eq!(outage.kept(), 1);
+        // The follower is not there yet.
+        assert!(!outage.resume(false).await);
+
+        outage.listening(true);
+        assert!(outage.resume(true).await);
+        assert_eq!(outage.kept(), 0);
+        assert_eq!(outage.ship(3, 0).await, Some(3));
+        let leader = "n0/g1".to_string();
+        let tail = outage.follower.tail(&TailReq { leader }).await.unwrap();
         assert!(tail.range.complete);
         let txids: Vec<u64> = tail.entries.iter().map(|entry| entry.txid).collect();
         assert_eq!(txids, [1, 2, 3]);
 
-        shipper.retire("a fold declared a loss");
-        assert!(!resume(live.clone()).await);
+        outage.shipper.retire("a fold declared a loss");
+        assert!(!outage.resume(true).await);
+    });
+}
+
+/// A follower that lives and takes nothing, on a full disk for example, must
+/// not cost the leader one more copy of the rows with every attempt.
+#[test]
+fn attempts_to_resume_that_fail_keep_no_more_rows() {
+    run(async {
+        let outage = Outage::new().await;
+        outage.listening(false);
+        assert_eq!(outage.ship(1, 0).await, None);
+        for txid in 2..=20 {
+            assert!(!outage.resume(true).await);
+            // The ship loop captures again whatever nobody has confirmed.
+            assert_eq!(outage.ship(txid, 0).await, None);
+        }
+        assert_eq!(outage.kept(), 1);
+        outage.listening(true);
+        assert!(outage.resume(true).await);
+        assert_eq!((outage.kept(), outage.ship(21, 0).await), (0, Some(2)));
+    });
+}
+
+/// Rows over the limit are not kept through an outage. The epoch ends with
+/// them, because the follower would refuse whatever comes after the gap.
+#[test]
+fn an_epoch_with_too_many_unconfirmed_rows_ends() {
+    run(async {
+        let outage = Outage::new().await;
+        outage.listening(false);
+        assert_eq!(outage.ship(1, MAX_UNCONFIRMED_BYTES + 1).await, None);
+        outage.listening(true);
+        assert!(!outage.resume(true).await);
+        assert_eq!(outage.kept(), 0);
+        assert!(!outage.resume(true).await);
+        assert_eq!(outage.ship(2, 0).await, None);
     });
 }

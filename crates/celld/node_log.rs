@@ -3090,14 +3090,55 @@ impl FleetShipper {
     /// still hold every row that this epoch acknowledged, and the ship loop
     /// sends the later rows again. First come the batches that nobody
     /// confirmed, with their old sequences: a follower that has one of them
-    /// takes it for a duplicate, and one that has not gets no gap. The caller
-    /// saw no round outstanding, and the lanes keep the order.
-    fn resume(&self) {
-        let unconfirmed: Vec<_> = self.unconfirmed.lock().unwrap().values().cloned().collect();
-        for req in unconfirmed {
-            drop(self.send(req));
+    /// takes it for a duplicate, and one that has not gets no gap.
+    ///
+    /// The epoch stays out of service until every follower has confirmed all of
+    /// them. So an attempt that fails sends one batch and keeps no more rows
+    /// than before. The caller saw no round outstanding.
+    async fn resume(&self) -> bool {
+        let view = self.view();
+        loop {
+            let next = self.unconfirmed.lock().unwrap().values().next().cloned();
+            let Some(req) = next else { break };
+            let (Some(first), Some(last)) = (req.entries.first(), req.entries.last()) else {
+                return false;
+            };
+            let (first, last) = (first.seq, last.seq);
+            if !log_tier::ack_fleet_allowed(&view, &answers(self.send(req)).await, last) {
+                return false;
+            }
+            self.unconfirmed.lock().unwrap().remove(&first);
         }
         self.degraded.store(false, Ordering::SeqCst);
+        // A fold can end the epoch meanwhile.
+        if self.retired.load(Ordering::SeqCst) {
+            self.degraded.store(true, Ordering::SeqCst);
+        }
+        self.is_active()
+    }
+
+    fn view(&self) -> log_tier::LeaderView {
+        log_tier::LeaderView {
+            epoch: self.epoch,
+            ensemble: self.record.ensemble.clone(),
+        }
+    }
+
+    /// End the epoch when the batches that nobody confirmed are too large to
+    /// keep. It cannot resume without them.
+    fn retire_if_too_large(&self) {
+        let mut unconfirmed = self.unconfirmed.lock().unwrap();
+        let entries = unconfirmed.values().flat_map(|req| &req.entries);
+        let bytes: usize = entries.map(|entry| entry.bytes.len()).sum();
+        if bytes > MAX_UNCONFIRMED_BYTES {
+            unconfirmed.clear();
+            self.retired.store(true, Ordering::SeqCst);
+            warn!(
+                epoch = self.epoch,
+                bytes,
+                "too many unconfirmed rows to keep; no fleet acks until the bucket takes rows"
+            );
+        }
     }
 
     async fn post_append(&self, member: &Member, req: &AppendReq) -> AppendSend {
@@ -3113,6 +3154,19 @@ impl FleetShipper {
 /// it resumes instead. A healthy bucket takes them within a flush or two, and
 /// a write waits ten seconds for its proof.
 const RESUME_AFTER_MS: u64 = 3_000;
+
+/// The most that a degraded ensemble keeps of the batches that nobody confirmed,
+/// for the whole outage. They come from the few rounds that were in flight, but
+/// one round can hold everything that waited for it.
+const MAX_UNCONFIRMED_BYTES: usize = 64 << 20;
+
+/// What each follower confirmed of one batch.
+async fn answers(
+    receivers: Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>>,
+) -> BTreeMap<String, u64> {
+    let answers = futures_util::future::join_all(receivers).await;
+    answers.into_iter().flatten().flatten().collect()
+}
 
 /// One member's answer to one append POST, classified for the health
 /// ledger: a parsed response, a protocol-level incapability (route
@@ -4154,10 +4208,7 @@ impl FleetShipper {
         let unconfirmed = self.unconfirmed.clone();
         unconfirmed.lock().unwrap().insert(first, req.clone());
         let receivers = self.send(req);
-        let view = log_tier::LeaderView {
-            epoch: self.epoch,
-            ensemble: self.record.ensemble.clone(),
-        };
+        let view = self.view();
         let activated = self.activated.clone();
         let degraded = self.degraded.clone();
         let live_log = self.live_log.clone();
@@ -4168,12 +4219,7 @@ impl FleetShipper {
             // member must confirm a contiguous end at or past the batch — a
             // member that refused, errored, or answered short is a failed
             // batch.
-            let ends: BTreeMap<String, u64> = futures_util::future::join_all(receivers)
-                .await
-                .into_iter()
-                .flatten()
-                .flatten()
-                .collect();
+            let ends = answers(receivers).await;
             if log_tier::ack_fleet_allowed(&view, &ends, last) {
                 unconfirmed.lock().unwrap().remove(&first);
                 // The activation fence: before the epoch's first fleet ack
@@ -6403,7 +6449,7 @@ impl NodeLogManager {
     /// barrier: nothing of its fragments is abandoned. The followers must be at
     /// the same addresses, and the record must still name this epoch, because a
     /// failed write of a newer one can be under way.
-    fn resume_blocked_epoch(
+    async fn resume_blocked_epoch(
         &self,
         current: &FleetShipper,
         live: &BTreeSet<(String, String)>,
@@ -6415,6 +6461,10 @@ impl NodeLogManager {
             || current.outstanding.load(Ordering::SeqCst) > 0
             || current.retired.load(Ordering::SeqCst)
         {
+            return;
+        }
+        current.retire_if_too_large();
+        if current.retired.load(Ordering::SeqCst) {
             return;
         }
         let recorded = transition
@@ -6434,7 +6484,13 @@ impl NodeLogManager {
         }
         *self.epoch_blocked_since.lock().unwrap() = None;
         self.health.lock().unwrap().reset();
-        current.resume();
+        if !current.resume().await {
+            warn!(
+                epoch = current.epoch,
+                "a follower does not take the rows of the log epoch; trying again"
+            );
+            return;
+        }
         warn!(
             event = "log_ensemble_resumed",
             epoch = current.epoch,
@@ -6547,7 +6603,8 @@ impl NodeLogManager {
                     current.outstanding.load(Ordering::SeqCst) > 0,
                     self.ltx.all_fragment_rows_tiered(),
                 ) {
-                    self.resume_blocked_epoch(&current, &live, &transition);
+                    self.resume_blocked_epoch(&current, &live, &transition)
+                        .await;
                     return Ok(());
                 }
                 *self.epoch_blocked_since.lock().unwrap() = None;

@@ -193,8 +193,9 @@ A slow or failed append takes the ensemble out of service, and a new one opens
 once the bucket holds every row of the old one. If the bucket does not take rows
 for three seconds, for example in an outage, the node goes on with the same
 followers instead, and first sends again what they did not confirm. All of them
-must be live at their old addresses. Otherwise no write is acknowledged until
-the bucket takes rows again.
+must be live at their old addresses and confirm those rows, of which the node
+keeps at most 64 MiB in memory. Otherwise no write is acknowledged until the
+bucket takes rows again.
 
 ### The takeover recovery gate
 
