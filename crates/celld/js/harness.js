@@ -2136,7 +2136,10 @@ class DurableObjectId {
 globalThis.DurableObjectRoutingError = class DurableObjectRoutingError
   extends Error {
   constructor(detail = {}) {
-    super("The Durable Object owner is currently unreachable");
+    super(detail.answerLost
+      ? "The connection to the Durable Object owner broke before the answer; " +
+        "whether the call ran is not known"
+      : "The Durable Object owner is currently unreachable");
     this.name = "DurableObjectRoutingError";
     this.code = "owner_unreachable";
     this.retryable = true;

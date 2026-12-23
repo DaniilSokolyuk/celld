@@ -58,7 +58,7 @@ export default {
     }
     const value = url.searchParams.get("rpc");
     if (value === null) return stub.fetch(request);
-    return stub.add(value).then(
+    return stub.add(value, url.searchParams.has("stay")).then(
       (rows) => new Response(rows),
       (error) => new Response(error.message, { status: 500 }),
     );
@@ -77,8 +77,9 @@ export class Room extends DurableObject {
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS kept (value TEXT)");
   }
-  add(value) {
+  async add(value, stay) {
     this.sql.exec("INSERT INTO kept VALUES (?)", value);
+    if (stay) await new Promise(() => setTimeout(() => {}, 1e6));
     const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
     return rows.map((row) => row.value).join();
   }
@@ -104,6 +105,8 @@ export class Room extends DurableObject {
     const after = params.get("after");
     if (after) setTimeout(() => this.sql.exec("INSERT INTO kept VALUES (?)", after), 200);
     if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
+    // The write is done, and the answer does not come.
+    if (params.has("stay")) await new Promise(() => setTimeout(() => {}, 1e6));
     const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
     return new Response(rows.map((row) => row.value).join());
   }
@@ -418,6 +421,15 @@ impl Node {
     /// A success with other rows is a lost write.
     async fn assert_rows(&self, cell: usize, rows: &str) {
         assert_eq!(self.rows(cell).await, rows, "cell {cell}");
+    }
+
+    /// Read a cell until it shows these rows.
+    async fn assert_rows_within(&self, cell: usize, rows: &str) {
+        let started = Instant::now();
+        while self.get(&format!("/{cell}")).await.unwrap().1 != rows {
+            assert!(started.elapsed() < Duration::from_secs(20), "cell {cell}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Read a cell until it answers. An error is a cell that is still being
@@ -2601,4 +2613,91 @@ async fn stop_under_writes(durability: &str, every_ms: u64) {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(answered > 10, "only {answered} writes were answered");
+}
+
+/// The owner of a cell runs a write and is killed before it answers. The node
+/// that sent it cannot know that, so it must not send the write again, and its
+/// caller has to hear so.
+#[test]
+fn a_write_of_a_killed_node_does_not_run_twice() {
+    run(async {
+        for kind in ["put", "rpc"] {
+            let root = tempfile::tempdir().unwrap();
+            let store = deploy(root.path()).await;
+            // The leases end only when the test says so.
+            let env = [("CELLD_DURABILITY", "bucket"), ("CELLD_TTL_MS", "300000")];
+            let start = |name| Node::start_with(root.path(), name, &env);
+            let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+            assert_eq!(owner.get("/0").await.unwrap().0, 200);
+            // This leaves an open tunnel between the nodes.
+            let reply = caller.get(&format!("/0?{kind}=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+
+            let write = tokio::spawn({
+                let url = format!("http://{}/0?{kind}=b&stay", caller.address);
+                let sent = caller.client.get(url).send();
+                async move {
+                    match sent.await {
+                        Ok(reply) => (reply.status().as_u16(), reply.text().await.unwrap()),
+                        // The write runs again somewhere, and stays there.
+                        Err(error) => (0, error.to_string()),
+                    }
+                }
+            });
+            // The owner shows the row when the bucket has it.
+            owner.assert_rows_within(0, "a,b").await;
+            // The other node can take the cell as soon as the owner is gone.
+            store.end_lease("owner", 0);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            owner.kill().await;
+
+            let (status, said) = write.await.unwrap();
+            caller.assert_rows(0, "a,b").await;
+            assert_eq!(status, 500, "{kind}: {said}");
+            assert!(said.contains("not known"), "{kind}: {said}");
+        }
+    });
+}
+
+/// The tunnels to a node that was killed are of no use, and the requests that
+/// find them must not notice. The node has the same address as before.
+#[test]
+fn a_node_that_starts_again_is_reached_at_once() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let internal = free().local_addr().unwrap().to_string();
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_INTERNAL_ADDR", internal.as_str()),
+        ];
+        let caller = Node::start_with(root.path(), "caller", &env[..1]).await;
+        let mut owner = Node::start_with(root.path(), "owner", &env).await;
+        for cell in 0..8 {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
+        for turn in 0..2 {
+            // Eight requests at once leave eight tunnels.
+            for (kind, value) in [("put", "p"), ("rpc", "r")] {
+                let paths = (0..8).map(|cell| format!("/{cell}?{kind}={value}{turn}"));
+                let calls = paths.map(|path| {
+                    let caller = &caller;
+                    async move { caller.get(&path).await.unwrap() }
+                });
+                for reply in futures_util::future::join_all(calls).await {
+                    assert_eq!(reply.0, 200, "turn {turn}, {kind}: {}", reply.1);
+                }
+            }
+            owner.kill().await;
+            owner = Node::start_with(root.path(), "owner", &env).await;
+            for cell in 0..8 {
+                assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+            }
+        }
+        let rows = (0..2).map(|turn| format!("p{turn},r{turn}"));
+        caller
+            .assert_rows(0, &rows.collect::<Vec<_>>().join(","))
+            .await;
+    });
 }

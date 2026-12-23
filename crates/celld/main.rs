@@ -437,6 +437,7 @@ fn owner_unreachable(scope: &str, owner: &str, source: anyhow::Error) -> anyhow:
     let detail = serde_json::json!({
         "scope": scope,
         "owner": owner,
+        "answerLost": source.is::<peer_tunnel::AnswerLost>(),
     });
     source.context(format!("{DURABLE_OBJECT_ROUTING_ERROR_MARKER}{detail}"))
 }
