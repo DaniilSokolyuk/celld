@@ -48,8 +48,15 @@ import { DurableObject } from "cloudflare:workers";
 
 export default {
   fetch(request, env) {
-    const [, room] = new URL(request.url).pathname.split("/");
-    return env.ROOM.get(env.ROOM.idFromName(room)).fetch(request);
+    const url = new URL(request.url);
+    const [, room] = url.pathname.split("/");
+    const stub = env.ROOM.get(env.ROOM.idFromName(room));
+    const value = url.searchParams.get("rpc");
+    if (value === null) return stub.fetch(request);
+    return stub.add(value).then(
+      (rows) => new Response(rows),
+      (error) => new Response(error.message, { status: 500 }),
+    );
   },
 };
 
@@ -64,6 +71,11 @@ export class Room extends DurableObject {
     super(state, env);
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS kept (value TEXT)");
+  }
+  add(value) {
+    this.sql.exec("INSERT INTO kept VALUES (?)", value);
+    const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
+    return rows.map((row) => row.value).join();
   }
   async fetch(request) {
     const params = new URL(request.url).searchParams;
@@ -1312,5 +1324,33 @@ fn a_pod_that_stops_waits_for_a_leader_that_answers_during_its_boot() {
             first.assert_rows(cell, "a").await;
         }
         assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
+/// A call to a cell of another node can run there and lose the proof that its
+/// write is kept. The caller has to hear that, not a bare 500: only then it
+/// knows that calling again can write twice.
+#[test]
+fn a_caller_hears_that_the_fate_of_its_write_is_not_known() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [("CELLD_DURABILITY", "bucket")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        assert_eq!(owner.get("/0?rpc=a").await.unwrap(), (200, "a".into()));
+        assert_eq!(caller.get("/0?rpc=b").await.unwrap(), (200, "a,b".into()));
+
+        // The write is in the database of the owner, and the bucket refuses it.
+        store.refuse_cells();
+        let (reply, _) = tokio::join!(caller.get("/0?rpc=c"), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            owner.stop().await
+        });
+        let (status, said) = reply.unwrap();
+        println!("{status} {said}");
+        assert_eq!(status, 500, "{said}");
+        assert!(said.contains("durability unproven"), "{said}");
+        assert!(said.contains("is not known"), "{said}");
     });
 }
