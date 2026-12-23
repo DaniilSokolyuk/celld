@@ -37,10 +37,7 @@ impl LogTransport for Network {
                 "/peer/log/append" => {
                     serde_json::to_vec(&store.append(decode_append(&body)?).await)?
                 }
-                "/peer/log/tail" => {
-                    let request: TailWireReq = serde_json::from_slice(&body)?;
-                    request.encode_response(&store.tail(&request.request).await?)?
-                }
+                "/peer/log/tail" => store.answer_tail(&serde_json::from_slice(&body)?).await?,
                 SESSION_PATH => match store.session() {
                     Some(session) => serde_json::to_vec(&SessionResp {
                         session: session.into(),
@@ -1260,8 +1257,7 @@ async fn celld_node(node: &str, key: [u8; 32], store: Arc<FollowerStore>) -> Str
                 serde_json::to_vec(&seal.unwrap()).unwrap()
             } else {
                 let request: TailWireReq = serde_json::from_slice(&body).unwrap();
-                let tail = store.tail(&request.request).await.unwrap();
-                request.encode_response(&tail).unwrap()
+                store.answer_tail(&request).await.unwrap()
             };
             (200, true, answer)
         }
@@ -1695,7 +1691,11 @@ fn a_blocked_epoch_resumes_behind_the_batch_that_was_lost() {
         assert_eq!(outage.kept(), 0);
         assert_eq!(outage.ship(3, 0).await, Some(3));
         let leader = "n0/g1".to_string();
-        let tail = outage.follower.tail(&TailReq { leader }).await.unwrap();
+        let request = TailWireReq::ranged(TailReq { leader });
+        let tail = outage.follower.answer_tail(&request).await.unwrap();
+        let TailReply::Ranged(tail) = decode_tail_resp(&tail).unwrap() else {
+            panic!("a whole tail was asked for");
+        };
         assert!(tail.range.complete);
         let txids: Vec<u64> = tail.entries.iter().map(|entry| entry.txid).collect();
         assert_eq!(txids, [1, 2, 3]);
@@ -1969,5 +1969,73 @@ fn an_append_reads_the_directory_only_when_the_bucket_took_rows() {
         assert_eq!(batches(), 9);
         append(&follower, 10, 7, 10).await;
         assert_eq!(batches(), 3);
+    });
+}
+
+/// After a restart a seal reads the fragment once, and not again for the state,
+/// for the proof and for the tail. The tail then reads each row once.
+#[test]
+fn a_seal_after_a_restart_reads_the_fragment_once() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let (follower, _) = counted(&fleet);
+        const ROW: usize = 100_000;
+        for seq in 1..=10 {
+            append(&follower, seq, 0, ROW).await;
+        }
+        let (follower, disk) = counted(&fleet);
+        let leader = || "n0/g1".to_string();
+        let seal = SealReq {
+            leader: leader(),
+            epoch: 1,
+        };
+        let sealed = follower.seal(&seal).await.unwrap();
+        assert_eq!((sealed.fragment_epoch, sealed.end), (1, 10));
+        let read = disk.bytes.swap(0, Ordering::SeqCst);
+        assert!(read < 11 * ROW, "the seal read {read} bytes");
+
+        let request = TailWireReq::ranged(TailReq { leader: leader() });
+        let tail = follower.answer_tail(&request).await.unwrap();
+        assert!(matches!(
+            decode_tail_resp(&tail).unwrap(),
+            TailReply::Ranged(tail) if tail.range.complete && tail.entries.len() == 10
+        ));
+        let read = disk.bytes.swap(0, Ordering::SeqCst);
+        assert!(read < 11 * ROW, "the tail read {read} bytes");
+
+        // A second pass proves the disk again, because it can have failed since.
+        follower.seal(&seal).await.unwrap();
+        let read = disk.bytes.swap(0, Ordering::SeqCst);
+        assert!((10 * ROW..11 * ROW).contains(&read), "{read}");
+    });
+}
+
+/// These are the requests of older nodes, which know no other answer.
+#[test]
+fn an_older_node_gets_the_whole_tail_that_it_asks_for() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        acknowledge(&follower, &[1, 2, 3]).await;
+        let ask = |request: &str| {
+            let request = serde_json::from_str(request).unwrap();
+            let follower = follower.clone();
+            async move { decode_tail_resp(&follower.answer_tail(&request).await.unwrap()) }
+        };
+        let rows = |entries: &[Entry]| entries.iter().map(|entry| entry.txid).collect::<Vec<_>>();
+        match ask(r#"{"leader":"n0/g1","tail_format":2}"#).await.unwrap() {
+            TailReply::Ranged(tail) => {
+                assert!(tail.range.complete);
+                assert_eq!((tail.range.base, tail.range.end), (0, 3));
+                assert_eq!(rows(&tail.entries), [1, 2, 3]);
+            }
+            _ => panic!("not the ranged layout"),
+        }
+        match ask(r#"{"leader":"n0/g1"}"#).await.unwrap() {
+            TailReply::Legacy { entries } => assert_eq!(rows(&entries), [1, 2, 3]),
+            _ => panic!("not the legacy layout"),
+        }
     });
 }

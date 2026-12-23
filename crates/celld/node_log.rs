@@ -1064,6 +1064,13 @@ pub fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
     out.extend_from_slice(&entry.bytes);
 }
 
+/// The size of these entries on the wire. A buffer that grows instead holds a
+/// large batch twice while it moves.
+fn encoded_len(entries: &[Entry]) -> usize {
+    let one = |entry: &Entry| 34 + entry.cell.len() + entry.bytes.len();
+    entries.iter().map(one).sum()
+}
+
 fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
     if take(buf, 4, "entry magic")? != ENTRY_MAGIC {
         return Err(anyhow!("log wire: bad entry magic"));
@@ -1084,7 +1091,7 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
 }
 
 pub fn encode_append(req: &AppendReq) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(encoded_len(&req.entries) + 64 + req.leader.len());
     out.extend_from_slice(APPEND_MAGIC);
     out.extend_from_slice(&(req.leader.len() as u16).to_le_bytes());
     out.extend_from_slice(req.leader.as_bytes());
@@ -1127,20 +1134,6 @@ fn decode_entries(buf: &mut &[u8], what: &str) -> anyhow::Result<Vec<Entry>> {
         return Err(anyhow!("log wire: trailing bytes after {what}"));
     }
     Ok(entries)
-}
-
-pub fn encode_tail_resp(resp: &TailResp) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(TAIL_MAGIC);
-    out.extend_from_slice(&resp.range.fragment_epoch.to_le_bytes());
-    out.extend_from_slice(&resp.range.base.to_le_bytes());
-    out.extend_from_slice(&resp.range.end.to_le_bytes());
-    out.push(u8::from(resp.range.complete));
-    out.extend_from_slice(&(resp.entries.len() as u32).to_le_bytes());
-    for entry in &resp.entries {
-        encode_entry(entry, &mut out);
-    }
-    out
 }
 
 pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
@@ -1305,34 +1298,6 @@ impl TailWireReq {
             tail_format: TailFormat::Ranged,
         }
     }
-
-    pub fn encode_response(&self, response: &TailResp) -> anyhow::Result<Vec<u8>> {
-        match self.tail_format {
-            TailFormat::Ranged => Ok(encode_tail_resp(response)),
-            TailFormat::Legacy => {
-                // A legacy reader cannot see an incomplete range or an absent
-                // fragment epoch. Stripping that evidence into a successful
-                // entries-only response would revive silent partial recovery.
-                anyhow::ensure!(
-                    response.range.fragment_epoch != 0
-                        && response.range.complete
-                        && tail_covers_sealed_range(
-                            response.range.base,
-                            response.range.end,
-                            &response.entries,
-                        ),
-                    "log wire: legacy tail cannot certify the retained range"
-                );
-                let mut out = Vec::new();
-                out.extend_from_slice(LEGACY_TAIL_MAGIC);
-                out.extend_from_slice(&(response.entries.len() as u32).to_le_bytes());
-                for entry in &response.entries {
-                    encode_entry(entry, &mut out);
-                }
-                Ok(out)
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1398,7 +1363,7 @@ struct LoadedFollowerState {
 fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
     use sha2::Digest as _;
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(encoded_len(entries) + 40 + COMMITTED_BATCH_DIGEST_LEN);
     out.extend_from_slice(COMMITTED_BATCH_MAGIC);
     out.extend_from_slice(&state.fragment_epoch.to_le_bytes());
     out.extend_from_slice(&state.base.to_le_bytes());
@@ -1452,6 +1417,11 @@ pub struct FollowerStore {
     /// batch or a gap between valid batches. Keep that evidence beside the
     /// recovered state, so an empty recovered range cannot certify completeness.
     logs: Mutex<HashMap<String, LoadedFollowerState>>,
+    /// Where the rows of a fragment lie, for the followers that a tail or a
+    /// seal has read.
+    fragments: Mutex<HashMap<String, Arc<fragment::Fragment>>>,
+    /// The most that a tail reads at once, unless it is one row.
+    piece_bytes: usize,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
@@ -1482,6 +1452,13 @@ impl FollowerStore {
             bucket,
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
+            fragments: Default::default(),
+            // One row at a time, so that the unit tests cross pieces.
+            piece_bytes: if cfg!(test) {
+                1
+            } else {
+                fragment::TAIL_PIECE_BYTES
+            },
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             heard: Default::default(),
@@ -1664,22 +1641,15 @@ impl FollowerStore {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        // Use one directory observation for both recovery and its evidence.
-        // A second scan could lose the invalid or later file that explains why
-        // recovery stopped, then certify the shortened state as complete.
-        let batch_scan = self.scan_committed_batches(leader)?;
-        let state = self.recover_committed_state(seed, &batch_scan.batches);
-        self.logs.lock().unwrap().insert(
-            leader.to_string(),
-            LoadedFollowerState {
-                state,
-                disk_recovery_gap: batch_scan.recovery_gap(state),
-            },
-        );
-        Ok(state)
+        let loaded = self.recover_from_disk(leader, seed)?;
+        self.logs.lock().unwrap().insert(leader.to_string(), loaded);
+        Ok(loaded.state)
     }
 
     fn cache_state(&self, leader: &str, state: FollowerState) {
+        if state.base == state.end {
+            self.fragments.lock().unwrap().remove(leader);
+        }
         let mut logs = self.logs.lock().unwrap();
         let disk_recovery_gap = logs.get(leader).and_then(|loaded| {
             let gap = loaded.disk_recovery_gap?;
@@ -1978,7 +1948,7 @@ impl FollowerStore {
         // The truncate folds into the commit file's state. The watermark is
         // monotone per lane, so the burst's newest value is what applying
         // each frame's in turn would leave — capped below the burst's first
-        // accepted sequence, because `decode_committed_batch` rejects a
+        // accepted sequence, because `read_batch` rejects a
         // file whose first entry is at or below its base, and a later
         // frame's watermark can cover an earlier frame's range once the
         // bucket proves it mid-burst. The rest of the truncation arrives
@@ -2104,6 +2074,7 @@ impl FollowerStore {
     pub async fn seal(&self, req: &SealReq) -> anyhow::Result<SealResp> {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
+        let just_read = !self.logs.lock().unwrap().contains_key(&req.leader);
         let state = self.load(&req.leader)?;
         let mut log = log_tier::FollowerLog {
             fragment_epoch: state.fragment_epoch,
@@ -2125,15 +2096,7 @@ impl FollowerStore {
         // ignores the newer range fields. The actual epoch travels
         // separately so a new caller can still gather the readable prefix
         // and classify the incomplete fragment conclusively.
-        let tail = self.read_tail(&TailReq {
-            leader: req.leader.clone(),
-        })?;
-        let range = tail.range;
-        let retained_complete = range.fragment_epoch == state.fragment_epoch
-            && range.base == state.base
-            && range.end == end
-            && range.complete
-            && tail_covers_sealed_range(range.base, range.end, &tail.entries);
+        let retained_complete = end == state.end && self.prove(&req.leader, state, just_read)?;
         if !retained_complete {
             warn!(
                 leader = req.leader,
@@ -2360,6 +2323,8 @@ impl LogTransport for SignedPeerTransport {
             }
             crate::peer_auth::validate_response(response.headers())?;
             let mut answer = Vec::new();
+            // A buffer that grows holds a large answer twice while it moves.
+            let _ = answer.try_reserve_exact(response.content_length().unwrap_or(0) as usize);
             while let Some(bytes) = crate::asyncrt::timeout(PEER_PROGRESS_TIMEOUT, response.chunk())
                 .await
                 .map_err(|_| anyhow!("the answer stalled after {} bytes", answer.len()))??
