@@ -486,6 +486,11 @@ pub enum Message {
     /// bounded by the drain deadline, so a wedged store still cannot hold
     /// the exit hostage.
     ReleaseAll,
+    /// The first step of a stop that hands off: start no alarm any more. The
+    /// shell then waits for `DrainStatus::running_alarms`.
+    HoldAlarms {
+        unwaited_classes: Vec<String>,
+    },
     /// Give up to `cells` idle cells to the fleet. The balancing loop sends
     /// this after it has confirmed from the leases that this node is the
     /// densest and a peer has room.
@@ -684,6 +689,8 @@ pub struct DrainStatus {
     /// Monotonic ownership acknowledgements. A progressing handoff can
     /// take longer than one stall interval when the node owns many cells.
     pub handed_off: u64,
+    /// Alarm handlers, crons among them, that a stop waits for.
+    pub running_alarms: usize,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -2998,6 +3005,9 @@ impl Actor {
                 self.drive(Event::WorkerRequest { request }, out);
             }
             Message::ReleaseAll => self.drive(Event::ReleaseAll, out),
+            Message::HoldAlarms { unwaited_classes } => {
+                self.drive(Event::HoldAlarms { unwaited_classes }, out)
+            }
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
             Message::GenerationChanged {
@@ -3022,6 +3032,7 @@ impl Actor {
                     releasing: self.state.releasing(),
                     adopting: self.state.adopting(),
                     handed_off: self.state.handed_off(),
+                    running_alarms: self.state.running_alarms(),
                 });
             }
             Message::ResidentEpoch { cell, reply } => {

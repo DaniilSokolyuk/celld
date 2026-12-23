@@ -172,17 +172,32 @@ pub async fn run_periodic(
     node: String,
     actor: tokio::sync::mpsc::UnboundedSender<crate::actor::Message>,
     tick_ms: u64,
+    leaving: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    tokio::join!(
-        run_due_scans(
-            bucket.clone(),
-            ownership.clone(),
-            node.clone(),
-            actor.clone(),
-            tick_ms
-        ),
-        run_cleanup(bucket, ownership, node, actor, tick_ms),
-    );
+    // A node that leaves starts no alarm. It must not hold the waker role
+    // either while it waits for a handler, so that another node can take it.
+    let leaves = async {
+        while !leaving.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::asyncrt::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let scans = async {
+        tokio::join!(
+            run_due_scans(
+                bucket.clone(),
+                ownership.clone(),
+                node.clone(),
+                actor.clone(),
+                tick_ms
+            ),
+            run_cleanup(bucket, ownership, node, actor, tick_ms),
+        )
+    };
+    crate::asyncrt::select_biased! {
+        "a stop ends the scans";
+        _ = leaves => {},
+        _ = scans => {},
+    }
 }
 
 async fn run_cleanup(

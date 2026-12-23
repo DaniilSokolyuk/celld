@@ -61,10 +61,14 @@ which never waits for a retry, so a schedule faster than the
 backoff never retries. `controller.noRetry()` stops the retries.
 
 A run can also be cut: by the handler budget (`CELLD_HANDLER_BUDGET_S`, default
-300 seconds), a new deployment, or the end of its node. celld then runs it
-again for the same `controller.scheduledTime`, so make the handler idempotent.
-It gives the occurrence up after three cuts. A deployment that drops an
-expression also ends its retries.
+300 seconds), or by the end of its node. A node that stops gives a run 25
+seconds to finish, and [that time can be
+changed](../README.md#shut-down-and-roll-out-a-node). A new deployment gives it
+`CELLD_DEPLOY_MAX_AGE_S`, default 60 seconds, and the new schedule applies when
+the run has ended. celld runs a cut run again for the same
+`controller.scheduledTime`, so make the handler idempotent. It gives the
+occurrence up after three cuts. A deployment that drops an expression also ends
+its retries.
 
 After downtime, celld runs one missed occurrence and skips the rest. Read the
 interval from `controller.scheduledTime` to catch up in application code.
