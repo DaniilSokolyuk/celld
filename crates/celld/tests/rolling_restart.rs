@@ -859,7 +859,11 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
                 !log.contains("shutdown_handoff_stalled"),
                 "{stopped:?}\n{log}"
             );
-            assert_eq!(store.owned_by("first"), 0, "hangs: {hangs}");
+            assert_eq!(
+                store.owned_by("first"),
+                0,
+                "hangs: {hangs}, {stopped:?}\n{log}"
+            );
             if let Some(stranger) = stranger {
                 stranger.abort();
             } else {
@@ -871,5 +875,190 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
             }
         };
         tokio::join!(stop_beside(true), stop_beside(false));
+    });
+}
+
+/// Write to every cell through `leader` while the bucket takes no rows, so
+/// that each write is in the log of `leader` and on its follower alone. The
+/// bucket is no proof here, so only a success is a promise.
+async fn promise_through_the_log(store: &Store, leader: &Node) -> Vec<usize> {
+    store.refuse_rows();
+    let mut promised = Vec::new();
+    for cell in 0..CELLS {
+        let reply = leader.get(&format!("/{cell}?put=a")).await.unwrap();
+        if reply.0 == 200 {
+            promised.push(cell);
+        }
+    }
+    assert!(promised.len() > CELLS / 2, "only {promised:?} were written");
+    assert_eq!(store.count("%.ltx%"), 0);
+    promised
+}
+
+/// The first node acknowledged writes that only the second one has, and dies.
+/// The bucket works again.
+async fn dead_leader(root: &Path, env: &[(&str, &str)]) -> (Store, Node, Vec<usize>) {
+    let store = deploy(root).await;
+    let start = |name| Node::start_with(root, name, env);
+    let (first, second) = tokio::join!(start("first"), start("second"));
+    first.wait_for("fleet acks enabled").await;
+    let promised = promise_through_the_log(&store, &first).await;
+    first.kill().await;
+    store.accept_rows();
+    (store, second, promised)
+}
+
+/// Stop a pod, which takes its disk with it. Returns its log and how long the
+/// stop took.
+async fn stop_pod(root: &Path, name: &str, node: Node) -> (String, Duration) {
+    let started = Instant::now();
+    let log = node.stop().await;
+    let took = started.elapsed();
+    std::fs::remove_dir_all(root.join(name)).unwrap();
+    (log, took)
+}
+
+/// A slow test machine must not evict the only follower. The stop bound is the
+/// default one.
+const POD: [(&str, &str); 2] = [
+    ("CELLD_LOG_EVICT_BACKSTOP_MS", "30000"),
+    ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+];
+
+/// A pod dies without a drain and the rolling update goes on: its successor
+/// has another name and an empty disk, and as soon as that one is ready, the
+/// other pod is stopped too. It held the last copy of the dead pod's writes.
+/// The successor is not ready before the bucket has them.
+#[test]
+fn a_new_pod_is_not_ready_while_a_dead_log_needs_another_pod() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (store, second, promised) = dead_leader(root.path(), &POD).await;
+        let third = Node::start_with(root.path(), "third", &POD).await;
+        // No drain of the second one: its disk goes at once.
+        second.kill().await;
+        std::fs::remove_dir_all(root.path().join("second")).unwrap();
+        for cell in promised {
+            third.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0);
+    });
+}
+
+/// Nobody waits for the readiness of the successor: the stop itself recovers
+/// the log of the dead pod before it takes the last copy away.
+#[test]
+fn a_pod_that_stops_recovers_the_dead_log_that_needs_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (store, second, promised) = dead_leader(root.path(), &POD).await;
+        let ungated = [&POD[..], &[("CELLD_READY_FLEET_GATE_MS", "0")]].concat();
+        let third = Node::start_with(root.path(), "third", &ungated).await;
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        assert!(took < Duration::from_secs(30), "{took:?}: {log}");
+        for cell in promised {
+            third.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
+/// The same, but the pod keeps running and only its container is restarted, as
+/// after an out-of-memory kill. The new process answers for its node while it
+/// waits to recover its own log, and it needs the other pod for that.
+#[test]
+fn a_pod_that_stops_waits_for_a_leader_that_restarts() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (store, second, promised) = dead_leader(root.path(), &POD).await;
+        let (first, (log, _)) = tokio::join!(
+            Node::start_with(root.path(), "first", &POD),
+            stop_pod(root.path(), "second", second)
+        );
+        for cell in promised {
+            first.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
+/// The lease of the dead pod outlives the stop bound, so nobody can recover its
+/// log in time. The stop ends within its bound and names the session.
+#[test]
+fn a_stop_that_leaves_the_last_copy_behind_says_so() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = [POD[0], ("CELLD_SHUTDOWN_TOTAL_MS", "5000")];
+        let (_store, second, _) = dead_leader(root.path(), &env).await;
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
+        assert!(line.is_some_and(|line| line.contains("first/")), "{log}");
+    });
+}
+
+/// A stop beside a leader that lives does not wait: the leader has its rows.
+#[test]
+fn a_pod_that_stops_does_not_wait_for_a_leader_that_lives() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let _store = deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, &POD);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        for cell in 0..CELLS {
+            assert_eq!(first.get(&format!("/{cell}?put=a")).await.unwrap().0, 200);
+        }
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        eprintln!("the stop took {took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}: {log}");
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+
+        // A clean stop seals the log, so the next pod is ready at once.
+        let third = start("third").await;
+        let (log, took) = stop_pod(root.path(), "first", first).await;
+        eprintln!("the stop took {took:?}");
+        assert!(log.contains("node-log close: sealed"), "{log}");
+        let started = Instant::now();
+        start("fourth").await;
+        eprintln!("ready after {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(6));
+        for cell in 0..CELLS {
+            third.assert_rows(cell, "a").await;
+        }
+    });
+}
+
+/// A log that nobody can recover for now holds the readiness of a new pod only
+/// until the deadline of the gate, and the log of the pod names the session.
+#[test]
+fn a_new_pod_does_not_wait_for_ever_for_a_dead_log() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let first = Node::start_with(root.path(), "first", &POD).await;
+        // The first node has no rows of the dead one, and the other follower
+        // can still come back, for longer than the gate.
+        let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
+        let record = serde_json::json!({
+            "node": "dead", "addr": "127.0.0.1:1", "expires_ms": 1,
+            "ownership_index_generation": "g1",
+            "log": { "state": "open", "epoch": 1, "ensemble": ["first", "gone"],
+                     "tiered": 0, "active": true },
+        });
+        let record = serde_json::to_vec(&record).unwrap();
+        bucket.put("nodes/dead.json", record).await.unwrap();
+
+        let env = [&POD[..], &[("CELLD_READY_FLEET_GATE_MS", "4000")]].concat();
+        let started = Instant::now();
+        let second = Node::start_with(root.path(), "second", &env).await;
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(4), "{took:?}");
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        second.wait_for("ready_with_an_open_log").await;
+        let log = second.log.lock().unwrap().clone();
+        let line = (log.lines()).find(|line| line.contains("ready_with_an_open_log"));
+        assert!(line.unwrap().contains("dead/g1"), "{log}");
+        first.kill().await;
     });
 }
