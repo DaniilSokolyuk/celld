@@ -3032,6 +3032,10 @@ const __currentActorEvent = () => {
 const __currentActorScope = () => __currentActorEvent()?.scope ?? "";
 const __beginActorEvent = (scope) => {
   __rpcSignalRefresh();
+  // `__sockets` caches the host's socket registry. A socket leaves the cache
+  // when it leaves the registry, whichever path closed it; until then
+  // getWebSockets() may still list it.
+  for (const id of __ws_take_released()) __sockets.delete(id);
   const event = { scope, context: String(__io_context_id()) };
   __actorEventStack.push(event);
   return event;
