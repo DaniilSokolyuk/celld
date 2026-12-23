@@ -471,13 +471,24 @@ pub(crate) enum RecoverMode {
 /// step of the gather and the upload. A cooperative beat cannot race the
 /// seal, and it is deterministic under the simulated clock.
 struct ClaimBeat {
-    last_mono_ms: u64,
+    due_mono_ms: u64,
 }
 
 impl ClaimBeat {
+    /// The next beat after one that was written just now.
     fn new() -> Self {
+        Self::left_at(Some(crate::ownership_store::now_ms()))
+    }
+
+    /// The next beat of a claim that an earlier pass of this node left. A
+    /// clock that stepped back makes it due at once.
+    fn left_at(claimed_ms: Option<u64>) -> Self {
+        let now = crate::ownership_store::now_ms();
+        let age = claimed_ms.and_then(|at| now.checked_sub(at));
+        let interval = RECOVERY_HEARTBEAT.as_millis() as u64;
+        let left = age.map_or(0, |age| interval.saturating_sub(age));
         Self {
-            last_mono_ms: mono_ms(),
+            due_mono_ms: mono_ms().saturating_add(left),
         }
     }
 }
@@ -5400,7 +5411,7 @@ impl NodeLogManager {
     /// An error means another node took the claim over because this one
     /// looked stale; the gather stops and the caller re-resolves.
     async fn beat_claim(&self, dead: &str, beat: &mut ClaimBeat) -> anyhow::Result<()> {
-        if mono_ms().saturating_sub(beat.last_mono_ms) < RECOVERY_HEARTBEAT.as_millis() as u64 {
+        if mono_ms() < beat.due_mono_ms {
             return Ok(());
         }
         let Some(folded) = read_record(&self.bucket, dead).await? else {
@@ -5421,7 +5432,7 @@ impl NodeLogManager {
             &folded.token,
         )
         .await?;
-        beat.last_mono_ms = mono_ms();
+        *beat = ClaimBeat::new();
         Ok(())
     }
 
@@ -5603,6 +5614,8 @@ impl NodeLogManager {
             // takeover of the claim by another node does not move it.
             let absent_is_gone = dead_wire.expires_ms.saturating_add(grace_ms) < now;
             let mut asks = self.follower_asks_of(dead);
+            // A member whose silence this node still counts.
+            let mut counting = false;
             for member in &record.ensemble {
                 self.beat_claim(dead, &mut beat).await?;
                 let lease = self.ownership.read_node_lease(member).await;
@@ -5610,10 +5623,12 @@ impl NodeLogManager {
                 let expired_long_ago = lease_past_grace(&lease, now, grace_ms, absent_is_gone);
                 let before = asked_before.get(member).copied();
                 // Silence: the store answered, and the member did not.
-                let silent = |asks: &mut FollowerAsks| {
+                let mut silent = |asks: &mut FollowerAsks| {
                     let counted = asks.silent(member, before, mono_ms());
                     self.silence_counted_ms.fetch_add(counted, Ordering::SeqCst);
-                    expired_long_ago && self.silence_of(asks, member) >= grace_ms
+                    let gone = expired_long_ago && self.silence_of(asks, member) >= grace_ms;
+                    counting |= !gone;
+                    gone
                 };
                 if lease_live {
                     asks.heard(member);
@@ -5802,12 +5817,24 @@ impl NodeLogManager {
                 false,
             ) {
                 log_tier::FoldVerdict::Fold => {}
-                log_tier::FoldVerdict::Refuse => anyhow::bail!(
-                    "node-log recovery for {dead}: no complete true witness among {:?} and \
-                     {inconclusive} member(s) undecided; refusing to seal while \
-                     member state remains unverified",
-                    record.ensemble
-                ),
+                log_tier::FoldVerdict::Refuse => {
+                    // The count of a silence takes about as long as a claim
+                    // lives without a heartbeat, and the next pass goes on with
+                    // it. Another node that took the claim over would count
+                    // from the start. Only a count ends by itself: a node that
+                    // waits for anything else lets the claim go stale, because
+                    // another one may reach what it cannot.
+                    if counting {
+                        let mut left = ClaimBeat::left_at(record.claimed_ms);
+                        self.beat_claim(dead, &mut left).await?;
+                    }
+                    anyhow::bail!(
+                        "node-log recovery for {dead}: no complete true witness among {:?} and \
+                         {inconclusive} member(s) undecided; refusing to seal while \
+                         member state remains unverified",
+                        record.ensemble
+                    )
+                }
                 log_tier::FoldVerdict::DeclareLoss => {
                     self.declare_epoch_loss(dead, &record, LossCause::Recovery)
                         .await?;
