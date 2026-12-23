@@ -71,6 +71,19 @@ pub struct IsolateLoad {
     /// The shell has stopped affiliating new work and is draining this
     /// isolate.
     pub retiring: bool,
+    /// The heap is fuller than placement may add to. The cells of an isolate
+    /// share its heap and fail together when one of them fills it, which a
+    /// count of cells cannot see.
+    pub heap_crowded: bool,
+}
+
+impl IsolateLoad {
+    /// Whether placement avoids this isolate while it has a choice. A heap
+    /// that is full before anything lives in it is full of the script, and
+    /// another isolate would be no emptier.
+    fn crowded(&self) -> bool {
+        self.heap_crowded && (self.cells > 0 || self.requests > 0)
+    }
 }
 
 /// Pool-wide limits, built once from configuration by the caller. The core
@@ -228,10 +241,14 @@ fn place_without_growing(load: &PoolLoad) -> Placement {
 ///
 /// Retiring isolates are skipped: the point of retiring one is that it stops
 /// taking new affiliations.
+///
+/// A crowded heap comes last: the pool grows instead while it may.
 pub fn place(load: &PoolLoad) -> Placement {
-    match load.live().min_by_key(|(_, l)| l.turns) {
-        // No isolate, or every one of them is draining.
-        None => Placement::Grow,
+    let roomy = load.live().filter(|(_, l)| !l.crowded());
+    match roomy.min_by_key(|(_, l)| l.turns) {
+        // No isolate, or every one of them is draining or crowded.
+        None if load.live_count() < load.limits.max_stateless => Placement::Grow,
+        None => place_without_growing(load),
         Some((id, l)) => {
             if l.turns >= load.limits.grow_at && load.live_count() < load.limits.max_stateless {
                 Placement::Grow
@@ -259,8 +276,8 @@ pub fn place(load: &PoolLoad) -> Placement {
 /// turns alone: an isolate running hot right now may still be the right home
 /// for a cell that will outlive the burst.
 ///
-/// Growth happens at `max_cells` rather than at a busy-ness threshold, and
-/// the ceiling is per-isolate for the reason in [`PoolLimits::max_cells`] —
+/// Growth happens at `max_cells` or at a crowded heap rather than at a
+/// busy-ness threshold, and the ceiling is per-isolate for the reason in [`PoolLimits::max_cells`] —
 /// too many cells in one heap is one OOM that takes all of them.
 ///
 /// There is no separate cell-isolate ceiling. The node-wide resident and RSS
@@ -283,7 +300,7 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
     // either way.
     match load
         .live()
-        .filter(|(_, l)| l.cells < load.limits.max_cells)
+        .filter(|(_, l)| l.cells < load.limits.max_cells && !l.crowded())
         .max_by_key(|(id, l)| (l.cells, std::cmp::Reverse(*id)))
     {
         // No isolate, or every one of them is draining.
