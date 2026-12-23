@@ -675,6 +675,16 @@ pub async fn calc_restore_plan<C: ReplicaClient>(client: &C, txid: TXID) -> Resu
     .await
 }
 
+/// The size of the database that `plan` restores, from the header of its newest
+/// object.
+pub async fn database_size<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> Result<u64> {
+    let newest = plan.last().ok_or(Error::TxNotAvailable)?;
+    let (min, max) = (newest.min_txid, newest.max_txid);
+    let header = client.read_range(newest.level, min, max, 0, ltx::HEADER_SIZE as u64);
+    let header = ltx::Header::parse(&header.await?)?;
+    Ok(u64::from(header.commit) * u64::from(header.page_size))
+}
+
 /// Calculates a restore plan while a shared semaphore bounds remote listings.
 pub async fn calc_restore_plan_with_slots<C: ReplicaClient>(
     client: &C,

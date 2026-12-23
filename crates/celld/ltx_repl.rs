@@ -2677,7 +2677,18 @@ impl LtxRepl {
                         .saturating_mul(1_000);
                     let bytes: u64 = plan.iter().map(|info| info.size.max(0) as u64).sum();
                     let min = self.paged_min_bytes.load(Ordering::Relaxed);
-                    if bytes >= min {
+                    // A clone holds the database in memory, and a small chain can
+                    // have a large one. LZ4 makes a page at most 255 times
+                    // smaller, so a chain far below the limit needs no request
+                    // for the header.
+                    let database_bytes = if bytes < min && bytes >= min / 256 {
+                        replica::database_size(&chain, &plan)
+                            .await
+                            .map_err(|error| anyhow!("paged size {cell} e{from}: {error}"))?
+                    } else {
+                        0
+                    };
+                    if bytes.max(database_bytes) >= min {
                         paged_plan = Some((plan, plan_us));
                     } else {
                         info!(
