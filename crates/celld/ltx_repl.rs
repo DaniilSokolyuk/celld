@@ -1228,6 +1228,10 @@ pub(crate) async fn list_epochs(
     Ok(listed)
 }
 
+fn earlier(one: Option<u64>, other: Option<u64>) -> Option<u64> {
+    one.into_iter().chain(other).min()
+}
+
 /// Scan one stream's epochs the way a restore sees them: build the restore
 /// chain over every listed epoch with the restore code, require its restore
 /// plan to resolve, and summarize each epoch below its base. `None` when the
@@ -1256,24 +1260,58 @@ pub async fn scan_epochs(
     if replica::calc_restore_plan(&chain, TXID(0)).await.is_err() {
         return Ok(None);
     }
+    // Only the base of a chain has an object that opens at TXID 1.
+    let mut base_opened_ms = None;
+    for level in 0..=replica::SNAPSHOT_LEVEL {
+        for file in chain.ltx_files(level, TXID(0)).await? {
+            let uploaded = file.created_at.filter(|_| file.min_txid == TXID(1));
+            let uploaded = uploaded.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+            base_opened_ms = earlier(base_opened_ms, uploaded.map(|at| at.as_millis() as u64));
+        }
+    }
     let chain: Vec<u64> = chain.spans().into_iter().map(|(e, _)| e).collect();
     let base = chain.first().copied().unwrap_or(newest);
-    let mut below = Vec::new();
     let superseded: Vec<u64> = listed.into_iter().filter(|e| *e < base).collect();
     let more_below = superseded.len() > max_below;
-    for epoch in superseded.into_iter().take(max_below) {
+    let mut below: Vec<EpochBelowBase> = Vec::new();
+    // Each epoch in `below` that waits for the next one that opens at TXID 1.
+    let mut waiting = 0;
+    for epoch in superseded {
+        // Past the bound, look only for the successor of the last ones.
+        let wanted = below.len() < max_below;
+        if !wanted && waiting == below.len() {
+            break;
+        }
         let path = ObjPath::from(format!("{prefix}cells/{cell}/ltx/e{epoch}"));
         let mut objects = store.list(Some(&path));
-        let (mut newest_ms, mut bytes) = (0_u64, 0_u64);
+        let (mut newest_ms, mut bytes, mut opened_ms) = (0_u64, 0_u64, None);
         while let Some(object) = objects.next().await {
             let object = object?;
-            newest_ms = newest_ms.max(object.last_modified.timestamp_millis().max(0) as u64);
+            let uploaded_ms = object.last_modified.timestamp_millis().max(0) as u64;
+            newest_ms = newest_ms.max(uploaded_ms);
             bytes = bytes.saturating_add(object.size);
+            let name = object.location.filename().unwrap_or_default();
+            if celld_ltx::ltx::parse_filename(name).is_ok_and(|(min, _)| min == TXID(1)) {
+                opened_ms = earlier(opened_ms, Some(uploaded_ms));
+            }
         }
-        below.push(EpochBelowBase {
-            listed: celld_logic::epoch_gc::ListedEpoch { epoch, newest_ms },
-            bytes,
-        });
+        if let Some(opened_ms) = opened_ms {
+            for entry in &mut below[waiting..] {
+                entry.listed.superseded_ms = opened_ms;
+            }
+            waiting = below.len();
+        }
+        if wanted {
+            below.push(EpochBelowBase {
+                listed: celld_logic::epoch_gc::ListedEpoch {
+                    epoch,
+                    newest_ms,
+                    // An unknown time keeps the epoch.
+                    superseded_ms: base_opened_ms.unwrap_or(u64::MAX),
+                },
+                bytes,
+            });
+        }
     }
     Ok(Some(EpochScan {
         newest,

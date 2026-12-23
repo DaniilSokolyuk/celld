@@ -17,6 +17,7 @@
 use anyhow::{bail, ensure, Context};
 use celld_ltx::client::epochs::EpochChain;
 use celld_ltx::client::object_store::ObjectStoreConfig;
+use celld_ltx::object_store::path::Path;
 use celld_ltx::{replica, LtxHost, ObjectStoreClient, ReplicaClient as _, TXID};
 
 use crate::bucket::Bucket;
@@ -46,6 +47,8 @@ pub struct Restored {
     pub objects: usize,
     /// The size of the snapshot object.
     pub bytes: u64,
+    /// The cell has facets, and they are as they were.
+    pub facets_left: bool,
 }
 
 impl Record for Restored {
@@ -57,20 +60,44 @@ impl Record for Restored {
             "before": point(self.before),
             "objects": self.objects,
             "bytes": self.bytes,
+            "facets_left": self.facets_left,
         })
     }
 
     fn text(&self) -> std::borrow::Cow<'_, str> {
+        let facets = match self.facets_left {
+            true => "; its facets are as they were",
+            false => "",
+        };
         format!(
-            "{} is restored: epoch {} transaction {}; before: epoch {} transaction {}",
+            "{} is restored: epoch {} transaction {}; before: epoch {} transaction {}{facets}",
             self.scope, self.now.epoch, self.now.txid, self.before.epoch, self.before.txid
         )
         .into()
     }
 }
 
-/// Restores `scope`, which no node may have open, to `to`.
+/// Restores `scope`, which no node may have open, to `to`. A cell with facets
+/// is refused.
 pub async fn restore(store: &Bucket, scope: &str, to: Point) -> anyhow::Result<Restored> {
+    restore_with(store, scope, to, false).await
+}
+
+/// [`restore`], which with `root_only` leaves the facets of the cell as they
+/// are.
+///
+/// A facet is a stream with transactions of its own, and the bucket does not
+/// say which of them belong to one of its object: an object and its facets
+/// commit apart, and a fold or a snapshot joins the transactions of one stream
+/// alone. A deleted facet has no history at all. So no point of the object
+/// names a state of the whole, and only the operator can know that the parts
+/// still fit.
+pub async fn restore_with(
+    store: &Bucket,
+    scope: &str,
+    to: Point,
+    root_only: bool,
+) -> anyhow::Result<Restored> {
     let mut waited = 0;
     let free = loop {
         match read_free_owner(store, scope).await? {
@@ -86,6 +113,15 @@ pub async fn restore(store: &Bucket, scope: &str, to: Point) -> anyhow::Result<R
             FreeOwner::Absent => bail!("there is no cell {scope} in this bucket"),
         }
     };
+    // The compare-and-swap below proves that no owner added one since.
+    let facets = Path::from(format!("{}cells/{scope}/facets", store.prefix));
+    let facets = store.store.list_with_delimiter(Some(&facets)).await?;
+    let facets = facets.common_prefixes.len();
+    ensure!(
+        facets == 0 || root_only,
+        "{scope} has {facets} facet(s), whose databases would stay as they are now; nothing is \
+         changed. Pass --root-only if the object can live with that"
+    );
     let client = |epoch: u64| {
         ObjectStoreClient::with_store(
             ObjectStoreConfig {
@@ -182,6 +218,7 @@ pub async fn restore(store: &Bucket, scope: &str, to: Point) -> anyhow::Result<R
         before,
         objects: plan.len(),
         bytes: u64::try_from(written.size).unwrap_or(0),
+        facets_left: facets > 0,
     })
 }
 
@@ -190,11 +227,13 @@ pub(crate) struct Options {
     fleet: FleetFlags,
     scope: String,
     to: Point,
+    root_only: bool,
     json: bool,
 }
 
 pub(crate) fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<Option<Options>> {
-    let (mut fleet, mut json) = (FleetFlags::default(), false);
+    let mut fleet = FleetFlags::default();
+    let (mut root_only, mut json) = (false, false);
     let (mut scope, mut epoch, mut txid) = (None, None, None);
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -212,6 +251,7 @@ pub(crate) fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<O
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--json" => json = true,
+            "--root-only" => root_only = true,
             "--epoch" => epoch = Some(number("--epoch", value("--epoch")?)?),
             "--txid" => txid = Some(number("--txid", value("--txid")?)?),
             other => {
@@ -243,6 +283,7 @@ pub(crate) fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<O
         fleet,
         scope,
         to,
+        root_only,
         json,
     }))
 }
@@ -262,9 +303,13 @@ whose objects the bucket still holds under cells/SCOPE/ltx/.
 The command needs room for the compressed database twice in the temporary
 directory; its memory does not depend on the size of the database.
 
+The facets of an object have databases of their own, with other transactions.
+The command does not restore them, so it refuses a cell that has any.
+
 OPTIONS:
   --epoch N           The epoch of the point
   --txid N            The transaction of the point
+  --root-only         Restore a cell that has facets, and leave them as they are
   --json              Print one JSON object
 {FLEET_HELP}
   -h, --help          Show this help"#
@@ -277,7 +322,7 @@ pub(crate) async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     };
     let storage = options.fleet.resolve("celld cell restore")?;
     let store = storage.open().await?;
-    let done = restore(&store, &options.scope, options.to).await?;
+    let done = restore_with(&store, &options.scope, options.to, options.root_only).await?;
     let mut out = Output::new(match options.json {
         true => Format::Json,
         false => Format::Text,

@@ -673,7 +673,16 @@ cell; an ordinary eviction keeps it. The command merges the history up to the
 point into one snapshot and writes it as an epoch of its own, above every other,
 with which the next owner starts. It deletes nothing: the command prints the
 point before the restore, and a restore to that point undoes it, for as long as
-epoch GC keeps those objects.
+epoch GC keeps those objects: at least `CELLD_LTX_RETENTION_SECS` from the
+restore. If the node of the cell is gone or has restarted, send the cell a
+request first, and then evict it from the node that opened it.
+
+Only the database of the object itself goes back. Its facets have databases of
+their own, whose transactions the bucket cannot match to one of the object, so
+the command refuses a cell with facets. `--root-only` restores such an object
+and leaves its facets as they are. A facet that was deleted after the point does
+not come back. A KV value above 1 MiB is an object beside the database of its
+namespace, and one that was replaced or deleted after the point can be gone.
 
 If the cell is opened while the command works, the command fails and says
 whether anything changed. If the command stops half way, the cell opens as it
@@ -736,7 +745,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_LOG_PIPELINE` | Fleet log rounds in flight (default: 4) |
 | `CELLD_LOG_HEDGE_MS` | The wait before a second copy of a slow log append. The default is adaptive: 4 times the slowest recent append, at least 250 ms. `0` disables the copy |
 | `CELLD_LTX_TRUNCATE_PAGES` | The WAL size, in pages, at which celld truncates the WAL at the next checkpoint (default: 128, 512 KiB). A database larger than 4 MiB waits until the WAL is larger than the database. `0` disables it |
-| `CELLD_LTX_RETENTION_SECS` | Unset or `0` (default): celld deletes no epoch prefix. A positive value enables [epoch GC](guarantees.md#epoch-gc): the owner deletes the prefixes below the restore base, but keeps its own epoch, the one before it, and each epoch younger than this many seconds. A pass runs at most every 5 minutes. With `CELLD_LTX_HYDRATE_MBPS=0`, a paged cell never qualifies. Epoch GC skips facet streams and needs [list-after-write consistency](guarantees.md#what-the-bucket-must-provide) |
+| `CELLD_LTX_RETENTION_SECS` | Unset or `0` (default): celld deletes no epoch prefix. A positive value enables [epoch GC](guarantees.md#epoch-gc): the owner deletes the prefixes below the restore base, but keeps its own epoch, the one before it, and each epoch that was written or superseded within this many seconds. A pass runs at most every 5 minutes. With `CELLD_LTX_HYDRATE_MBPS=0`, a paged cell never qualifies. Epoch GC skips facet streams and needs [list-after-write consistency](guarantees.md#what-the-bucket-must-provide) |
 | `CELLD_LTX_COMPACTION` | `1` (default) creates additive L1 objects, so a takeover reads tens of objects instead of thousands. Set `0` on every node of a mixed fleet until all nodes read v0.5.2 block objects |
 | `CELLD_LTX_COMPACTION_MIN_TXIDS` | The TXID distance that queues an L1 compaction (default: 256) |
 | `CELLD_LTX_COMPACTION_MIN_MB` | The L0 MiB that queue an L1 compaction (default: 32, at most 64) |

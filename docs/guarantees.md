@@ -333,8 +333,8 @@ epoch prefixes that no restore reads, in both `CELLD_DURABILITY` modes:
 2. A paged cell waits until its local file is complete.
 3. It continues only when the ownership record names this node at this epoch.
 4. It writes `retired.json` with the base and deletes the prefixes below it,
-   keeping its own epoch, the one before, and each epoch younger than the
-   configured time.
+   keeping its own epoch, the one before, and each epoch that was written or
+   superseded within the configured time.
 
 The order matters: otherwise a fenced owner could delete its successor's base.
 A late delete is safe because an epoch below the base never rejoins a chain.

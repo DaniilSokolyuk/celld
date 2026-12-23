@@ -9,25 +9,59 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::LazyLock;
 
-use celld::cell_restore::{restore, Point};
+use celld::cell_restore::{restore, restore_with, Point};
 use celld::deploy;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+/// The library runs in this process and takes one host runtime.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    celld::asyncrt::set_host_handle(runtime.handle().clone());
+    runtime
+});
+
 const WORKER: &str = r#"
+import { DurableObject } from "cloudflare:workers";
 export default {
-  fetch(request, env) { return env.ROOM.get(env.ROOM.idFromName("one")).fetch(request); }
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/d1") return env.ROOM.get(env.ROOM.idFromName("one")).fetch(request);
+    await env.DB.exec("CREATE TABLE IF NOT EXISTS said (id INTEGER PRIMARY KEY, what TEXT)");
+    const what = url.searchParams.get("say");
+    if (what) await env.DB.prepare("INSERT INTO said (what) VALUES (?)").bind(what).run();
+    const { results } = await env.DB.prepare("SELECT what FROM said ORDER BY id").all();
+    return Response.json(["", results.map((row) => row.what).join()]);
+  }
 };
+export class Child extends DurableObject {
+  say(what) {
+    const { sql } = this.ctx.storage;
+    sql.exec("CREATE TABLE IF NOT EXISTS said (id INTEGER PRIMARY KEY, what TEXT)");
+    if (what) sql.exec("INSERT INTO said (what) VALUES (?)", what);
+    return [...sql.exec("SELECT what FROM said ORDER BY id")].map((row) => row.what).join();
+  }
+}
 export class Room {
   constructor(state) {
     this.state = state;
     state.storage.sql.exec("CREATE TABLE IF NOT EXISTS said (id INTEGER PRIMARY KEY, what TEXT)");
   }
-  fetch(request) {
-    const what = new URL(request.url).searchParams.get("say");
-    if (what) this.state.storage.sql.exec("INSERT INTO said (what) VALUES (?)", what);
+  say(what) { this.state.storage.sql.exec("INSERT INTO said (what) VALUES (?)", what); }
+  alarm() { this.say("rang"); }
+  async fetch(request) {
+    const { pathname, searchParams } = new URL(request.url);
+    const what = searchParams.get("say");
+    if (searchParams.has("alarm")) {
+      await this.state.storage.setAlarm(Date.now() + Number(searchParams.get("alarm")));
+    }
+    if (pathname === "/facet") {
+      const facet = this.state.facets.get("f", () => ({ class: this.state.exports.Child }));
+      return Response.json([this.state.id.toString(), await facet.say(what)]);
+    }
+    if (what) this.say(what);
     const all = [...this.state.storage.sql.exec("SELECT what FROM said ORDER BY id")];
     return new Response(JSON.stringify([this.state.id.toString(), all.map((row) => row.what).join()]));
   }
@@ -36,6 +70,10 @@ export class Room {
 
 /// The node, its public address and its internal one.
 async fn node(root: &Path) -> (Child, String, String) {
+    node_with(root, "node", "bucket").await
+}
+
+async fn node_with(root: &Path, name: &str, durability: &str) -> (Child, String, String) {
     let internal = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .unwrap()
@@ -46,9 +84,9 @@ async fn node(root: &Path) -> (Child, String, String) {
         .args(["--listen", "127.0.0.1:0", "--internal-listen", &internal])
         .env_clear()
         .env("CELLD_INTERNAL_DEV_STORE", root.join("objects.sqlite3"))
-        .env("CELLD_WATCH", root.join("node"))
-        .env("CELLD_NODE", "node")
-        .env("CELLD_DURABILITY", "bucket")
+        .env("CELLD_WATCH", root.join(name))
+        .env("CELLD_NODE", name)
+        .env("CELLD_DURABILITY", durability)
         .env("RUST_LOG", "warn")
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -69,7 +107,8 @@ async fn deploy(root: &Path) -> celld::bucket::Bucket {
         root.join("wrangler.json"),
         r#"{
           "name":"rooms", "main":"index.js", "no_bundle":true,
-          "compatibility_date":"2026-01-01",
+          "compatibility_date":"2026-01-01", "compatibility_flags":["enable_ctx_exports"],
+          "d1_databases":[{"binding":"DB","database_name":"db","database_id":"db"}],
           "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
           "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
         }"#,
@@ -116,53 +155,54 @@ async fn evict(internal: &str, scope: &str, query: &str) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cell_goes_back_to_a_transaction_and_returns() {
-    celld::asyncrt::set_host_handle(tokio::runtime::Handle::current());
-    let root = tempfile::tempdir().unwrap();
-    let bucket = deploy(root.path()).await;
-    let (_node, address, internal) = node(root.path()).await;
-    for word in ["?say=a", "?say=b"] {
-        said(&address, word).await;
-    }
-    let (_, scope) = said(&address, "").await;
-
-    // An ordinary eviction keeps the record: the cell is still this node's.
-    evict(&internal, &scope, "").await;
-    let first = Point { epoch: 1, txid: 1 };
-    let refused = restore(&bucket, &scope, first).await.unwrap_err();
-    assert!(refused.to_string().contains("?release"), "{refused}");
-    // One with the release gives a dormant cell up too.
-    evict(&internal, &scope, "?release").await;
-    let missing = Point {
-        epoch: 1,
-        txid: 999,
-    };
-    let refused = restore(&bucket, &scope, missing).await.unwrap_err();
-    assert!(
-        refused.to_string().contains("nothing is changed"),
-        "{refused}"
-    );
-
-    // The last transaction of what is there now: restoring to it names it.
-    let (all, _) = said(&address, "?say=c").await;
-    assert_eq!(all, "a,b,c");
-    evict(&internal, &scope, "?release").await;
-    let earlier = {
-        // The point after "b" is the end of the first epoch.
-        let mut point = first;
-        while restorable(&bucket, &scope, point.txid + 1).await {
-            point.txid += 1;
+#[test]
+fn a_cell_goes_back_to_a_transaction_and_returns() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = deploy(root.path()).await;
+        let (_node, address, internal) = node(root.path()).await;
+        for word in ["?say=a", "?say=b"] {
+            said(&address, word).await;
         }
-        point
-    };
-    let back = restore(&bucket, &scope, earlier).await.unwrap();
-    assert_eq!(said(&address, "").await.0, "a,b");
-    assert_eq!(said(&address, "?say=d").await.0, "a,b,d");
+        let (_, scope) = said(&address, "").await;
 
-    evict(&internal, &scope, "?release").await;
-    restore(&bucket, &scope, back.before).await.unwrap();
-    assert_eq!(said(&address, "").await.0, "a,b,c");
+        // An ordinary eviction keeps the record: the cell is still this node's.
+        evict(&internal, &scope, "").await;
+        let first = Point { epoch: 1, txid: 1 };
+        let refused = restore(&bucket, &scope, first).await.unwrap_err();
+        assert!(refused.to_string().contains("?release"), "{refused}");
+        // One with the release gives a dormant cell up too.
+        evict(&internal, &scope, "?release").await;
+        let missing = Point {
+            epoch: 1,
+            txid: 999,
+        };
+        let refused = restore(&bucket, &scope, missing).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("nothing is changed"),
+            "{refused}"
+        );
+
+        // The last transaction of what is there now: restoring to it names it.
+        let (all, _) = said(&address, "?say=c").await;
+        assert_eq!(all, "a,b,c");
+        evict(&internal, &scope, "?release").await;
+        let earlier = {
+            // The point after "b" is the end of the first epoch.
+            let mut point = first;
+            while restorable(&bucket, &scope, point.txid + 1).await {
+                point.txid += 1;
+            }
+            point
+        };
+        let back = restore(&bucket, &scope, earlier).await.unwrap();
+        assert_eq!(said(&address, "").await.0, "a,b");
+        assert_eq!(said(&address, "?say=d").await.0, "a,b,d");
+
+        evict(&internal, &scope, "?release").await;
+        restore(&bucket, &scope, back.before).await.unwrap();
+        assert_eq!(said(&address, "").await.0, "a,b,c");
+    });
 }
 
 /// Whether the first epoch has an object that ends with `txid`.
@@ -180,11 +220,163 @@ async fn restorable(bucket: &celld::bucket::Bucket, scope: &str, txid: u64) -> b
     false
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cell_that_is_not_there() {
-    let root = tempfile::tempdir().unwrap();
-    let bucket = celld::dev::open_local_bucket(&root.path().join("objects.sqlite3")).unwrap();
-    let point = Point { epoch: 1, txid: 1 };
-    let refused = restore(&bucket, "Room:ab", point).await.unwrap_err();
-    assert!(refused.to_string().contains("there is no cell"));
+/// The keys of the bucket below `prefix`.
+async fn keys(bucket: &celld::bucket::Bucket, prefix: &str) -> Vec<String> {
+    use futures_util::StreamExt as _;
+    let objects = bucket.store.list(None);
+    let keys = objects.map(|object| object.unwrap().location.to_string());
+    let keys: Vec<String> = keys.collect().await;
+    keys.into_iter()
+        .filter(|key| key.starts_with(prefix))
+        .collect()
+}
+
+/// The end of `epoch` in the bucket.
+async fn end(bucket: &celld::bucket::Bucket, scope: &str, epoch: u64) -> Point {
+    let keys = keys(bucket, &format!("cells/{scope}/ltx/e{epoch}/")).await;
+    let ends = keys.iter().map(|key| {
+        let (_, max) = key.trim_end_matches(".ltx").rsplit_once('-').unwrap();
+        u64::from_str_radix(max, 16).unwrap()
+    });
+    let txid = ends.max().unwrap();
+    Point { epoch, txid }
+}
+
+/// The databases of the facets have histories of their own, and nothing says
+/// which of their transactions belong to one of the object.
+#[test]
+fn a_cell_with_facets_is_not_restored_in_part() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = deploy(root.path()).await;
+        let (_node, address, internal) = node(root.path()).await;
+        let (_, scope) = said(&address, "?say=a").await;
+        said(&address, "facet?say=a").await;
+        let before = end(&bucket, &scope, 1).await;
+        said(&address, "?say=b").await;
+        said(&address, "facet?say=b").await;
+        evict(&internal, &scope, "?release").await;
+
+        let refused = restore(&bucket, &scope, before).await.unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("facet") && refused.contains("nothing is changed"),
+            "{refused}"
+        );
+        assert_eq!(said(&address, "").await.0, "a,b");
+        assert_eq!(said(&address, "facet").await.0, "a,b");
+
+        // The operator can say that the parts still fit.
+        evict(&internal, &scope, "?release").await;
+        let done = restore_with(&bucket, &scope, before, true).await.unwrap();
+        assert!(done.facets_left);
+        assert_eq!(said(&address, "").await.0, "a");
+        assert_eq!(said(&address, "facet").await.0, "a,b");
+    });
+}
+
+/// The database of an object holds its alarm. An object whose alarm rang after
+/// the point has no entry in the bucket's index any more, so the alarm rings
+/// again when a request opens the object.
+#[test]
+fn a_restored_alarm_rings_once_the_cell_is_open() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = deploy(root.path()).await;
+        let (_node, address, internal) = node(root.path()).await;
+        let (_, scope) = said(&address, "?say=a&alarm=1500").await;
+        let armed = end(&bucket, &scope, 1).await;
+        let rings = async |rows: &str| {
+            for _ in 0..100 {
+                if said(&address, "").await.0 == rows {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("no {rows}: {}", said(&address, "").await.0);
+        };
+        rings("a,rang").await;
+        said(&address, "?say=b").await;
+        evict(&internal, &scope, "?release").await;
+        restore(&bucket, &scope, armed).await.unwrap();
+        rings("a,rang").await;
+    });
+}
+
+#[test]
+fn a_d1_database_goes_back() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = deploy(root.path()).await;
+        let (_node, address, internal) = node(root.path()).await;
+        said(&address, "d1?say=a").await;
+        let keys = keys(&bucket, "cells/__D1Database:").await;
+        let scope = keys[0].split('/').nth(1).unwrap().to_owned();
+        let before = end(&bucket, &scope, 1).await;
+        assert_eq!(said(&address, "d1?say=b").await.0, "a,b");
+        evict(&internal, &scope, "?release").await;
+        restore(&bucket, &scope, before).await.unwrap();
+        assert_eq!(said(&address, "d1?say=c").await.0, "a,c");
+    });
+}
+
+/// The first owner dies with its log open. The log has rows of the epochs
+/// before the restore, and the other node recovers it after the restore.
+#[test]
+fn the_log_of_a_dead_owner_does_not_reach_a_restored_cell() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = deploy(root.path()).await;
+        let (mut dead, first, first_internal) = node_with(root.path(), "first", "fleet").await;
+        let (_second, second, second_internal) = node_with(root.path(), "second", "fleet").await;
+        let bundles = async || keys(&bucket, "log/first/").await.len();
+        let mut scope = String::new();
+        for _ in 0..200 {
+            scope = said(&first, "?say=a").await.1;
+            if bundles().await > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(bundles().await > 0, "the rows of the cell are in the log");
+        let kept = said(&first, "").await.0;
+        evict(&first_internal, &scope, "?release").await;
+        // The node answers before it writes the record.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let point = end(&bucket, &scope, 1).await;
+        said(&first, "?say=late").await;
+        let refused = restore(&bucket, &scope, point).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("node first has"),
+            "{refused:?}"
+        );
+        evict(&first_internal, &scope, "?release").await;
+        restore(&bucket, &scope, point).await.unwrap();
+
+        dead.kill().await.unwrap();
+        let both = format!("{kept},b");
+        assert_eq!(said(&second, "?say=b").await.0, both);
+        for _ in 0..600 {
+            let record = bucket.get("nodes/first.json").await.unwrap().unwrap().0;
+            if String::from_utf8_lossy(&record).contains("sealed") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let record = bucket.get("nodes/first.json").await.unwrap().unwrap().0;
+        assert!(String::from_utf8_lossy(&record).contains("sealed"));
+        evict(&second_internal, &scope, "?release").await;
+        assert_eq!(said(&second, "").await.0, both);
+    });
+}
+
+#[test]
+fn a_cell_that_is_not_there() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = celld::dev::open_local_bucket(&root.path().join("objects.sqlite3")).unwrap();
+        let point = Point { epoch: 1, txid: 1 };
+        let refused = restore(&bucket, "Room:ab", point).await.unwrap_err();
+        assert!(refused.to_string().contains("there is no cell"));
+    });
 }
