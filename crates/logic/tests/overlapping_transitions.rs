@@ -352,6 +352,60 @@ fn preserving_settles_a_confirming_read() {
     assert!(matches!(shell.state.phase("a"), Some(Phase::Inactive)));
 }
 
+#[test]
+fn a_drain_that_starts_with_evictions_in_flight_stays_within_the_release_bound() {
+    let config = Config {
+        max_evictions: 3,
+        max_releases: 1,
+        ..config()
+    };
+    let mut shell = Shell::new(config);
+    for cell in ["a", "b", "c"] {
+        let request = shell.request(cell);
+        shell.finish(request);
+    }
+    for cell in ["a", "b", "c"] {
+        shell.send(Event::Evict { cell: cell.into() });
+    }
+
+    shell.send(Event::ReleaseAll);
+
+    assert!(shell.state.handoffs_in_flight() <= 3);
+}
+
+#[test]
+fn an_eviction_during_a_drain_counts_against_the_release_bound() {
+    let config = Config {
+        max_evictions: 2,
+        max_releases: 1,
+        ..config()
+    };
+    let mut shell = Shell::new(config);
+    for cell in ["a", "b", "c"] {
+        let request = shell.request(cell);
+        shell.finish(request);
+    }
+    shell.send(Event::ReleaseAll);
+    assert_eq!(shell.state.handoffs_in_flight(), 1);
+
+    // The drain holds one handoff already; an eviction another path asks for
+    // would be a second.
+    let others: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .filter(|cell| {
+            !shell
+                .inbox
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { cell: c, .. } if c == cell))
+        })
+        .collect();
+    shell.send(Event::Evict {
+        cell: others[0].into(),
+    });
+
+    assert_eq!(shell.state.handoffs_in_flight(), 1);
+}
+
 /// The cell comes back at a new epoch while its release is in flight, and its
 /// next eviction keeps the record. The answer of the release is about the
 /// earlier epoch, so it says nothing about the record that the node holds now.
