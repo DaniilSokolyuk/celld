@@ -150,7 +150,9 @@ fn baseline_holds_every_invariant() {
 }
 
 #[test]
-#[ignore = "takes minutes and gigabytes; run nightly in release with --ignored"]
+/// Only the run of three nodes is exhaustive. The other two stop at the limit
+/// of worlds, which keeps the run below 6 GB and a minute.
+#[ignore = "takes 6 GB; run nightly in release with --ignored"]
 fn explore_large() {
     let bigger = [
         (
@@ -184,7 +186,7 @@ fn explore_large() {
         let report = explore(
             &Ownership::new(cfg.clone()),
             Limits {
-                max_states: 3_000_000,
+                max_states: 500_000,
                 max_depth: 400,
                 stop_at_first: false,
                 expected: &[STALLED_CREATE],
