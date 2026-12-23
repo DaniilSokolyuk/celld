@@ -1,0 +1,477 @@
+//! What the core must keep consistent when two transitions of one cell overlap:
+//! a reset under open sockets, a second release beside the first, a fence or a
+//! preserve during a startup read or a move, and an eviction during a drain.
+
+mod scripted;
+
+use celld_logic::*;
+use scripted::{config, Shell};
+
+/// A resident cell "a" whose alarm is due, with its handler running and one
+/// request active on the cell. Returns the handler's op and the request.
+fn firing(shell: &mut Shell) -> (OpId, RequestId) {
+    let request = shell.request("a");
+    let due = shell.now + 5_000;
+    let (now_ms, now_mono_ms) = (shell.now, shell.now);
+    shell.send(Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: wake::AlarmSnapshot::without_wake(Some(due as i64)),
+        covered: true,
+        now_ms,
+        now_mono_ms,
+    });
+    let generation = shell.expect("an alarm timer", |effect| match effect {
+        Effect::ScheduleTimer {
+            timer: Timer::CellAlarm { cell, generation },
+            ..
+        } if cell == "a" => Some(*generation),
+        _ => None,
+    });
+    let now = shell.tick(5_000);
+    shell.send(Event::TimerFired {
+        timer: Timer::CellAlarm {
+            cell: "a".into(),
+            generation,
+        },
+        now_ms: now,
+        now_mono_ms: now,
+    });
+    let op = shell.expect("the alarm firing", |effect| match effect {
+        Effect::FireAlarm { op, cell, .. } if cell == "a" => Some(*op),
+        _ => None,
+    });
+    (op, request)
+}
+
+/// Fail the proof of a write that the request made, which resets the cell.
+fn fail_a_write(shell: &mut Shell, request: RequestId) {
+    shell.send(Event::Output {
+        request,
+        channel: Channel::Response,
+        position: Some(7),
+        observed: None,
+        epoch: None,
+    });
+    let gate = shell.expect("a durability wait", |effect| match effect {
+        Effect::AwaitDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurableReached {
+        op: gate,
+        result: Err(Failure::Definite),
+        source: ProofSource::Fleet,
+    });
+}
+
+#[test]
+fn a_reset_settles_a_running_alarm_handler_as_failed() {
+    let mut shell = Shell::new(config());
+    let (alarm, request) = firing(&mut shell);
+
+    fail_a_write(&mut shell, request);
+
+    // The handler lost its runtime, so the alarm is armed again to fire from
+    // the restarted cell, and the handler's late report finds nothing.
+    let stop = shell.expect("the reset stop", |effect| match effect {
+        Effect::StopRuntime {
+            op,
+            cause: StopCause::Reset,
+            ..
+        } => Some(*op),
+        _ => None,
+    });
+    let retry = shell.take(|effect| match effect {
+        Effect::ScheduleTimer {
+            timer: Timer::CellAlarm { cell, .. },
+            ..
+        } if cell == "a" => Some(()),
+        _ => None,
+    });
+    assert!(retry.is_some(), "the alarm was not re-armed");
+    let (now_ms, now_mono_ms) = (shell.now, shell.now);
+    shell.send(Event::AlarmFinished {
+        op: alarm,
+        cell: "a".into(),
+        epoch: 1,
+        now_ms,
+        now_mono_ms,
+        result: Err(Failure::Definite),
+    });
+    shell.send(Event::RuntimeStopped { op: stop });
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Inactive)));
+}
+
+#[test]
+fn a_reset_drops_the_sockets_of_the_runtime_it_discards() {
+    let mut shell = Shell::new(config());
+    let request = shell.request("a");
+    shell.send(Event::WebSocketOpened {
+        cell: "a".into(),
+        websocket: 7,
+        kind: WebSocketKind::Regular,
+    });
+    assert_eq!(shell.state.websocket_count("a"), 1);
+
+    fail_a_write(&mut shell, request);
+
+    assert_eq!(shell.state.websocket_count("a"), 0);
+}
+
+#[test]
+fn a_hibernatable_socket_event_waits_for_the_restarted_runtime() {
+    let mut shell = Shell::new(config());
+    let busy = shell.request("a");
+    shell.send(Event::WebSocketOpened {
+        cell: "a".into(),
+        websocket: 7,
+        kind: WebSocketKind::Hibernatable,
+    });
+    // A new generation quiesces the cell: it waits for `busy` to finish and
+    // queues new traffic for the restarted runtime.
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::GenerationChanged {
+        generation: 1,
+        now_mono_ms,
+        max_age_ms: 3_600_000,
+        eager_classes: Vec::new(),
+    });
+    assert!(shell.state.swapping() > 0);
+
+    let effects = shell.send(Event::WebSocketRequestAt {
+        request: 100,
+        cell: "a".into(),
+        websocket: 7,
+        now_ms: now_mono_ms,
+        now_mono_ms,
+    });
+
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Complete { request: 100, .. })),
+        "the event ran on the runtime that is being replaced: {effects:?}"
+    );
+    // Once the old runtime is gone the event is served by the new one.
+    shell.finish(busy);
+    let stop = shell.expect("the swap stop", |effect| match effect {
+        Effect::StopRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::RuntimeStopped { op: stop });
+    shell.settle();
+    assert!(shell.state.is_active("a"));
+}
+
+#[test]
+fn a_regular_socket_event_still_runs_on_a_quiescing_cell() {
+    let mut shell = Shell::new(config());
+    let _busy = shell.request("a");
+    shell.send(Event::WebSocketOpened {
+        cell: "a".into(),
+        websocket: 7,
+        kind: WebSocketKind::Regular,
+    });
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::GenerationChanged {
+        generation: 1,
+        now_mono_ms,
+        max_age_ms: 3_600_000,
+        eager_classes: Vec::new(),
+    });
+
+    let effects = shell.send(Event::WebSocketRequestAt {
+        request: 100,
+        cell: "a".into(),
+        websocket: 7,
+        now_ms: now_mono_ms,
+        now_mono_ms,
+    });
+
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Complete {
+            request: 100,
+            result: Ok(Route::Local)
+        }
+    )));
+}
+
+#[test]
+fn a_second_release_retires_the_one_still_in_flight() {
+    let mut shell = Shell::new(Config {
+        max_resident: 1,
+        ..config()
+    });
+    let a = shell.request("a");
+    shell.finish(a);
+
+    // A request for "b" finds the node full and takes the slot from "a",
+    // which is released for the fleet.
+    let b = shell.request("b");
+    shell.finish_eviction("a");
+    let first = shell.expect("the first release of a", |effect| match effect {
+        Effect::ReleaseOwner { op, cell, .. } if cell == "a" => Some(*op),
+        _ => None,
+    });
+    shell.settle();
+    shell.finish(b);
+
+    // "a" is wanted again before its release answers, and takes the slot
+    // back from "b".
+    let a = shell.request("a");
+    shell.finish_eviction("b");
+    shell.settle();
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Resident { epoch: 2 })
+    ));
+    shell.finish(a);
+
+    // "b" is wanted once more, so "a" is released again.
+    shell.request("b");
+    shell.finish_eviction("a");
+
+    let second = shell.expect("the second release of a", |effect| match effect {
+        Effect::ReleaseOwner { op, cell, .. } if cell == "a" => Some(*op),
+        _ => None,
+    });
+    assert_ne!(first, second);
+
+    // The first release answers late. It is no longer the cell's release.
+    shell.send(Event::OwnerReleased {
+        op: first,
+        result: Ok(CasOutcome::Applied),
+    });
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Dormant { epoch: 2 })
+    ));
+    shell.send(Event::OwnerReleased {
+        op: second,
+        result: Ok(CasOutcome::Applied),
+    });
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Inactive)));
+}
+
+#[test]
+fn fencing_settles_a_cell_that_is_still_confirming() {
+    let mut shell = Shell::leased(config());
+    shell.local_cells(&[("a", 3)]);
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::ReadingOwner { .. })
+    ));
+    assert!(!shell.state.ownership_confirmed());
+
+    let effects = shell.send(Event::NodeFenced);
+
+    assert!(effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Halt { .. })));
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Fenced)));
+    assert!(shell.state.ownership_confirmed());
+}
+
+#[test]
+fn fencing_settles_a_confirmation_that_waits_for_an_activation_permit() {
+    let config = Config {
+        max_activations: 1,
+        ..config()
+    };
+    let mut shell = Shell::leased(config);
+    shell.local_cells(&[("a", 3), ("b", 4)]);
+    assert!(matches!(
+        shell.state.phase("b"),
+        Some(Phase::WaitingActivation)
+    ));
+
+    shell.send(Event::NodeFenced);
+
+    assert!(shell.state.ownership_confirmed());
+}
+
+/// Leave "a" dormant with its release in flight, as a balancing move does.
+fn balancing_move(shell: &mut Shell) -> OpId {
+    let request = shell.request("a");
+    shell.finish(request);
+    shell.send(Event::Evict { cell: "a".into() });
+    shell.finish_eviction("a");
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Dormant { .. })
+    ));
+    shell.send(Event::Rebalance { cells: 1 });
+    shell.expect("the balancing release", |effect| match effect {
+        Effect::ReleaseOwner { op, cell, .. } if cell == "a" => Some(*op),
+        _ => None,
+    })
+}
+
+#[test]
+fn fencing_ends_a_balancing_move() {
+    let mut shell = Shell::new(config());
+    balancing_move(&mut shell);
+
+    shell.send(Event::NodeFenced);
+
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Fenced)));
+}
+
+#[test]
+fn a_wake_hint_waits_out_a_balancing_move() {
+    let mut shell = Shell::new(config());
+    let release = balancing_move(&mut shell);
+
+    shell.send(Event::WakeHint {
+        cell: "a".into(),
+        entry_ms: 0,
+        scope: WakeHintScope::Owned,
+    });
+
+    assert!(
+        !shell
+            .inbox
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReadOwner { .. })),
+        "the hint woke a cell that is being handed away"
+    );
+    shell.send(Event::OwnerReleased {
+        op: release,
+        result: Ok(CasOutcome::Applied),
+    });
+}
+
+#[test]
+fn preserving_settles_a_confirming_read() {
+    let mut shell = Shell::leased(config());
+    shell.local_cells(&[("a", 3)]);
+
+    shell.send(Event::BeginPreserve);
+
+    assert!(shell.state.ownership_confirmed());
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Inactive)));
+}
+
+#[test]
+fn a_drain_that_starts_with_evictions_in_flight_stays_within_the_release_bound() {
+    let config = Config {
+        max_evictions: 3,
+        max_releases: 1,
+        ..config()
+    };
+    let mut shell = Shell::new(config);
+    for cell in ["a", "b", "c"] {
+        let request = shell.request(cell);
+        shell.finish(request);
+    }
+    for cell in ["a", "b", "c"] {
+        shell.send(Event::Evict { cell: cell.into() });
+    }
+
+    shell.send(Event::ReleaseAll);
+
+    assert!(shell.state.handoffs_in_flight() <= 3);
+}
+
+#[test]
+fn an_eviction_during_a_drain_counts_against_the_release_bound() {
+    let config = Config {
+        max_evictions: 2,
+        max_releases: 1,
+        ..config()
+    };
+    let mut shell = Shell::new(config);
+    for cell in ["a", "b", "c"] {
+        let request = shell.request(cell);
+        shell.finish(request);
+    }
+    shell.send(Event::ReleaseAll);
+    assert_eq!(shell.state.handoffs_in_flight(), 1);
+
+    // The drain holds one handoff already; an eviction another path asks for
+    // would be a second.
+    let others: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .filter(|cell| {
+            !shell
+                .inbox
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { cell: c, .. } if c == cell))
+        })
+        .collect();
+    shell.send(Event::Evict {
+        cell: others[0].into(),
+    });
+
+    assert_eq!(shell.state.handoffs_in_flight(), 1);
+}
+
+/// The cell comes back at a new epoch while its release is in flight, and its
+/// next eviction keeps the record. The answer of the release is about the
+/// earlier epoch, so it says nothing about the record that the node holds now.
+#[test]
+fn a_late_release_does_not_forget_the_epoch_that_followed_it() {
+    let mut shell = Shell::new(Config {
+        max_resident: 1,
+        ..config()
+    });
+    let a = shell.request("a");
+    shell.finish(a);
+    let b = shell.request("b");
+    shell.finish_eviction("a");
+    let release = shell.expect("the release of a", |effect| match effect {
+        Effect::ReleaseOwner { op, cell, .. } if cell == "a" => Some(*op),
+        _ => None,
+    });
+    shell.settle();
+    shell.finish(b);
+    let a = shell.request("a");
+    shell.finish_eviction("b");
+    shell.settle();
+    shell.finish(a);
+
+    shell.send(Event::Evict { cell: "a".into() });
+    shell.finish_eviction("a");
+    shell.send(Event::OwnerReleased {
+        op: release,
+        result: Ok(CasOutcome::Applied),
+    });
+
+    assert_eq!(shell.state.phase("a"), Some(&Phase::Dormant { epoch: 2 }));
+    assert_eq!(shell.state.releasing(), 1, "only the release of b is left");
+}
+
+/// Every cell of a full node has an alarm that is due soon. A cell that waits
+/// for a place takes one of them, and does not wait until its deadline.
+#[test]
+fn a_full_node_gives_up_a_cell_whose_alarm_is_near() {
+    let mut shell = Shell::new(Config {
+        max_resident: 1,
+        alarm_resident_ms: 3_600_000,
+        ..config()
+    });
+    let a = shell.request("a");
+    let (now_ms, now_mono_ms) = (shell.now, shell.now);
+    shell.send(Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: wake::AlarmSnapshot::without_wake(Some(now_ms as i64 + 600_000)),
+        covered: true,
+        now_ms,
+        now_mono_ms,
+    });
+    shell.finish(a);
+    shell.send(Event::Evict { cell: "a".into() });
+    assert!(
+        matches!(shell.state.phase("a"), Some(Phase::Resident { .. })),
+        "a node with room keeps the cell"
+    );
+
+    shell.request("b");
+    shell.finish_eviction("a");
+    shell.settle();
+
+    assert!(matches!(
+        shell.state.phase("b"),
+        Some(Phase::Resident { .. })
+    ));
+}

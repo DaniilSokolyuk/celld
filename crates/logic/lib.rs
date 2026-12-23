@@ -687,6 +687,9 @@ pub struct State {
     /// released, pumped at most `max_releases` at a time. Sticky -- a
     /// draining node never goes back to serving.
     draining: bool,
+    /// The most handoffs that the drain may hold: `max_releases`, or what was
+    /// in flight already when the drain began, if that was more.
+    drain_handoff_ceiling: usize,
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
@@ -887,6 +890,7 @@ impl State {
             config,
             fenced: false,
             draining: false,
+            drain_handoff_ceiling: 0,
             #[cfg(celld_internal_tests)]
             drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
@@ -1369,10 +1373,10 @@ impl State {
             ));
         }
         let handoffs = self.handoffs_in_flight();
-        if self.draining && handoffs > self.config.max_releases {
+        if self.draining && handoffs > self.drain_handoff_ceiling {
             return Err(format!(
                 "handoffs {handoffs} exceeds release ceiling {}",
-                self.config.max_releases
+                self.drain_handoff_ceiling
             ));
         }
         if self.activation_permits.len() > self.config.max_activations {
@@ -1928,6 +1932,16 @@ impl State {
         }
     }
 
+    /// Forget a release that a claim of this node has overtaken. The record is
+    /// at the next epoch, so that write can no longer apply, and its answer
+    /// must not settle the epoch that followed it.
+    fn retire_release(&mut self, id: &str, cell: &mut Cell) {
+        if let Some(superseded) = cell.releasing.take() {
+            self.cell_ops.remove(&superseded);
+            self.releasing_cells.remove(id);
+        }
+    }
+
     /// Whether a cell takes the handoff path: the node is draining, or a
     /// balancing move reserved this one cell.
     fn hands_off(&self, cell: &Cell) -> bool {
@@ -2445,19 +2459,24 @@ impl State {
         &mut self,
         pending: PendingNodeLease,
         record: NodeLeaseRecord,
-        now_mono_ms: u64,
+        (now_ms, now_mono_ms): (u64, u64),
         effects: &mut Vec<Effect>,
     ) {
         // The record just published expires at `anchor + ttl`. A round trip
         // that outlived that window landed a lease which is already dead to
         // every peer reading the bucket, so this process must not act on it.
-        let expired = now_mono_ms.saturating_sub(pending.anchor_mono_ms) >= pending.spec.ttl_ms;
+        // The wall clock counts too: the monotonic one stands still while the
+        // machine is suspended, and peers judge the published expiry.
+        let expired = now_ms >= record.expires_ms
+            || now_mono_ms.saturating_sub(pending.anchor_mono_ms) >= pending.spec.ttl_ms;
         match &pending.prior {
             // A renewal only preserves authority if it lands while the PRIOR
             // lease is still valid. Losing that continuity means peers were
             // already entitled to seize this node's cells.
             Some(prior) => {
-                if expired || now_mono_ms.saturating_sub(prior.last_ok_mono_ms) >= prior.spec.ttl_ms
+                if expired
+                    || now_ms >= prior.record.expires_ms
+                    || now_mono_ms.saturating_sub(prior.last_ok_mono_ms) >= prior.spec.ttl_ms
                 {
                     self.fence_node(HaltReason::NodeLeaseExpired, effects);
                     return;
@@ -2633,7 +2652,7 @@ impl State {
                 }
             }
             Ok(Some(record)) if same_node_lease(&record, &pending.desired) => {
-                self.complete_node_lease_write(pending, record, now_mono_ms, effects);
+                self.complete_node_lease_write(pending, record, (now_ms, now_mono_ms), effects);
             }
             Ok(Some(record))
                 if pending
@@ -2765,7 +2784,7 @@ impl State {
     fn node_lease_cas_completed(
         &mut self,
         op: OpId,
-        now_mono_ms: u64,
+        (now_ms, now_mono_ms): (u64, u64),
         result: Result<LeaseCasOutcome, Failure>,
         stamped_log_state: Option<crate::log_tier::LogState>,
         effects: &mut Vec<Effect>,
@@ -2796,7 +2815,7 @@ impl State {
                 // readback compares the bucket's truth against a stale
                 // belief and self-fences a healthy node.
                 record.log_state = stamped_log_state;
-                self.complete_node_lease_write(pending, record, now_mono_ms, effects);
+                self.complete_node_lease_write(pending, record, (now_ms, now_mono_ms), effects);
             }
             Ok(LeaseCasOutcome::Rejected) => {
                 // A rejected renewal is NOT proof of usurpation: an earlier
@@ -3606,6 +3625,8 @@ impl State {
     /// outbound socket keeps its resident runtime alive, so a shutdown drain
     /// must let that socket finish its message and close handlers locally.
     /// Ordinary requests still wait for the successor once the cell quiesces.
+    /// So do the events of a hibernatable socket, which outlives the runtime:
+    /// a swap that admitted them would wait for work that it keeps admitting.
     fn websocket_request(
         &mut self,
         request: RequestId,
@@ -3616,7 +3637,9 @@ impl State {
         let held_resident = self.node_authoritative()
             && self.cells.get(&id).is_some_and(|cell| {
                 matches!(cell.phase, Phase::Resident { .. })
-                    && cell.websockets.contains_key(&websocket)
+                    && cell.websockets.get(&websocket).is_some_and(|kind| {
+                        !cell.quiescing || !matches!(kind, WebSocketKind::Hibernatable)
+                    })
             });
         if held_resident {
             self.complete_request(&id, request, Ok(Route::Local), effects);
@@ -3955,6 +3978,9 @@ impl State {
                 cell.alarm_wake = false;
                 cell.resume_demand = false;
                 self.resuming_cells.remove(&id);
+                if std::mem::take(&mut cell.confirming) {
+                    self.settle_confirmation(&id);
+                }
             }
             self.cells.insert(id, cell);
         }
@@ -4143,6 +4169,7 @@ impl State {
                         .and_then(|claim| claim.prior.clone()),
                 };
                 self.record_acquisition(&spec);
+                self.retire_release(&id, &mut cell);
                 cell.unrestored_claim = spec.prior.as_deref() == Some(self.node.as_str());
                 let ownership_only = !cell.requests.is_empty()
                     && cell
@@ -4705,6 +4732,7 @@ impl State {
                     prior: claim.prior.clone(),
                 };
                 self.record_acquisition(&spec);
+                self.retire_release(&id, &mut cell);
                 cell.unrestored_claim = spec.prior.as_deref() == Some(self.node.as_str());
                 let ownership_only = !cell.requests.is_empty()
                     && cell
@@ -5727,6 +5755,9 @@ impl State {
     /// thousands turns its own shutdown into the restore storm the eviction
     /// bound exists to prevent, and trips the `validate` ceiling besides.
     fn release_all(&mut self, effects: &mut Vec<Effect>) {
+        if !self.draining {
+            self.drain_handoff_ceiling = self.config.max_releases.max(self.handoffs_in_flight());
+        }
         self.draining = true;
         self.pump_release(effects);
     }
@@ -6039,7 +6070,8 @@ impl State {
         // most of the node and pin it at its ceiling -- trading a real
         // admission failure for a saved activation. Under pressure the node
         // takes the wake.
-        if self.alarm_is_imminent(cell) && !self.shedding && !self.draining {
+        let room = !self.shedding && !self.draining && self.capacity_waiters.is_empty();
+        if self.alarm_is_imminent(cell) && room {
             return Err(EvictRefusal::AlarmImminent);
         }
         if self.is_active(id) {
@@ -6059,6 +6091,12 @@ impl State {
         // batch reserves more cells than permits, and the pump promotes
         // them as permits return.
         if self.eviction_permits.len() >= self.eviction_ceiling() {
+            return Err(EvictRefusal::ConcurrencyLimit);
+        }
+        // The drain has counted a cell that it nominated itself. Any other
+        // eviction is one more handoff, so it needs a place of its own.
+        if self.draining && !cell.quiescing && self.handoffs_in_flight() >= self.config.max_releases
+        {
             return Err(EvictRefusal::ConcurrencyLimit);
         }
         let op = self.cell_op(id);
@@ -6644,6 +6682,8 @@ impl State {
             // its reservation with residency, or the stale index consumes
             // a drain handoff slot even after the runtime is gone.
             self.quiescing_cells.remove(id);
+            // The sockets go with the runtime that holds them.
+            cell.websockets.clear();
             set_phase(
                 &mut self.occupied,
                 cell,
@@ -6784,6 +6824,9 @@ impl State {
         self.capacity_waiters.clear();
         self.quiescing_cells.clear();
         self.adopting_cells.clear();
+        // The owner read of a cell that still confirms can settle nothing now.
+        self.confirming = false;
+        self.confirming_cells.clear();
         self.active_requests.clear();
         self.active_cells.clear();
         self.admitted_gates.clear();
@@ -6860,6 +6903,8 @@ impl State {
             set_phase(&mut self.occupied, &mut cell, Phase::Fenced);
             cell.waiting_for = None;
             cell.waiting_activation = None;
+            cell.confirming = false;
+            cell.handoff = false;
             cell.alarm = None;
             cell.alarm_wake = false;
             cell.websockets.clear();
@@ -6904,6 +6949,7 @@ fn event_now_ms(event: &Event) -> Option<u64> {
     match event {
         Event::StartNodeLease { now_ms, .. }
         | Event::SelfNodeLeaseRead { now_ms, .. }
+        | Event::NodeLeaseCasCompleted { now_ms, .. }
         | Event::OwnerRead { now_ms, .. }
         | Event::NodeLeaseRead { now_ms, .. }
         | Event::TimerFired { now_ms, .. }
@@ -6979,12 +7025,17 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         } => state.read_self_node_lease(op, now_ms, now_mono_ms, result, &mut effects),
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms,
             now_mono_ms,
             result,
             stamped_log_state,
-        } => {
-            state.node_lease_cas_completed(op, now_mono_ms, result, stamped_log_state, &mut effects)
-        }
+        } => state.node_lease_cas_completed(
+            op,
+            (now_ms, now_mono_ms),
+            result,
+            stamped_log_state,
+            &mut effects,
+        ),
         Event::LocalCellsRead { result } => state.local_cells_read(result, &mut effects),
         Event::TimerFired {
             timer,

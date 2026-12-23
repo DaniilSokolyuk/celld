@@ -93,6 +93,7 @@ fn write_done(
         state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: WALL_MS + at,
             now_mono_ms: at,
             result,
             stamped_log_state: None,
@@ -223,4 +224,58 @@ fn failed_readbacks_never_extend_the_lease() {
         (timer, at) = renewal(&effects);
     }
     assert!(attempts > 2, "the node retries while it has authority");
+}
+
+/// The machine is suspended while a renewal is on its way. The monotonic clock
+/// stood still, so only the wall clock shows that the old lease has ended and
+/// that a peer can have taken the cells. The record that landed is unexpired,
+/// but it must not bring the authority back, whether the answer of the write
+/// or a readback reports it.
+#[test]
+fn a_renewal_that_lands_after_a_suspension_does_not_revive_the_lease() {
+    for answered in [true, false] {
+        let (mut state, timer, at) = leased();
+        let effects = fire(&mut state, timer, at);
+        let (op, _, landed) = write(&effects);
+        let now_mono_ms = at + 10;
+        let now_ms = EXPIRES_MS + 1;
+        assert!(landed.expires_ms > now_ms, "the new record is unexpired");
+        let mut effects = step(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op,
+                now_ms,
+                now_mono_ms,
+                result: if answered {
+                    applied("e2")
+                } else {
+                    Err(Failure::Ambiguous)
+                },
+                stamped_log_state: None,
+            },
+        );
+        if !answered {
+            let (op, _) = read(&effects);
+            effects = step(
+                &mut state,
+                Event::SelfNodeLeaseRead {
+                    op,
+                    now_ms,
+                    now_mono_ms,
+                    result: Ok(Some(NodeLeaseRecord {
+                        etag: "e2".into(),
+                        ..landed
+                    })),
+                },
+            );
+        }
+        assert!(!state.node_authoritative(), "answered: {answered}");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Halt {
+                reason: HaltReason::NodeLeaseExpired,
+                ..
+            }
+        )));
+    }
 }
