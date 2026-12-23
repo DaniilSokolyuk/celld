@@ -4148,6 +4148,13 @@ pub struct NodeLogManager {
     /// record) must not cost a bundle LIST on every sweep tick forever
     /// Process-local; a restart re-confirms once.
     gc_confirmed_empty: Mutex<std::collections::HashSet<String>>,
+    /// The node records that the sweep has nothing to do with any more, by
+    /// node, each with the ETag that the listing gave it: dead, sealed, and
+    /// its subtree confirmed empty. The same ETag is the same content, so the
+    /// record is not read again. A node whose disk goes with it leaves one
+    /// such record per start, for good, and a sweep that read them all cost
+    /// a GET each on every tick of every node.
+    over: Mutex<HashMap<String, String>>,
     /// When each resident (cell, epoch) pair is next due for an epoch-GC
     /// attempt, in monotonic milliseconds. A pair enters at the time a pass
     /// first sees it, so it waits behind the overdue pairs. A
@@ -4694,6 +4701,7 @@ impl NodeLogManager {
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             recovery_locks: Mutex::new(BTreeMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
+            over: Mutex::new(HashMap::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
             absent_followers: Mutex::new(BTreeMap::new()),
@@ -6824,7 +6832,10 @@ impl NodeLogManager {
     /// onto the CAS like every other recovery race.
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
         let now = crate::ownership_store::now_ms();
-        for meta in self.bucket.list("nodes/").await? {
+        let records = self.bucket.list("nodes/").await?;
+        let mut over = std::mem::take(&mut *self.over.lock().unwrap());
+        let mut still_over = HashMap::new();
+        for meta in records {
             let Some(node) = meta
                 .location
                 .as_ref()
@@ -6837,6 +6848,12 @@ impl NodeLogManager {
             };
             if node == self.node {
                 continue;
+            }
+            if let Some(etag) = over.remove(&node) {
+                if meta.e_tag.as_ref() == Some(&etag) {
+                    still_over.insert(node, etag);
+                    continue;
+                }
             }
             // One unreadable record must not end the sweep for every node
             // sorted after it.
@@ -6865,7 +6882,8 @@ impl NodeLogManager {
                 // log/ grows one record per restart for the fleet's
                 // lifetime, and every sweep and takeover LIST scales with
                 // restart history.
-                if dead && !self.gc_confirmed_empty.lock().unwrap().contains(&session) {
+                let confirmed = self.gc_confirmed_empty.lock().unwrap().contains(&session);
+                if dead && !confirmed {
                     match self.gc_sealed_session(&session).await {
                         Ok(empty) => {
                             if empty {
@@ -6874,6 +6892,10 @@ impl NodeLogManager {
                         }
                         Err(error) => warn!(session, %error, "sealed-session GC failed"),
                     }
+                } else if let (true, Some(etag)) = (dead, meta.e_tag) {
+                    // The ETag is older than the read. A write between the
+                    // two gives the next listing another one.
+                    still_over.insert(node, etag);
                 }
                 continue;
             }
@@ -6885,6 +6907,7 @@ impl NodeLogManager {
                 warn!(session, %error, "eager node-log recovery failed");
             }
         }
+        *self.over.lock().unwrap() = still_over;
         Ok(())
     }
 

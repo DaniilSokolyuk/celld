@@ -8,10 +8,11 @@
 
 use crate::bucket::Bucket;
 use anyhow::Context as _;
+use celld_ltx::object_store::ObjectMeta;
 use futures_util::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -54,6 +55,18 @@ impl NodeWire {
 struct DeadNode {
     node: String,
     generation: String,
+    /// As the listing gave it, before the record was read.
+    etag: Option<String>,
+}
+
+/// What became of the record of a dead node.
+enum Retired {
+    Deleted,
+    /// A later pass looks at it again.
+    NotYet,
+    /// The tombstone of a sealed log. It stays, and nothing changes it but a
+    /// new process of the same node.
+    Over,
 }
 
 #[derive(Default)]
@@ -77,6 +90,9 @@ struct MarkerGcSummary {
 pub struct DeadNodeGc {
     swept: BTreeSet<String>,
     retries: BTreeMap<String, (String, u32, u64)>,
+    /// The tombstones that no pass has to read again, by node, each with the
+    /// ETag of its content.
+    over: HashMap<String, String>,
 }
 
 impl DeadNodeGc {
@@ -137,7 +153,18 @@ impl DeadNodeGc {
     /// One GC pass. Returns the live node sessions the pass observed.
     async fn run_pass(&mut self, bucket: &Bucket, tick_ms: u64) -> BTreeSet<String> {
         let observed_ms = crate::ownership_store::now_ms();
-        let NodeScan { dead, live } = scan_nodes(bucket, observed_ms).await;
+        let mut known = std::mem::take(&mut self.over);
+        let over = |node: &str, object: &ObjectMeta| {
+            let same = known
+                .remove(node)
+                .filter(|etag| object.e_tag.as_ref() == Some(etag));
+            let Some(etag) = same else {
+                return false;
+            };
+            self.over.insert(node.to_string(), etag);
+            true
+        };
+        let NodeScan { dead, live } = scan_nodes(bucket, observed_ms, over).await;
         let dead_names: BTreeSet<&str> = dead.iter().map(|record| record.node.as_str()).collect();
         self.swept.retain(|node| dead_names.contains(node.as_str()));
         self.retries
@@ -178,6 +205,7 @@ impl DeadNodeGc {
         for record in dead {
             let node = record.node;
             let generation = record.generation;
+            let etag = record.etag;
             if !self.swept.contains(&node) {
                 let (markers, retired, failures, complete) = if generation.is_empty() {
                     (0, 0, 0, true)
@@ -225,10 +253,15 @@ impl DeadNodeGc {
                 self.swept.insert(node.clone());
             }
             match retire_dead_node(bucket, &node, observed_ms).await {
-                Ok(true) => {
+                Ok(Retired::Deleted) => {
                     self.swept.remove(&node);
                 }
-                Ok(false) => {}
+                Ok(Retired::NotYet) => {}
+                Ok(Retired::Over) => {
+                    if let Some(etag) = etag {
+                        self.over.insert(node, etag);
+                    }
+                }
                 Err(error) => warn!(%node, %error, "dead-node lease retirement failed"),
             }
         }
@@ -237,9 +270,16 @@ impl DeadNodeGc {
 }
 
 /// The node sessions with a live lease, for a caller that has no GC pass to
-/// take them from (the boot-time wake scan).
+/// take them from (the boot-time wake scan). A live node renews its record
+/// several times in a lease, so a record that nothing has written for longer
+/// than that is not read: a bucket can hold one of every node that ever ran.
 pub async fn live_nodes(bucket: &Bucket, now_ms: u64) -> BTreeSet<String> {
-    scan_nodes(bucket, now_ms).await.live
+    let ttl_ms = crate::machine::lease_ttl_ms_from_environment();
+    let old = |_: &str, object: &ObjectMeta| {
+        let written = object.last_modified.timestamp();
+        !crate::ownership_store::capacity_record_is_recent(written, now_ms, ttl_ms)
+    };
+    scan_nodes(bucket, now_ms, old).await.live
 }
 
 /// The fleet's node records, split by lease state at one instant.
@@ -252,7 +292,12 @@ struct NodeScan {
     live: BTreeSet<String>,
 }
 
-async fn scan_nodes(bucket: &Bucket, now_ms: u64) -> NodeScan {
+/// Read the node records, but for those that `skip` knows by their listing.
+async fn scan_nodes(
+    bucket: &Bucket,
+    now_ms: u64,
+    mut skip: impl FnMut(&str, &ObjectMeta) -> bool,
+) -> NodeScan {
     let mut dead = Vec::new();
     let mut live = BTreeSet::new();
     let objects = match bucket.list("nodes/").await {
@@ -270,6 +315,9 @@ async fn scan_nodes(bucket: &Bucket, now_ms: u64) -> NodeScan {
         else {
             continue;
         };
+        if skip(node, &object) {
+            continue;
+        }
         match read_node(bucket, key).await {
             Ok(Some((record, _)))
                 if celld_logic::dead_node_reconciliation::node_record_is_dead(
@@ -282,6 +330,7 @@ async fn scan_nodes(bucket: &Bucket, now_ms: u64) -> NodeScan {
                 dead.push(DeadNode {
                     node: node.to_string(),
                     generation: record.generation().to_string(),
+                    etag: object.e_tag.clone(),
                 });
             }
             Ok(Some((record, _))) if record.node == node => {
@@ -353,10 +402,10 @@ async fn gc_markers(
     summaries
 }
 
-async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::Result<bool> {
+async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::Result<Retired> {
     let key = format!("nodes/{node}.json");
     let Some((record, etag)) = read_node(bucket, &key).await? else {
-        return Ok(true);
+        return Ok(Retired::Deleted);
     };
     if !celld_logic::dead_node_reconciliation::node_record_is_dead(
         node,
@@ -364,7 +413,7 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
         record.expires_ms,
         now_ms,
     ) {
-        return Ok(false);
+        return Ok(Retired::NotYet);
     }
     // A folded record is never deleted. Two reasons compose. An unsealed log
     // is the fleet's only pointer to an unrecovered tail, so the record must outlive
@@ -374,24 +423,25 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
     // node's successor generation reinstalled the key and activated its
     // log — and erase an acked tail. So a dead folded record's terminal
     // state is the tombstone: still dead, still sealed, expiry zero.
-    // Node keys are stable across restarts, so retained tombstones
-    // number the decommissioned nodes, not the restarts, and the
-    // dead-leader sweep can always find a sealed session to GC its
-    // bundles. `Ok(false)` keeps the marker latch held: the record
-    // remains listed, and only true deletion clears the latch.
+    // Where a node keeps its disk, its key is stable across restarts and
+    // the tombstones number the decommissioned nodes. Where the disk goes
+    // with the node, as an `emptyDir` does, each start leaves one, so a
+    // pass reads a tombstone once. The dead-leader sweep can always find a
+    // sealed session to GC its bundles. The marker latch stays held: the
+    // record remains listed, and only true deletion clears the latch.
     if let Some(log) = record.log.as_ref() {
         if log.get("state").and_then(|state| state.as_str()) != Some("sealed") {
-            return Ok(false);
+            return Ok(Retired::NotYet);
         }
         if record.expires_ms == 0 {
-            return Ok(false);
+            return Ok(Retired::Over);
         }
         let tombstone = serde_json::to_vec(&NodeWire {
             expires_ms: 0,
             ..record
         })?;
         bucket.put_cas(&key, tombstone, Some(&etag)).await?;
-        return Ok(false);
+        return Ok(Retired::NotYet);
     }
     // No conditional delete in object_store: fence with a CAS tombstone
     // (`expires_ms: 0`, still a dead record), then delete. A crash between
@@ -404,9 +454,9 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
     match bucket.put_cas(&key, tombstone, Some(&etag)).await? {
         Some(_) => {
             bucket.delete(&key).await?;
-            Ok(true)
+            Ok(Retired::Deleted)
         }
-        None => Ok(false),
+        None => Ok(Retired::NotYet),
     }
 }
 
