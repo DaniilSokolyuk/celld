@@ -902,9 +902,10 @@ pub enum Event {
     /// run at most `max_releases` at a time, and a cell that is active when
     /// the drain begins is picked up once its activity finishes.
     ReleaseAll,
-    /// The node is about to leave. An alarm that comes due from here on is the
-    /// successor's; the shell waits for the handlers that run already
-    /// ([`State::running_alarms`]) before it sends [`Event::ReleaseAll`].
+    /// The node is about to leave, so a deployment moves no cell here any more.
+    /// An alarm that comes due from here on is the successor's; the shell waits
+    /// for the handlers that run already ([`State::running_alarms`]) before it
+    /// sends [`Event::ReleaseAll`].
     ///
     /// `unwaited_classes` run no work of the application in their alarm that
     /// would be worth the wait.
