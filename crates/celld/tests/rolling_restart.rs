@@ -82,10 +82,40 @@ export class Room extends DurableObject {
 struct Store(PathBuf);
 
 impl Store {
+    /// Run `work` on the store. Two nodes write to it, and each call of theirs
+    /// opens and closes the file. A machine under load can keep a reader out
+    /// for so long that SQLite gives up.
+    fn with<T>(&self, work: impl Fn(&rusqlite::Connection) -> rusqlite::Result<T>) -> T {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, FileLockingProtocolFailed};
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let done = rusqlite::Connection::open(&self.0).and_then(|db| {
+                db.busy_timeout(Duration::from_secs(10))?;
+                work(&db)
+            });
+            match done {
+                Ok(done) => return done,
+                Err(error)
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed)
+                    ) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("{}: {error}", self.0.display()),
+            }
+        }
+    }
+
+    /// The statements take effect together or not at all, so they can be tried
+    /// again.
     fn execute(&self, sql: &str) {
-        let db = rusqlite::Connection::open(&self.0).unwrap();
-        db.busy_timeout(Duration::from_secs(10)).unwrap();
-        db.execute_batch(sql).unwrap();
+        self.with(|db| {
+            let transaction = db.unchecked_transaction()?;
+            transaction.execute_batch(sql)?;
+            transaction.commit()
+        });
     }
 
     /// Refuse every object of a cell's own history, as a bucket that is slow
@@ -129,30 +159,20 @@ impl Store {
 
     /// A field of a JSON object.
     fn text(&self, key: &str, path: &str) -> String {
-        let db = rusqlite::Connection::open(&self.0).unwrap();
-        db.busy_timeout(Duration::from_secs(10)).unwrap();
         let sql = "SELECT json_extract(CAST(body AS TEXT), ?2) FROM objects WHERE key = ?1";
-        db.query_row(sql, [key, path], |row| row.get(0)).unwrap()
+        self.with(|db| db.query_row(sql, [key, path], |row| row.get(0)))
     }
 
     /// The cells whose record names `node`.
     fn owned_by(&self, node: &str) -> usize {
-        let db = rusqlite::Connection::open(&self.0).unwrap();
-        db.busy_timeout(Duration::from_secs(10)).unwrap();
         let sql = "SELECT count(*) FROM objects WHERE key LIKE '%cells/%/own.json'
                    AND json_extract(CAST(body AS TEXT), '$.node') = ?1";
-        db.query_row(sql, [node], |row| row.get(0)).unwrap()
+        self.with(|db| db.query_row(sql, [node], |row| row.get(0)))
     }
 
     fn count(&self, pattern: &str) -> usize {
-        let db = rusqlite::Connection::open(&self.0).unwrap();
-        db.busy_timeout(Duration::from_secs(10)).unwrap();
-        db.query_row(
-            "SELECT count(*) FROM objects WHERE key LIKE ?1",
-            [pattern],
-            |row| row.get(0),
-        )
-        .unwrap()
+        let sql = "SELECT count(*) FROM objects WHERE key LIKE ?1";
+        self.with(|db| db.query_row(sql, [pattern], |row| row.get(0)))
     }
 }
 
@@ -177,6 +197,23 @@ async fn deploy(root: &Path) -> Store {
     deploy::write(&bucket, &built).await.unwrap();
     store
 }
+
+/// A lease of five minutes, and a stop that sits out more than that without
+/// progress. A node that waits for either is far over [`NO_WAIT`]; one that
+/// waits for neither is far below it, also on a machine under load.
+const LONG_WAITS: [(&str, &str); 2] = [
+    ("CELLD_TTL_MS", "300000"),
+    ("CELLD_SHUTDOWN_TOTAL_MS", "600000"),
+];
+const NO_WAIT: Duration = Duration::from_secs(120);
+
+/// A node gives up on a follower that is slower than 25 ms for two seconds, or
+/// once than 1.5 seconds, and its writes then go to the bucket. A slow test
+/// machine must not do that to the only follower.
+const KEEP_FOLLOWER: [(&str, &str); 2] = [
+    ("CELLD_LOG_EVICT_BUDGET_MS", "30000"),
+    ("CELLD_LOG_EVICT_BACKSTOP_MS", "30000"),
+];
 
 struct Node {
     child: Child,
@@ -477,12 +514,8 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let store = deploy(root.path()).await;
-        // The shortest grace, 20 seconds, needs a lease under 7. A slow test
-        // machine must not evict the only follower.
-        let env = [
-            ("CELLD_TTL_MS", "5000"),
-            ("CELLD_LOG_EVICT_BACKSTOP_MS", "30000"),
-        ];
+        // The shortest grace, 20 seconds, needs a lease under 7.
+        let env = [&[("CELLD_TTL_MS", "5000")], &KEEP_FOLLOWER[..]].concat();
         let start = |name| Node::start_with(root.path(), name, &env);
         let (first, second) = tokio::join!(start("first"), start("second"));
         first.wait_for("fleet acks enabled").await;
@@ -497,7 +530,12 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
                 promised.push(cell);
             }
         }
-        assert!(promised.len() > CELLS / 2, "only {promised:?} were written");
+        assert!(
+            promised.len() > CELLS / 2,
+            "only {promised:?} were written\n{}\n{}",
+            first.log.lock().unwrap(),
+            second.log.lock().unwrap()
+        );
         first.kill().await;
         second.kill().await;
         assert_eq!(store.count("%.ltx%"), 0);
@@ -524,10 +562,7 @@ fn a_node_that_waited_through_a_second_outage_has_not_waited_for_its_follower() 
     run(async {
         let root = tempfile::tempdir().unwrap();
         let store = deploy(root.path()).await;
-        let env = [
-            ("CELLD_TTL_MS", "5000"),
-            ("CELLD_LOG_EVICT_BACKSTOP_MS", "30000"),
-        ];
+        let env = [&[("CELLD_TTL_MS", "5000")], &KEEP_FOLLOWER[..]].concat();
         let start = |name| Node::start_with(root.path(), name, &env);
         let (first, second) = tokio::join!(start("first"), start("second"));
         first.wait_for("fleet acks enabled").await;
@@ -539,7 +574,12 @@ fn a_node_that_waited_through_a_second_outage_has_not_waited_for_its_follower() 
                 promised.push(cell);
             }
         }
-        assert!(promised.len() > CELLS / 2, "only {promised:?} were written");
+        assert!(
+            promised.len() > CELLS / 2,
+            "only {promised:?} were written\n{}\n{}",
+            first.log.lock().unwrap(),
+            second.log.lock().unwrap()
+        );
         first.kill().await;
         second.kill().await;
         store.accept_rows();
@@ -664,10 +704,11 @@ fn a_short_visit_deletes_the_epochs_that_no_restore_needs() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let store = deploy(root.path()).await;
-        let env = [
+        let short = [
             ("CELLD_LTX_RETENTION_SECS", "1"),
             ("CELLD_IDLE_EVICT_S", "4"),
         ];
+        let env = [&short[..], &KEEP_FOLLOWER[..]].concat();
         let start = |name| Node::start_with(root.path(), name, &env);
         let (first, _second) = tokio::join!(start("first"), start("second"));
         first.wait_for("fleet acks enabled").await;
@@ -679,7 +720,11 @@ fn a_short_visit_deletes_the_epochs_that_no_restore_needs() {
             tokio::time::sleep(Duration::from_secs(12)).await;
             assert!(epoch(visit) > 0, "visit {visit} is not over");
         }
-        assert!(epoch(1) > 0 && epoch(2) > 0 && epoch(3) > 0);
+        assert!(
+            epoch(1) > 0 && epoch(2) > 0 && epoch(3) > 0,
+            "{}",
+            first.log.lock().unwrap()
+        );
 
         assert_eq!(first.get("/0?put=5").await.unwrap().0, 200);
         for _ in 0..95 {
@@ -722,12 +767,8 @@ fn a_fleet_that_stops_together_does_not_wait_for_a_successor() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         deploy(root.path()).await;
-        let env = [
-            // The default bound, whose wait without progress is 25 seconds.
-            ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
-            // Fewer than the cells: a batch that waits holds back the rest.
-            ("CELLD_RELEASES", "8"),
-        ];
+        // Fewer releases than cells: a batch that waits holds back the rest.
+        let env = [&LONG_WAITS[..], &[("CELLD_RELEASES", "8")]].concat();
         let start = |name| Node::start_with(root.path(), name, &env);
         let (first, second) = tokio::join!(start("first"), start("second"));
         first.wait_for("fleet acks enabled").await;
@@ -744,7 +785,7 @@ fn a_fleet_that_stops_together_does_not_wait_for_a_successor() {
         for log in [&one, &two] {
             assert!(!log.contains("shutdown_handoff_stalled"), "{both:?}\n{log}");
         }
-        assert!(both < Duration::from_secs(12), "{both:?}");
+        assert!(both < NO_WAIT, "{both:?}");
 
         // A node that is alone has nobody to wait for either.
         let third = start("third").await;
@@ -758,7 +799,7 @@ fn a_fleet_that_stops_together_does_not_wait_for_a_successor() {
             !log.contains("shutdown_handoff_stalled"),
             "{alone:?}\n{log}"
         );
-        assert!(alone < Duration::from_secs(8), "{alone:?}");
+        assert!(alone < NO_WAIT, "{alone:?}");
 
         let fourth = start("fourth").await;
         for cell in 0..2 * CELLS {
@@ -774,11 +815,8 @@ fn a_node_that_starts_while_the_last_one_stops_finds_every_cell() {
     run(async {
         let stop_during_start = async |delay_ms: u64| {
             let root = tempfile::tempdir().unwrap();
-            deploy(root.path()).await;
-            let env = [
-                ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
-                ("CELLD_RELEASES", "8"),
-            ];
+            let store = deploy(root.path()).await;
+            let env = [&LONG_WAITS[..], &[("CELLD_RELEASES", "8")]].concat();
             let first = Node::start_with(root.path(), "first", &env).await;
             for cell in 0..CELLS {
                 let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
@@ -791,8 +829,10 @@ fn a_node_that_starts_while_the_last_one_stops_finds_every_cell() {
             };
             let start = Node::start_with(root.path(), "second", &env);
             let (log, second) = tokio::join!(stop, start);
-            assert!(!log.contains("shutdown_handoff_stalled"), "{log}");
-            assert!(began.elapsed() < Duration::from_secs(12));
+            let took = began.elapsed();
+            assert!(!log.contains("shutdown_handoff_stalled"), "{took:?}\n{log}");
+            assert!(took < NO_WAIT, "{took:?}\n{log}");
+            assert_eq!(store.owned_by("first"), 0, "{log}");
             for cell in 0..CELLS {
                 second.assert_rows(cell, "a").await;
             }
