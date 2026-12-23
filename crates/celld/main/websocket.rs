@@ -1142,6 +1142,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     {
         Ok(response) => response,
         Err(error) => {
+            let failed = failed_fetch_response(error);
             emit_websocket_connection_timing(
                 runtime,
                 request_id,
@@ -1152,10 +1153,10 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
                     outcome: "worker_error",
                     route: "",
                     scope: "",
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    status: failed.status().as_u16(),
                 },
             );
-            return failed_worker_response(error);
+            return failed;
         }
     };
     let worker_dispatch_us = worker_started.elapsed().as_micros() as u64;
