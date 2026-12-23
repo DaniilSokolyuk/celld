@@ -2125,11 +2125,37 @@ struct HandoffDirectory {
     /// Peers whose last answer said that they leave too, or that nobody
     /// listens at their address. A lease outlives both by its whole lifetime.
     gone: BTreeSet<String>,
+    /// When a peer last answered an offer, whatever it said.
+    answered_mono_ms: BTreeMap<String, u64>,
     /// Since when no other node could take a cell, now or later.
     alone_since_mono_ms: Option<u64>,
 }
 
 impl HandoffDirectory {
+    /// How long an offer to `node` waits for its answer.
+    fn patience(&self, node: &str) -> std::time::Duration {
+        if self.gone.contains(node) {
+            HANDOFF_SILENT_OFFER_TIMEOUT
+        } else {
+            HANDOFF_OFFER_TIMEOUT
+        }
+    }
+
+    /// Whether a peer that let an offer time out answers nobody. One that has
+    /// answered another offer since is slow with this cell alone.
+    fn is_silent(&self, node: &str, began_mono_ms: u64) -> bool {
+        let answered = self.answered_mono_ms.get(node);
+        answered.is_none_or(|at| *at < began_mono_ms)
+    }
+
+    fn note(&mut self, node: &str, gone: bool) {
+        if gone {
+            self.gone.insert(node.to_string());
+        } else {
+            self.gone.remove(node);
+        }
+    }
+
     /// Whether a donor has nobody to wait for. A peer that is full, or speaks
     /// another protocol, can still take a cell later, so it counts as
     /// somebody. All cells of a donor share the answer: the ones that a drain
@@ -2157,6 +2183,17 @@ const HANDOFF_DIRECTORY_MAX_AGE_MS: u64 = 500;
 /// starts later claims them there.
 const HANDOFF_ALONE_MS: u64 = 1_000;
 const HANDOFF_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long one offer waits. A peer answers when it has claimed the record, and
+/// one request to the bucket can take 15 seconds before it fails.
+const HANDOFF_OFFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The same for a peer that has answered nothing for a whole offer. Each cell of
+/// a donor still asks it, in batches, and the donor must release them all.
+const HANDOFF_SILENT_OFFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// After how many offers without an answer a leaving node stops to ask for a
+/// cell. Its record is released, so nothing is lost: a peer that hung on the
+/// claim ends it alone, and otherwise the next node that needs the cell claims
+/// it. The wake entry of an alarm is in the bucket in both cases.
+const HANDOFF_MAX_SILENCES: u32 = 2;
 
 /// A deterministic final tie-break spreads peers whose projected load is equal.
 fn handoff_tie_break(cell: &str, node: &str) -> u64 {
@@ -3653,6 +3690,7 @@ impl Actor {
                         released_epoch,
                     };
                     let mut attempts = 0_u64;
+                    let mut silences = 0_u32;
                     let adoption = async { loop {
                         let scan =
                             handoff_candidates(&ownership, &directory, &source, &cell, rebalance)
@@ -3675,21 +3713,42 @@ impl Actor {
                                     break;
                                 }
                                 attempts = attempts.saturating_add(1);
-                                let attempt =
-                                    request_peer_handoff(&http, &auth, &target, &request).await;
-                                let gone = match &attempt {
-                                    Ok(HandoffAttempt::Leaving) => true,
-                                    Ok(_) => false,
-                                    Err(error) => nobody_listens(error),
-                                };
-                                {
+                                let patience = directory.lock().await.patience(&target.node);
+                                let began_mono_ms = crate::asyncrt::mono_ms();
+                                let answer = crate::asyncrt::timeout(
+                                    patience,
+                                    request_peer_handoff(&http, &auth, &target, &request),
+                                )
+                                .await;
+                                let gone = {
                                     let mut directory = directory.lock().await;
-                                    if gone {
-                                        directory.gone.insert(target.node.clone());
-                                    } else {
-                                        directory.gone.remove(&target.node);
-                                    }
-                                }
+                                    let gone = match &answer {
+                                        Ok(Ok(attempt)) => {
+                                            let now = crate::asyncrt::mono_ms();
+                                            directory
+                                                .answered_mono_ms
+                                                .insert(target.node.clone(), now);
+                                            matches!(attempt, HandoffAttempt::Leaving)
+                                        }
+                                        Ok(Err(error)) => nobody_listens(error),
+                                        Err(_) => directory.is_silent(&target.node, began_mono_ms),
+                                    };
+                                    directory.note(&target.node, gone);
+                                    gone
+                                };
+                                let Ok(attempt) = answer else {
+                                    silences += 1;
+                                    tracing::warn!(
+                                        event = "cell_handoff_unanswered",
+                                        %cell,
+                                        released_epoch,
+                                        successor = %target.node,
+                                        attempts,
+                                        timeout_ms = patience.as_millis() as u64,
+                                        "a peer did not answer the offer of a cell in time"
+                                    );
+                                    break;
+                                };
                                 match attempt {
                                     Ok(HandoffAttempt::Accepted(adopted))
                                         if adopted.epoch > released_epoch =>
@@ -3756,6 +3815,19 @@ impl Actor {
                         }
                         // Nobody is left to accept: the whole fleet stops, or
                         // this node was the only one.
+                        if !rebalance && silences >= HANDOFF_MAX_SILENCES {
+                            tracing::warn!(
+                                event = "cell_handoff_given_up",
+                                %cell,
+                                released_epoch,
+                                attempts,
+                                "no peer said that it took a released cell; its next request or alarm claims it"
+                            );
+                            return CompletedEffect::plain(Event::SuccessorAdopted {
+                                op,
+                                result: Err(Failure::Definite),
+                            });
+                        }
                         if !rebalance
                             && read
                             && directory.lock().await.alone(
@@ -4702,6 +4774,22 @@ mod handoff_directory_tests {
         assert_eq!(alone(vec![], &[]), (false, true));
         assert_eq!(alone(left.clone(), &["said so"]), (false, true));
         assert_eq!(alone(left, &[]), (false, false));
+    }
+
+    #[test]
+    fn a_peer_is_gone_when_it_answers_no_offer_at_all() {
+        let mut directory = HandoffDirectory::default();
+        assert!(directory.is_silent("peer", 100));
+        directory.answered_mono_ms.insert("peer".into(), 200);
+        // It has answered another offer since this one began.
+        assert!(!directory.is_silent("peer", 150));
+        assert!(directory.is_silent("peer", 250));
+
+        assert_eq!(directory.patience("peer"), HANDOFF_OFFER_TIMEOUT);
+        directory.note("peer", true);
+        assert_eq!(directory.patience("peer"), HANDOFF_SILENT_OFFER_TIMEOUT);
+        directory.note("peer", false);
+        assert_eq!(directory.patience("peer"), HANDOFF_OFFER_TIMEOUT);
     }
 
     #[test]
