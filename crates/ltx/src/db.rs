@@ -66,6 +66,34 @@ fn sql_err(e: rusqlite::Error) -> Error {
     Error::Other(Box::new(e))
 }
 
+/// Stop SQLite from allocating 20 pages for each connection in advance.
+///
+/// libsqlite3-sys 0.28 set `SQLITE_ENABLE_MEMORY_MANAGEMENT`, which turned
+/// this allocation off, and 0.40 does not. The first page that a connection
+/// reads then takes 87 KiB. A resident cell has three connections, most of
+/// them idle on one or two pages, so its SQLite memory grew from 94 to 355 KiB.
+///
+/// The setting belongs to the process, and SQLite takes it only before the
+/// first connection opens.
+pub fn disable_page_preallocation() -> Result<()> {
+    // SAFETY: the option takes a buffer, a page size and a page count, and
+    // SQLite refuses the call when it is already initialized.
+    let result = unsafe {
+        ffi::sqlite3_config(
+            ffi::SQLITE_CONFIG_PAGECACHE,
+            std::ptr::null_mut::<std::ffi::c_void>(),
+            0 as c_int,
+            0 as c_int,
+        )
+    };
+    if result != ffi::SQLITE_OK {
+        return Err(Error::Other(
+            format!("disable SQLite page preallocation failed: {result}").into(),
+        ));
+    }
+    Ok(())
+}
+
 fn disable_lookaside(conn: &Connection) -> Result<()> {
     // SQLite's default lookaside arena reserves 48 KiB for each connection.
     // Every resident cell owns both connections below, so the unused arenas
@@ -2468,17 +2496,20 @@ pub mod internal {
     /// `prepare` and for a re-prepare, and stays still for a cached statement.
     /// (Installing the authorizer expires the statements compiled so far, so
     /// the first sync after this call compiles once more.)
-    pub fn count_sql_compilations(db: &super::Db) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    pub fn count_sql_compilations(
+        db: &mut super::Db,
+    ) -> Result<std::sync::Arc<std::sync::atomic::AtomicU64>> {
         use rusqlite::hooks::{AuthContext, Authorization};
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        for conn in [&db.conn, &db.rtx_conn] {
+        for conn in [&mut db.conn, &mut db.rtx_conn] {
             let counter = counter.clone();
             conn.authorizer(Some(move |_: AuthContext<'_>| {
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Authorization::Allow
-            }));
+            }))
+            .map_err(sql_err)?;
         }
-        counter
+        Ok(counter)
     }
 
     use super::*;

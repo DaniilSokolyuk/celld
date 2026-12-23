@@ -3467,6 +3467,8 @@ fn main() -> anyhow::Result<()> {
     // Parse the telemetry group once, before any command or runtime work.
     // Its specialized values share the strict scalar parsers in env_vars.
     let telemetry_config = celld::telemetry::Config::from_env()?;
+    // SQLite takes this only before its first connection.
+    celld_ltx::db::disable_page_preallocation()?;
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
