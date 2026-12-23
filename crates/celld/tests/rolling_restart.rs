@@ -98,6 +98,19 @@ impl Store {
         );
     }
 
+    /// Refuse the rows of the cells and the bundles of the nodes' logs too: a
+    /// write is then on the disk of the other node alone.
+    fn refuse_rows(&self) {
+        self.execute(
+            "CREATE TRIGGER refuse_rows BEFORE INSERT ON objects WHEN NEW.key LIKE '%.ltx%'
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        );
+    }
+
+    fn accept_rows(&self) {
+        self.execute("DROP TRIGGER refuse_rows");
+    }
+
     fn accept_cells(&self) {
         self.execute("DROP TRIGGER refuse_cells");
     }
@@ -403,5 +416,52 @@ fn a_node_at_the_address_of_a_replaced_follower_blocks_no_recovery() {
         assert!(!second.logged("eager node-log recovery failed"));
         assert_eq!(store.count("%log/dead/g1.e1.loss.json"), 1);
         assert!(first.logged("celld listening on "));
+    });
+}
+
+/// A store that fails for longer than a lease and the grace stops every node.
+/// They come back one after the other, each on its own disk. The first one up
+/// must wait for the next, which holds the last writes of its predecessor.
+#[test]
+fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        // The shortest grace, 20 seconds, needs a lease under 7. A slow test
+        // machine must not evict the only follower.
+        let env = [
+            ("CELLD_TTL_MS", "5000"),
+            ("CELLD_LOG_EVICT_BACKSTOP_MS", "30000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+
+        store.refuse_rows();
+        // The bucket is no proof here, so a write that the follower did not
+        // take in time fails. Only a success is a promise.
+        let mut promised = Vec::new();
+        for cell in 0..CELLS {
+            let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
+            if reply.0 == 200 {
+                promised.push(cell);
+            }
+        }
+        assert!(promised.len() > CELLS / 2, "only {promised:?} were written");
+        first.kill().await;
+        second.kill().await;
+        assert_eq!(store.count("%.ltx%"), 0);
+        store.accept_rows();
+        tokio::time::sleep(Duration::from_secs(27)).await;
+
+        let (first, second) = tokio::join!(start("first"), async {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            start("second").await
+        });
+        for cell in promised {
+            first.assert_rows(cell, "a").await;
+            second.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0);
     });
 }

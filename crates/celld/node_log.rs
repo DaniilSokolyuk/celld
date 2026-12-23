@@ -545,16 +545,18 @@ enum LossCause {
 }
 
 /// Has a member's lease record been expired, or absent, for the whole grace?
-/// The caller knows since when an absent record is absent. A failed read is
-/// not an absent record: it says nothing.
+/// The grace counts from the expiry, but not from before `from_ms`: nobody
+/// could see the member then. The caller knows since when an absent record is
+/// absent. A failed read is not an absent record: it says nothing.
 fn lease_past_grace(
     lease: &anyhow::Result<Option<celld_logic::NodeLeaseRecord>>,
     now_ms: u64,
     grace_ms: u64,
+    from_ms: u64,
     absent_is_gone: bool,
 ) -> bool {
     match lease {
-        Ok(Some(lease)) => lease.expires_ms.saturating_add(grace_ms) < now_ms,
+        Ok(Some(lease)) => lease.expires_ms.max(from_ms).saturating_add(grace_ms) < now_ms,
         Ok(None) => absent_is_gone,
         Err(_) => false,
     }
@@ -4106,6 +4108,9 @@ pub struct NodeLogManager {
     /// generation from the node lease record. Every self record, bundle,
     /// fragment, and loss key hangs off it.
     session: String,
+    /// When this process began, in wall-clock milliseconds. Before it, this
+    /// node was down and could not see whether a follower was up.
+    started_ms: u64,
     bucket: Arc<Bucket>,
     ownership: Arc<crate::ownership_store::BucketOwnership>,
     ltx: Arc<crate::ltx_repl::LtxRepl>,
@@ -4638,6 +4643,7 @@ impl NodeLogManager {
         Self {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
+            started_ms: crate::ownership_store::now_ms(),
             live_log,
             bucket,
             ownership,
@@ -5412,19 +5418,31 @@ impl NodeLogManager {
             // sweep (which, under the fold, judges the record's own
             // published expiry with no grace).
             let grace_ms = self.member_grace_ms();
+            // A node that recovers its own predecessor was down too. When the
+            // store fails for longer than a lease and the grace, every node
+            // fences itself, and the grace of each of them is over before the
+            // store is back: the first one up would declare the loss of rows
+            // that are intact on the disk of the next. So here the grace
+            // counts from the start of this process. The boot tries again for
+            // longer than that, and meanwhile answers for its own fragments.
+            let own = dead
+                .split_once('/')
+                .is_some_and(|(node, _)| node == self.node);
+            let from_ms = if own { self.started_ms } else { 0 };
             // A member without a lease record has no expiry to count from:
             // the dead-node sweep deletes the record of a node that never
             // opened a log, and a replaced pod never writes it again. Its
             // grace counts from the expiry of the dead session itself. That
             // instant is in the bucket and no recovery write moves it, so a
             // restart of this node, or a takeover of the claim by another,
-            // does not start the grace again.
-            let absent_is_gone = dead_wire.expires_ms.saturating_add(grace_ms) < now;
+            // does not start the grace again, except for its own log.
+            let absent_is_gone = dead_wire.expires_ms.max(from_ms).saturating_add(grace_ms) < now;
             for member in &record.ensemble {
                 self.beat_claim(dead, &mut beat).await?;
                 let lease = self.ownership.read_node_lease(member).await;
                 let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
-                let lease_long_dead = lease_past_grace(&lease, now, grace_ms, absent_is_gone);
+                let lease_long_dead =
+                    lease_past_grace(&lease, now, grace_ms, from_ms, absent_is_gone);
                 if matches!(&lease, Ok(None)) && absent_is_gone {
                     warn!(
                         member,
@@ -7341,7 +7359,7 @@ impl NodeLogManager {
             }
         };
         let now = crate::ownership_store::now_ms();
-        lease_past_grace(lease, now, grace_ms, absent_is_gone)
+        lease_past_grace(lease, now, grace_ms, 0, absent_is_gone)
     }
 
     /// Wait out a bundle flush between its PUT and its index entry, so the

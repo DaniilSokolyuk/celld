@@ -4305,8 +4305,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // throughout the ladder, including retry backoffs, so a fleet
             // restart can recover without waiting for another node's lease.
             recover_with_follower_listener(&internal_listener, app.clone(), async {
+                // The four attempts take six of these. That has to outlast the
+                // grace that recovery gives a follower from the start of this
+                // process: three lease lifetimes, at least 20 seconds.
                 let ttl_backoff =
-                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(1_000));
+                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(4_000));
                 let mut recovered = Ok(());
                 // A boot waits behind a peer's live recovery claim and takes
                 // it over only once its heartbeat is stale, so one attempt
