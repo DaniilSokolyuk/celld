@@ -162,6 +162,9 @@ export class Room extends DurableObject {
     const headers = new Headers({ "x-back": "й", "x-seen": JSON.stringify(seen) });
     headers.append("Set-Cookie", "a=й");
     headers.append("Set-Cookie", "b=2");
+    // The marks that one node puts on its answer to another are not for these.
+    headers.set("x-cells-route-error", "stale-owner");
+    headers.set("x-cells-handler-failure", "1");
     if (request.headers.get("upgrade") !== "websocket") return new Response("", { headers });
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
@@ -230,6 +233,11 @@ async fn object_on_another_node_gets_every_header() {
             let scope = (side == "owner").then_some("mine");
             let seen =
                 serde_json::json!(["a=1; b=й; c=2", "й", "\u{fffd}", "plain", scope, "комната"]);
+            check(
+                format!("{side} {kind} marks"),
+                !reply.contains("x-cells-"),
+                &reply,
+            );
             for wanted in [
                 format!("x-seen: {seen}\r\n"),
                 "x-back: й\r\n".into(),

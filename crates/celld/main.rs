@@ -324,6 +324,20 @@ fn peer_response(mut response: HttpReply) -> HttpReply {
     response
 }
 
+/// A mark that the host of a cell puts on its answer to another node. One that
+/// an application sets, or that a call to another node brought back, is not a
+/// mark: `x-cells-route-error` would make the calling node run the handler
+/// again, and `x-cells-handler-failure` would replace the answer with an error.
+fn is_peer_mark(name: &str) -> bool {
+    [
+        STALE_ROUTE_HEADER,
+        HANDLER_FAILURE_HEADER,
+        peer_auth::RESPONSE_VERSION_HEADER,
+    ]
+    .iter()
+    .any(|mark| name.eq_ignore_ascii_case(mark))
+}
+
 /// Decides whether a Worker-set response header reaches the caller. The
 /// `connection` and `transfer-encoding` headers describe the Worker-side hop,
 /// and the host frames every body it sends, so a Worker `content-length` is
@@ -336,13 +350,15 @@ fn forwards_worker_header(
     preserve_representation_length: bool,
     status: StatusCode,
 ) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection" | "transfer-encoding"
-    ) && (!name.eq_ignore_ascii_case("content-length")
-        || (preserve_representation_length
-            && !status.is_informational()
-            && status != StatusCode::NO_CONTENT))
+    !is_peer_mark(name)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "connection" | "transfer-encoding"
+        )
+        && (!name.eq_ignore_ascii_case("content-length")
+            || (preserve_representation_length
+                && !status.is_informational()
+                && status != StatusCode::NO_CONTENT))
 }
 
 fn runtime_response(
