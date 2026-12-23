@@ -4508,6 +4508,12 @@ async fn upload_drain_window(
             return Err(error);
         }
     }
+    let bytes = uploads
+        .iter()
+        .map(|(_, _, bytes)| bytes.len())
+        .sum::<usize>();
+    drop(uploads);
+    crate::memory::large_buffers_freed(2 * bytes);
     Ok(())
 }
 

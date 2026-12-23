@@ -403,6 +403,7 @@ impl FollowerStore {
                 continue;
             }
             let bytes = self.filesystem.read(&item.path);
+            crate::memory::large_buffers_freed(bytes.as_ref().map_or(0, Vec::len));
             if kind == Kind::Batch {
                 match bytes
                     .map_err(anyhow::Error::from)
@@ -536,9 +537,10 @@ impl FollowerStore {
                 taken.more = true;
                 return Ok(taken);
             }
+            let path = piece.path(&dir);
             let bytes = self
                 .filesystem
-                .open(&piece.path(&dir))
+                .open(&path)
                 .and_then(|mut file| file.read_exact_at(piece.offset, piece.len as usize))?;
             anyhow::ensure!(
                 check(&bytes) == piece.check,
@@ -636,6 +638,8 @@ impl FollowerStore {
             out[decided + 8] = u8::from(taken.more);
         }
         out[count..count + 4].copy_from_slice(&taken.count.to_le_bytes());
+        // The pieces, and soon the answer.
+        crate::memory::large_buffers_freed(2 * out.len());
         Ok(out)
     }
 }

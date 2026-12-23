@@ -123,7 +123,11 @@ impl TailReader {
             .transport
             .post(&self.node, &self.addr, "/peer/log/tail", body, None)
             .await?;
-        match decode_tail_resp(&answer).context(UndecodableTail)? {
+        let tail = decode_tail_resp(&answer).context(UndecodableTail);
+        let bytes = answer.len();
+        drop(answer);
+        crate::memory::large_buffers_freed(bytes);
+        match tail? {
             TailReply::Part(part) => Ok(part),
             // A follower that knows no parts returns all that it holds.
             TailReply::Ranged(TailResp { range, mut entries }) => {

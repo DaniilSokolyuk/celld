@@ -164,6 +164,8 @@ thiserror = "2"
 # its timer. Runtime enablement alone failed in the Linux image, so the cgroup
 # hard-cap latch stayed closed after a node shed its cells.
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+# Only for `arena.<i>.purge`, which takes no value: the control crate cannot call it.
+tikv-jemalloc-sys = "0.6"
 tikv-jemallocator = { version = "0.6", features = ["background_threads", "stats"] }
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

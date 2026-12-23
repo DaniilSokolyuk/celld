@@ -88,6 +88,7 @@ impl<'a> RecoveryFold<'a> {
             .recovery_gather_peak_bytes
             .fetch_max(self.held, Ordering::SeqCst);
         self.gathered_bytes += self.held - self.carried;
+        let held = self.held as usize;
         self.held = 0;
         self.carried = 0;
         if self.gathered.is_empty() {
@@ -111,6 +112,7 @@ impl<'a> RecoveryFold<'a> {
             None => None,
         };
         let uploaded = self.manager.upload_gathered(gathered, claim).await?;
+        crate::memory::large_buffers_freed(2 * held);
         self.count += uploaded.count;
         self.upload_ms += mono_ms().saturating_sub(started);
         Ok(uploaded.stranded)

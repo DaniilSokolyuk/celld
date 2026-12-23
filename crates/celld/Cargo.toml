@@ -76,6 +76,7 @@ sha2.workspace = true
 subtle.workspace = true
 tempfile.workspace = true
 tikv-jemalloc-ctl.workspace = true
+tikv-jemalloc-sys.workspace = true
 tikv-jemallocator.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-rustls.workspace = true

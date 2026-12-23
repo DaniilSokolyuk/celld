@@ -2044,6 +2044,9 @@ impl FollowerStore {
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
             let write = self.filesystem.write(&path, &encoded);
+            // The body of the request, its entries, and this copy.
+            crate::memory::large_buffers_freed(3 * encoded.len());
+            drop(encoded);
             entry_write_us = mono_us().saturating_sub(write_started);
             let write = write.and_then(|()| {
                 let fsync_started = mono_us();
@@ -2973,6 +2976,7 @@ async fn post_append_to(
         body_len,
         "append body encoded"
     );
+    crate::memory::large_buffers_freed(2 * body_len);
     match serde_json::from_slice(&bytes) {
         Ok(resp) => AppendSend::Answered(resp),
         // A 200 whose body is not an AppendResp is no celld follower.
@@ -7326,7 +7330,11 @@ impl NodeLogManager {
             }
         };
         let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
-        match self.bucket.put(&key, body).await {
+        let bytes = body.len();
+        let put = self.bucket.put(&key, body).await;
+        // The rows and the bundle.
+        crate::memory::large_buffers_freed(2 * bytes);
+        match put {
             Ok(()) => {
                 // The credit check: the PUT is unconditional, so by
                 // itself it proves nothing to the ack path — a healed
