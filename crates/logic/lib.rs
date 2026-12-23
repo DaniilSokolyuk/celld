@@ -3962,10 +3962,13 @@ impl State {
         cell.requests.remove(&request);
         // A clean-generation resume is node demand, not caller demand. If a
         // joined caller cancels, keep that resume queued so readiness can
-        // still observe its terminal outcome.
+        // still observe its terminal outcome. The startup read of a cell that
+        // still confirms is node demand too: without it the confirmation never
+        // ends, and the node never publishes how many cells it owns.
         if cell.requests.is_empty()
             && !cell.alarm_wake
             && !cell.resume_demand
+            && !cell.confirming
             && cell.phase == Phase::WaitingActivation
         {
             let start = cell.waiting_activation.take();
@@ -3981,6 +3984,7 @@ impl State {
         } else if cell.requests.is_empty()
             && !cell.alarm_wake
             && !cell.resume_demand
+            && !cell.confirming
             && cell.phase == Phase::WaitingCapacity
         {
             let activation = cell.waiting_for.take();
