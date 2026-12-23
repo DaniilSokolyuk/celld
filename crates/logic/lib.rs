@@ -2225,7 +2225,16 @@ impl State {
         // A preserved eviction copy is not a resumable epoch.
         cells.retain(|cell| cell.live);
         cells.sort();
-        cells.dedup();
+        // One cell can have more than one live epoch on the disk. The newest is
+        // the one that this node claimed last; two entries of one cell would
+        // take two places, and give one back.
+        cells.dedup_by(|later, kept| {
+            let same = later.id == kept.id;
+            if same {
+                kept.epoch = later.epoch;
+            }
+            same
+        });
         if cells.len() > self.config.max_resident || !self.cells.is_empty() {
             self.resuming = false;
             return;
