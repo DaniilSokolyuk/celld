@@ -34,10 +34,12 @@ export default {
   },
 };
 export class Room extends DurableObject {
+  async alarm() { await new Promise((done) => setTimeout(done, 20000)); }
   async fetch(request) {
     const sql = this.ctx.storage.sql;
     sql.exec("CREATE TABLE IF NOT EXISTS kept (value TEXT)");
     const value = new URL(request.url).searchParams.get("put");
+    if (value === "alarm") await this.ctx.storage.setAlarm(Date.now());
     if (value) sql.exec("INSERT INTO kept VALUES (?)", value);
     const rows = sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
     return new Response(rows.map((row) => row.value).join());
@@ -253,5 +255,38 @@ fn a_slow_follower_acknowledges_every_write_of_an_outage() {
         let log = first.log.lock().unwrap().clone();
         assert!(!log.contains("gray follower evicted"), "{log}");
         assert_kept(first, second, root, &kept).await;
+    });
+}
+
+/// The only follower was told to stop, and an alarm keeps it for a while. Its
+/// lease says that it leaves, so no new epoch takes it, but the old epoch goes on
+/// with it: it is still the only proof of a write.
+#[test]
+fn a_follower_that_leaves_acknowledges_until_it_is_gone() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (first, second) = pair_in_an_outage(root, &[]).await;
+        assert!(first.get("/0?put=a").await.is_some());
+        assert!(second.get("/alarm?put=alarm").await.is_some());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        second.signal("-TERM").await;
+        // Its lease says so by now.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        second.signal("-STOP").await;
+        let frozen = async {
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            second.signal("-CONT").await;
+        };
+        tokio::join!(first.get("/frozen?put=x"), frozen);
+        first.wait_for("log ensemble degraded").await;
+        let mut written = 0;
+        for _ in 0..6 {
+            written += usize::from(first.get("/0?put=b").await.is_some());
+        }
+        let log = first.log.lock().unwrap().clone();
+        assert!(log.contains("log_ensemble_resumed"), "{log}");
+        assert!(written >= 5, "only {written} of 6 writes:\n{log}");
+        assert!(second.child.id().is_some());
     });
 }
