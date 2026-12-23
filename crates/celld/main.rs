@@ -199,8 +199,24 @@ impl StopSignal {
             if serves() {
                 return;
             }
-            let sessions = celld::node_log::FollowerStore::new(&data_dir, None, "").open_sessions();
-            if sessions.is_empty() {
+            let store = celld::node_log::FollowerStore::new(&data_dir, None, "");
+            // A disk that does not tell is no empty disk.
+            let mut sessions = store.open_sessions();
+            while let Err(error) = &sessions {
+                tracing::warn!(%error, "cannot look for the logs on this disk; looking again");
+                if tokio::time::Instant::now() >= now + bound {
+                    break;
+                }
+                let next = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+                tokio::time::sleep_until(next.min(now + bound)).await;
+                if serves() {
+                    return;
+                }
+                sessions = store.open_sessions();
+            }
+            let looked = sessions.is_ok();
+            let sessions = sessions.unwrap_or_default();
+            if looked && sessions.is_empty() {
                 exit_while_starting();
             }
             tracing::info!(
@@ -214,6 +230,7 @@ impl StopSignal {
                 tracing::error!(
                     event = "shutdown_leaves_the_last_copy",
                     ?sessions,
+                    looked,
                     shutdown_total_ms = bound.as_millis() as u64,
                     "this node stops during its start while the logs of dead sessions can still \
                      need its disk; acknowledged writes are lost if the disk goes away with it"
@@ -4602,6 +4619,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             log_manager = Some(manager.clone());
             if let Some(follower) = &follower {
                 follower.set_session(format!("{node}/{process_generation}"));
+                follower.set_lease_ttl_ms(lease_ttl_ms_from_environment());
             }
             // Recovery-before-install is fatal for every posture: the
             // predecessor's folded state lives in the lease record this

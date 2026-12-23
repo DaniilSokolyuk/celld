@@ -62,6 +62,14 @@ pub(super) fn is_short_of_resources(error: &std::io::Error) -> bool {
     )
 }
 
+/// What of a fragment a read was for. Each has a time of its own, because the
+/// rows can be readable while the state is not.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Part {
+    State,
+    Rows,
+}
+
 fn check(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(bytes);
@@ -348,6 +356,29 @@ struct Taken {
 }
 
 impl FollowerStore {
+    /// A read for `leader` failed. Has it failed for the whole grace, whenever
+    /// somebody asked? A disk can answer again in a moment, so until then the
+    /// failure is an error and says nothing about the rows. A disk that stays
+    /// broken must not hold up a recovery for ever.
+    pub(super) fn gives_up_on_disk(
+        &self,
+        leader: &str,
+        part: Part,
+        error: &(impl std::fmt::Display + ?Sized),
+    ) -> bool {
+        let now = mono_ms();
+        let key = (leader.to_string(), part);
+        let since = *self.unreadable.lock().unwrap().entry(key).or_insert(now);
+        let gives_up = now.saturating_sub(since) >= self.disk_grace_ms.load(Ordering::SeqCst);
+        warn!(leader, %error, gives_up, "the disk does not give the log of another node");
+        gives_up
+    }
+
+    pub(super) fn is_readable(&self, leader: &str, part: Part) {
+        let key = (leader.to_string(), part);
+        self.unreadable.lock().unwrap().remove(&key);
+    }
+
     /// Read the directory of `leader`, one file at a time. `known` holds pieces
     /// that this process has proved before, whose files are not read again.
     fn scan(&self, leader: &str, known: Option<&Fragment>) -> anyhow::Result<Scan> {
@@ -368,8 +399,18 @@ impl FollowerStore {
             // A failed observation is retryable, not evidence of a damaged
             // batch. Caching it as an unknown gap would reject healthy tails
             // for the rest of the epoch and could declare a false loss.
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if is_short_of_resources(&error)
+                    || !self.gives_up_on_disk(leader, Part::Rows, &error)
+                {
+                    return Err(error.into());
+                }
+                scan.unknown = true;
+                scan.unknown_unreadable_range = true;
+                return Ok(scan);
+            }
         };
+        let mut failed = false;
         let mut seen: HashMap<(u64, u64), Vec<Piece>> = HashMap::new();
         for piece in known.into_iter().flat_map(|known| &known.pieces) {
             if piece.kind == Kind::Batch {
@@ -417,6 +458,14 @@ impl FollowerStore {
             }
             let bytes = match self.filesystem.read(&item.path) {
                 Err(error) if is_short_of_resources(&error) => return Err(error.into()),
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    if !self.gives_up_on_disk(leader, Part::Rows, &error) {
+                        return Err(error.into());
+                    }
+                    // From now on this is damage, and the other files count.
+                    failed = true;
+                    Err(error)
+                }
                 bytes => bytes,
             };
             crate::memory::large_buffers_freed(bytes.as_ref().map_or(0, Vec::len));
@@ -455,6 +504,9 @@ impl FollowerStore {
                 warn!(leader, %path, %error, "a follower file ends in a torn entry");
             }
             scan.old_pieces.extend(pieces);
+        }
+        if !failed {
+            self.is_readable(leader, Part::Rows);
         }
         scan.batches.sort_by_key(|batch| batch.first);
         Ok(scan)
@@ -592,7 +644,7 @@ impl FollowerStore {
         let leader = &req.leader;
         let guard = self.guard(leader);
         let _held = guard.lock().await;
-        let state = self.load(leader)?;
+        let state = self.load_to_answer(leader)?.unwrap_or_default();
         let fragment = self.fragment(leader, state, req.end)?;
         let end = req.end.map_or(state.end, |end| end.min(state.end));
         let base = state.base.min(end);

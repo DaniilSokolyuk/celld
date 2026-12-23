@@ -1087,7 +1087,7 @@ fn a_renewal_proves_for_one_look_that_a_leader_lives() {
         let store = fleet.listen("f1", "f1", "f1:1");
         acknowledge(&store, &[1]).await;
         let follower = fleet.manager("f1/g1");
-        let needed = || follower.last_copies(&store);
+        let needed = || async { follower.last_copies(&store).await.unwrap() };
         let hour = |hours: u64| crate::ownership_store::now_ms() + hours * 3_600_000;
 
         // Nobody answers at the address of the leader.
@@ -1114,14 +1114,14 @@ fn a_collected_log_is_not_an_open_session() {
         let leader = Leader::new(&["f1"]).await;
         let fleet = &leader.fleet;
         let store = fleet.listen("f1", "f1", "f1:1");
-        assert_eq!(store.open_sessions(), [""; 0]);
+        assert_eq!(store.open_sessions().unwrap(), [""; 0]);
         acknowledge(&store, &[1]).await;
-        assert_eq!(store.open_sessions(), ["n0/g1"]);
+        assert_eq!(store.open_sessions().unwrap(), ["n0/g1"]);
 
         fleet.expire("n0", 1).await;
         fleet.manager("f1/g1").recover("n0/g1").await.unwrap();
         store.gc_fragments().await;
-        assert_eq!(store.open_sessions(), [""; 0]);
+        assert_eq!(store.open_sessions().unwrap(), [""; 0]);
     });
 }
 
@@ -1140,20 +1140,20 @@ fn a_leader_that_was_restarted_does_not_answer_for_its_old_session() {
         // A node from before the question for the session answers without a
         // name. It counts while its appends come after the last silence.
         fleet.listen("n0", "n0", "n0:1");
-        assert_eq!(follower.last_copies(&store).await, [""; 0]);
+        assert_eq!(follower.last_copies(&store).await.unwrap(), [""; 0]);
         fleet.network.0.lock().unwrap().remove("n0:1");
-        assert_eq!(follower.last_copies(&store).await, ["n0/g1"]);
+        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
         fleet.listen("n0", "n0", "n0:1");
-        assert_eq!(follower.last_copies(&store).await, ["n0/g1"]);
+        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
         crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
         acknowledge(&store, &[2]).await;
-        assert_eq!(follower.last_copies(&store).await, [""; 0]);
+        assert_eq!(follower.last_copies(&store).await.unwrap(), [""; 0]);
 
         // This one says that it is a later session, before any silence.
         let follower = fleet.manager("f1/g2");
         let restarted = fleet.listen("n0", "n0", "n0:1");
         restarted.set_session("n0/g2".into());
-        assert_eq!(follower.last_copies(&store).await, ["n0/g1"]);
+        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
     });
 }
 
@@ -2012,6 +2012,17 @@ struct CountingDisk {
     bytes: Arc<std::sync::atomic::AtomicUsize>,
     /// The reads after which the process has no descriptor left, or 0.
     descriptors: std::sync::atomic::AtomicUsize,
+    /// The end of the path that the disk does not give.
+    broken: Mutex<Option<&'static str>>,
+}
+
+impl CountingDisk {
+    fn answers(&self, path: &Path) -> std::io::Result<()> {
+        match *self.broken.lock().unwrap() {
+            Some(end) if path.ends_with(end) => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            _ => Ok(()),
+        }
+    }
 }
 
 struct CountingFile(celld_ltx::HostFile, Arc<std::sync::atomic::AtomicUsize>);
@@ -2034,6 +2045,7 @@ impl celld_ltx::HostFileIo for CountingFile {
 
 impl celld_ltx::FileSystem for CountingDisk {
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        self.answers(path)?;
         let left = self.descriptors.load(Ordering::SeqCst);
         if left > 0 {
             self.descriptors.store(left.max(2) - 1, Ordering::SeqCst);
@@ -2046,10 +2058,12 @@ impl celld_ltx::FileSystem for CountingDisk {
         Ok(bytes)
     }
     fn read_dir(&self, path: &Path) -> std::io::Result<Vec<celld_ltx::HostDirEntry>> {
+        self.answers(path)?;
         self.listings.fetch_add(1, Ordering::SeqCst);
         celld_ltx::DirectFileSystem.read_dir(path)
     }
     fn metadata(&self, path: &Path) -> std::io::Result<celld_ltx::HostMetadata> {
+        self.answers(path)?;
         celld_ltx::DirectFileSystem.metadata(path)
     }
     fn create(&self, path: &Path) -> std::io::Result<celld_ltx::HostFile> {
@@ -2657,7 +2671,7 @@ fn the_open_sessions_are_found_without_reading_their_rows() {
             append(&follower, seq, 0, 100_000).await;
         }
         let (follower, disk) = counted(&fleet);
-        assert_eq!(follower.open_sessions(), ["n0/g1"]);
+        assert_eq!(follower.open_sessions().unwrap(), ["n0/g1"]);
         let read = disk.bytes.load(Ordering::SeqCst);
         assert!(read < 1_000, "{read} bytes");
 
@@ -2667,14 +2681,14 @@ fn the_open_sessions_are_found_without_reading_their_rows() {
             epoch: 1,
         };
         follower.seal(&seal).await.unwrap();
-        assert_eq!(counted(&fleet).0.open_sessions(), ["n0/g1"]);
+        assert_eq!(counted(&fleet).0.open_sessions().unwrap(), ["n0/g1"]);
         let (bytes, _) = fleet.bucket.get(&lease_key("n0")).await.unwrap().unwrap();
         let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
         lease.log.as_mut().unwrap().state = "sealed".into();
         let body = serde_json::to_vec(&lease).unwrap();
         fleet.bucket.put(&lease_key("n0"), body).await.unwrap();
         follower.gc_fragments().await;
-        assert_eq!(counted(&fleet).0.open_sessions(), [""; 0]);
+        assert_eq!(counted(&fleet).0.open_sessions().unwrap(), [""; 0]);
     });
 }
 
@@ -3142,6 +3156,94 @@ fn a_log_that_cannot_be_opened_for_a_moment_is_not_damaged() {
             let sealed = follower.seal(&seal).await.unwrap();
             assert_eq!((sealed.fragment_epoch, sealed.end), (1, 4), "{free}");
         }
+    });
+}
+
+/// The disk of the follower fails for one path. Until the grace is over nothing
+/// is decided and nothing is written, so the disk can come back with every row.
+/// Then the recovery takes what can be read, and records the loss.
+#[test]
+#[allow(clippy::disallowed_methods)] // Reads the disk of a follower.
+fn a_disk_that_fails_is_not_an_empty_one() {
+    run(async {
+        for (broken, kept) in [("state.json", 0), ("3-3.batch", 2), ("n0/g1", 0)] {
+            for heals in [true, false] {
+                let what = format!("{broken}, heals: {heals}");
+                let fleet = Fleet::new();
+                fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+                fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+                fleet.expire("f1", u64::MAX / 2).await;
+                // One file for each row.
+                let writer = counted(&fleet).0;
+                for seq in 1..=4 {
+                    let entry = Entry {
+                        seq,
+                        cell: "c".into(),
+                        cell_epoch: 1,
+                        txid: seq,
+                        bytes: page_row(seq),
+                    };
+                    let answer = writer.append(AppendReq {
+                        leader: "n0/g1".into(),
+                        epoch: 1,
+                        truncate_to: 0,
+                        entries: vec![entry],
+                    });
+                    assert!(answer.await.ok);
+                }
+                let state = fleet.disk("f1").join("peerlog/n0/g1/state.json");
+                let before = std::fs::read(&state).unwrap();
+
+                let (follower, disk) = counted(&fleet);
+                let follower = Arc::new(follower);
+                let address = ("f1".to_string(), follower.clone());
+                fleet
+                    .network
+                    .0
+                    .lock()
+                    .unwrap()
+                    .insert("f1:1".into(), address);
+                *disk.broken.lock().unwrap() = Some(broken);
+                let manager = fleet.manager("n2/g1");
+                manager.ensure_recovered(Some("n0")).await.unwrap_err();
+                assert!(!fleet.sealed("n0").await, "{what}");
+                assert_eq!(std::fs::read(&state).unwrap(), before, "{what}");
+                if heals {
+                    *disk.broken.lock().unwrap() = None;
+                } else {
+                    follower.disk_grace_ms.store(0, Ordering::SeqCst);
+                }
+                manager.ensure_recovered(Some("n0")).await.unwrap();
+                assert!(fleet.sealed("n0").await, "{what}");
+                assert_eq!(fleet.losses().await.is_empty(), heals, "{what}");
+                let kept = if heals { 4 } else { kept };
+                assert_eq!(fleet.restorable("c").await.unwrap_or(0), kept, "{what}");
+                if broken == "state.json" && !heals {
+                    assert_eq!(std::fs::read(&state).unwrap(), before, "{what}");
+                }
+            }
+        }
+    });
+}
+
+/// A node that cannot look for the logs on its disk does not know that there is
+/// none, and must not leave.
+#[test]
+fn a_disk_that_does_not_tell_its_logs_is_not_free_to_go() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let (follower, disk) = counted(&fleet);
+        assert_eq!(follower.open_sessions().unwrap(), [""; 0]);
+        append(&follower, 1, 0, 10).await;
+        let manager = fleet.manager("f1/g1");
+        for broken in ["peerlog", "n0", "state.json"] {
+            *disk.broken.lock().unwrap() = Some(broken);
+            assert!(follower.open_sessions().is_err(), "{broken}");
+            assert!(manager.last_copies(&follower).await.is_err(), "{broken}");
+        }
+        *disk.broken.lock().unwrap() = None;
+        assert_eq!(follower.open_sessions().unwrap(), ["n0/g1"]);
     });
 }
 

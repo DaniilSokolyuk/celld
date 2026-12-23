@@ -685,6 +685,30 @@ impl FollowerAsks {
     }
 }
 
+/// How long a member can be silent before a recovery gives up on it. The setting
+/// only makes it longer: a shorter grace would give up rows for a follower that
+/// just starts again.
+fn member_grace_ms(lease_ttl_ms: u64) -> u64 {
+    let grace_ms = (lease_ttl_ms * 3).max(20_000);
+    grace_ms.max(follower_grace_setting_ms())
+}
+
+fn follower_grace_setting_ms() -> u64 {
+    // Startup reports a value that is not a number.
+    crate::env_vars::with_default("CELLD_FOLLOWER_GRACE_S", 0_usize)
+        .map_or(0, |seconds| (seconds as u64).saturating_mul(1_000))
+}
+
+/// The state file of a fragment is there, and the disk does not give it.
+#[derive(Debug)]
+struct StateUnreadable;
+
+impl std::fmt::Display for StateUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the state of the fragment cannot be read")
+    }
+}
+
 /// Has a member's lease record been expired, or absent, for the whole grace?
 /// The caller knows since when an absent record is absent. A failed read is
 /// not an absent record: it says nothing.
@@ -1471,6 +1495,10 @@ pub struct FollowerStore {
     /// starts empty and conservatively re-syncs each chain once.
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
     heard: last_copy::Heard,
+    /// The leaders whose files cannot be read, and since when.
+    unreadable: Mutex<HashMap<(String, fragment::Part), u64>>,
+    /// How long this node takes a failed read for a disk that will answer again.
+    disk_grace_ms: std::sync::atomic::AtomicU64,
     /// The session that this process runs, `<node>/<generation>`.
     session: std::sync::OnceLock<String>,
     #[cfg(celld_internal_tests)]
@@ -1498,6 +1526,8 @@ impl FollowerStore {
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             heard: Default::default(),
+            unreadable: Default::default(),
+            disk_grace_ms: std::sync::atomic::AtomicU64::new(member_grace_ms(0)),
             session: Default::default(),
             #[cfg(celld_internal_tests)]
             directory_sync_for_test: Arc::new(move |path| directory_filesystem.sync_all(path)),
@@ -1626,44 +1656,48 @@ impl FollowerStore {
         self.session.get().map(String::as_str)
     }
 
-    fn followed_sessions(&self) -> Vec<String> {
-        let mut sessions = Vec::new();
-        let Ok(nodes) = self.filesystem.read_dir(&self.root) else {
-            return sessions;
+    /// Wait for a disk that fails as long as for a follower that is silent.
+    pub fn set_lease_ttl_ms(&self, ttl_ms: u64) {
+        let grace_ms = member_grace_ms(ttl_ms);
+        self.disk_grace_ms.store(grace_ms, Ordering::SeqCst);
+    }
+
+    /// The sessions of which this disk holds something. An error says that nobody
+    /// could look, and not that there is none.
+    fn followed_sessions(&self) -> std::io::Result<Vec<String>> {
+        let list = |path: &Path| match self.filesystem.read_dir(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            listed => listed,
         };
+        let has_state = |path: &Path| match self.filesystem.metadata(&path.join("state.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            metadata => metadata.map(|metadata| metadata.is_file),
+        };
+        let mut sessions = Vec::new();
+        let nodes = list(&self.root)?;
         for node in nodes.into_iter().filter(|item| item.is_dir) {
             let Some(node_name) = node.file_name.to_str().map(str::to_string) else {
                 continue;
             };
-            if self
-                .filesystem
-                .metadata(&node.path.join("state.json"))
-                .is_ok_and(|metadata| metadata.is_file)
-            {
+            if has_state(&node.path)? {
                 // Keep fragments written by the former flat leader identity
                 // reachable during an upgrade.
                 sessions.push(node_name.clone());
             }
-            let Ok(generations) = self.filesystem.read_dir(&node.path) else {
-                continue;
-            };
+            let generations = list(&node.path)?;
             for generation in generations.into_iter().filter(|item| item.is_dir) {
                 let Some(generation_name) = generation.file_name.to_str().map(str::to_string)
                 else {
                     continue;
                 };
-                if self
-                    .filesystem
-                    .metadata(&generation.path.join("state.json"))
-                    .is_ok_and(|metadata| metadata.is_file)
-                {
+                if has_state(&generation.path)? {
                     sessions.push(format!("{node_name}/{generation_name}"));
                 }
             }
         }
         sessions.sort();
         sessions.dedup();
-        sessions
+        Ok(sessions)
     }
 
     /// The followed sessions whose fragment is not known to be closed. This asks
@@ -1673,15 +1707,15 @@ impl FollowerStore {
     /// Only the state files are read. The batches of a fragment can be larger
     /// than the memory, and they cannot change the answer: no batch follows a
     /// seal, and the GC writes the state of an empty fragment.
-    pub fn open_sessions(&self) -> Vec<String> {
-        let mut sessions = self.followed_sessions();
+    pub fn open_sessions(&self) -> std::io::Result<Vec<String>> {
+        let mut sessions = self.followed_sessions()?;
         sessions.retain(|session| {
             self.stored_state(session).map_or(true, |state| {
                 let closed = state.sealed_to >= state.fragment_epoch;
                 state.fragment_epoch != 0 && !(closed && state.base == state.end)
             })
         });
-        sessions
+        Ok(sessions)
     }
 
     /// The state file of a fragment, without the batches after it.
@@ -1696,19 +1730,37 @@ impl FollowerStore {
             return Ok(loaded.state);
         }
         let seed = match self.stored_state(leader) {
-            // Without its state a fragment looks like none at all.
+            // Without its state a fragment looks like none at all, and the next
+            // seal would write that down over the file. Only an absent file says
+            // that there is none.
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
-                    .is_some_and(fragment::is_short_of_resources) =>
+                    .is_some_and(|error| error.kind() != std::io::ErrorKind::NotFound) =>
             {
-                return Err(error)
+                return Err(error.context(StateUnreadable))
             }
             state => state.unwrap_or_default(),
         };
+        self.is_readable(leader, fragment::Part::State);
         let loaded = self.recover_from_disk(leader, seed)?;
         self.logs.lock().unwrap().insert(leader.to_string(), loaded);
         Ok(loaded.state)
+    }
+
+    /// The state to answer a recovery with, or `None` when the disk has failed to
+    /// give it for the whole grace. This follower then has nothing to say, and
+    /// its files stay as they are.
+    fn load_to_answer(&self, leader: &str) -> anyhow::Result<Option<FollowerState>> {
+        match self.load(leader) {
+            Err(error)
+                if error.is::<StateUnreadable>()
+                    && self.gives_up_on_disk(leader, fragment::Part::State, &error) =>
+            {
+                Ok(None)
+            }
+            state => state.map(Some),
+        }
     }
 
     fn cache_state(&self, leader: &str, state: FollowerState) {
@@ -2146,7 +2198,14 @@ impl FollowerStore {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
         let just_read = !self.logs.lock().unwrap().contains_key(&req.leader);
-        let state = self.load(&req.leader)?;
+        let Some(state) = self.load_to_answer(&req.leader)? else {
+            return Ok(SealResp {
+                end: 0,
+                base: Some(0),
+                fragment_epoch: 0,
+                held_fragment_epoch: Some(0),
+            });
+        };
         let mut log = log_tier::FollowerLog {
             fragment_epoch: state.fragment_epoch,
             base: state.base,
@@ -2203,7 +2262,13 @@ impl FollowerStore {
     /// straggling append at it is refused rather than resurrected.
     pub async fn gc_fragments(&self) {
         let Some(bucket) = &self.bucket else { return };
-        let leaders = self.followed_sessions();
+        let leaders = match self.followed_sessions() {
+            Ok(leaders) => leaders,
+            Err(error) => {
+                warn!(%error, "cannot look for the logs that this node follows");
+                return;
+            }
+        };
         for leader in leaders {
             let Ok(Some(folded)) = read_record(bucket, &leader).await else {
                 continue;
@@ -4541,9 +4606,7 @@ impl NodeLogManager {
             boot_address: Mutex::default(),
             follower_asks_file: None,
             own_address: None,
-            // Startup reports a value that is not a number.
-            follower_grace_ms: crate::env_vars::with_default("CELLD_FOLLOWER_GRACE_S", 0_usize)
-                .map_or(0, |seconds| (seconds as u64).saturating_mul(1_000)),
+            follower_grace_ms: follower_grace_setting_ms(),
             own_disk: Mutex::default(),
             scratch: Arc::new(scratch::Budget::from_env()),
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
@@ -7671,10 +7734,7 @@ impl NodeLogManager {
     /// How long a member that does not answer keeps a gather waiting, counted
     /// from the expiry of its lease.
     fn member_grace_ms(&self) -> u64 {
-        // It only ever waits longer: a shorter grace would give up rows for a
-        // follower that just starts again.
-        let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
-        grace_ms.max(self.follower_grace_ms)
+        member_grace_ms(self.ownership.lease_ttl_ms()).max(self.follower_grace_ms)
     }
 
     /// Declare that `leader`'s log epoch `record.epoch` lost acknowledged
