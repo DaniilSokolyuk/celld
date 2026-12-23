@@ -25,11 +25,15 @@
 
 pub type Epoch = u64;
 
-/// One epoch prefix under a stream, with the upload time of its newest object.
+/// One epoch prefix under a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListedEpoch {
     pub epoch: Epoch,
+    /// The upload time of its newest object.
     pub newest_ms: u64,
+    /// The upload time of the first object of the next epoch that opens at
+    /// TXID 1. Until then a restore read this epoch.
+    pub superseded_ms: u64,
 }
 
 /// What an owner does after activation.
@@ -56,8 +60,11 @@ pub struct Plan {
 /// base, when the marker at the cut names no source epoch), and deleting below
 /// the new base would remove objects the fill still reads. An epoch is deleted
 /// only when it is below the base, is neither the owner's epoch nor the one
-/// before it, and its newest object is at least `grace_ms` old. The previous-
-/// epoch rule is a margin against a lagging listing, not the safety argument.
+/// before it, and both its newest object and its successor are at least
+/// `grace_ms` old. Its own age says nothing: a cell that was idle for a month
+/// can have been superseded a second ago, by a `celld cell restore` that only
+/// this epoch can undo. The previous-epoch rule is a margin against a lagging
+/// listing, not the safety argument.
 pub fn plan(
     own_epoch: Epoch,
     chain: &[Epoch],
@@ -80,7 +87,7 @@ pub fn plan(
     let delete = listed
         .iter()
         .filter(|l| l.epoch < base && l.epoch + 1 < own_epoch)
-        .filter(|l| now_ms.saturating_sub(l.newest_ms) >= grace_ms)
+        .filter(|l| now_ms.saturating_sub(l.newest_ms.max(l.superseded_ms)) >= grace_ms)
         .map(|l| l.epoch)
         .collect();
     Some(Plan {
