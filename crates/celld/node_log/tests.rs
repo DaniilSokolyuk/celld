@@ -2796,6 +2796,103 @@ fn a_part_that_does_not_fit_is_an_answer() {
     });
 }
 
+/// A transaction that wrote one page, which a fold can merge with others.
+fn page_row(txid: u64) -> Vec<u8> {
+    let header = celld_ltx::ltx::Header {
+        version: celld_ltx::ltx::VERSION,
+        flags: celld_ltx::ltx::HEADER_FLAG_NO_CHECKSUM,
+        page_size: 512,
+        commit: 1,
+        min_txid: celld_ltx::TXID(txid),
+        max_txid: celld_ltx::TXID(txid),
+        ..Default::default()
+    };
+    celld_ltx::ltx::encode_file(&header, &[(1, vec![txid as u8; 512])], 0).unwrap()
+}
+
+/// What a fold of a dead session uploads for each cell, over windows of a few
+/// rows: `cells` cells that each wrote `rows` rows, by turns, into bundles of
+/// `bundle` rows. Returns the objects of all cells and the bytes on the disk.
+async fn folded(cells: usize, rows: u64, bundle: usize, sizes: Sizes) -> (usize, u64) {
+    folded_on(Fleet::new(), cells, rows, bundle, sizes).await
+}
+
+async fn folded_on(
+    fleet: Fleet,
+    cells: usize,
+    rows: u64,
+    bundle: usize,
+    sizes: Sizes,
+) -> (usize, u64) {
+    fleet.dead_lease("n0/g1", "n0:1", &[]).await;
+    let manager = fleet.manager("n2/g1");
+    let all: Vec<(String, u64)> = (1..=rows)
+        .flat_map(|txid| (0..cells).map(move |cell| (format!("c{cell}"), txid)))
+        .collect();
+    let mut fold = RecoveryFold::new(&manager, None, sizes);
+    for (seq, some) in all.chunks(bundle).enumerate() {
+        let entries: Vec<_> = some
+            .iter()
+            .map(|(cell, txid)| celld_ltx::bundle::BundleEntry {
+                cell: cell.clone(),
+                cell_epoch: 1,
+                txid: *txid,
+                bytes: page_row(*txid),
+            })
+            .collect();
+        let key = format!("log/n0/g1/bundle/e1-{seq:08}.ltxb");
+        let body = celld_ltx::bundle::encode(&entries).unwrap();
+        fleet.bucket.put(&key, body).await.unwrap();
+        let footer = bundle_reader::read_footer(&fleet.bucket, &key).await;
+        let footer = footer.unwrap().unwrap().unwrap();
+        assert_eq!(footer.rows.len(), some.len());
+        let lost = fold.take_bundle(&key, footer.rows, footer.data_len).await;
+        assert!(lost.unwrap().unwrap().is_empty());
+    }
+    assert!(fold.finish().await.unwrap().is_empty());
+    let spooled = fold.spooled_bytes;
+    let mut objects = 0;
+    for cell in 0..cells {
+        let cell = format!("c{cell}");
+        assert_eq!(fleet.restorable(&cell).await, Ok(rows), "{cell}");
+        objects += fleet
+            .keys(&format!("cells/{cell}/ltx/e1/0000/"))
+            .await
+            .len();
+    }
+    (objects, spooled)
+}
+
+/// Many cells with a little in each window collect on the disk, so that a restore
+/// does not have to read one object for each window. A few cells need no disk.
+#[test]
+fn a_window_of_many_small_cells_goes_through_the_disk() {
+    run(async {
+        let bytes = page_row(1).len() as u64;
+        let sizes = Sizes {
+            window: 5 * bytes,
+            spool: 1 << 30,
+            object: 1 << 20,
+            cells: 3,
+        };
+        let (objects, spooled) = folded(10, 8, 7, sizes).await;
+        // Eight rows are more than one window, and less than two.
+        assert_eq!(objects, 2 * 10);
+        assert!(spooled > 0);
+        // Each filling of the disk is one object for a cell, or two.
+        let small = Sizes {
+            spool: 30 * bytes,
+            ..sizes
+        };
+        let (objects, _) = folded(10, 8, 7, small).await;
+        assert!(objects <= 5 * 10, "{objects} objects");
+        // Three cells are few, and a full object needs no disk either.
+        assert_eq!(folded(3, 8, 7, sizes).await.1, 0);
+        let full = Sizes { object: 1, ..sizes };
+        assert_eq!(folded(10, 8, 7, full).await.1, 0);
+    });
+}
+
 /// A leader of before the bounded flush put its whole backlog into one bundle. It
 /// is read in ranges, and never whole.
 #[test]
@@ -2856,5 +2953,26 @@ fn a_footer_is_read_whatever_its_length() {
         }
         let gone = bundle_reader::read_footer(&fleet.bucket, "gone").await;
         assert!(gone.unwrap().is_none());
+    });
+}
+
+/// A disk that takes no rows costs requests, and no row.
+#[test]
+#[allow(clippy::disallowed_methods)] // Blocks the directory of the cells.
+fn a_recovery_goes_on_without_the_disk() {
+    run(async {
+        let fleet = Fleet::new();
+        // A file where the directory of the cells should be.
+        std::fs::write(fleet.disk("cells-n2"), b"").unwrap();
+        let sizes = Sizes {
+            window: 5 * page_row(1).len() as u64,
+            spool: 1 << 30,
+            object: 1 << 20,
+            cells: 3,
+        };
+        // `folded_on` checks that every cell has all of its rows.
+        let (objects, spooled) = folded_on(fleet, 10, 8, 7, sizes).await;
+        assert_eq!(spooled, 0);
+        assert!(objects > 2 * 10, "{objects} objects");
     });
 }

@@ -297,10 +297,13 @@ the parts of the followers in windows, and uploads and releases each window
 before the next, so memory does not grow with the session. A window is a
 sixteenth of the memory at which the node begins to shed cells
 (`CELLD_MAX_RSS_MB`), at least 8 MiB and at most 512 MiB: 13 MiB in a container
-of 256 MiB. A cell with rows in several windows receives one object per window.
-A failed or timed-out attempt does not fail waiting requests: the cell retries
-with a backoff (`CELLD_RECOVERY_RETRY_MS`, default 1000), and the requests fail
-with a resolve error only after `CELLD_RECOVERY_RETRIES` (default 240) attempts.
+of 256 MiB. A window with rows of many small cells goes to a scratch file first,
+at most 256 MiB beside the log itself, and then each cell uploads its share of
+that, so a cell receives one object per 256 MiB and not one per window. If the
+disk takes no rows, each window goes to the bucket. A failed or timed-out
+attempt does not fail waiting requests: the cell retries with a backoff
+(`CELLD_RECOVERY_RETRY_MS`, default 1000), and the requests fail with a resolve
+error only after `CELLD_RECOVERY_RETRIES` (default 240) attempts.
 
 ### Rows past a missing one
 

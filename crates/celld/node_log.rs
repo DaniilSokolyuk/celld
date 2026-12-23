@@ -45,7 +45,7 @@ use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 use bundle_reader::Footer;
-use recovery_fold::{split_at_end, RecoveryFold, TailSource};
+use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailSource};
 use tail_reader::{LegacyTail, TailReader};
 
 mod bundle_reader;
@@ -53,6 +53,7 @@ mod fragment;
 mod last_copy;
 mod recovery_fold;
 mod recovery_progress;
+mod recovery_spool;
 mod tail_reader;
 #[cfg(test)]
 mod tests;
@@ -706,7 +707,38 @@ impl std::fmt::Display for UndecodableTail {
 struct Uploaded {
     count: usize,
     stranded: Vec<Stranded>,
+    /// How far each cell of these uploads is in the bucket now.
+    cells: Vec<recovery_progress::CoveredCell>,
 }
+
+impl Uploaded {
+    fn of(
+        cell: String,
+        epoch: u64,
+        through: u64,
+        count: usize,
+        stranded: Option<Stranded>,
+    ) -> Self {
+        Self {
+            count,
+            stranded: stranded.into_iter().collect(),
+            cells: vec![recovery_progress::CoveredCell {
+                cell,
+                epoch,
+                through,
+            }],
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.count += other.count;
+        self.stranded.extend(other.stranded);
+        self.cells.extend(other.cells);
+    }
+}
+
+/// The rows of one cell epoch by transaction.
+type CellRows = Vec<(u64, Vec<u8>)>;
 
 /// Rows of one cell epoch past a hole in its chain, which runs through
 /// `after`.
@@ -4984,7 +5016,6 @@ impl NodeLogManager {
         if gathered.is_empty() {
             return Ok(Uploaded::default());
         }
-        type CellRows = Vec<(u64, Vec<u8>)>;
         let mut groups: BTreeMap<(String, u64), CellRows> = BTreeMap::new();
         for ((cell, cell_epoch, txid), bytes) in gathered {
             groups
@@ -5000,70 +5031,9 @@ impl NodeLogManager {
                 !rows.is_empty()
             });
         }
-        let uploads = groups.into_iter().map(|((cell, cell_epoch), rows)| {
-            let ltx = self.ltx.clone();
-            async move {
-                let crate::ltx_repl::Chain {
-                    rows,
-                    through,
-                    hole,
-                } = ltx.chain_rows(&cell, cell_epoch, rows).await?;
-                let stranded = hole.map(|hole| Stranded {
-                    cell: cell.clone(),
-                    epoch: cell_epoch,
-                    after: hole.after,
-                    rows: hole.rows,
-                });
-                if rows.is_empty() {
-                    return anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, 0_usize, stranded));
-                }
-                let uploaded = rows.len();
-                let puts: Vec<(u64, u64, Vec<u8>)> =
-                    match crate::ltx_repl::LtxRepl::merge_l0_rows(&rows) {
-                        Some(merged) => {
-                            let range = (rows[0].0, rows[uploaded - 1].0);
-                            // An upload can take long, and needs only one copy.
-                            drop(rows);
-                            vec![(range.0, range.1, merged)]
-                        }
-                        None => rows
-                            .into_iter()
-                            .map(|(txid, bytes)| (txid, txid, bytes))
-                            .collect(),
-                    };
-                for (min_txid, max_txid, bytes) in puts {
-                    // Racing recoverers PUT the same idempotent keys, and
-                    // the object store answers the collision with a
-                    // retryable refusal, not corruption — one recoverer
-                    // backing off is all it takes to converge.
-                    let mut attempt = 0_u32;
-                    loop {
-                        match ltx
-                            .upload_raw_l0(&cell, cell_epoch, min_txid, max_txid, &bytes)
-                            .await
-                        {
-                            Ok(()) => break,
-                            Err(error) if attempt < 4 => {
-                                attempt += 1;
-                                let jitter = (min_txid.wrapping_mul(2654435761) >> 27) % 97;
-                                let wait = 150_u64 * (1 << attempt) + jitter;
-                                warn!(%error, cell, min_txid, attempt, "recovery upload refused; backing off");
-                                crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await;
-                            }
-                            Err(error) => {
-                                return Err(error).with_context(|| {
-                                    format!(
-                                        "recovery upload {cell} e{cell_epoch} \
-                                         t{min_txid}-{max_txid}"
-                                    )
-                                });
-                            }
-                        }
-                    }
-                }
-                anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, uploaded, stranded))
-            }
-        });
+        let uploads = groups
+            .into_iter()
+            .map(|((cell, epoch), rows)| self.upload_cell(cell, epoch, rows));
         let mut total = Uploaded::default();
         let mut uploads =
             futures_util::stream::iter(uploads).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
@@ -5075,15 +5045,83 @@ impl NodeLogManager {
                 None => next.await,
             };
             let Some(uploaded) = next else { break };
-            let (cell, uploaded, stranded) = uploaded?;
-            total.count += uploaded;
-            total.stranded.extend(stranded);
+            total.add(uploaded?);
             if let Some((dead, beat, progress)) = claim.as_mut() {
-                progress.completed(&self.bucket, cell).await;
+                for cell in total.cells.drain(..) {
+                    progress.completed(&self.bucket, cell).await;
+                }
                 self.beat_claim(dead, beat).await?;
             }
         }
         Ok(total)
+    }
+
+    /// Upload the rows of one cell epoch, in the order of their transactions.
+    async fn upload_cell(
+        &self,
+        cell: String,
+        cell_epoch: u64,
+        rows: CellRows,
+    ) -> anyhow::Result<Uploaded> {
+        let ltx = &self.ltx;
+        let crate::ltx_repl::Chain {
+            rows,
+            through,
+            hole,
+        } = ltx.chain_rows(&cell, cell_epoch, rows).await?;
+        let stranded = hole.map(|hole| Stranded {
+            cell: cell.clone(),
+            epoch: cell_epoch,
+            after: hole.after,
+            rows: hole.rows,
+        });
+        if rows.is_empty() {
+            return Ok(Uploaded::of(cell, cell_epoch, through, 0, stranded));
+        }
+        let uploaded = rows.len();
+        let puts: Vec<(u64, u64, Vec<u8>)> = match crate::ltx_repl::LtxRepl::merge_l0_rows(&rows) {
+            Some(merged) => {
+                let range = (rows[0].0, rows[uploaded - 1].0);
+                // An upload can take long, and needs only one copy.
+                drop(rows);
+                vec![(range.0, range.1, merged)]
+            }
+            None => rows
+                .into_iter()
+                .map(|(txid, bytes)| (txid, txid, bytes))
+                .collect(),
+        };
+        for (min_txid, max_txid, bytes) in puts {
+            // Racing recoverers PUT the same idempotent keys, and
+            // the object store answers the collision with a
+            // retryable refusal, not corruption — one recoverer
+            // backing off is all it takes to converge.
+            let mut attempt = 0_u32;
+            loop {
+                match ltx
+                    .upload_raw_l0(&cell, cell_epoch, min_txid, max_txid, &bytes)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(error) if attempt < 4 => {
+                        attempt += 1;
+                        let jitter = (min_txid.wrapping_mul(2654435761) >> 27) % 97;
+                        let wait = 150_u64 * (1 << attempt) + jitter;
+                        warn!(%error, cell, min_txid, attempt, "recovery upload refused; backing off");
+                        crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "recovery upload {cell} e{cell_epoch} \
+                                         t{min_txid}-{max_txid}"
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Uploaded::of(cell, cell_epoch, through, uploaded, stranded))
     }
 
     /// Did `session` record a loss, of a log epoch or of a bundle?
@@ -5746,7 +5784,8 @@ impl NodeLogManager {
                 window_bytes,
             );
             let window_count = windows.len();
-            let mut fold = RecoveryFold::new(self, Some((dead, beat)), window_bytes);
+            let mut fold =
+                RecoveryFold::new(self, Some((dead, beat)), Sizes::of_window(window_bytes));
             let mut bundles_ms = 0_u64;
             for (index, window) in windows.into_iter().enumerate() {
                 if index > 0 {
@@ -5922,6 +5961,7 @@ impl NodeLogManager {
                     windows = window_count,
                     tail_parts,
                     gathered_bytes = fold.gathered_bytes,
+                    spooled_bytes = fold.spooled_bytes,
                     bundles_ms,
                     tails_ms,
                     upload_ms = fold.upload_ms,
@@ -7819,7 +7859,7 @@ impl NodeLogManager {
     /// One pass of `fold_cell`. False when the only thing in the way was
     /// this process's own shipper, or a log epoch that moved meanwhile.
     async fn fold_cell_once(&self, cell: &str) -> anyhow::Result<bool> {
-        let mut fold = RecoveryFold::new(self, None, recovery_window_bytes());
+        let mut fold = RecoveryFold::new(self, None, Sizes::of_window(recovery_window_bytes()));
         // Sampled before the followers are read: with no round out, their
         // answers are final unless the shipper resumes, which a declaration
         // checks again.
