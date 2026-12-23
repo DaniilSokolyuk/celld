@@ -197,6 +197,8 @@ pub struct Store {
     retirements: BTreeMap<String, Retirement>,
     /// The waker role, `wake/waker.json`: its holder and when it expires.
     waker: Option<(String, i64)>,
+    /// The leases that another node wrote last, to recover the log in them.
+    changed_by_recovery: BTreeSet<String>,
     /// The fleet drain token, `drain/token.json`, and its ETag.
     drain: Option<(DrainToken, u64)>,
 }
@@ -223,6 +225,15 @@ impl Store {
             })
     }
 
+    /// Whether session `generation` of `node` wrote its lease record itself, as
+    /// it is now.
+    pub fn wrote_its_lease(&self, node: &str, generation: &str) -> bool {
+        self.leases
+            .get(node)
+            .is_some_and(|(record, ..)| record.generation == generation)
+            && !self.changed_by_recovery.contains(node)
+    }
+
     pub fn cas_lease(
         &mut self,
         guard: &CasGuard,
@@ -237,27 +248,10 @@ impl Store {
         self.leases
             .insert(record.node.clone(), (record.clone(), etag, load));
         self.claims.remove(&record.node);
+        self.changed_by_recovery.remove(&record.node);
         LeaseCasOutcome::Applied {
             etag: etag.to_string(),
         }
-    }
-
-    /// Recovery, or a graceful shutdown, seals the log folded into `node`'s
-    /// lease body, if the lease still names session `generation`. A write
-    /// like any other: the etag moves, so the session's own next renewal
-    /// fails. Returns whether it sealed.
-    pub fn seal_log(&mut self, node: &str, generation: &str) -> bool {
-        let etag = self.etag();
-        let Some((record, current, _)) = self.leases.get_mut(node) else {
-            return false;
-        };
-        if record.generation != generation {
-            return false;
-        }
-        record.log_state = Some(LogState::Sealed);
-        *current = etag;
-        self.claims.remove(node);
-        true
     }
 
     /// `recover_serial`'s first step on `node`'s lease body, if it still
@@ -363,6 +357,7 @@ impl Store {
 
     fn write_log_record(&mut self, node: &str, record: &LogRecord) {
         let etag = self.etag();
+        self.changed_by_recovery.insert(node.to_string());
         let (lease, current, _) = self.leases.get_mut(node).expect("read just now");
         lease.log_state = Some(record.state);
         *current = etag;

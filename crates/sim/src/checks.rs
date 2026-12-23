@@ -938,6 +938,15 @@ impl Checker {
         );
     }
 
+    /// **A node does not end over its own record.** `who` took its lease record
+    /// for that of another writer, and no one else had written it. The store
+    /// applies a write late when it is slow, and that is no reason to lose a
+    /// healthy node.
+    pub fn fenced_by_itself(&mut self, t: u64, who: &str) {
+        let detail = format!("{who} ended over a lease record that it wrote itself");
+        self.violation(t, "fenced-by-itself", detail);
+    }
+
     /// **Liveness.** Once faults have healed, the fleet must serve every
     /// cell before the deadline.
     pub fn unserved(&mut self, t: u64, phase: &str, cell: &str) {
