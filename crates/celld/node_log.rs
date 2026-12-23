@@ -50,7 +50,7 @@ mod recovery_progress;
 #[cfg(test)]
 mod tests;
 
-pub use last_copy::LastCopies;
+pub use last_copy::{LastCopies, SessionResp, SESSION_PATH};
 
 /// The one peer-POST boundary used by the node log.
 ///
@@ -1526,6 +1526,8 @@ pub struct FollowerStore {
     /// starts empty and conservatively re-syncs each chain once.
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
     heard: last_copy::Heard,
+    /// The session that this process runs, `<node>/<generation>`.
+    session: std::sync::OnceLock<String>,
     #[cfg(celld_internal_tests)]
     directory_sync_for_test: Arc<DirectorySyncForTest>,
 }
@@ -1544,6 +1546,7 @@ impl FollowerStore {
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             heard: Default::default(),
+            session: Default::default(),
             #[cfg(celld_internal_tests)]
             directory_sync_for_test: Arc::new(move |path| directory_filesystem.sync_all(path)),
         }
@@ -1660,6 +1663,15 @@ impl FollowerStore {
 
     fn dir(&self, leader: &str) -> PathBuf {
         self.root.join(leader)
+    }
+
+    /// Name the session of this process, for a peer that asks for it.
+    pub fn set_session(&self, session: String) {
+        let _ = self.session.set(session);
+    }
+
+    pub fn session(&self) -> Option<&str> {
+        self.session.get().map(String::as_str)
     }
 
     fn followed_sessions(&self) -> Vec<String> {

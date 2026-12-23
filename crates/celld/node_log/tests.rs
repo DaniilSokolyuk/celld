@@ -41,6 +41,19 @@ impl LogTransport for Network {
                     let request: TailWireReq = serde_json::from_slice(&body)?;
                     request.encode_response(&store.tail(&request.request).await?)?
                 }
+                SESSION_PATH => match store.session() {
+                    Some(session) => serde_json::to_vec(&SessionResp {
+                        session: session.into(),
+                    })?,
+                    // The answer of a node from before this path.
+                    None => {
+                        return Err(PeerHttpError {
+                            status: reqwest::StatusCode::BAD_REQUEST,
+                            speaker: Speaker::Member,
+                        }
+                        .into())
+                    }
+                },
                 other => anyhow::bail!("unexpected {other}"),
             };
             Ok(answer.into())
@@ -986,10 +999,66 @@ fn a_renewal_proves_for_one_look_that_a_leader_lives() {
         assert_eq!(needed().await, ["n0/g1"]);
         assert_eq!(needed().await, ["n0/g1"]);
 
-        // It answers and sends, so it needs no renewal.
+        // It answers as this session, so it needs no renewal.
+        fleet.listen("n0", "n0", "n0:1").set_session("n0/g1".into());
+        assert_eq!(needed().await, [""; 0]);
+        assert_eq!(needed().await, [""; 0]);
+    });
+}
+
+/// The leader was killed and its container runs again, at the same address and
+/// within the five seconds in which its last append still counts. It answers,
+/// but as another session, and it needs this disk to recover the first one.
+#[test]
+fn a_leader_that_was_restarted_does_not_answer_for_its_old_session() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await;
+        let fleet = &leader.fleet;
+        let store = fleet.listen("f1", "f1", "f1:1");
+        let follower = fleet.manager("f1/g1");
+        acknowledge(&store, &[1]).await;
+
+        // A node from before the question for the session answers without a
+        // name. It counts while its appends come after the last silence.
         fleet.listen("n0", "n0", "n0:1");
-        assert_eq!(needed().await, [""; 0]);
-        assert_eq!(needed().await, [""; 0]);
+        assert_eq!(follower.last_copies(&store).await, [""; 0]);
+        fleet.network.0.lock().unwrap().remove("n0:1");
+        assert_eq!(follower.last_copies(&store).await, ["n0/g1"]);
+        fleet.listen("n0", "n0", "n0:1");
+        assert_eq!(follower.last_copies(&store).await, ["n0/g1"]);
+        crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
+        acknowledge(&store, &[2]).await;
+        assert_eq!(follower.last_copies(&store).await, [""; 0]);
+
+        // This one says that it is a later session, before any silence.
+        let follower = fleet.manager("f1/g2");
+        let restarted = fleet.listen("n0", "n0", "n0:1");
+        restarted.set_session("n0/g2".into());
+        assert_eq!(follower.last_copies(&store).await, ["n0/g1"]);
+    });
+}
+
+/// A record that a new pod cannot read can be the one of a dead log, so the pod
+/// is not ready on it.
+#[test]
+fn a_record_that_cannot_be_read_keeps_a_new_pod_unready() {
+    run(async {
+        let fleet = Fleet::new();
+        let pod = fleet.manager("n9/g1");
+        let live = std::collections::BTreeSet::from(["f1".to_string()]);
+        assert_eq!(pod.log_on_a_live_follower(&live).await, None);
+
+        let unreadable = b"not json".to_vec();
+        fleet
+            .bucket
+            .put(&lease_key("n0"), unreadable)
+            .await
+            .unwrap();
+        let open = pod.log_on_a_live_follower(&live).await;
+        assert!(open.is_some_and(|open| open.contains("n0")));
+
+        fleet.dead_lease("n0/g1", "n0:1", &[]).await;
+        assert_eq!(pod.log_on_a_live_follower(&live).await, None);
     });
 }
 

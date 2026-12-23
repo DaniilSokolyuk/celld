@@ -1104,3 +1104,39 @@ fn a_new_pod_does_not_wait_for_ever_for_a_dead_log() {
         first.kill().await;
     });
 }
+
+/// A container that is killed starts again within seconds at the same address,
+/// and answers there while it waits to recover its own log. The other pod stops
+/// meanwhile and has the last copy of that log.
+#[test]
+fn a_pod_that_stops_waits_for_a_leader_that_answers_during_its_boot() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = deploy(root).await;
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap().to_string();
+        drop(free);
+        let fixed = [&POD[..], &[("CELLD_INTERNAL_ADDR", address.as_str())]].concat();
+        let (first, second) = tokio::join!(
+            Node::start_with(root, "first", &fixed),
+            Node::start_with(root, "second", &POD)
+        );
+        first.wait_for("fleet acks enabled").await;
+        let promised = promise_through_the_log(&store, &first).await;
+
+        first.kill().await;
+        store.accept_rows();
+        let (first, (log, _)) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Node::start_with(root, "first", &fixed).await
+            },
+            stop_pod(root, "second", second)
+        );
+        for cell in promised {
+            first.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}

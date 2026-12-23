@@ -2828,6 +2828,13 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
             },
             Err(error) => Err(error.into()),
         },
+        celld::node_log::SESSION_PATH => match follower.session() {
+            Some(session) => {
+                let session = session.to_string();
+                serde_json::to_vec(&celld::node_log::SessionResp { session }).map_err(Into::into)
+            }
+            None => Err(anyhow::anyhow!("this node runs no session")),
+        },
         _ => Err(anyhow::anyhow!("unknown log endpoint")),
     };
     match result {
@@ -4313,6 +4320,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             let manager = Arc::new(manager.with_follower_asks_in(&data_dir));
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             log_manager = Some(manager.clone());
+            if let Some(follower) = &follower {
+                follower.set_session(format!("{node}/{process_generation}"));
+            }
             // Recovery-before-install is fatal for every posture: the
             // predecessor's folded state lives in the lease record this
             // session is about to replace, and the install writes a fresh
