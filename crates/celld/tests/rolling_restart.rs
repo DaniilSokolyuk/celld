@@ -478,6 +478,48 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
     });
 }
 
+/// Every time a cell comes to memory it opens an epoch, and its owner deletes
+/// the old ones while the cell stays there. Under bundles its own epoch is not
+/// listed before a fold, so the first look cannot delete. A visit of a minute
+/// and a half has to be enough for the second: many cells never get a longer
+/// one.
+#[test]
+fn a_short_visit_deletes_the_epochs_that_no_restore_needs() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [
+            ("CELLD_LTX_RETENTION_SECS", "1"),
+            ("CELLD_IDLE_EVICT_S", "4"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, _second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        let epoch = |epoch| store.count(&format!("%cells/%/ltx/e{epoch}/%"));
+
+        for visit in 1..=4 {
+            let reply = first.get(&format!("/0?put={visit}")).await.unwrap();
+            assert_eq!(reply.0, 200, "{}", reply.1);
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            assert!(epoch(visit) > 0, "visit {visit} is not over");
+        }
+        assert!(epoch(1) > 0 && epoch(2) > 0 && epoch(3) > 0);
+
+        assert_eq!(first.get("/0?put=5").await.unwrap().0, 200);
+        for _ in 0..95 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            first.assert_rows(0, "1,2,3,4,5").await;
+            if epoch(1) + epoch(2) + epoch(3) == 0 {
+                break;
+            }
+        }
+        assert_eq!((epoch(1), epoch(2), epoch(3)), (0, 0, 0));
+        assert!(epoch(4) > 0, "the epoch before its own stays");
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        first.assert_rows(0, "1,2,3,4,5").await;
+    });
+}
+
 /// A supervisor restarts a node later after each exit. A node that waits for
 /// the store itself is there as soon as the store is.
 #[test]
