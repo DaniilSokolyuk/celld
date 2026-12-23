@@ -355,10 +355,38 @@ fn park(key: &str, sender: TunnelSender) {
     }
 }
 
+/// The peer did not accept the signature of an establishment.
+#[derive(Debug)]
+struct Unauthorized;
+
+impl std::fmt::Display for Unauthorized {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "tunnel establishment answered {}",
+            StatusCode::UNAUTHORIZED
+        )
+    }
+}
+
+impl std::error::Error for Unauthorized {}
+
+/// Establish a tunnel, and sign once more if the peer refuses the signature.
+///
+/// A signature is valid for 30 seconds. A connection to a peer that is silent
+/// waits in the peer's kernel, and the peer reads an old signature when it goes
+/// on. The request of the application is still here, so nothing runs twice.
+async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<TunnelSender> {
+    match establish_once(peer, kind).await {
+        Err(error) if error.is::<Unauthorized>() => establish_once(peer, kind).await,
+        established => established,
+    }
+}
+
 /// Establish a fresh tunnel to `addr` and hand back its inner h1 client.
 /// The establishment is a bodiless GET, so the fleet HMAC signs it whole —
 /// the one signature every call on this tunnel then rides.
-async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<TunnelSender> {
+async fn establish_once(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<TunnelSender> {
     let request = peer
         .http
         .get(format!("http://{}/peer/tunnel", peer.addr))
@@ -382,6 +410,9 @@ async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<Tunnel
         .is_some_and(|value| value == STALE_ROUTE_VALUE)
     {
         return Err(StaleTunnelRoute.into());
+    }
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err(Unauthorized.into());
     }
     anyhow::ensure!(
         response.status() == reqwest::StatusCode::SWITCHING_PROTOCOLS,
