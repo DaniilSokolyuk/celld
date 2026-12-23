@@ -543,12 +543,25 @@ async fn local_websocket_pipe(
         }
     }
     if let Some((code, reason)) = caller_close {
+        // The caller hears its own close, as from a socket over the network.
+        let _ = pull.send_close(code, reason.clone(), true);
         let _ = dispatch_ws_closed(&app, &socket, target.id, code, reason, true).await;
     }
+    // A pipe that ended without a close. The first close of a queue is the
+    // only one, so this changes nothing after one.
+    let _ = pull.send_close(1006, String::new(), false);
     app.websocket_closed(socket.cell().to_string(), target.id);
     celld::js::ws_unregister(target.id);
     celld::js::ws_unregister(id);
-    celld::js::ws_pull_unregister(id);
+    // What the cell sent before its close can still wait in the queue, and the
+    // caller asks for it by id. The queue goes when the caller read the close
+    // or retired, or after the budget of a handler: a caller that is a Durable
+    // Object leaves no other sign that it stopped reading. This is not work
+    // that a shutdown should wait for, so it does not stay in this task.
+    celld::asyncrt::op_handle().spawn(async move {
+        let _ = tokio::time::timeout(celld::js::handler_budget(), pull.closed()).await;
+        celld::js::ws_pull_unregister(id);
+    });
     Ok(())
 }
 
