@@ -254,3 +254,20 @@ fn a_failure_that_can_pass_discards_nothing() {
         assert!(node.ltx().epoch_replicated(ROOT, EPOCH).await);
     });
 }
+
+#[test]
+fn an_unreadable_facet_ends_the_cleanup_and_the_reset_discards_it() {
+    run(async {
+        let node = Node::start().await;
+        node.write(&node.facet);
+        node.fail_disk(&node.facet, libc::EIO);
+
+        let error = node.stop(StopMode::Rebase).await.unwrap_err();
+        assert!(error.is::<DatabaseUnreadable>(), "{error:#}");
+        assert!(node.ltx().epoch_replicated(ROOT, EPOCH).await);
+        assert!(!node.holds(ROOT) && node.holds(&node.facet));
+
+        node.stop(StopMode::Discard).await.unwrap();
+        assert!(!node.holds(&node.facet));
+    });
+}
