@@ -33,9 +33,9 @@ azure = ["object_store/azure"]
 
 [dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
-# Aligned to celld's rusqlite (crates/celld pins 0.31); libsqlite3-sys carries
+# Shares the workspace rusqlite with celld: libsqlite3-sys carries
 # links="sqlite3", so the workspace cannot hold two versions.
-rusqlite = { workspace = true, features = ["bundled", "hooks"] }
+rusqlite = { workspace = true, features = ["bundled", "fallible_uint", "hooks"] }
 object_store.workspace = true
 bytes.workspace = true
 chrono.workspace = true
