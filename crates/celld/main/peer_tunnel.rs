@@ -501,22 +501,33 @@ fn inner_request(
     Ok(inner.body(body)?)
 }
 
-/// Send one inner request, preferring a pooled tunnel. A pooled connection
-/// can die between checkout and use, so a replayable body retries once on a
-/// fresh tunnel — the same stale keep-alive race every h1 pool has. A
-/// streamed body is not replayable; its pooled failure surfaces as the
-/// attempt failure the caller already handles.
+/// The connection to the owner broke after it had taken the request, so the
+/// owner may have run it.
+#[derive(Debug)]
+pub(crate) struct AnswerLost;
+
+impl std::fmt::Display for AnswerLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "the connection to the owner broke before the answer; whether the call ran is not known",
+        )
+    }
+}
+
+impl std::error::Error for AnswerLost {}
+
+/// Send one inner request, preferring a pooled tunnel. A pooled connection can
+/// be dead, because its peer restarted since, or die between checkout and use.
+/// hyper gives a request back that it has not begun to write, whatever its body,
+/// and that one goes out on the next tunnel. Any other request is sent once: the
+/// peer may have run it, and a second time is a second write.
 async fn send_inner(
     peer: &Peer<'_>,
     kind: &'static str,
-    build: impl Fn(TunnelBody) -> anyhow::Result<Request<TunnelBody>>,
+    build: impl FnOnce(TunnelBody) -> anyhow::Result<Request<TunnelBody>>,
     body: celld::js::RequestBody,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
     let key = format!("{}#{kind}", peer.addr);
-    let replay = match &body {
-        celld::js::RequestBody::Bytes(bytes) => Some(bytes.clone()),
-        celld::js::RequestBody::Stream(_) => None,
-    };
     let body = match body {
         celld::js::RequestBody::Bytes(bytes) => full_body(bytes),
         celld::js::RequestBody::Stream(stream_id) => {
@@ -525,30 +536,37 @@ async fn send_inner(
             stream_body(payload)
         }
     };
-    let mut body = Some(body);
-    if let Some(sender) = checkout(&key) {
-        match send_on_tunnel(&key, sender, build(body.take().unwrap())?).await {
-            Ok(response) => {
-                return Ok(response);
-            }
-            Err(error) => {
-                let Some(bytes) = replay else {
-                    return Err(error);
-                };
-                body = Some(full_body(bytes));
-            }
+    let mut request = build(body)?;
+    while let Some(sender) = checkout(&key) {
+        match send_on_tunnel(&key, sender, request).await {
+            Ok(response) => return Ok(response),
+            Err(mut error) => match error.take_message() {
+                Some(unsent) => request = unsent,
+                None => return Err(answer_lost(error)),
+            },
         }
     }
     let sender = establish(peer, kind).await?;
-    send_on_tunnel(&key, sender, build(body.take().unwrap())?).await
+    send_on_tunnel(&key, sender, request)
+        .await
+        .map_err(|error| match error.message() {
+            Some(_) => error.into_error().into(),
+            None => answer_lost(error),
+        })
+}
+
+type SendError = hyper::client::conn::TrySendError<Request<TunnelBody>>;
+
+fn answer_lost(error: SendError) -> anyhow::Error {
+    anyhow::Error::new(error.into_error()).context(AnswerLost)
 }
 
 async fn send_on_tunnel(
     key: &str,
     mut sender: TunnelSender,
     request: Request<TunnelBody>,
-) -> anyhow::Result<Response<PooledResponseBody>> {
-    let response = sender.send_request(request).await?;
+) -> Result<Response<PooledResponseBody>, SendError> {
+    let response = sender.try_send_request(request).await?;
     let reusable =
         (response.status() != StatusCode::SWITCHING_PROTOCOLS).then(|| (key.to_string(), sender));
     Ok(response.map(|body| PooledResponseBody { body, reusable }))
@@ -845,4 +863,74 @@ pub(crate) fn response_stream(body: PooledResponseBody) -> HttpChunkStream {
 #[cfg(all(test, celld_internal_tests))]
 mod private_tests {
     include!(env!("CELLD_CONFORMANCE_PEER_TUNNEL_TESTS"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    /// A tunnel that has carried one call and waits for the next, and the peer's
+    /// end of it.
+    async fn idle_tunnel() -> (TunnelSender, DuplexStream) {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(near))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let first = sender.try_send_request(call(full_body(Bytes::new())));
+        let answer = async {
+            read_head(&mut far).await;
+            far.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (first, ()) = tokio::join!(first, answer);
+        first.unwrap().into_body().collect().await.unwrap();
+        sender.ready().await.unwrap();
+        (sender, far)
+    }
+
+    async fn read_head(far: &mut DuplexStream) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(far.read_u8().await.unwrap());
+        }
+    }
+
+    fn call(body: TunnelBody) -> Request<TunnelBody> {
+        Request::builder().uri("/").body(body).unwrap()
+    }
+
+    /// The peer has gone, and this node has not noticed: the task of the
+    /// connection does not run between the two. The request comes back whole.
+    #[tokio::test]
+    async fn a_request_for_a_tunnel_that_is_gone_can_be_sent_again() {
+        let (sender, far) = idle_tunnel().await;
+        assert!(sender.is_ready() && !sender.is_closed());
+        drop(far);
+        let chunks = futures_util::stream::iter([Ok(b"body".to_vec())]);
+        let request = call(stream_body(Box::pin(chunks)));
+        let mut error = send_on_tunnel("gone", sender, request).await.err().unwrap();
+        let unsent = error.take_message().expect("the request was not sent");
+        let body = unsent.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "body".as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_the_peer_has_read_does_not_come_back() {
+        let (sender, mut far) = idle_tunnel().await;
+        let peer = async {
+            read_head(&mut far).await;
+            drop(far);
+        };
+        let request = call(full_body(Bytes::new()));
+        let (sent, ()) = tokio::join!(send_on_tunnel("lost", sender, request), peer);
+        let error = sent.err().unwrap();
+        assert!(error.message().is_none());
+        let error = answer_lost(error);
+        assert!(error.is::<AnswerLost>());
+        let attempt = classify_remote_attempt(&error);
+        assert_eq!(attempt, celld_logic::routing::Attempt::Ambiguous);
+    }
 }
