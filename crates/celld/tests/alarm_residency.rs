@@ -32,11 +32,18 @@ const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
 export class Room extends DurableObject {
+  // An alarm that sets the next one, as a periodic job does.
+  async alarm() {
+    await this.ctx.storage.put("rings", ((await this.ctx.storage.get("rings")) ?? 0) + 1);
+    await this.ctx.storage.setAlarm(Date.now() + 20_000);
+  }
   async fetch(request) {
     const storage = this.ctx.storage;
     if (new URL(request.url).pathname === "/arm") {
       await storage.setAlarm(Date.now() + 86_400_000);
     }
+    if (new URL(request.url).pathname === "/ring") await storage.setAlarm(Date.now() + 500);
+    if (new URL(request.url).pathname === "/rings") return new Response(String(await storage.get("rings")));
     return new Response((await storage.getAlarm()) === null ? "none" : "armed");
   }
 }
@@ -225,6 +232,36 @@ fn a_restored_cell_with_an_alarm_tomorrow_leaves_memory() {
         // The alarm is still theirs.
         let reply = second.get("/?0").await.unwrap();
         assert_eq!(reply, (200, "armed".into()));
+    };
+    RUNTIME
+        .block_on(async { tokio::time::timeout(Duration::from_secs(240), test).await })
+        .expect("the alarm test timed out");
+}
+
+/// The runtime tells of the alarm that a handler sets before its entry is
+/// written. That word outlived the entry, so an object with a periodic alarm
+/// never left.
+#[test]
+fn a_cell_that_arms_itself_in_its_alarm_leaves_memory() {
+    const ROOMS: usize = 100;
+    let test = async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_IDLE_EVICT_S", "2"),
+            ("CELLD_ALARM_RESIDENT_MS", "1000"),
+        ];
+        let node = Node::start(root.path(), "node", &env).await;
+        node.ask_all("/ring", ROOMS).await;
+        // Each has rung once, and rings again in 20 seconds.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        node.all_leave("after an alarm that set the next one").await;
+        tokio::time::sleep(Duration::from_secs(22)).await;
+        for room in 0..ROOMS {
+            let (status, rings) = node.get(&format!("/rings?{room}")).await.unwrap();
+            assert_eq!(status, 200, "{rings}");
+            assert!(rings.parse::<u32>().unwrap() >= 2, "{room} rang {rings}");
+        }
     };
     RUNTIME
         .block_on(async { tokio::time::timeout(Duration::from_secs(240), test).await })

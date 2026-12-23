@@ -3528,7 +3528,17 @@ impl State {
                 // follow. Clearing it here first makes a consumed alarm look
                 // like it was never armed, and the entry is never deleted.
                 self.cells.insert(id.clone(), cell);
-                let (alarm, covered) = observed.unwrap_or((alarm, covered));
+                // The runtime tells of a new alarm when the handler sets it,
+                // and its entry comes after that. For the same alarm the
+                // answer of the handler, which waited for the entry, is the
+                // newer word. A later alarm keeps what was said of it.
+                let (alarm, covered) = match observed {
+                    Some((staged, told)) if staged.same_installation(alarm) => {
+                        (alarm, covered || told)
+                    }
+                    Some(staged) => staged,
+                    None => (alarm, covered),
+                };
                 self.alarm_observed(
                     &id,
                     AlarmObservation {

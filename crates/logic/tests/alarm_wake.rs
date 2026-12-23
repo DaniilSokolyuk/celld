@@ -395,3 +395,47 @@ fn a_due_alarm_of_a_cell_that_cannot_start_waits_a_minute() {
         starts
     )));
 }
+
+/// Fire the alarm of a cell whose handler sets another one. The runtime tells
+/// of that one at once, before its entry is written, and tells again how the
+/// handler ended. Returns whether the cell can leave memory.
+fn leaves_after_arming_itself(told: u64, returned: u64, returned_covered: bool) -> bool {
+    let mut state = node();
+    let armed = settle(&mut state, observed(1_000, true), nothing);
+    let fired = settle(&mut state, due(alarm_timer(&armed), 1_000), nothing);
+    let (op, epoch) = fired
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::FireAlarm { op, epoch, .. } => Some((*op, *epoch)),
+            _ => None,
+        })
+        .expect("the alarm fires");
+    settle(&mut state, observed(told, false), nothing);
+    let finished = Event::AlarmFinished {
+        op,
+        cell: CELL.into(),
+        epoch,
+        now_ms: WALL_MS + 2_000,
+        now_mono_ms: 2_010,
+        result: Ok((
+            AlarmSnapshot::without_wake(Some((WALL_MS + returned) as i64)),
+            returned_covered,
+            None,
+        )),
+    };
+    settle(&mut state, finished, nothing);
+    settle(&mut state, Event::Evict { cell: CELL.into() }, nothing);
+    matches!(state.phase(CELL), Some(Phase::Dormant { .. }))
+}
+
+#[test]
+fn a_cell_that_arms_itself_in_its_alarm_can_leave() {
+    assert!(leaves_after_arming_itself(HOUR_MS, HOUR_MS, true));
+}
+
+#[test]
+fn a_cell_whose_newest_alarm_has_no_entry_stays() {
+    // The entry is not there, or it is that of an older alarm.
+    assert!(!leaves_after_arming_itself(HOUR_MS, HOUR_MS, false));
+    assert!(!leaves_after_arming_itself(2 * HOUR_MS, HOUR_MS, true));
+}
