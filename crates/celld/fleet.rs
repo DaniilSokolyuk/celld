@@ -1285,12 +1285,18 @@ mod bucket_wait_tests {
                 let _ = write!(stream, "HTTP/1.1 {status}\r\n{head}\r\n\r\n");
             }
         });
+        with_keys(&endpoint)
+    }
+
+    /// Without keys the client asks the metadata service of the machine for
+    /// them first, and the test would judge its answer.
+    fn with_keys(endpoint: &str) -> Bucket {
         let credentials = crate::bucket::StaticCredentials {
             access_key_id: "id".into(),
             secret_access_key: "secret".into(),
             session_token: None,
         };
-        Bucket::open("b", Some(&endpoint), "us-east-1", Some(credentials), None).unwrap()
+        Bucket::open("b", Some(endpoint), "us-east-1", Some(credentials), None).unwrap()
     }
 
     /// The store client reports each failed listing as the same variant.
@@ -1314,8 +1320,7 @@ mod bucket_wait_tests {
             let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}", nobody.local_addr().unwrap());
             drop(nobody);
-            let bucket = Bucket::open("b", Some(&endpoint), "us-east-1", None, None).unwrap();
-            let error = validate_bucket(&bucket).await.unwrap_err();
+            let error = validate_bucket(&with_keys(&endpoint)).await.unwrap_err();
             assert!(crate::bucket::is_no_answer(&error), "{error:#}");
         });
     }
