@@ -3281,8 +3281,9 @@ impl LtxRepl {
             return SyncWait::Unsupported;
         };
         match asyncrt::timeout(timeout, sync_cell(handle.clone())).await {
-            Ok(Some(true)) => SyncWait::Durable,
-            Ok(Some(false)) | Err(_) => SyncWait::Failed,
+            Ok(Some(Ok(()))) => SyncWait::Durable,
+            Ok(Some(Err(error))) => SyncWait::Failed(error),
+            Err(_) => SyncWait::Failed(anyhow!("timed out after {timeout:?}")),
             Ok(None) => SyncWait::Unsupported,
         }
     }
@@ -3310,7 +3311,15 @@ impl LtxRepl {
     /// downloads the same older snapshot again (#479). Use [`Self::close_in_place`]
     /// only when the caller cannot authorize a final durability pass.
     pub async fn release(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
-        self.final_durability_barrier(cell, epoch).await?;
+        if let Err(error) = self.final_durability_barrier(cell, epoch).await {
+            if crate::storage::is_device_failure(&error) {
+                return Err(error.context(crate::replication::DatabaseUnreadable {
+                    cell: cell.to_string(),
+                    epoch,
+                }));
+            }
+            return Err(error);
+        }
 
         // Cleanup does not transfer ownership, so it does not need the L9
         // handoff snapshot that eviction publishes. The durable L0 chain and
@@ -3593,8 +3602,10 @@ impl LtxRepl {
                     "final durability is unsupported for {cell} epoch {epoch}"
                 ));
             }
-            SyncWait::Failed => {
-                return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
+            SyncWait::Failed(error) => {
+                return Err(
+                    error.context(format!("final durability failed for {cell} epoch {epoch}"))
+                );
             }
         }
         info!(
@@ -4240,15 +4251,15 @@ impl LtxRepl {
 /// cell, so staging then uploading lock-free is the same protocol
 /// `Replica::sync` runs, minus the contention.
 ///
-/// `Some(true)` means success, `Some(false)` means failure, and `None` means
-/// that the replica lost its database.
-async fn sync_cell(handle: CellHandle) -> Option<bool> {
+/// `Some(Ok(()))` means success, `Some(Err(_))` carries the failure, and `None`
+/// means that the replica lost its database.
+async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
     // Tickets taken before the capture: their writes committed before
     // `db.sync` runs, so it captures them. Read before the capture so a
     // ticket taken during the sync is credited by the next one, not this.
     type Staged = (u64, Vec<(u64, Vec<u8>)>);
     let handle_ = handle.clone();
-    let staged: Option<Result<Staged, ()>> = asyncrt::blocking(move || {
+    let staged: Option<anyhow::Result<Staged>> = asyncrt::blocking(move || {
         let captured = handle_.req_seq.load(Ordering::SeqCst);
         note_capture(&handle_, captured);
         let mut replica = handle_.replica.lock().unwrap();
@@ -4256,13 +4267,13 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         let db = replica.as_mut()?.db_mut()?;
         if let Err(error) = db.sync() {
             warn!(%error, "ltx wal capture failed");
-            return Some(Err(()));
+            return Some(Err(anyhow::Error::new(error).context("ltx wal capture")));
         }
         let dpos = match db.pos() {
             Ok(pos) => pos,
             Err(error) => {
                 warn!(%error, "ltx position read failed");
-                return Some(Err(()));
+                return Some(Err(anyhow::Error::new(error).context("ltx position read")));
             }
         };
         let mut files = Vec::new();
@@ -4271,19 +4282,19 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
                 Ok(bytes) => files.push((txid, bytes)),
                 Err(error) => {
                     warn!(%error, txid, "read staged l0 failed");
-                    return Some(Err(()));
+                    return Some(Err(anyhow::Error::new(error).context("read staged l0")));
                 }
             }
         }
         Some(Ok((captured, files)))
     })
     .await
-    .unwrap_or(Some(Err(())));
+    .unwrap_or_else(|error| Some(Err(anyhow!("the capture task failed: {error}"))));
     let (captured, files) = match staged {
         None => return None,
-        Some(Err(())) => {
+        Some(Err(error)) => {
             handle.ready.notify_waiters();
-            return Some(false);
+            return Some(Err(error));
         }
         Some(Ok(staged)) => staged,
     };
@@ -4327,7 +4338,9 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
                 .last_sync_ms
                 .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
             handle.ready.notify_waiters();
-            return Some(false);
+            // Text only: an I/O error from the store says nothing about the
+            // cell's own files, and `is_device_failure` reads the chain.
+            return Some(Err(anyhow!("ltx upload: {error}")));
         }
         #[cfg(all(test, celld_internal_tests))]
         handle.finish_upload_round_for_world(
@@ -4356,7 +4369,7 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
     note_proof(&handle);
     handle.ready.notify_waiters();
-    Some(true)
+    Some(Ok(()))
 }
 
 /// Move the position that the next direct drain starts above, never back.
@@ -4945,7 +4958,7 @@ async fn sync_loop(
                     if paced {
                         break;
                     }
-                    if ok != Some(true) {
+                    if !matches!(ok, Some(Ok(()))) {
                         asyncrt::select_biased! {
                             "a stop signal that ties retry backoff prevents another sync attempt";
                             _ = worker_stop.stopped() => break,
@@ -5839,3 +5852,7 @@ include!(env!("CELLD_INTERNAL_LTX_REPL_OBSERVERS"));
 #[cfg(test)]
 #[path = "stop_during_shutdown_tests.rs"]
 mod stop_during_shutdown_tests;
+
+#[cfg(test)]
+#[path = "unreadable_cleanup_tests.rs"]
+mod unreadable_cleanup_tests;

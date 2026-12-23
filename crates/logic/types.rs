@@ -835,9 +835,12 @@ pub enum Event {
     RuntimeStopped {
         op: OpId,
     },
-    /// A stop returned an error after its retry deadline. The runtime is
+    /// An eviction returned an error after its retry deadline. The runtime is
     /// gone, the database stays open, and the cell restarts on it at the
     /// same epoch, as a generation swap does. A pending stop emits no result.
+    ///
+    /// A cleanup reports it at once when the device fails the cell's database,
+    /// and the core discards that database.
     RuntimeStopFailed {
         op: OpId,
     },

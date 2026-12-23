@@ -547,6 +547,67 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
     }
 }
 
+/// Whether the device failed a call on a cell's own files (`EIO`).
+///
+/// Discarding the database is right only then. A full disk, a timeout or a
+/// refusing store can pass on the next attempt. Of the SQLite codes only
+/// `SQLITE_IOERR_CORRUPTFS` counts, which the unix VFS returns for a read that
+/// the device failed: the paged VFS answers a failed bucket read with
+/// `SQLITE_IOERR_READ`, and SQLite files a full disk under other `IOERR` codes.
+pub(crate) fn is_device_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| match cause.downcast_ref() {
+        Some(celld_ltx::Error::Io(error)) => error.raw_os_error() == Some(libc::EIO),
+        Some(celld_ltx::Error::Other(error)) => matches!(
+            error.downcast_ref(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.extended_code == rusqlite::ffi::SQLITE_IOERR_CORRUPTFS
+        ),
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+mod device_failure_tests {
+    use super::is_device_failure;
+
+    #[test]
+    fn only_a_device_error_on_the_database_counts() {
+        let barrier = |error: celld_ltx::Error| {
+            anyhow::Error::new(error)
+                .context("ltx wal capture")
+                .context("final durability failed")
+        };
+        let os = |code| celld_ltx::Error::Io(std::io::Error::from_raw_os_error(code));
+        let sqlite = |code| {
+            celld_ltx::Error::Other(Box::new(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            )))
+        };
+        assert!(is_device_failure(&barrier(os(libc::EIO))));
+        assert!(is_device_failure(&barrier(sqlite(
+            rusqlite::ffi::SQLITE_IOERR_CORRUPTFS
+        ))));
+        for passing in [
+            os(libc::ENOSPC),
+            os(libc::ENOENT),
+            os(libc::EMFILE),
+            sqlite(rusqlite::ffi::SQLITE_FULL),
+            sqlite(rusqlite::ffi::SQLITE_BUSY),
+            // A full disk can fail the shared memory of the WAL.
+            sqlite(rusqlite::ffi::SQLITE_IOERR_SHMSIZE),
+            // A paged database that the bucket does not serve.
+            sqlite(rusqlite::ffi::SQLITE_IOERR_READ),
+        ] {
+            let passing = barrier(passing);
+            assert!(!is_device_failure(&passing), "{passing:#}");
+        }
+        let elsewhere = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EIO));
+        assert!(!is_device_failure(&elsewhere));
+        assert!(!is_device_failure(&anyhow::anyhow!("timed out after 10s")));
+    }
+}
+
 #[cfg(test)]
 mod pragma_tests {
     use super::*;

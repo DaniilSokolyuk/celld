@@ -1242,6 +1242,18 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
         }
+        // Only a cleanup returns this. No attempt can prove the database, so
+        // the core discards it.
+        if error.is::<crate::replication::DatabaseUnreadable>() {
+            tracing::error!(
+                event = "cleanup_database_unreadable",
+                %cell,
+                epoch,
+                error = %format_args!("{error:#}"),
+                "the device failed the cell's database; discarding the local copy"
+            );
+            return CompletedEffect::plain(Event::RuntimeStopFailed { op });
+        }
         let remaining_ms =
             deadline_mono_ms.map(|deadline| deadline.saturating_sub(crate::asyncrt::mono_ms()));
         if remaining_ms == Some(0) {
@@ -4568,6 +4580,25 @@ mod release_retry_tests {
         let (event, ()) = tokio::join!(stop, request);
         assert_eq!(event, Event::RuntimeStopCancelled { op: OP });
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_database_ends_an_unbounded_cleanup() {
+        install_domain();
+        let event = run(
+            None,
+            |_| std::future::pending(),
+            || {
+                std::future::ready(Err(anyhow::anyhow!("final durability failed").context(
+                    crate::replication::DatabaseUnreadable {
+                        cell: "cell".into(),
+                        epoch: 1,
+                    },
+                )))
+            },
+        )
+        .await;
+        assert_eq!(event, Event::RuntimeStopFailed { op: OP });
     }
 
     #[tokio::test]

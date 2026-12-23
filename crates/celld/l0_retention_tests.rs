@@ -391,7 +391,7 @@ fn a_drain_that_ends_after_a_later_fold_does_not_ask_for_deleted_files() {
         node.fold().await;
         assert_eq!(node.local(), [top]);
         node.store.release.notify_one();
-        assert_eq!(drain.await.unwrap(), Some(true));
+        assert!(matches!(drain.await.unwrap(), Some(Ok(()))));
 
         node.write(7..=7);
         assert_eq!(node.hand_off().await, values(7));

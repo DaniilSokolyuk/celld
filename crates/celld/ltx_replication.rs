@@ -49,6 +49,11 @@ impl Replication {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_ltx(ltx: Arc<LtxRepl>) -> Self {
+        Self { ltx }
+    }
+
     /// The log tier installs its shipper and takeover interlock here.
     pub fn ltx(&self) -> Arc<LtxRepl> {
         self.ltx.clone()
