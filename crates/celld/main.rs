@@ -5205,6 +5205,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let last_copies_kept =
         || (last_copies.lock().unwrap().as_ref()).is_some_and(|open| open.is_empty());
     let mut drain_token_hold: Option<celld::drain_token::Hold> = None;
+    // A task, so that a slow bucket does not keep the drain loop from the
+    // peers that ask this node for the rows of a dead session.
+    let release_drain_token = |hold: Option<celld::drain_token::Hold>| {
+        let (bucket, hold) = (fleet_bucket.clone()?, hold?);
+        let node = clean_reload_node.clone();
+        Some(tokio::spawn(async move {
+            celld::drain_token::release(&bucket, &node, hold).await;
+        }))
+    };
+    let mut drain_token_release = None;
     let handoff_started = if shutdown_mode == ShutdownMode::Handoff {
         // An alarm that comes due now is the successor's. The handlers that
         // run already finish in the same window as the admitted requests, and
@@ -5550,6 +5560,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 ShutdownMode::Preserve => shell_drained && core_drained,
             };
             if completely_drained || !handoff_started {
+                // The token paces the handoffs. No cell of this node moves any
+                // more, and the recovery below moves none.
+                if let Some(release) = release_drain_token(drain_token_hold.take()) {
+                    drain_token_release = Some(release);
+                }
                 if last_copies_kept() {
                     break handoff_started;
                 }
@@ -5717,13 +5732,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // about to exit either way, and the next donor must not wait out the TTL.
     // The connection flush below needs nothing from the token, so releasing
     // first keeps the next donor off the TTL during the flush grace.
-    if let (Some(bucket), Some(hold)) = (&fleet_bucket, drain_token_hold.take()) {
-        if before_process_deadline(
-            process_deadline,
-            celld::drain_token::release(bucket, &clean_reload_node, hold),
-        )
-        .await
-        .is_none()
+    let release = release_drain_token(drain_token_hold.take()).or(drain_token_release);
+    if let Some(release) = release {
+        if before_process_deadline(process_deadline, release)
+            .await
+            .is_none()
         {
             tracing::warn!(
                 event = "drain_token_release_deadline",
