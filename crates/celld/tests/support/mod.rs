@@ -10,7 +10,7 @@ pub struct Dev {
     child: Child,
     client: reqwest::Client,
     url: String,
-    project: tempfile::TempDir,
+    pub project: tempfile::TempDir,
 }
 
 impl Drop for Dev {

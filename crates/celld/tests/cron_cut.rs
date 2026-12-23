@@ -29,8 +29,8 @@ const CONFIG: &str = r#"{
   "triggers":{"crons":["* * * * *"]}
 }"#;
 
-/// The first run of all takes `FIRST_MS`, every other one no time.
-const FIRST_MS: u64 = 20_000;
+/// The first `LONG_RUNS` runs take `LONG_MS`, every other one no time.
+const LONG_MS: u64 = 20_000;
 const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
@@ -50,15 +50,26 @@ export default {
   },
   async scheduled(controller, env) {
     const lines = await log(env).note("start " + controller.scheduledTime);
-    if (lines.length === 1) await new Promise((resolve) => setTimeout(resolve, FIRST_MS));
+    if (lines.filter((line) => line.startsWith("start")).length <= LONG_RUNS) {
+      // Work that is never quiet: something ends in each millisecond.
+      const busy = setInterval(() => {}, 1);
+      await new Promise((resolve) => setTimeout(resolve, LONG_MS));
+      clearInterval(busy);
+    }
     await log(env).note("end " + controller.scheduledTime);
   },
 };
 "#;
 
 async fn deploy(root: &Path) {
-    std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
-    let worker = WORKER.replace("FIRST_MS", &FIRST_MS.to_string());
+    deploy_with(root, CONFIG, 1, LONG_MS).await;
+}
+
+async fn deploy_with(root: &Path, config: &str, long_runs: usize, long_ms: u64) {
+    std::fs::write(root.join("wrangler.json"), config).unwrap();
+    let worker = WORKER
+        .replace("LONG_RUNS", &long_runs.to_string())
+        .replace("LONG_MS", &long_ms.to_string());
     std::fs::write(root.join("index.js"), worker).unwrap();
     let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
     let built = deploy::build(&deploy::Options {
@@ -156,6 +167,14 @@ impl Node {
         self.child.kill().await.unwrap();
     }
 
+    /// Stop the node as a rolling restart does.
+    async fn stop(mut self) {
+        let pid = self.child.id().unwrap().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(kill.unwrap().success());
+        self.child.wait().await.unwrap();
+    }
+
     /// The lines of the log once there are `count`.
     async fn lines(&self, count: usize, seconds: u64) -> Vec<String> {
         let started = Instant::now();
@@ -179,7 +198,7 @@ impl Node {
 
 fn run(test: impl std::future::Future<Output = ()>) {
     RUNTIME
-        .block_on(async { tokio::time::timeout(Duration::from_secs(240), test).await })
+        .block_on(async { tokio::time::timeout(Duration::from_secs(300), test).await })
         .expect("the cron test timed out");
 }
 
@@ -227,6 +246,88 @@ fn a_cron_survives_its_node_after_another_node_has_loaded_the_schedule() {
         tokio::time::sleep(Duration::from_secs(4)).await;
         first.kill().await;
 
+        let lines = second.lines(3, 45).await;
+        assert_eq!(
+            lines[..3],
+            [
+                format!("start {at}"),
+                format!("start {at}"),
+                format!("end {at}")
+            ]
+        );
+    });
+}
+
+/// The operation deadline cannot stop a handler, so it must not start a second
+/// one beside it.
+#[test]
+fn a_cron_longer_than_the_operation_deadline_runs_once() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy_with(root.path(), CONFIG, 1, 8_000).await;
+        // Not shorter: the deadline bounds the proof of each write as well.
+        let env = [("CELLD_OPERATION_DEADLINE_MS", "2000")];
+        let node = Node::start(root.path(), "node", &env).await;
+
+        let first = time(&node.lines(1, 90).await[0]);
+        let lines = node.lines(2, 30).await;
+        assert_eq!(lines, [format!("start {first}"), format!("end {first}")]);
+        // A copy that started beside it would end by now.
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        let lines = node.lines(2, 5).await;
+        let of_first = lines.iter().filter(|line| time(line) == first).count();
+        assert_eq!(of_first, 2, "{lines:?}");
+    });
+}
+
+/// The handler budget ends every run of one occurrence. The third cut gives it
+/// up, and the schedule goes on.
+#[test]
+fn a_cron_that_is_cut_three_times_gives_way_to_the_next_occurrence() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy_with(root.path(), CONFIG, 3, LONG_MS).await;
+        let env = [("CELLD_HANDLER_BUDGET_S", "3")];
+        let node = Node::start(root.path(), "node", &env).await;
+
+        let first = time(&node.lines(1, 90).await[0]);
+        let lines = node.lines(5, 90).await;
+        let next = time(&lines[3]);
+        assert!(next > first && next.is_multiple_of(60_000), "{lines:?}");
+        assert_eq!(
+            lines[..5],
+            [
+                format!("start {first}"),
+                format!("start {first}"),
+                format!("start {first}"),
+                format!("start {next}"),
+                format!("end {next}"),
+            ]
+        );
+    });
+}
+
+/// A stop cancels the run and hands the schedule over, however busy the handler
+/// is. The successor repeats the run.
+#[test]
+fn a_node_that_stops_inside_a_cron_does_not_wait_for_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy_with(root.path(), CONFIG, 1, 100_000).await;
+        let env = [("CELLD_TTL_MS", "8000"), ("CELLD_WAKER_TICK_MS", "1000")];
+        let first = Node::start(root.path(), "first", &env).await;
+        let at = time(&first.lines(1, 90).await[0]);
+        let second = Node::start(root.path(), "second", &env).await;
+
+        let stopped = Instant::now();
+        let log = first.log.clone();
+        first.stop().await;
+        assert!(
+            stopped.elapsed() < Duration::from_secs(8),
+            "the stop took {:?}\n{}",
+            stopped.elapsed(),
+            log.lock().unwrap()
+        );
         let lines = second.lines(3, 45).await;
         assert_eq!(
             lines[..3],
