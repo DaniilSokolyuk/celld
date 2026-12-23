@@ -11,6 +11,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use celld::{deploy, ws_client};
@@ -27,6 +28,19 @@ export default {
     const url = new URL(request.url);
     const name = url.searchParams.get("n");
     if (url.pathname === "/heard") return told(env, name).fetch(request);
+    if (url.pathname === "/talk") {
+      // The Worker keeps the client's end of an object's socket.
+      const count = Number(url.searchParams.get("count"));
+      const answer = await told(env, name).fetch(request.url, { headers: { Upgrade: "websocket" } });
+      const socket = answer.webSocket;
+      let heard = 0, last = "";
+      const ended = new Promise((resolve) => socket.addEventListener("close", resolve));
+      socket.addEventListener("message", (event) => { heard++; last = event.data; });
+      socket.accept();
+      if (count === 0) socket.close(4003, "mine");
+      const { code, reason, wasClean } = await ended;
+      return Response.json({ heard, last, code, reason, wasClean });
+    }
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     let heard = 0, last = "";
@@ -53,6 +67,15 @@ export default {
 export class Room {
   constructor(state) { this.state = state; }
   async fetch(request) {
+    const url = new URL(request.url);
+    if (request.headers.get("upgrade") === "websocket") {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      const count = Number(url.searchParams.get("count"));
+      for (let i = 0; i < count; i++) server.send(String(i));
+      if (count) server.close(4002, "all");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     if (request.method === "POST") await this.state.storage.put("told", await request.text());
     return new Response((await this.state.storage.get("told")) ?? "");
   }
@@ -129,9 +152,25 @@ async fn heard(address: &str, name: &str) -> String {
     panic!("the Worker heard no end of {name}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_worker_hears_what_came_before_the_close() {
-    celld::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+/// The deploy library runs in this process and takes one host runtime.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    celld::asyncrt::set_host_handle(runtime.handle().clone());
+    runtime
+});
+
+fn run(test: impl std::future::Future<Output = ()>) {
+    RUNTIME
+        .block_on(async { tokio::time::timeout(Duration::from_secs(120), test).await })
+        .expect("the WebSocket test timed out");
+}
+
+#[test]
+fn a_worker_hears_what_came_before_the_close() {
+    run(before_the_close());
+}
+
+async fn before_the_close() {
     let root = tempfile::tempdir().unwrap();
     deploy(root.path()).await;
     let (_node, address) = node(root.path()).await;
@@ -191,4 +230,33 @@ async fn a_worker_hears_what_came_before_the_close() {
         (&frame.payload[..2], &frame.payload[2..]),
         (&1011u16.to_be_bytes()[..], &b"InvalidAccessError"[..])
     );
+}
+
+/// The same for the socket of an object on this node, which the host pipes.
+#[test]
+fn a_worker_hears_what_an_object_said_before_its_close() {
+    run(what_an_object_said());
+}
+
+async fn what_an_object_said() {
+    let root = tempfile::tempdir().unwrap();
+    deploy(root.path()).await;
+    let (_node, address) = node(root.path()).await;
+    let mut failures = Vec::new();
+    for count in [10, 3000, 0] {
+        let url = format!("http://{address}/talk?n=talk{count}&count={count}");
+        let told = reqwest::get(url).await.unwrap().text().await.unwrap();
+        let (last, code, reason) = match count {
+            // The Worker closes, and hears its own close.
+            0 => (String::new(), 4003, "mine"),
+            _ => ((count - 1).to_string(), 4002, "all"),
+        };
+        let all = serde_json::json!({
+            "heard": count, "last": last, "code": code, "reason": reason, "wasClean": true,
+        });
+        if serde_json::from_str(&told).ok() != Some(all) {
+            failures.push(format!("{count}: {told}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
