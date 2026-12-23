@@ -526,6 +526,29 @@ fn a_node_that_is_killed_while_it_waits_for_a_follower_starts_in_the_end() {
     });
 }
 
+/// The first process of a container ignores a signal that it does not handle,
+/// so a node that starts has to handle a stop signal itself.
+#[test]
+fn a_stop_signal_ends_a_node_that_waits_for_the_store() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        store.go_away();
+        let env = [("CELLD_BUCKET_WAIT_S", "60")];
+        let (mut child, log) = Node::spawn(root.path(), "node", &env);
+        while !log.lock().unwrap().contains("awaiting_bucket") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = child.id().unwrap().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(kill.unwrap().success());
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        let status = status.unwrap().unwrap();
+        // The default action of the signal would leave no exit code.
+        assert_eq!(status.code(), Some(0), "{status}");
+    });
+}
+
 /// Every time a cell comes to memory it opens an epoch, and its owner deletes
 /// the old ones while the cell stays there. Under bundles its own epoch is not
 /// listed before a fold, so the first look cannot delete. A visit of a minute
