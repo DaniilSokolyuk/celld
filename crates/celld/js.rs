@@ -8207,11 +8207,14 @@ struct FacetStart {
     id_sc: Vec<u8>,
     props_sc: Vec<u8>,
     parent: storage::StorageIdentity,
+    starting: StartingFacet,
 }
 
 /// A facet ready for one call, with what its reply must wait for.
 struct LoadedFacet {
     slot: Arc<crate::pool::Slot>,
+    /// Keeps the isolate of `slot` until the call has its own affiliation.
+    _host: FacetHost,
     scope: String,
     /// The cell whose database holds the facet's, which owns the facet.
     root: String,
@@ -8281,7 +8284,9 @@ const OWN_SCRIPT_LOADER: u64 = 0;
 /// of the root's own script, the root's own, as workerd runs it.
 enum FacetHost {
     Loaded(tokio::sync::watch::Receiver<LoaderState>),
-    Own(Arc<crate::pool::Slot>),
+    /// Work on the facet can outlive the event that started it, and the root can
+    /// leave the isolate meanwhile. The affiliation keeps the isolate until then.
+    Own(crate::pool::Affiliation),
 }
 
 impl FacetHost {
@@ -8289,7 +8294,7 @@ impl FacetHost {
     fn of(loader: u64) -> Result<Self, String> {
         if loader == OWN_SCRIPT_LOADER {
             return crate::pool::current_slot()
-                .map(Self::Own)
+                .map(|slot| Self::Own(slot.affiliate()))
                 .ok_or_else(|| "facet: no isolate runs this turn".to_string());
         }
         loader_registry()
@@ -8300,10 +8305,11 @@ impl FacetHost {
             .ok_or_else(|| "worker loader: unknown worker".to_string())
     }
 
-    async fn slot(self) -> Result<Arc<crate::pool::Slot>, String> {
+    /// The slot is good for a turn only while `self` lives.
+    async fn slot(&self) -> Result<Arc<crate::pool::Slot>, String> {
         match self {
-            Self::Loaded(loaded) => loaded_worker_slot(loaded).await,
-            Self::Own(slot) => Ok(slot),
+            Self::Loaded(loaded) => loaded_worker_slot(loaded.clone()).await,
+            Self::Own(affiliation) => Ok(affiliation.slot().clone()),
         }
     }
 
@@ -8313,7 +8319,7 @@ impl FacetHost {
     fn is_loaded_worker(&self) -> bool {
         match self {
             Self::Loaded(_) => true,
-            Self::Own(slot) => slot.is_loaded_worker(),
+            Self::Own(affiliation) => affiliation.slot().is_loaded_worker(),
         }
     }
 }
@@ -8534,6 +8540,7 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
     let mut names = start.parent.facet_path.clone();
     names.push(start.name.clone());
     aborted_run_closed(&start.parent.root_scope, &names).await;
+    start.starting.check()?;
     let pending = if host.is_loaded_worker() {
         Some(PendingFacet::begin(
             &start.parent.root_scope,
@@ -8554,6 +8561,9 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
     );
     let opening = slot
         .turn(|worker| {
+            // An abort marks the start first and closes in a later turn, so it
+            // either refuses this run or finds it.
+            start.starting.check()?;
             if let Some(pending) = &pending {
                 pending.record(&slot, &scope, &names)?;
             }
@@ -8572,6 +8582,7 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
         .map_err(|error| format!("worker loader facet: {error}"))?;
     Ok(LoadedFacet {
         slot,
+        _host: host,
         scope,
         root: start.parent.root_scope,
         stream,
@@ -8610,6 +8621,7 @@ fn op_facet_rpc(
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
     let host = FacetHost::of(loader);
+    let starting = StartingFacet::begin(&parent, &parent_scope, &owner, &name);
     let trace = current_trace_context(scope);
     let async_id = asyncrt::enqueue_on_own_task(async move {
         let facet = prepare_facet(
@@ -8622,6 +8634,7 @@ fn op_facet_rpc(
                 id_sc,
                 props_sc,
                 parent,
+                starting,
             },
         )
         .await?;
@@ -8713,6 +8726,7 @@ fn op_facet_fetch(
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
     let host = FacetHost::of(loader);
+    let starting = StartingFacet::begin(&parent, &parent_scope, &owner, &name);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue_on_own_task(async move {
@@ -8726,6 +8740,7 @@ fn op_facet_fetch(
                 id_sc,
                 props_sc,
                 parent,
+                starting,
             },
         )
         .await?;
@@ -8771,6 +8786,76 @@ fn op_facet_fetch(
     });
     rv.set(promise_for(scope, async_id));
 }
+
+/// The runs of facets between their call and the turn that adopts them. An abort
+/// finds nothing open of such a run, so it marks the run here.
+static STARTING_FACETS: Mutex<Vec<Arc<Starting>>> = Mutex::new(Vec::new());
+
+struct Starting {
+    root: String,
+    path: Vec<String>,
+    parent_scope: String,
+    owner: String,
+    aborted: AtomicBool,
+}
+
+/// One entry of `STARTING_FACETS`, made in the op of the call: an abort in the
+/// same turn must find it already.
+struct StartingFacet(Arc<Starting>);
+
+impl StartingFacet {
+    fn begin(
+        parent: &storage::StorageIdentity,
+        parent_scope: &str,
+        owner: &str,
+        name: &str,
+    ) -> Self {
+        let mut path = parent.facet_path.clone();
+        path.push(name.to_string());
+        let starting = Arc::new(Starting {
+            root: parent.root_scope.clone(),
+            path,
+            parent_scope: parent_scope.to_string(),
+            owner: owner.to_string(),
+            aborted: AtomicBool::new(false),
+        });
+        starting_facets().push(starting.clone());
+        Self(starting)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.0.aborted.load(Ordering::SeqCst) {
+            return Err(FACET_ABORTED.to_string());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StartingFacet {
+    fn drop(&mut self) {
+        starting_facets().retain(|starting| !Arc::ptr_eq(starting, &self.0));
+    }
+}
+
+fn starting_facets() -> std::sync::MutexGuard<'static, Vec<Arc<Starting>>> {
+    STARTING_FACETS.lock().expect("starting facets poisoned")
+}
+
+/// Refuse the aborted run if it is not open yet, and each run below it. The next
+/// run of the facet waits for this close, so none below can be of that one.
+fn refuse_starting_facets(root: &str, path: &[String], parent_scope: &str, owner: &str) {
+    for starting in starting_facets().iter() {
+        let this = starting.path == path
+            && starting.parent_scope == parent_scope
+            && starting.owner == owner;
+        let below = starting.path.len() > path.len() && starting.path.starts_with(path);
+        if starting.root == root && (this || below) {
+            starting.aborted.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+const FACET_ABORTED: &str = "the Durable Object facet was aborted";
 
 /// A facet's database: its root and its path below it.
 type FacetKey = (String, Vec<String>);
@@ -8852,11 +8937,14 @@ fn op_facet_abort(
     let key = root
         .as_ref()
         .map(|(root, _, path)| (root.clone(), path.clone()));
+    if let Some((root, _, path)) = &root {
+        refuse_starting_facets(root, path, &parent_scope, &owner);
+    }
     let close = async move {
+        // Kept until the last turn below.
         let host = host?;
         let recorded = host.is_loaded_worker();
         let slot = host.slot().await?;
-        const ABORTED: &str = "the Durable Object facet was aborted";
         // A facet below this one can run in another loaded Worker, which
         // only its root's record names.
         let below = match &root {
@@ -8867,7 +8955,7 @@ fn op_facet_abort(
             if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
                 tracing::warn!(facet = %scope, %error, "a facet did not close with its parent");
             }
-            ws_close_facet(&scope, ABORTED);
+            ws_close_facet(&scope, FACET_ABORTED);
         }
         let (closed, outcome) = match &root {
             Some((root, _, path)) => {
@@ -8885,7 +8973,7 @@ fn op_facet_abort(
         // Close the sockets whether or not the close turn succeeded: no
         // later event can reach a facet that its parent aborted.
         for scope in &closed {
-            ws_close_facet(scope, ABORTED);
+            ws_close_facet(scope, FACET_ABORTED);
         }
         if let (true, Some((root, epoch, _))) = (recorded, &root) {
             forget_root_facet(root, *epoch, &slot, &facet_scope);
@@ -8893,13 +8981,19 @@ fn op_facet_abort(
         outcome.map_err(|error| format!("abort facet: {error}"))
     };
     let (ended, closing) = tokio::sync::watch::channel(None);
+    // A run can be aborted while it waits for the close of the run before it. The
+    // newest entry stands for both, because the next run waits for that one only.
+    let mut before = None;
     let registered = key.map(|key| {
-        facet_closes().insert(key.clone(), closing.clone());
+        before = facet_closes().insert(key.clone(), closing.clone());
         FacetCloseEntry(key, closing.clone())
     });
     asyncrt::op_handle().spawn(async move {
         let _registered = registered;
         let outcome = close.await;
+        if let Some(before) = before {
+            let _ = close_ended(before).await;
+        }
         if let Err(error) = &outcome {
             tracing::warn!(%error, "an aborted facet did not close");
         }
