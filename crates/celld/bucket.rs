@@ -1295,14 +1295,12 @@ impl Bucket {
         gone
     }
 
-    /// Every object whose key starts with `prefix`, as raw bytes — S3
-    /// `ListObjectsV2` semantics on every backend, including the local
-    /// development store. A partial segment matches its siblings, and an
-    /// object at the prefix itself is returned, so a caller deleting or
-    /// parsing what it lists must filter to its own directory. The client
-    /// paginates internally. Listed keys come back the way the caller
-    /// wrote them, because the caller parses them and knows nothing of
-    /// the fleet's prefix.
+    /// Every object below the directory `prefix`, with or without its last
+    /// slash. The client adds that slash on every backend, so part of a name
+    /// finds nothing, and an object at the prefix itself is not returned. The
+    /// client paginates internally. Listed keys come back the way the caller
+    /// wrote them, because the caller parses them and knows nothing of the
+    /// fleet's prefix.
     pub async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
         let path = Path::from(self.key(prefix.trim_end_matches('/')));
         let mut stream = self.store.list(Some(&path));
@@ -1320,7 +1318,7 @@ impl Bucket {
         Ok(objects)
     }
 
-    /// Does anything exist under the byte prefix `prefix` (see
+    /// Does anything exist below the directory `prefix` (see
     /// [`Self::list`])? One page at most.
     pub async fn list_any(&self, prefix: &str) -> anyhow::Result<bool> {
         let path = Path::from(self.key(prefix.trim_end_matches('/')));

@@ -693,6 +693,11 @@ fn member_grace_ms(lease_ttl_ms: u64) -> u64 {
     grace_ms.max(follower_grace_setting_ms())
 }
 
+/// The record of what a session acknowledged at one log epoch and nobody has.
+fn epoch_loss_key(session: &str, epoch: u64) -> String {
+    format!("log/{session}.e{epoch}.loss.json")
+}
+
 fn follower_grace_setting_ms() -> u64 {
     // Startup reports a value that is not a number.
     crate::env_vars::with_default("CELLD_FOLLOWER_GRACE_S", 0_usize)
@@ -7857,7 +7862,7 @@ impl NodeLogManager {
         if let Some(disk) = own_disk {
             disk.note_in(&mut loss);
         }
-        let key = format!("log/{leader}.e{}.loss.json", record.epoch);
+        let key = epoch_loss_key(leader, record.epoch);
         if !self.create_loss_record(&key, &loss).await? {
             // An earlier pass has recorded it, and perhaps without this disk.
             if let Some(disk) = own_disk.filter(|disk| disk.rows() > 0) {
