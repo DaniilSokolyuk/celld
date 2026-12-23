@@ -67,6 +67,10 @@ export class Job extends DurableObject {
     await this.ctx.storage.put("time", time);
     await this.ctx.storage.setAlarm(time);
   }
+  // Each deployment here has another duration, so it names the version.
+  version() {
+    return LONG_MS;
+  }
   async alarm() {
     await run(this.env, await this.ctx.storage.get("time"));
   }
@@ -75,6 +79,8 @@ export class Job extends DurableObject {
 export default {
   async fetch(request, env) {
     if (new URL(request.url).pathname === "/hold") await log(env).hold(15_000);
+    if (new URL(request.url).pathname === "/version")
+      return new Response(String(await env.JOB.getByName("job").version()));
     if (new URL(request.url).pathname === "/arm") await env.JOB.getByName("job").arm();
     return new Response((await log(env).note()).join());
   },
@@ -458,6 +464,38 @@ fn a_deployment_lets_a_cron_finish() {
         assert_eq!(runs(&lines, first), ["start", "end"], "{lines:?}");
         let next = time(&lines[2]);
         assert!(next > first && next.is_multiple_of(120_000), "{lines:?}");
+    });
+}
+
+/// An object answers on the old version while its alarm runs, and moves when the
+/// handler has ended.
+#[test]
+fn a_deployment_lets_an_object_answer_while_its_alarm_runs() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CONFIG.replace(r#""* * * * *""#, "");
+        deploy_with(root.path(), &config, 1, 12_000).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        assert_eq!(node.get("/arm").await.unwrap().0, 200);
+        let at = time(&node.lines(1, 10).await[0]);
+        deploy_with(root.path(), &config, 0, 0).await;
+
+        let started = Instant::now();
+        let mut answers = Vec::new();
+        while answers.last().is_none_or(|version| version != "0") {
+            assert!(started.elapsed() < Duration::from_secs(40), "{answers:?}");
+            let asked = Instant::now();
+            let (status, version) = node.get("/version").await.unwrap();
+            assert_eq!(status, 200, "{version}");
+            // The time to load the new version, and not that of the handler.
+            assert!(asked.elapsed() < Duration::from_secs(4), "{answers:?}");
+            answers.push(version);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(answers.len() > 10 && answers[0] == "12000", "{answers:?}");
+        assert!(started.elapsed() > Duration::from_secs(9), "{answers:?}");
+        assert_eq!(runs(&node.lines(2, 5).await, at), ["start", "end"]);
     });
 }
 
