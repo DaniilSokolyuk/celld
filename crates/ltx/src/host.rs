@@ -42,6 +42,10 @@ pub trait HostFileIo: Send {
     /// The file's current length, from the open handle (an `fstat`, not a
     /// path walk).
     fn file_len(&mut self) -> io::Result<u64>;
+    /// Cuts the file to its first `length` bytes, and writes on from there.
+    fn truncate(&mut self, _length: u64) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
     /// Writes the file back and takes it out of the file cache, where a host has
     /// one that counts as memory of the process.
     fn leave_cache(&mut self) -> io::Result<()> {
@@ -69,6 +73,10 @@ impl HostFile {
 
     pub fn file_len(&mut self) -> io::Result<u64> {
         self.inner.file_len()
+    }
+
+    pub fn truncate(&mut self, length: u64) -> io::Result<()> {
+        self.inner.truncate(length)
     }
 
     pub fn leave_cache(&mut self) -> io::Result<()> {
@@ -149,6 +157,12 @@ impl HostFileIo for DirectFile {
 
     fn file_len(&mut self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    fn truncate(&mut self, length: u64) -> io::Result<()> {
+        use std::io::Seek as _;
+        self.file.set_len(length)?;
+        self.file.seek(std::io::SeekFrom::Start(length)).map(|_| ())
     }
 
     #[cfg(target_os = "linux")]

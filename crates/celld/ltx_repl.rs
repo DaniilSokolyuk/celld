@@ -2035,9 +2035,13 @@ impl LtxRepl {
     }
 
     /// A scratch file on the disk of the cells, which ends with its handle.
-    pub(crate) fn scratch_file(&self) -> std::io::Result<celld_ltx::HostFile> {
+    pub(crate) fn scratch_file(&self) -> std::io::Result<(celld_ltx::HostFile, PathBuf)> {
         self.ltx_host.create_dir_all(&self.watch)?;
-        self.ltx_host.filesystem().temporary_file(Some(&self.watch))
+        let file = self
+            .ltx_host
+            .filesystem()
+            .temporary_file(Some(&self.watch))?;
+        Ok((file, self.watch.clone()))
     }
 
     /// Remember that the bucket holds this cell epoch through `txid`.

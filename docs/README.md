@@ -796,6 +796,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_PLACEMENT_WEIGHT` | The ownership share of this node, relative to the other nodes (default: the CPU count) |
 | `CELLD_REBALANCE_INTERVAL_MS` | The fleet sample interval and maximum age (default: 5000; 0 disables balancing) |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the active cgroup working set (default: 80% of the available memory; 0 disables the threshold and the absolute cap). A quarter of it is for the [messages of WebSockets](cloudflare-compat.md#websockets); 0 does not change this share |
+| `CELLD_RECOVERY_SCRATCH_MB` | The disk that all recoveries of dead nodes may use together (default: 2048; 0 uses none). They leave 512 MiB of the file system free. If the data directory is a volume with a size limit, set this so that the logs, the databases and this fit: a node cannot see that limit |
 | `CELLD_DURABILITY` | `fleet` (default): the node sends each write to one or two other nodes and answers when they hold it on disk or the bucket upload finishes. A single node has no peer, so every write waits for the bucket. `bucket`: always wait for the bucket |
 | `CELLD_LOG_PIPELINE` | Fleet log rounds in flight (default: 4) |
 | `CELLD_LOG_HEDGE_MS` | The wait before a second copy of a slow log append. The default is adaptive: 4 times the slowest recent append, at least 250 ms. `0` disables the copy |

@@ -3,7 +3,7 @@
 //! Rows on their way from the bundles and the followers of a node to the per-cell
 //! layout. One window of them is in memory at a time.
 
-use super::recovery_spool::{read_segment, Spool};
+use super::recovery_spool::{read_segment, Rows, Spool};
 use super::*;
 
 /// A follower whose rows a recovery takes.
@@ -30,8 +30,6 @@ pub(super) fn split_at_end(
         end.is_some_and(|end| end <= data_len)
     })
 }
-
-type Rows = BTreeMap<(String, u64, u64), Vec<u8>>;
 
 /// When a window goes to the bucket, and when to the disk.
 ///
@@ -179,9 +177,9 @@ impl<'a> RecoveryFold<'a> {
     /// Fold a window and release it. A later window can still fill a hole.
     pub(super) async fn next_window(&mut self) -> anyhow::Result<()> {
         let mut rows = self.take_window();
-        self.spool(&mut rows);
+        self.spool(&mut rows).await;
         let mut stranded = self.upload(rows).await?;
-        let spooled = self.spool.as_ref().map_or(0, |spool| spool.length);
+        let spooled = self.spool.as_ref().map_or(0, Spool::length);
         if spooled >= self.sizes.spool || spooled > 0 && self.no_spool {
             stranded.extend(self.drain_spool().await?);
         }
@@ -194,7 +192,7 @@ impl<'a> RecoveryFold<'a> {
         let mut rows = self.take_window();
         // The last rows of the cells on the disk belong into the same objects.
         if self.spool.is_some() {
-            self.spool(&mut rows);
+            self.spool(&mut rows).await;
         }
         let mut stranded = self.upload(rows).await?;
         stranded.extend(self.drain_spool().await?);
@@ -207,9 +205,42 @@ impl<'a> RecoveryFold<'a> {
     /// Move the rows of many small cells to the disk. The later rows of a cell
     /// that has some there follow them, or they would arrive before them. When
     /// the disk takes none, they stay, and the spool is to be drained first.
-    fn spool(&mut self, rows: &mut Rows) {
-        if self.sizes.window >= self.sizes.spool || self.no_spool {
+    async fn spool(&mut self, rows: &mut Rows) {
+        let Some(small) = self.take_small_cells(rows) else {
             return;
+        };
+        let small = Arc::new(small);
+        if self.spool.is_none() {
+            match Spool::open(self.manager) {
+                Ok(spool) => self.spool = Some(spool),
+                Err(error) => warn!(%error, "a recovery cannot open a scratch file"),
+            }
+        }
+        let written = match &mut self.spool {
+            Some(spool) => spool.write(small.clone()).await,
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        };
+        let bytes = small.values().map(Vec::len).sum::<usize>();
+        match written {
+            Ok(()) => {
+                self.spooled_bytes += bytes as u64;
+                crate::memory::large_buffers_freed(2 * bytes);
+            }
+            Err(error) => {
+                warn!(%error, "the disk takes no rows of a recovery; each window goes to the bucket");
+                self.no_spool = true;
+                // They come after the rows on the disk, so they wait in memory.
+                let small = Arc::try_unwrap(small).unwrap_or_else(|small| (*small).clone());
+                for ((cell, epoch, txid), bytes) in small {
+                    self.add(cell, epoch, txid, bytes);
+                }
+            }
+        }
+    }
+
+    fn take_small_cells(&self, rows: &mut Rows) -> Option<Rows> {
+        if self.sizes.window >= self.sizes.spool || self.no_spool {
+            return None;
         }
         let mut cells: BTreeMap<(&str, u64), u64> = BTreeMap::new();
         for ((cell, epoch, _), bytes) in rows.iter() {
@@ -222,43 +253,17 @@ impl<'a> RecoveryFold<'a> {
         cells.retain(|(cell, epoch), bytes| *bytes < self.sizes.object || started(cell, *epoch));
         let follow = cells.keys().any(|(cell, epoch)| started(cell, *epoch));
         if cells.len() <= self.sizes.cells && !follow {
-            return;
+            return None;
         }
         let cells: BTreeSet<(String, u64)> = cells
             .into_keys()
             .map(|(cell, epoch)| (cell.to_string(), epoch))
             .collect();
-        let small: Rows = {
-            let (small, rest) = std::mem::take(rows)
-                .into_iter()
-                .partition(|((cell, epoch, _), _)| cells.contains(&(cell.clone(), *epoch)));
-            *rows = rest;
-            small
-        };
-        let written = match &mut self.spool {
-            Some(spool) => spool.write(&small),
-            None => self.manager.ltx.scratch_file().and_then(|file| {
-                let mut spool = Spool::new(file);
-                spool.write(&small)?;
-                self.spool = Some(spool);
-                Ok(())
-            }),
-        };
-        let bytes = small.values().map(Vec::len).sum::<usize>();
-        match written {
-            Ok(()) => {
-                self.spooled_bytes += bytes as u64;
-                crate::memory::large_buffers_freed(2 * bytes);
-            }
-            Err(error) => {
-                warn!(%error, "the disk takes no rows of a recovery; each window goes to the bucket");
-                self.no_spool = true;
-                // They come after the rows on the disk, so they wait in memory.
-                for ((cell, epoch, txid), bytes) in small {
-                    self.add(cell, epoch, txid, bytes);
-                }
-            }
-        }
+        let (small, rest) = std::mem::take(rows)
+            .into_iter()
+            .partition(|((cell, epoch, _), _)| cells.contains(&(cell.clone(), *epoch)));
+        *rows = rest;
+        Some(small)
     }
 
     /// Upload the rows on the disk, cell by cell. As many cells are on their way
@@ -269,7 +274,7 @@ impl<'a> RecoveryFold<'a> {
             return Ok(Vec::new());
         };
         self.load_progress().await?;
-        let (mut file, cells) = spool.into_parts();
+        let (mut scratch, cells) = spool.into_parts();
         let started = mono_ms();
         let mut cells = cells.into_iter().peekable();
         let mut uploads = futures_util::stream::FuturesUnordered::new();
@@ -278,7 +283,7 @@ impl<'a> RecoveryFold<'a> {
         let mut total = Uploaded::default();
         loop {
             while let Some((_, segments)) = cells.peek() {
-                let size: u64 = segments.iter().map(|(_, length)| *length as u64).sum();
+                let size: u64 = segments.iter().map(|segment| segment.length as u64).sum();
                 if size > self.sizes.window {
                     large.extend(cells.next());
                     continue;
@@ -291,7 +296,7 @@ impl<'a> RecoveryFold<'a> {
                 let ((cell, epoch), segments) = cells.next().expect("it was looked at");
                 let mut rows = BTreeMap::new();
                 for segment in segments {
-                    rows.extend(read_segment(&mut file, segment)?);
+                    rows.extend(read_segment(&mut scratch, segment).await?);
                 }
                 let through = self.progress.as_ref();
                 let through = through.and_then(|progress| progress.through(&cell, epoch));
@@ -329,7 +334,7 @@ impl<'a> RecoveryFold<'a> {
         for ((cell, epoch), segments) in large {
             let (mut rows, mut held) = (Rows::new(), 0);
             for segment in segments {
-                for (txid, bytes) in read_segment(&mut file, segment)? {
+                for (txid, bytes) in read_segment(&mut scratch, segment).await? {
                     held += bytes.len() as u64;
                     rows.insert((cell.clone(), epoch, txid), bytes);
                 }

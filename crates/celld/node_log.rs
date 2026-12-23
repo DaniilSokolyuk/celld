@@ -54,6 +54,7 @@ mod last_copy;
 mod recovery_fold;
 mod recovery_progress;
 mod recovery_spool;
+mod scratch;
 mod tail_reader;
 #[cfg(test)]
 mod tests;
@@ -4089,6 +4090,8 @@ pub struct NodeLogManager {
     follower_asks_file: Option<PathBuf>,
     /// See [`Self::with_own_address`].
     own_address: Option<String>,
+    /// The disk that the recoveries of this node may use.
+    scratch: Arc<scratch::Budget>,
     /// All silence that this process has counted. A boot that still counts
     /// comes to a decision.
     silence_counted_ms: std::sync::atomic::AtomicU64,
@@ -4642,6 +4645,7 @@ impl NodeLogManager {
             boot_address: Mutex::default(),
             follower_asks_file: None,
             own_address: None,
+            scratch: Arc::new(scratch::Budget::from_env()),
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
             epoch_blocked_since: Mutex::default(),
             #[cfg(test)]

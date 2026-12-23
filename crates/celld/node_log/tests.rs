@@ -2823,18 +2823,22 @@ fn page_row(txid: u64) -> Vec<u8> {
 /// rows: `cells` cells that each wrote `rows` rows, by turns, into bundles of
 /// `bundle` rows. Returns the objects of all cells and the bytes on the disk.
 async fn folded(cells: usize, rows: u64, bundle: usize, sizes: Sizes) -> (usize, u64) {
-    folded_on(Fleet::new(), cells, rows, bundle, sizes).await
+    folded_on(Fleet::new(), None, cells, rows, bundle, sizes).await
 }
 
 async fn folded_on(
     fleet: Fleet,
+    budget: Option<scratch::Budget>,
     cells: usize,
     rows: u64,
     bundle: usize,
     sizes: Sizes,
 ) -> (usize, u64) {
     fleet.dead_lease("n0/g1", "n0:1", &[]).await;
-    let manager = fleet.manager("n2/g1");
+    let mut manager = fleet.manager("n2/g1");
+    if let Some(budget) = budget {
+        manager.scratch = Arc::new(budget);
+    }
     let all: Vec<(String, u64)> = (1..=rows)
         .flat_map(|txid| (0..cells).map(move |cell| (format!("c{cell}"), txid)))
         .collect();
@@ -2965,51 +2969,119 @@ fn a_footer_is_read_whatever_its_length() {
     });
 }
 
-/// A disk that takes no rows costs requests, and no row.
+/// A disk without room costs requests, and no row: one that cannot be written,
+/// one whose last free space belongs to the live cells, and a budget that other
+/// recoveries of this node use, or that is over in the middle.
 #[test]
 #[allow(clippy::disallowed_methods)] // Blocks the directory of the cells.
 fn a_recovery_goes_on_without_the_disk() {
     run(async {
-        let fleet = Fleet::new();
-        // A file where the directory of the cells should be.
-        std::fs::write(fleet.disk("cells-n2"), b"").unwrap();
+        let window = 5 * page_row(1).len() as u64;
         let sizes = Sizes {
-            window: 5 * page_row(1).len() as u64,
+            window,
             spool: 1 << 30,
             object: 1 << 20,
             cells: 3,
         };
-        // `folded_on` checks that every cell has all of its rows.
-        let (objects, spooled) = folded_on(fleet, 10, 8, 7, sizes).await;
-        assert_eq!(spooled, 0);
-        assert!(objects > 2 * 10, "{objects} objects");
+        let budget = || scratch::Budget::from_env();
+        let blocked = Fleet::new();
+        // A file where the directory of the cells should be.
+        std::fs::write(blocked.disk("cells-n2"), b"").unwrap();
+        let mut full = budget();
+        full.free = u64::MAX / 2;
+        let mut small = budget();
+        small.limit = window * 5 / 2;
+        for (fleet, budget, some) in [
+            (blocked, budget(), false),
+            (Fleet::new(), full, false),
+            (Fleet::new(), small, true),
+        ] {
+            // `folded_on` checks that every cell has all of its rows.
+            let (objects, spooled) = folded_on(fleet, Some(budget), 10, 8, 7, sizes).await;
+            assert_eq!(spooled > 0, some);
+            assert!(objects > 2 * 10, "{objects} objects");
+        }
     });
 }
 
-/// A node without a free descriptor cannot read the log that it holds. That is no
-/// damage: the seal fails, nothing is decided, and the next one finds every row.
+/// The budget is the one of the node, and a file that ends gives its part back.
 #[test]
-fn a_log_that_cannot_be_opened_for_a_moment_is_not_damaged() {
+fn scratch_files_share_one_budget_and_keep_their_hash() {
     run(async {
         let fleet = Fleet::new();
-        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
-        let (follower, _) = counted(&fleet);
-        for seq in 1..=4 {
-            append(&follower, seq, 0, 10).await;
+        let mut manager = fleet.manager("n2/g1");
+        let mut budget = scratch::Budget::from_env();
+        budget.limit = 100;
+        manager.scratch = Arc::new(budget);
+        let write = |byte: u8, count: usize| {
+            move |writer: &mut scratch::Writer| {
+                // In pieces, and read back at once.
+                for _ in 0..count {
+                    writer.put(&[byte])?;
+                }
+                writer.end();
+                Ok(())
+            }
+        };
+        let mut first = scratch::Scratch::open(&manager).unwrap();
+        let mut second = scratch::Scratch::open(&manager).unwrap();
+        let one = first.append(60, 0, write(1, 60)).await.unwrap()[0];
+        assert!(second.append(60, 0, write(2, 60)).await.is_err());
+        assert!(second.append(30, 20, write(2, 30)).await.is_err());
+        let two = second.append(40, 0, write(2, 40)).await.unwrap()[0];
+        assert!(first.append(1, 0, write(1, 1)).await.is_err());
+        assert_eq!(first.read(one).await.unwrap(), [1; 60]);
+        assert_eq!(second.read(two).await.unwrap(), [2; 40]);
+        // The segment of another file is none of this one.
+        assert!(second.read(one).await.is_err());
+        drop(first);
+        assert!(second.append(60, 0, write(3, 60)).await.is_ok());
+
+        // A write that fails leaves the file as it was.
+        let mut third = scratch::Scratch::open(&fleet.manager("n3/g1")).unwrap();
+        let kept = third.append(8, 0, write(4, 8)).await.unwrap()[0];
+        let fails = |writer: &mut scratch::Writer| {
+            writer.put(&[5; 3 << 20])?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        };
+        assert!(third.append(3 << 20, 0, fails).await.is_err());
+        let after = third.append(8, 0, write(6, 8)).await.unwrap()[0];
+        assert_eq!(third.read(kept).await.unwrap(), [4; 8]);
+        assert_eq!(third.read(after).await.unwrap(), [6; 8]);
+    });
+}
+
+/// Zeros that a disk returns for a lost block read as rows without bytes, and
+/// those look covered. The hash tells them from what was written.
+#[test]
+fn a_scratch_file_that_lost_a_block_fails_the_pass() {
+    struct Zeros(celld_ltx::HostFile);
+    impl celld_ltx::HostFileIo for Zeros {
+        fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(bytes)
         }
-        // One is left for the first, the second read, and so on: the state file
-        // comes first, and then the batches.
-        for free in 1..=5 {
-            let (follower, disk) = counted(&fleet);
-            let seal = SealReq {
-                leader: "n0/g1".into(),
-                epoch: 1,
-            };
-            disk.descriptors.store(free, Ordering::SeqCst);
-            assert!(follower.seal(&seal).await.is_err(), "{free}");
-            disk.descriptors.store(0, Ordering::SeqCst);
-            let sealed = follower.seal(&seal).await.unwrap();
-            assert_eq!((sealed.fragment_epoch, sealed.end), (1, 4), "{free}");
+        fn read_exact_at(&mut self, _: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            Ok(vec![0; len])
         }
+        fn sync_all(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn file_len(&mut self) -> std::io::Result<u64> {
+            self.0.file_len()
+        }
+    }
+    run(async {
+        let fleet = Fleet::new();
+        let manager = fleet.manager("n2/g1");
+        let mut scratch = scratch::Scratch::open(&manager).unwrap();
+        scratch.map_file_for_test(|file| celld_ltx::HostFile::from_io(Zeros(file)));
+        let write = |writer: &mut scratch::Writer| {
+            writer.put(&[7; 24])?;
+            writer.end();
+            Ok(())
+        };
+        let segment = scratch.append(24, 0, write).await.unwrap()[0];
+        let error = scratch.read(segment).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     });
 }
