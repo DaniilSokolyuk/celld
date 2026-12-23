@@ -388,6 +388,19 @@ impl FollowerHealth {
             })
     }
 
+    /// Does a correlated stall still speak against this node, given the peers
+    /// whose lease is live in a listing that it reads now?
+    ///
+    /// An answer of a member lifts the suspicion, but a pod that was replaced
+    /// never answers: its successor has another name. Two of them can be the
+    /// whole ensemble, because the lease of a replaced pod outlives it, and
+    /// recruitment then stayed parked for the life of the leader. When the
+    /// lease of every member has ended and another peer still renews its own,
+    /// the members are gone and this node is not cut off.
+    pub fn suspicion_stands(members: &[NodeId], live_peers: &[NodeId]) -> bool {
+        live_peers.is_empty() || members.iter().any(|member| live_peers.contains(member))
+    }
+
     /// Does this member owe an idle probe? Quiet means no append in flight
     /// and no completion within the interval — a member under real load
     /// needs no synthetic samples.
