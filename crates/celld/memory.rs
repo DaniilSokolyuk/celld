@@ -139,6 +139,11 @@ pub(crate) fn cgroup_limit_bytes() -> Option<u64> {
     None
 }
 
+#[cfg(not(target_os = "linux"))]
+fn cgroup_limit_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::disallowed_methods)] // `/proc` is host telemetry, not node storage.
 pub fn resident_bytes() -> u64 {
@@ -337,6 +342,38 @@ fn trim_c_heap() {
 #[cfg(not(target_os = "linux"))]
 fn trim_c_heap() {}
 
+/// The container size, in bytes, up to which freed pages go back after a second.
+const SHORT_DECAY_LIMIT_BYTES: u64 = 1 << 30;
+
+/// Does a node in a container of `limit` bytes give its freed pages back sooner?
+/// jemalloc keeps them for 10 seconds, and under steady writes that was 44 MB that
+/// nobody used in a container of 256 MiB. A larger node has the room and keeps the
+/// default. So does one whose operator set a decay in `_RJEM_MALLOC_CONF`.
+fn short_decay(limit: Option<u64>, configured: &str) -> bool {
+    limit.is_some_and(|limit| limit <= SHORT_DECAY_LIMIT_BYTES) && !configured.contains("decay_ms")
+}
+
+/// Give freed pages back after one second, and to the kernel at once instead of
+/// through the "muzzy" state, in which they still count as resident.
+fn set_decay() {
+    let decays = [("dirty_decay_ms", 1_000_isize), ("muzzy_decay_ms", 0)];
+    for (name, ms) in decays {
+        // The arenas to come, and then the ones that the start has used. The others
+        // answer with an error and take the default when they are created.
+        let set = |key: String| {
+            let key = format!("{key}\0");
+            // SAFETY: the key ends in a NUL, and both controls take an `ssize_t`.
+            unsafe { tikv_jemalloc_ctl::raw::write(key.as_bytes(), ms) }
+        };
+        if let Err(error) = set(format!("arenas.{name}")) {
+            tracing::warn!(%error, name, "the allocator keeps its default decay");
+        }
+        for arena in 0..tikv_jemalloc_ctl::arenas::narenas::read().unwrap_or(0) {
+            let _ = set(format!("arena.{arena}.{name}"));
+        }
+    }
+}
+
 /// Ask jemalloc to give freed pages back on a timer. Its 10-second decay runs
 /// only when a thread next calls the allocator, which a node that just shed its
 /// working set does not do. This repairs what RSS reports, not the decision.
@@ -346,6 +383,10 @@ fn trim_c_heap() {}
 /// retention is never purged, and the absolute cap in `PressureConfig` is the
 /// only thing between the process and a kill by the operating system.
 pub fn tune_allocator() {
+    let configured = std::env::var("_RJEM_MALLOC_CONF").unwrap_or_default();
+    if short_decay(cgroup_limit_bytes(), &configured) {
+        set_decay();
+    }
     if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
         tracing::warn!(
             %error,
@@ -411,6 +452,35 @@ fn purge_allocator() {
     };
     if error != 0 {
         tracing::debug!(error, "the allocator did not give its free pages back");
+    }
+}
+
+#[cfg(test)]
+mod decay_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_small_container_without_a_setting_gets_the_short_decay() {
+        let mib = |mib: u64| Some(mib << 20);
+        assert!(short_decay(mib(256), ""));
+        assert!(short_decay(mib(1024), "narenas:2"));
+        assert!(!short_decay(mib(1025), ""));
+        assert!(!short_decay(None, ""));
+        assert!(!short_decay(mib(256), "dirty_decay_ms:5000"));
+    }
+
+    #[test]
+    fn the_short_decay_reaches_the_arenas_in_use_and_the_ones_to_come() {
+        let read = |key: &str| {
+            // SAFETY: both controls return an `ssize_t`.
+            unsafe { tikv_jemalloc_ctl::raw::read::<isize>(key.as_bytes()) }.unwrap()
+        };
+        assert_eq!(read("arena.0.dirty_decay_ms\0"), 10_000);
+        set_decay();
+        for arenas in ["arena.0", "arenas"] {
+            assert_eq!(read(&format!("{arenas}.dirty_decay_ms\0")), 1_000);
+            assert_eq!(read(&format!("{arenas}.muzzy_decay_ms\0")), 0);
+        }
     }
 }
 
