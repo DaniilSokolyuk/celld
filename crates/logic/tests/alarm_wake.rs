@@ -4,8 +4,8 @@
 use celld_logic::pressure::PressureConfig;
 use celld_logic::wake::AlarmSnapshot;
 use celld_logic::{
-    on_event, CasOutcome, Config, Effect, Event, OwnershipOnEvict, Phase, RestoreOutcome, State,
-    Timer,
+    on_event, CasOutcome, Config, Effect, Event, Failure, OwnershipOnEvict, Phase, RestoreOutcome,
+    State, Timer,
 };
 use std::collections::VecDeque;
 
@@ -165,6 +165,45 @@ fn a_report_that_only_confirms_the_alarm_does_not_cancel_an_eviction() {
 fn a_new_alarm_or_a_lost_entry_cancels_an_eviction() {
     assert!(!evicts_past_a_report(3 * HOUR_MS, true));
     assert!(!evicts_past_a_report(2 * HOUR_MS, false));
+}
+
+#[test]
+fn a_failed_alarm_does_not_cover_the_one_that_its_handler_set() {
+    let mut state = node();
+    let armed = settle(&mut state, observed(1_000, true), nothing);
+    let fired = settle(&mut state, due(alarm_timer(&armed), 1_000), nothing);
+    let (op, epoch) = fired
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::FireAlarm { op, epoch, .. } => Some((*op, *epoch)),
+            _ => None,
+        })
+        .expect("the alarm fires");
+    // The handler sets another alarm, whose entry is not written yet.
+    settle(&mut state, observed(HOUR_MS, false), nothing);
+    settle(
+        &mut state,
+        Event::AlarmFinished {
+            op,
+            cell: CELL.into(),
+            epoch,
+            now_ms: WALL_MS + 2_000,
+            now_mono_ms: 2_010,
+            result: Err(Failure::Definite),
+        },
+        nothing,
+    );
+    // A node that stops, or sheds under pressure, does not keep a cell because
+    // its alarm is near.
+    settle(&mut state, Event::ReleaseAll, nothing);
+    assert!(
+        matches!(state.phase(CELL), Some(Phase::Resident { .. })),
+        "{:?}",
+        state.phase(CELL)
+    );
+    // It leaves once the entry of the new alarm is there.
+    settle(&mut state, observed(HOUR_MS, true), nothing);
+    assert!(!matches!(state.phase(CELL), Some(Phase::Resident { .. })));
 }
 
 /// The deadline of an operation says nothing about a handler that runs.
