@@ -1230,6 +1230,43 @@ fn a_pod_whose_request_hangs_still_recovers_the_dead_log() {
     });
 }
 
+/// The pod waits for the end of a dead pod's lease, but its own cells are gone.
+/// Another one that stops now must not wait for its turn as long.
+#[test]
+fn a_pod_that_recovers_a_dead_log_does_not_hold_up_another_stop() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (store, second, _) = dead_leader(root.path(), &POD).await;
+        let ungated = [&POD[..], &[("CELLD_READY_FLEET_GATE_MS", "0")]].concat();
+        let third = Node::start_with(root.path(), "third", &ungated).await;
+        store.end_lease("first", 15_000);
+        let (client, public) = (
+            second.client.clone(),
+            format!("http://{}/0", second.address),
+        );
+        let ((log, recovering), (other, took), refused) = tokio::join!(
+            stop_pod(root.path(), "second", second),
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                stop_pod(root.path(), "third", third).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                client.get(public).send().await.map(|reply| reply.status())
+            }
+        );
+        // It has no cell any more, but it still answers.
+        assert_eq!(refused.unwrap(), 503, "{log}");
+        assert!(
+            recovering > Duration::from_secs(12),
+            "{recovering:?}: {log}"
+        );
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+        assert!(other.contains("drain_token_acquired"), "{other}");
+        assert!(took < Duration::from_secs(8), "{took:?}: {other}");
+    });
+}
+
 /// The same, but the pod keeps running and only its container is restarted, as
 /// after an out-of-memory kill. The new process answers for its node while it
 /// waits to recover its own log, and it needs the other pod for that.
