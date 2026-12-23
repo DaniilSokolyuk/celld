@@ -217,6 +217,9 @@ Recovery has these limits:
 
 - A follower's HTTP error does not prove its data is absent, even when its
   lease has expired, so persistent errors can block recovery and startup.
+  Another node, a node of another fleet, or a service that is not celld can
+  answer at the address of a replaced follower. celld does not take that for an
+  answer of the follower, which then counts as one that it cannot reach.
 - Recovery gives up on a follower that it cannot reach three lease lifetimes (at
   least 20 seconds) after the follower's lease expired. If the follower has no
   lease record, the same time counts from the expiry of the dead node's own

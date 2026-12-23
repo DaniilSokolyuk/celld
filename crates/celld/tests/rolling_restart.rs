@@ -368,3 +368,40 @@ fn a_deleted_facet_does_not_hold_back_the_cells_of_a_dead_node() {
         assert_eq!(store.count("%cells/%/facets/%/ltx/%"), 0);
     });
 }
+
+/// A pod gets the address of a replaced follower. The recovery of a dead node
+/// then asks the wrong node, and its refusal must not look like an answer of
+/// the follower, or the cells of the dead node stay down while the pod lives.
+#[test]
+fn a_node_at_the_address_of_a_replaced_follower_blocks_no_recovery() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let first = Node::start(root.path(), "first").await;
+        let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
+        let (lease, _) = bucket.get("nodes/first.json").await.unwrap().unwrap();
+        let lease: serde_json::Value = serde_json::from_slice(&lease).unwrap();
+        // Both sessions ended long ago. The follower's own log is sealed.
+        for (node, address, state) in [
+            ("replaced", lease["addr"].clone(), "sealed"),
+            ("dead", "127.0.0.1:1".into(), "open"),
+        ] {
+            let record = serde_json::json!({
+                "node": node, "addr": address, "expires_ms": 1,
+                "ownership_index_generation": "g1",
+                "log": { "state": state, "epoch": 1, "ensemble": ["replaced"],
+                         "tiered": 0, "active": true },
+            });
+            let record = serde_json::to_vec(&record).unwrap();
+            let key = format!("nodes/{node}.json");
+            bucket.put(&key, record).await.unwrap();
+        }
+
+        // A new node sweeps dead sessions as soon as it runs.
+        let second = Node::start(root.path(), "second").await;
+        second.wait_for("node log recovered and sealed").await;
+        assert!(!second.logged("eager node-log recovery failed"));
+        assert_eq!(store.count("%log/dead/g1.e1.loss.json"), 1);
+        assert!(first.logged("celld listening on "));
+    });
+}

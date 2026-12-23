@@ -13,11 +13,7 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 /// What listens where: the follower routes a booting node already serves
 /// while it recovers its own predecessor.
 #[derive(Default)]
-struct Network(
-    Mutex<BTreeMap<String, (String, Arc<FollowerStore>)>>,
-    /// Addresses that answer every request with this HTTP error.
-    Mutex<BTreeMap<String, reqwest::StatusCode>>,
-);
+struct Network(Mutex<BTreeMap<String, (String, Arc<FollowerStore>)>>);
 
 impl LogTransport for Network {
     fn post<'a>(
@@ -31,9 +27,6 @@ impl LogTransport for Network {
         Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
     > {
         Box::pin(async move {
-            if let Some(status) = self.1.lock().unwrap().get(addr) {
-                return Err(anyhow::Error::new(PeerHttpError { status: *status }));
-            }
             let listening = self.0.lock().unwrap().get(addr).cloned();
             let (name, store) = listening.ok_or_else(|| anyhow!("connection refused: {addr}"))?;
             anyhow::ensure!(name == node, "{addr} is {name}, not {node}");
@@ -56,16 +49,29 @@ struct Fleet {
     root: tempfile::TempDir,
     bucket: Arc<Bucket>,
     network: Arc<Network>,
+    /// What the managers dial with: `network`, unless a test needs the wire.
+    transport: Arc<dyn LogTransport>,
 }
 
 impl Fleet {
+    /// A fleet whose managers send signed requests to real sockets.
+    fn over_http() -> Self {
+        let auth = PeerAuth::new(FLEET_KEY, "n2").unwrap();
+        Fleet {
+            transport: Arc::new(SignedPeerTransport::new(Arc::new(auth))),
+            ..Self::new()
+        }
+    }
+
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let bucket = Arc::new(Bucket::open_dev(&root.path().join("bucket.sqlite")).unwrap());
+        let network = Arc::<Network>::default();
         Fleet {
             root,
             bucket,
-            network: Arc::default(),
+            transport: network.clone(),
+            network,
         }
     }
 
@@ -115,7 +121,7 @@ impl Fleet {
                 write_lock: tokio::sync::Mutex::new(()),
             }),
             Arc::new(ltx),
-            self.network.clone(),
+            self.transport.clone(),
             celld_logic::log_evict::EvictionPolicy::default(),
         )
     }
@@ -658,7 +664,10 @@ const FOLD_LOSS: &str = "log/n0/g1.e1.loss.json";
 
 impl Leader {
     async fn new(ensemble: &[&str]) -> Self {
-        let fleet = Fleet::new();
+        Self::lead(Fleet::new(), ensemble).await
+    }
+
+    async fn lead(fleet: Fleet, ensemble: &[&str]) -> Self {
         fleet.dead_lease("n0/g1", "n0:1", ensemble).await;
         fleet.expire("n0", u64::MAX / 2).await;
         let manager = fleet.manager("n0/g1");
@@ -666,7 +675,7 @@ impl Leader {
         manager.ownership.set_own_log(folded.wire.log.clone());
         let shipper = Arc::new(FleetShipper {
             node: "n0/g1".into(),
-            transport: fleet.network.clone(),
+            transport: fleet.transport.clone(),
             live_log: manager.live_log.clone(),
             record: folded.record,
             activated: Arc::new(true.into()),
@@ -852,16 +861,6 @@ fn a_fold_takes_every_row_of_a_follower_that_still_answers() {
         let leader = Leader::new(&["f1", "f2"]).await.bundled(&[1, 2]).await;
         leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
         leader.fleet.dead_lease("f2/g1", "f2:1", &[]).await;
-        // An HTTP error comes from a live follower, whose rows can become
-        // readable.
-        let refused = |status| {
-            let mut refusals = leader.fleet.network.1.lock().unwrap();
-            refusals.insert("f2:1".into(), status);
-        };
-        refused(reqwest::StatusCode::BAD_REQUEST);
-        leader.refuses().await;
-
-        leader.fleet.network.1.lock().unwrap().clear();
         let follower = leader.fleet.listen("f2", "f2", "f2:1");
         acknowledge(&follower, &[2, 3, 4]).await;
         leader.manager.fold_cell("c").await.unwrap();
@@ -871,21 +870,223 @@ fn a_fold_takes_every_row_of_a_follower_that_still_answers() {
     });
 }
 
-/// A new pod can get the address of the replaced one. It refuses the request
-/// as meant for another node, which is no answer of the follower.
+const FLEET_KEY: [u8; 32] = [7; 32];
+
+/// What a test server answers: a status, whether it carries the header of the
+/// peer protocol, and a body.
+type Answer = (u16, bool, Vec<u8>);
+
+/// Serve signed peer requests on a real socket, and return its address.
+#[allow(clippy::disallowed_methods)] // The peer lives outside the node's domain.
+async fn serve<F, A>(answer: F) -> String
+where
+    F: Fn(axum::http::HeaderMap, String, Vec<u8>) -> A + Send + Sync + 'static,
+    A: std::future::Future<Output = Answer> + Send,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let answer = Arc::new(answer);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let (headers, path, body) = loop {
+                    if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = std::str::from_utf8(&request[..end]).unwrap();
+                    let mut lines = head.lines();
+                    let path = lines.next().unwrap().split(' ').nth(1).unwrap().to_string();
+                    let headers: axum::http::HeaderMap = lines
+                        .filter_map(|line| line.split_once(": "))
+                        .map(|(name, value)| {
+                            let name = axum::http::HeaderName::from_bytes(name.as_bytes());
+                            (name.unwrap(), value.parse().unwrap())
+                        })
+                        .collect();
+                    let length: usize =
+                        headers["content-length"].to_str().unwrap().parse().unwrap();
+                    if request.len() >= end + 4 + length {
+                        break (headers, path, request[end + 4..].to_vec());
+                    }
+                };
+                let (status, celld, body) = answer(headers, path, body).await;
+                let version = if celld {
+                    format!(
+                        "{}: {}\r\n",
+                        crate::peer_auth::RESPONSE_VERSION_HEADER,
+                        crate::peer_auth::PROTOCOL_VERSION_TEXT
+                    )
+                } else {
+                    String::new()
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} Test\r\n{version}content-length: {}\r\n\
+                     connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+    address
+}
+
+async fn answers(status: u16, celld: bool, body: &'static str) -> String {
+    serve(move |_, _, _| async move { (status, celld, body.as_bytes().to_vec()) }).await
+}
+
+/// A celld node named `node` over `store`: its log routes check the signature
+/// and the target as the internal listener does.
+async fn celld_node(node: &str, key: [u8; 32], store: Arc<FollowerStore>) -> String {
+    let auth = Arc::new(PeerAuth::new(key, node).unwrap());
+    serve(move |headers, path, body| {
+        let (auth, store) = (auth.clone(), store.clone());
+        async move {
+            let post = axum::http::Method::POST;
+            if let Err(error) = auth.verify(&post, &path, &headers, &body, auth.source()) {
+                let status = error.status().as_u16();
+                return (status, true, error.message().as_bytes().to_vec());
+            }
+            let answer = if path == "/peer/log/seal" {
+                let seal = store.seal(&serde_json::from_slice(&body).unwrap()).await;
+                serde_json::to_vec(&seal.unwrap()).unwrap()
+            } else {
+                let request: TailWireReq = serde_json::from_slice(&body).unwrap();
+                let tail = store.tail(&request.request).await.unwrap();
+                request.encode_response(&tail).unwrap()
+            };
+            (200, true, answer)
+        }
+    })
+    .await
+}
+
+/// Every way in which something that is not the member can answer at the
+/// address of a replaced one.
+async fn strangers(fleet: &Fleet) -> Vec<(&'static str, String)> {
+    let store = |name: &str| {
+        let bucket = Some(fleet.bucket.clone());
+        Arc::new(FollowerStore::new(&fleet.disk(name), bucket, name))
+    };
+    vec![
+        ("node", celld_node("pod-x", FLEET_KEY, store("pod-x")).await),
+        ("fleet", celld_node("f1", [8; 32], store("other")).await),
+        ("404", answers(404, false, "not found").await),
+        ("503", answers(503, false, "no upstream").await),
+        ("page", answers(200, false, "<html>").await),
+    ]
+}
+
+/// The pod of the only follower was replaced, and its address belongs to
+/// something else now. That is no answer of the follower, so its lease
+/// decides, as for an address where nothing listens.
 #[test]
-fn a_new_node_at_the_old_address_does_not_speak_for_the_follower() {
+fn a_stranger_at_the_address_of_a_replaced_follower_blocks_no_recovery() {
     run(async {
-        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
-        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
-        let wrong_target = reqwest::StatusCode::CONFLICT;
-        assert_eq!(
-            crate::peer_auth::VerifyError::WrongTarget.status(),
-            wrong_target
-        );
-        let refusals = &leader.fleet.network.1;
-        refusals.lock().unwrap().insert("f1:1".into(), wrong_target);
-        leader.declares_and_restores(2).await;
+        let strangers = strangers(&Fleet::new()).await;
+        for (stranger, address) in strangers {
+            let fleet = Fleet::over_http();
+            fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+            fleet.dead_lease("f1/g1", &address, &[]).await;
+            fleet.bundle("n0/g1", "c", &[1, 2]).await;
+            let peer = fleet.manager("n2/g1");
+
+            // The follower can still come back, at this address or another.
+            let now = crate::ownership_store::now_ms();
+            fleet.expire("f1", now - 1_000).await;
+            let waits = peer.ensure_recovered(Some("n0")).await.unwrap_err();
+            assert!(
+                waits.to_string().contains("undecided"),
+                "{stranger}: {waits:#}"
+            );
+            assert_eq!(fleet.losses().await, [""; 0], "{stranger}");
+
+            fleet.expire("f1", now - 21_000).await;
+            let recovered = peer.ensure_recovered(Some("n0")).await;
+            assert!(recovered.is_ok(), "{stranger}: {recovered:?}");
+            assert_eq!(fleet.losses().await, [FOLD_LOSS], "{stranger}");
+            assert_eq!(fleet.restorable("c").await, Ok(2), "{stranger}");
+        }
+    });
+}
+
+#[test]
+fn a_stranger_at_the_address_of_a_replaced_follower_blocks_no_fold() {
+    run(async {
+        let strangers = strangers(&Fleet::new()).await;
+        for (stranger, address) in strangers {
+            let leader = Leader::lead(Fleet::over_http(), &["f1"]).await;
+            let leader = leader.bundled(&[1, 2]).await;
+            leader.fleet.dead_lease("f1/g1", &address, &[]).await;
+            let now = crate::ownership_store::now_ms();
+            leader.fleet.expire("f1", now - 1_000).await;
+            leader.refuses().await;
+            leader.fleet.expire("f1", now - 21_000).await;
+            let folded = leader.manager.fold_cell("c").await;
+            assert!(folded.is_ok(), "{stranger}: {folded:?}");
+            assert_eq!(leader.fleet.losses().await, [FOLD_LOSS], "{stranger}");
+        }
+    });
+}
+
+/// An error of the member proves a live process whose disk can become
+/// readable, however long ago its lease expired.
+#[test]
+fn an_error_of_the_member_itself_keeps_every_gather_waiting() {
+    run(async {
+        use crate::peer_auth::VerifyError;
+        let refusal = |error: VerifyError| (error.status().as_u16(), error.message());
+        for (status, body) in [
+            (400, "disk error"),
+            (500, "failed"),
+            (200, "no seal and no tail"),
+            refusal(VerifyError::Replay),
+            refusal(VerifyError::ReplayCapacity),
+            refusal(VerifyError::IncompatibleVersion),
+        ] {
+            let address = answers(status, true, body).await;
+            let leader = Leader::lead(Fleet::over_http(), &["f1"]).await;
+            let leader = leader.bundled(&[1, 2]).await;
+            leader.fleet.dead_lease("f1/g1", &address, &[]).await;
+            leader.refuses().await;
+
+            leader.fleet.expire("n0", 1).await;
+            let peer = leader.fleet.manager("n2/g1");
+            let error = peer.ensure_recovered(Some("n0")).await.unwrap_err();
+            assert!(error.to_string().contains("undecided"), "{body}: {error:#}");
+            assert_eq!(leader.fleet.losses().await, [""; 0], "{body}");
+        }
+    });
+}
+
+/// A follower that restarted at its address under the same node name has a new
+/// session and its old disk. Its lease can be long expired, because it renews
+/// it only after its own recovery. It must be asked, not given up.
+#[test]
+fn a_restarted_follower_is_asked_and_its_disk_is_read() {
+    run(async {
+        let fleet = Fleet::over_http();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let disk = |name: &str| {
+            let bucket = Some(fleet.bucket.clone());
+            Arc::new(FollowerStore::new(&fleet.disk(name), bucket, "f1"))
+        };
+        acknowledge(&disk("f1"), &[1, 2]).await;
+
+        let address = celld_node("f1", FLEET_KEY, disk("f1")).await;
+        fleet.dead_lease("f1/g1", &address, &[]).await;
+        let peer = fleet.manager("n2/g1");
+        peer.ensure_recovered(Some("n0")).await.unwrap();
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(2));
     });
 }
 
