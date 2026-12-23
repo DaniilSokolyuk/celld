@@ -84,6 +84,7 @@ export class Room extends DurableObject {
       await new Promise((done) => { this.rang = done; });
       return new Response("the alarm ended");
     }
+    if (params.has("hang")) await new Promise(() => setTimeout(() => {}, 1e6));
     if (params.has("facet")) {
       const facet = this.ctx.facets.get("f", () => ({ class: this.ctx.exports.Child }));
       await facet.put(params.get("facet"));
@@ -184,6 +185,15 @@ impl Store {
     fn text(&self, key: &str, path: &str) -> String {
         let sql = "SELECT json_extract(CAST(body AS TEXT), ?2) FROM objects WHERE key = ?1";
         self.with(|db| db.query_row(sql, [key, path], |row| row.get(0)))
+    }
+
+    /// Let the lease of a dead node end this many milliseconds from now.
+    fn end_lease(&self, node: &str, in_ms: u64) {
+        let expires_ms = celld::ownership_store::now_ms() + in_ms;
+        self.execute(&format!(
+            "UPDATE objects SET body = CAST(json_set(CAST(body AS TEXT), '$.expires_ms',
+             {expires_ms}) AS BLOB) WHERE key LIKE '%nodes/{node}.json'"
+        ));
     }
 
     /// The cells whose record names `node`.
@@ -1188,6 +1198,105 @@ fn a_pod_that_stops_recovers_the_dead_log_that_needs_it() {
             third.assert_rows(cell, "a").await;
         }
         assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
+/// A request that never ends keeps the pod from its handoff. That must not keep
+/// it from the recovery: the lease of the dead pod outlives the time that the
+/// request gets, and ends within the bound of the stop.
+#[test]
+fn a_pod_whose_request_hangs_still_recovers_the_dead_log() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        // The request gets 15 seconds of these.
+        let env = [POD[0], ("CELLD_SHUTDOWN_TOTAL_MS", "24000")];
+        let (store, second, promised) = dead_leader(root.path(), &env).await;
+        let hanging = format!("http://{}/hanging?hang", second.address);
+        let client = second.client.clone();
+        let request = tokio::spawn(async move { client.get(hanging).send().await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        store.end_lease("first", 17_000);
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        request.abort();
+        assert!(log.contains("shutdown_handoff_not_started"), "{log}");
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+        assert!(took < Duration::from_secs(24), "{took:?}: {log}");
+
+        let third = Node::start_with(root.path(), "third", &env).await;
+        for cell in promised {
+            third.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
+/// The handoff begins, but the bucket takes the release of no cell. The stop
+/// gives up on the cells after a while, and not on the dead pod's log.
+#[test]
+fn a_pod_whose_handoff_stalls_still_recovers_the_dead_log() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        // The handoff may make no progress for 15 seconds of these.
+        let env = [POD[0], ("CELLD_SHUTDOWN_TOTAL_MS", "24000")];
+        let (store, second, promised) = dead_leader(root.path(), &env).await;
+        let reply = second.get("/stuck?put=a").await.unwrap();
+        assert_eq!(reply, (200, "a".into()));
+        assert_eq!(store.owned_by("second"), 1);
+        store.execute(
+            "CREATE TRIGGER refuse_release BEFORE INSERT ON objects
+             WHEN NEW.key IN (SELECT key FROM objects WHERE key LIKE '%cells/%/own.json'
+                              AND json_extract(CAST(body AS TEXT), '$.node') = 'second')
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        );
+        store.end_lease("first", 18_000);
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        store.execute("DROP TRIGGER refuse_release");
+        assert!(log.contains("shutdown_handoff_stalled"), "{log}");
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+        assert!(took < Duration::from_secs(24), "{took:?}: {log}");
+
+        let third = Node::start_with(root.path(), "third", &env).await;
+        for cell in promised {
+            third.assert_rows(cell, "a").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    });
+}
+
+/// The pod waits for the end of a dead pod's lease, but its own cells are gone.
+/// Another one that stops now must not wait for its turn as long.
+#[test]
+fn a_pod_that_recovers_a_dead_log_does_not_hold_up_another_stop() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (store, second, _) = dead_leader(root.path(), &POD).await;
+        let ungated = [&POD[..], &[("CELLD_READY_FLEET_GATE_MS", "0")]].concat();
+        let third = Node::start_with(root.path(), "third", &ungated).await;
+        store.end_lease("first", 15_000);
+        let (client, public) = (
+            second.client.clone(),
+            format!("http://{}/0", second.address),
+        );
+        let ((log, recovering), (other, took), refused) = tokio::join!(
+            stop_pod(root.path(), "second", second),
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                stop_pod(root.path(), "third", third).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                client.get(public).send().await.map(|reply| reply.status())
+            }
+        );
+        // It has no cell any more, but it still answers.
+        assert_eq!(refused.unwrap(), 503, "{log}");
+        assert!(
+            recovering > Duration::from_secs(12),
+            "{recovering:?}: {log}"
+        );
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+        assert!(other.contains("drain_token_acquired"), "{other}");
+        assert!(took < Duration::from_secs(8), "{took:?}: {other}");
     });
 }
 

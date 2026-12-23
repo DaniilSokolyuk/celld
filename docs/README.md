@@ -544,7 +544,8 @@ long as the container runs.
 
 Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot
-claim the token within its wait proceeds without it.
+claim the token within its wait proceeds without it. The donor releases the
+token when its last cell is gone, before it waits for the logs of dead nodes.
 
 A peer answers the offer of a cell when it has claimed the ownership record. A
 node that stops waits 5 seconds for that answer and asks twice. Then it leaves
@@ -567,7 +568,8 @@ the last copy. A new process also stays unready while the log of a dead node
 is open and another live node follows it, usually for one lease lifetime; at
 `CELLD_READY_FLEET_GATE_MS` this reason ends with the error
 `ready_with_an_open_log`. And a node that stops first recovers the logs of
-dead nodes that it follows. If `CELLD_SHUTDOWN_TOTAL_MS` ends that, it logs
+dead nodes that it follows, also when a request that hangs keeps it from
+handing off its cells. If `CELLD_SHUTDOWN_TOTAL_MS` ends that, it logs
 the error `shutdown_leaves_the_last_copy` with the sessions: keep the disk
 of that node until another node has recovered them.
 

@@ -5202,7 +5202,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             None
         }
     };
+    let last_copies_kept =
+        || (last_copies.lock().unwrap().as_ref()).is_some_and(|open| open.is_empty());
     let mut drain_token_hold: Option<celld::drain_token::Hold> = None;
+    // A task, so that a slow bucket does not keep the drain loop from the
+    // peers that ask this node for the rows of a dead session.
+    let release_drain_token = |hold: Option<celld::drain_token::Hold>| {
+        let (bucket, hold) = (fleet_bucket.clone()?, hold?);
+        let node = clean_reload_node.clone();
+        Some(tokio::spawn(async move {
+            celld::drain_token::release(&bucket, &node, hold).await;
+        }))
+    };
+    let mut drain_token_release = None;
     let handoff_started = if shutdown_mode == ShutdownMode::Handoff {
         // An alarm that comes due now is the successor's. The handlers that
         // run already finish in the same window as the admitted requests, and
@@ -5472,12 +5484,17 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // Progress extends the stall deadline, but never the complete process
     // deadline. A deadline-cut cell keeps its durable owner record and follows
     // the same lease-expiry recovery path as an abrupt process loss.
+    //
+    // Once there is no handoff, or it makes no progress, the loop gives up on
+    // the cells. It serves the recovery of the last copies alone then, and ends
+    // with it.
+    let mut given_up = !handoff_started;
     let mut stall_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
     let mut handed_off = 0;
     let mut process_deadline_fired = false;
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
     let mut containers_reaped = false;
-    let drained = if shutdown_mode == ShutdownMode::Handoff && !handoff_started {
+    let drained = if !handoff_started && last_copies_kept() {
         false
     } else {
         loop {
@@ -5540,11 +5557,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 ShutdownMode::Handoff => core_drained,
                 ShutdownMode::Preserve => shell_drained && core_drained,
             };
-            if completely_drained {
-                let settled =
-                    (last_copies.lock().unwrap().as_ref()).is_some_and(|open| open.is_empty());
-                if settled {
-                    break true;
+            if completely_drained || given_up {
+                // The token paces the handoffs. The cells of this node are gone
+                // or stay, and the recovery below moves none.
+                if let Some(release) = release_drain_token(drain_token_hold.take()) {
+                    drain_token_release = Some(release);
+                }
+                if last_copies_kept() {
+                    break handoff_started && completely_drained;
                 }
                 // Nothing here can stall: a lease ends and a recovery does its
                 // work within the bound, or the bound ends the wait.
@@ -5568,7 +5588,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             celld::asyncrt::select! {
                 _ = tokio::time::sleep_until(stall_deadline) => {
                     process_deadline_fired = tokio::time::Instant::now() >= handoff_deadline;
-                    break completely_drained;
+                    if process_deadline_fired {
+                        break handoff_started && completely_drained;
+                    }
+                    given_up = true;
+                    continue;
                 },
                 _ = handoff.tick() => {}
                 connection = shutdown_connection_rx.recv() => {
@@ -5710,13 +5734,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // about to exit either way, and the next donor must not wait out the TTL.
     // The connection flush below needs nothing from the token, so releasing
     // first keeps the next donor off the TTL during the flush grace.
-    if let (Some(bucket), Some(hold)) = (&fleet_bucket, drain_token_hold.take()) {
-        if before_process_deadline(
-            process_deadline,
-            celld::drain_token::release(bucket, &clean_reload_node, hold),
-        )
-        .await
-        .is_none()
+    let release = release_drain_token(drain_token_hold.take()).or(drain_token_release);
+    if let Some(release) = release {
+        if before_process_deadline(process_deadline, release)
+            .await
+            .is_none()
         {
             tracing::warn!(
                 event = "drain_token_release_deadline",
