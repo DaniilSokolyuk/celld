@@ -4263,14 +4263,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 }),
                 write_lock: tokio::sync::Mutex::new(()),
             });
-            let manager = Arc::new(celld::node_log::NodeLogManager::new(
+            let manager = celld::node_log::NodeLogManager::new(
                 &format!("{node}/{process_generation}"),
                 log_bucket,
                 own_log,
                 ltx.clone(),
                 app.peer_auth.clone(),
                 celld::node_log::eviction_policy_from_env()?,
-            ));
+            );
+            let manager = Arc::new(manager.with_follower_wait_in(&data_dir));
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             // Recovery-before-install is fatal for every posture: the
             // predecessor's folded state lives in the lease record this
@@ -4282,7 +4283,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // and exits on exhaustion. Serve the retained follower disks
             // throughout the ladder, including retry backoffs, so a fleet
             // restart can recover without waiting for another node's lease.
-            recover_with_follower_listener(&internal_listener, app.clone(), async {
+            let recovery = async {
                 // The four attempts take six of these. That has to outlast the
                 // grace that recovery gives a follower from the start of this
                 // process: three lease lifetimes, at least 20 seconds.
@@ -4320,7 +4321,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                          predecessor log: {error:#}"
                     )
                 })
-            })
+            };
+            recover_with_follower_listener(
+                &internal_listener,
+                app.clone(),
+                manager.remember_follower_wait(recovery),
+            )
             .await?;
             let mut owner = celld::node_log::DurabilityOwner::new(manager, durability == "fleet");
             owner.start_background(follower.clone());
