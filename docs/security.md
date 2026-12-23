@@ -103,7 +103,7 @@ An error body has this form:
 | 409 | `refused` | `cell_active` | The cell has active work or a socket that requires a runtime. |
 | 409 | `refused` | `cell_transitioning` | The cell has another lifecycle transition. |
 | 409 | `refused` | `alarm_imminent` | The alarm residency policy retains the cell. |
-| 409 | `refused` | `alarm_uncovered` | The alarm coverage is unconfirmed, or a firing alarm blocks eviction during pressure shedding. |
+| 409 | `refused` | `alarm_uncovered` | The alarm coverage is unconfirmed, or the alarm handler runs. A node that stops lets the handler finish first, so an operator need not wait for it. |
 | 503 | `refused` | `node_unavailable` | The node cannot accept the eviction. |
 | 503 | `refused` | `eviction_limit` | The node has reached its eviction concurrency limit. |
 | 409 | `cancelled` | `new_activity` | A new request cancels an accepted eviction. |

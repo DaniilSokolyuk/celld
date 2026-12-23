@@ -477,23 +477,28 @@ impl Generation {
     }
 
     /// The engine's reserved Durable Object classes this generation
-    /// registers: cron, queue, workflow, D1, KV. Their cells hold no
-    /// application state worth waiting for, so an adoption moves them at
-    /// once — and the cron cell must run the new schedule before the
-    /// adoption arms it.
+    /// registers: queue, workflow, D1, KV. Their cells hold no application
+    /// state worth waiting for, so an adoption moves them at once.
     ///
-    /// The cron class is named beside `deploy::is_reserved_class` rather
-    /// than added to it. That predicate also decides which classes refuse an
-    /// unauthenticated operator route, and the cron cell is not one of them,
-    /// so widening it to reach this list would widen that refusal too.
+    /// The cron class is not one of them. Its cell runs the `scheduled`
+    /// handler of the application, so it moves as a user object does: at once
+    /// when no handler runs, and otherwise when the handler ends or the
+    /// maximum age cuts it. The request that arms the new schedule waits for
+    /// the move.
     pub fn reserved_classes(&self) -> Vec<String> {
         self.cell_configs
             .keys()
-            .filter(|class| {
-                crate::deploy::is_reserved_class(class)
-                    || class.as_str() == celld_logic::cron::RESERVED_CLASS
-            })
+            .filter(|class| crate::deploy::is_reserved_class(class))
             .cloned()
+            .collect()
+    }
+
+    /// The classes with a container. The alarm of `@cloudflare/containers`
+    /// sleeps for as long as the container runs, so a stop does not wait for it.
+    pub fn container_classes(&self) -> Vec<String> {
+        self.containers
+            .iter()
+            .map(|container| container.class_name.clone())
             .collect()
     }
 
