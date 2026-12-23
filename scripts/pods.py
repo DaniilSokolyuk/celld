@@ -4,7 +4,8 @@
 
 Each container has 256 MiB, a quarter of a CPU and a disk that goes with it. S3 is
 a versitygw container behind a small proxy in this process, which gives it a
-latency and makes the writes of one key atomic. The result counts the acknowledged
+latency and makes the writes of one key atomic. $PODS_S3 names one that runs already,
+does not look at signatures, and has the bucket "pods". The result counts the acknowledged
 writes that are lost or there twice, and gives the time of each stop and the time
 without a ready node. Logs and results go to $PODS_OUT/<run>.
 
@@ -18,6 +19,16 @@ their addresses. An image has celld as its entry point and is named by its tag:
     scripts/pods.py <run> files new <limit of open files> <seconds>
 
     scripts/pods.py <run> lease new applied|unread|stopping [times]
+    scripts/pods.py <run> killed new <seconds>|never [times]
+    scripts/pods.py <run> third new [times]
+    scripts/pods.py <run> update old,new term|kill keep|empty
+
+The last three keep the volume of a container that ends, as an emptyDir does.
+`killed` kills the pair at one moment under writes. The first is back at once, and
+the second after so many seconds, or never and is replaced. `third` starts a pod with
+an empty volume first, which recovers the logs of both. `update` ends both at once and
+starts the other version. Every second round of `killed`, and every kill of the other two,
+comes while the store refuses rows, so that only the volumes have the last ones.
 
 `lease` holds one renewal of one pod for 3.5 s, or until its next one comes, and then
 applies it: alone, with readbacks that take 3 s as well, or while the pod stops and
@@ -25,12 +36,12 @@ closes its log.
 A last word `slow` makes each request to S3 take 0.4 s, and one in fifty 3 s.
 `slow-leases` holds one in six writes of a node lease for 2.6 to 4 s and then
 applies it, also when its client is gone, and one in six reads of one."""
-import http.client, http.server, json, os, random, resource, socket, subprocess, sys, threading, time, urllib.parse, collections
+import http.client, http.server, json, os, random, re, resource, socket, subprocess, sys, threading, time, urllib.parse, collections
 
 SLOW, SLOW_LEASES = "slow" in sys.argv, "slow-leases" in sys.argv
 RUN, SCENARIO, ARGS = sys.argv[1], sys.argv[2], [a for a in sys.argv[3:] if not a.startswith("slow")]
 IMAGES = os.environ.get("PODS_IMAGES", "celld-pods")
-P = f"celld-pods-{RUN}"
+P = f"{os.environ.get('PODS_PREFIX', 'celld-pods')}-{RUN}"
 OUT = os.path.join(os.environ.get("PODS_OUT", "target/pods"), RUN)
 os.makedirs(OUT, exist_ok=True)
 T0 = time.time()
@@ -137,17 +148,26 @@ def get(ip, path, timeout=15, port=8080):
 
 class Pod:
     count = 0
-    def __init__(self, version, extra=()):
+    def __init__(self, version, extra=(), before=None):
+        """`before` is a container that ended in the same pod: its address and its volume are the ones of this."""
         Pod.count += 1
-        self.version = version; self.name = f"{P}-n{Pod.count}"; self.ip = f"{NET}.{20+Pod.count}"
+        self.version = version; self.name = f"{P}-n{Pod.count}"; self.ip = before.ip if before else f"{NET}.{20+Pod.count}"
+        self.volume = before.volume if before else f"{self.name}-data"; self.answered = None
         self.ready = False; self.misses = 0; self.leaving = None; self.gone = False; self.crashes = 0; self.became = None; self.started = time.time()
         docker("run", "-d", "--name", self.name, "--network", P, "--ip", self.ip, "--memory", "256m", "--memory-swap", "256m",
-               "--cpus", "0.25", *extra, *ENV, f"{IMAGES}:{version}",
+               "--cpus", "0.25", "-v", f"{self.volume}:/data", *extra, *ENV, f"{IMAGES}:{version}",
                "--no-control-plane", "--bucket", "s3://pods", "--endpoint", ENDPOINT, "--listen", "0.0.0.0:8080",
                "--internal-listen", "0.0.0.0:8081", "--advertise", f"{self.ip}:8081")
         say("start", self.name, version, self.ip)
         pods.append(self)
         threading.Thread(target=self.probe, daemon=True).start()
+        threading.Thread(target=self.first_answer, daemon=True).start()
+    def first_answer(self):   # of a cell that nobody has written to
+        while not self.gone and self.answered is None:
+            try:
+                if get(self.ip, f"/?cell=first-{self.name}", 5)[0] == 200: self.answered = round(time.time() - self.started, 1); say("first answer", self.name, f"{self.answered}s after its start")
+            except (OSError, http.client.HTTPException): pass
+            time.sleep(0.1)
     def probe(self):   # every 2 s, 1 s to answer, three misses
         while not self.gone:
             at = time.time()
@@ -192,18 +212,22 @@ class Pod:
         return dict(pod=self.name, version=self.version, took=round(took, 2), code=code, notes=notes)
     def remove(self):
         self.gone = True; self.ready = False
-        self.save(); docker("rm", "-f", "-v", self.name)
+        self.end(); docker("volume", "rm", self.volume, check=False)
+    def end(self):     # the container goes, and the volume stays
+        self.gone = True; self.ready = False
+        self.save(); docker("rm", "-f", self.name)
     def restart(self): # the container comes back on its own disk
         self.ready = False; self.misses = 0; self.started = time.time()
         docker("start", self.name); say("container back", self.name)
 pods = []
-RESTARTS = SCENARIO == "rolling"
+RESTARTS = SCENARIO in ("rolling", "killed", "third", "update")
 
 # ---- clients of the service
 class Load:
     def __init__(self, writers=8, cells=40, pause=0.15):
         self.acked, self.unknown, self.refused, self.answers = {}, {}, collections.Counter(), collections.Counter()
         self.retried = set(); self.oks = []; self.dark = []; self.on = True; self.lock = threading.Lock(); self.cells = cells; self.pause = pause
+        self.going = threading.Event(); self.going.set()
         self.threads = [threading.Thread(target=self.write, args=(i,), daemon=True) for i in range(writers)]
         self.threads.append(threading.Thread(target=self.watch, daemon=True))
         for t in self.threads: t.start()
@@ -218,6 +242,7 @@ class Load:
     def write(self, me):
         n = 0
         while self.on:
+            self.going.wait()
             n += 1; id = f"{RUN}-{me}-{n}"; cell = f"c{random.randrange(self.cells)}"
             while True:
                 serving = [p for p in pods if p.serves()]
@@ -242,19 +267,20 @@ class Load:
                 break
             time.sleep(self.pause)
     def stop(self):
-        self.on = False
+        self.on = False; self.going.set()
         for t in self.threads: t.join(20)
     def gap(self):
         o = sorted(self.oks); return round(max((b-a for a, b in zip(o, o[1:])), default=0), 2)
     def result(self, pod):
+        with self.lock: acked = dict(self.acked)
         rows = read_cells(pod, [f"c{i}" for i in range(self.cells)])
         lost, doubled = [], []
-        for id, (cell, via, at) in self.acked.items():
+        for id, (cell, via, at) in acked.items():
             n = rows[cell].count(id) if rows[cell] is not None else -1
             if n <= 0: lost.append((id, cell, via, at, "unreadable" if n < 0 else "absent"))
             if n > 1: doubled.append((id, cell, via, n, id in self.retried))
         both = [(i, c[0], c[1]) for i, c in self.unknown.items() if rows[c[0]] and rows[c[0]].count(i) > 1]
-        return dict(acked=len(self.acked), lost=len(lost), doubled=len(doubled), unknown=len(self.unknown), unknown_kinds=dict(collections.Counter(str(u[2])[:70] for u in self.unknown.values())),
+        return dict(acked=len(acked), lost=sum(x[4] == "absent" for x in lost), unreadable=sum(x[4] == "unreadable" for x in lost), doubled=len(doubled), unknown=len(self.unknown), unknown_kinds=dict(collections.Counter(str(u[2])[:70] for u in self.unknown.values())),
                     sent_again_after_503=len(self.retried), answers={str(k): v for k, v in self.answers.items()}, no_ready_node=self.dark, longest_time_without_a_success=self.gap(),
                     lost_rows=lost[:20], doubled_rows=doubled[:20], unknown_doubled=both[:10])
 def read_cells(pod, cells):
@@ -271,15 +297,18 @@ def read_cells(pod, cells):
     return rows
 
 def first_version():
-    return ARGS[1].split(",")[0] if SCENARIO == "rolling" else ARGS[0]
+    return ARGS[1].split(",")[0] if SCENARIO == "rolling" else ARGS[0].split(",")[0]
 def report(name, **k):
     k = dict(run=RUN, result=name, slow_s3=SLOW, **k)
     say("RESULT", json.dumps(k))
     with open(f"{OUT}/results.jsonl", "a") as f: f.write(json.dumps(k) + "\n")
-    if k.get("lost"): say("!!! LOST", k["lost"])
+    if k.get("lost") or k.get("unreadable"): say("!!! LOST", k["lost"], "UNREADABLE", k.get("unreadable", 0))
 
 # ---- scenarios
 def objects(pattern):
+    if EXTERNAL:   # `pattern` is a star and the end of a key
+        c = http.client.HTTPConnection(*S3.backend, timeout=60); c.request("GET", "/pods?list-type=2&max-keys=1000000")
+        return str(c.getresponse().read().decode().count(pattern.strip("*") + "</Key>"))
     return docker("exec", f"{P}-s3", "sh", "-c", f"find /data -name '{pattern}' | wc -l")
 def rows24():
     """24 rows that only the follower has; the follower stops during its start."""
@@ -357,6 +386,92 @@ def oom():
         a, b = c, a; time.sleep(5)
     load.stop()
     report("oom", version=version, second_pod_goes=when, **load.result(a), loss_records=objects("*.loss.json"))
+def in_fleet(*those):
+    for p in those: p.wait_ready()
+    end = time.time() + 90
+    while not all("fleet acks enabled" in p.log() for p in those):
+        if time.time() > end: raise RuntimeError("no fleet")
+        time.sleep(0.5)
+def kill(*those):      # at one moment, and the volumes stay
+    for p in those: p.gone = True; p.ready = False
+    docker("kill", *[p.name for p in those]); say("killed", *[p.name for p in those])
+    for p in those: p.end()
+def proofs(pod):       # what the pod said about the volume that it found
+    return [dict(re.findall(r"(cells|rows|complete)=(\w+)", line)) for line in plain(pod.log()).splitlines() if "found the rows of the last session" in line]
+def plain(log): return re.sub(r"\x1b\[[0-9;]*m", "", log)
+SHORT = ("acked", "lost", "unreadable", "doubled", "lost_rows")
+def look(load, pod, **k):
+    r = load.result(pod); k.update({x: r[x] for x in SHORT}, loss_records=int(objects("*.loss.json")))
+    say("LOOK", json.dumps(k)); return k
+def served(load, *those):
+    """How many acknowledged rows went through each of these."""
+    with load.lock: through = collections.Counter(pod for _, pod, _ in load.acked.values())
+    return [through[p.name] for p in those]
+def ending(load, pair):
+    """Every row, from the bucket alone."""
+    load.stop()
+    threads = [threading.Thread(target=p.stop) for p in pair]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    c = Pod(pair[0].version); c.wait_ready()
+    return load.result(c)
+def summary(turns): return {x: sum(t[x] for t in turns) for x in ("lost", "unreadable", "doubled")}
+def killed():
+    """The pair is killed at one moment, and the volumes stay."""
+    version, later = ARGS[0], ARGS[1]; turns = []
+    a, b = Pod(version), Pod(version); in_fleet(a, b); load = Load()
+    for turn in range(int(ARGS[2]) if len(ARGS) > 2 else 5):
+        time.sleep(8)
+        if turn % 2 == 0: S3.refuse_rows = True; time.sleep(3)
+        refused = S3.refuse_rows; kill(a, b); died = time.time(); S3.refuse_rows = False
+        first = Pod(version, before=a); first.wait_ready()
+        # The second is not there yet, so everything comes from the volume of the first.
+        t = look(load, first, turn=turn, refused_before=refused, went_through=served(load, a, b), proof=proofs(first), looked_after=round(time.time() - died, 1))
+        if later == "never": docker("volume", "rm", b.volume); second = Pod(version)
+        else: time.sleep(max(0, died + float(later) - time.time())); second = Pod(version, before=b)
+        in_fleet(second); t.update(first_answer=first.answered, second_answer=second.answered); turns.append(t)
+        turns.append(look(load, second, turn=turn, both=True, proof=proofs(second)))
+        a, b = first, second   # the first one has the cells, so the next time its volume counts again
+        end = time.time() + 60
+        while plain(a.log()).count("fleet acks enabled") < 1 or plain(b.log()).count("fleet acks enabled") < 1:
+            if time.time() > end: raise RuntimeError("no fleet")
+            time.sleep(0.5)
+    r = ending(load, (a, b))
+    report("killed", version=version, second=later, crashes=sum(p.crashes for p in pods), turns=turns, in_the_turns=summary(turns), **r)
+def third():
+    """A pod without the volumes is first and recovers the logs. Nobody writes until both are back."""
+    version = ARGS[0]; turns = []
+    a, b = Pod(version), Pod(version); in_fleet(a, b); load = Load()
+    for turn in range(int(ARGS[1]) if len(ARGS) > 1 else 5):
+        time.sleep(8); S3.refuse_rows = True; time.sleep(3); load.going.clear(); time.sleep(1)
+        before = int(objects("*.loss.json")); kill(a, b); died = time.time(); S3.refuse_rows = False
+        c = Pod(version); time.sleep(15 if turn % 2 == 0 else 60)
+        given_up = int(objects("*.loss.json")) - before
+        first = Pod(version, before=a); time.sleep(max(0, died + 80 - time.time())); given_up_later = int(objects("*.loss.json")) - before
+        second = Pod(version, before=b)
+        for p in (c, first, second): p.wait_ready()
+        t = look(load, first, turn=turn, went_through=served(load, a, b), first_back_after=15 if turn % 2 == 0 else 60, given_up_before_that=given_up, given_up_before_the_second=given_up_later,
+                 opened_again=[plain(p.log()).count("a loss was recorded without the own disk") for p in (first, second)], proof=proofs(first) + proofs(second))
+        t.update(third_answer=c.answered, first_answer=first.answered, second_answer=second.answered); turns.append(t)
+        load.going.set(); c.stop(); a, b = first, second; in_fleet(a, b)
+    r = ending(load, (a, b))
+    report("third", version=version, crashes=sum(p.crashes for p in pods), turns=turns, in_the_turns=summary(turns), **r)
+def update():
+    """Both end at one moment, and the other version starts."""
+    old, new = ARGS[0].split(","); how, volumes = ARGS[1], ARGS[2]
+    a, b = Pod(old), Pod(old); in_fleet(a, b); load = Load(); time.sleep(15); stops = []
+    if how == "kill": S3.refuse_rows = True; time.sleep(3); kill(a, b); S3.refuse_rows = False
+    else:
+        for p in (a, b): p.leaving = time.time()
+        docker("stop", "-t", "45", a.name, b.name)
+        for p in (a, b): stops.append(docker("inspect", "-f", "{{.State.ExitCode}}", p.name)); p.end()
+        say("stopped both", stops, f"{time.time() - a.leaving:.1f}s")
+    if volumes == "empty": docker("volume", "rm", a.volume, b.volume); pair = [Pod(new), Pod(new)]
+    else: pair = [Pod(new, before=a), Pod(new, before=b)]
+    for p in pair: p.wait_ready()
+    t = look(load, pair[0], first_answers=[p.answered for p in pair], proof=proofs(pair[0]) + proofs(pair[1])); time.sleep(10)
+    r = ending(load, pair)
+    report("update", versions=[old, new], how=how, volumes=volumes, codes=stops, crashes=sum(p.crashes for p in pods), turns=[t], in_the_turns=summary([t]), **r)
 def files():
     """Idle clients take every descriptor of one of the pair."""
     version, limit, hold = ARGS[0], int(ARGS[1]), float(ARGS[2])
@@ -434,13 +549,18 @@ NET = f"10.{90 + sum(RUN.encode()) % 100}.{sum(b * (i + 7) for i, b in enumerate
 def cleanup():
     for n in docker("ps", "-a", "--format", "{{.Names}}").split():
         if n.startswith(P + "-"): docker("rm", "-f", "-v", n, check=False)
+    for v in docker("volume", "ls", "-q").split():
+        if v.startswith(P + "-"): docker("volume", "rm", v, check=False)
     docker("network", "rm", P, check=False)
+EXTERNAL = os.environ.get("PODS_S3")
 cleanup()
 try:
     docker("network", "create", "--subnet", f"{NET}.0/24", "--gateway", f"{NET}.1", P)
-    docker("run", "-d", "--name", f"{P}-s3", "--network", P, "--ip", f"{NET}.10", "-e", "ROOT_ACCESS_KEY=pods", "-e", "ROOT_SECRET_KEY=podspods", "--entrypoint", "sh",
-           "versity/versitygw:latest", "-c", "mkdir -p /data/pods && exec versitygw --port :9000 posix /data")
-    S3.backend = (f"{NET}.10", 9000)
+    if EXTERNAL: S3.backend = (EXTERNAL.split(":")[0], int(EXTERNAL.split(":")[1]))
+    else:
+        docker("run", "-d", "--name", f"{P}-s3", "--network", P, "--ip", f"{NET}.10", "-e", "ROOT_ACCESS_KEY=pods", "-e", "ROOT_SECRET_KEY=podspods", "--entrypoint", "sh",
+               "versity/versitygw:latest", "-c", "mkdir -p /data/pods && exec versitygw --port :9000 posix /data")
+        S3.backend = (f"{NET}.10", 9000)
     server = Server((f"{NET}.1", 9000), S3); threading.Thread(target=server.serve_forever, daemon=True).start()
     ENDPOINT = f"http://{NET}.1:9000"
     AWS = ["-e", "AWS_ACCESS_KEY_ID=pods", "-e", "AWS_SECRET_ACCESS_KEY=podspods", "-e", "AWS_REGION=us-east-1"]
@@ -453,7 +573,7 @@ try:
         if r.returncode == 0: break
         say("deploy", r.stdout[-300:], r.stderr[-600:]); time.sleep(2)
     else: raise RuntimeError("no deployment")
-    {"rows24": rows24, "rolling": rolling, "oom": oom, "files": files, "lease": lease}[SCENARIO]()
+    {"rows24": rows24, "rolling": rolling, "oom": oom, "files": files, "lease": lease, "killed": killed, "third": third, "update": update}[SCENARIO]()
 finally:
     for p in pods:
         if not p.gone:
