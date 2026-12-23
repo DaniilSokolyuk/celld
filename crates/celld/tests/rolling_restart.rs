@@ -179,6 +179,18 @@ fn capture(output: impl AsyncRead + Send + Unpin + 'static, log: Arc<Mutex<Strin
     });
 }
 
+async fn logged_within(log: &Mutex<String>, text: &str, seconds: u64) {
+    let started = Instant::now();
+    while !log.lock().unwrap().contains(text) {
+        assert!(
+            started.elapsed() < Duration::from_secs(seconds),
+            "no {text:?} in\n{}",
+            log.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 impl Node {
     /// Start a node with a name, a disk and an address of its own.
     async fn start(root: &Path, name: &str) -> Self {
@@ -211,7 +223,12 @@ impl Node {
     }
 
     async fn start_with(root: &Path, name: &str, env: &[(&str, &str)]) -> Self {
-        let (mut child, log) = Self::spawn(root, name, env);
+        let (child, log) = Self::spawn(root, name, env);
+        Self::ready(child, log).await
+    }
+
+    /// Wait until the process answers.
+    async fn ready(mut child: Child, log: Arc<Mutex<String>>) -> Self {
         let address = loop {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let log = log.lock().unwrap();
@@ -254,15 +271,7 @@ impl Node {
     }
 
     async fn wait_within(&self, text: &str, seconds: u64) {
-        let started = Instant::now();
-        while !self.logged(text) {
-            assert!(
-                started.elapsed() < Duration::from_secs(seconds),
-                "no {text:?} in\n{}",
-                self.log.lock().unwrap()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        logged_within(&self.log, text, seconds).await;
     }
 
     /// Kill the node, as an out-of-memory kill does.
@@ -512,7 +521,8 @@ fn a_node_that_is_killed_while_it_waits_for_a_follower_starts_in_the_end() {
         let env = [("CELLD_TTL_MS", "5000")];
         for start in 1.. {
             let (mut child, log) = Node::spawn(root.path(), "node", &env);
-            tokio::time::sleep(Duration::from_secs(8)).await;
+            logged_within(&log, "node/g1", 30).await;
+            tokio::time::sleep(Duration::from_secs(7)).await;
             child.kill().await.unwrap();
             let log = log.lock().unwrap().clone();
             if log.contains("celld listening on ") {
@@ -536,9 +546,7 @@ fn a_stop_signal_ends_a_node_that_waits_for_the_store() {
         store.go_away();
         let env = [("CELLD_BUCKET_WAIT_S", "60")];
         let (mut child, log) = Node::spawn(root.path(), "node", &env);
-        while !log.lock().unwrap().contains("awaiting_bucket") {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        logged_within(&log, "awaiting_bucket", 30).await;
         let pid = child.id().unwrap().to_string();
         let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
         assert!(kill.unwrap().success());
@@ -600,11 +608,12 @@ fn a_node_that_starts_without_the_store_waits_for_it() {
         let store = deploy(root.path()).await;
         store.go_away();
         let env = [("CELLD_BUCKET_WAIT_S", "60")];
-        let (node, ()) = tokio::join!(Node::start_with(root.path(), "node", &env), async {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            store.come_back();
-        });
-        assert!(node.logged("awaiting_bucket"));
+        let (child, log) = Node::spawn(root.path(), "node", &env);
+        logged_within(&log, "awaiting_bucket", 30).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        store.come_back();
+        let node = Node::ready(child, log).await;
+        assert!(node.logged("bucket_answers"));
         assert_eq!(node.get("/0?put=a").await.unwrap().0, 200);
     });
 }
