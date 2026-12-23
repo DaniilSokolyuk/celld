@@ -160,6 +160,7 @@ fn read_batch(bytes: &[u8], named: (u64, u64), piece_bytes: usize) -> anyhow::Re
         base: take_u64(&mut buf, "follower batch base")?,
         end: take_u64(&mut buf, "follower batch end")?,
         sealed_to: take_u64(&mut buf, "follower batch seal")?,
+        proven: false,
     };
     let count = u64::from(take_u32(&mut buf, "follower batch")?);
     let (pieces, result) = split(buf, BATCH_HEADER_LEN, named, Kind::Batch, piece_bytes);
@@ -266,6 +267,7 @@ impl Scan {
                     base: seed.base.max(candidate.base),
                     end: candidate.end,
                     sealed_to: seed.sealed_to.max(candidate.sealed_to),
+                    proven: false,
                 };
             }
         }
@@ -454,8 +456,12 @@ impl FollowerStore {
         // A second scan could lose the invalid or later file that explains why
         // recovery stopped, then certify the shortened state as complete.
         let scan = self.scan(leader, None)?;
-        let state = scan.recover_state(seed);
-        let disk_recovery_gap = scan.recovery_gap(state);
+        let (state, disk_recovery_gap) = if seed.proven && seed.sealed_to >= seed.fragment_epoch {
+            (seed, None)
+        } else {
+            let state = scan.recover_state(seed);
+            (state, scan.recovery_gap(state))
+        };
         self.remember(leader, scan.into_fragment(state));
         Ok(LoadedFollowerState {
             state,

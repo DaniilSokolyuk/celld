@@ -1409,6 +1409,11 @@ pub struct FollowerState {
     pub base: u64,
     pub end: u64,
     pub sealed_to: u64,
+    /// A seal has proved every row up to `end`, which no later append moves. A
+    /// batch above it was never acknowledged, so after a restart a torn one says
+    /// nothing about the rows below. Only the state file carries this.
+    #[serde(default)]
+    pub proven: bool,
 }
 
 // A committed follower batch carries the state transition that its entries
@@ -1849,6 +1854,7 @@ impl FollowerStore {
                 base: first_seq.saturating_sub(1),
                 end: first_seq.saturating_sub(1),
                 sealed_to: state.sealed_to,
+                proven: false,
             },
         )
         .is_ok()
@@ -2041,6 +2047,7 @@ impl FollowerStore {
             base: log.base,
             end: log.end,
             sealed_to: log.sealed_to,
+            proven: state.proven,
         };
         // The truncate folds into the commit file's state. The watermark is
         // monotone per lane, so the burst's newest value is what applying
@@ -2204,6 +2211,12 @@ impl FollowerStore {
                 fragment_epoch = state.fragment_epoch,
                 base = state.base,
                 end,
+        } else if !sealed.proven && sealed.sealed_to >= sealed.fragment_epoch {
+            let proven = FollowerState {
+                proven: true,
+                ..sealed
+            };
+            self.persist(&req.leader, proven)?;
                 "sealed follower cannot certify its incomplete retained range"
             );
         }
@@ -2271,6 +2284,7 @@ impl FollowerStore {
                     FollowerState {
                         fragment_epoch: state.fragment_epoch,
                         base: state.end,
+                        proven: state.proven,
                         end: state.end,
                         sealed_to: state.sealed_to.max(state.fragment_epoch),
                     },

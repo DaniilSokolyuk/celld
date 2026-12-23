@@ -2710,3 +2710,52 @@ fn a_follower_of_an_earlier_epoch_fills_a_hole() {
         assert_eq!(fleet.restorable("c").await, Ok(5));
     });
 }
+
+/// An append that failed left a torn batch above the end, and nobody was told
+/// that it was kept. The seal has proved the rows below, so a restart between two
+/// parts finds them whole, and no loss is recorded.
+#[test]
+#[allow(clippy::disallowed_methods)] // Damages a file of a follower's disk.
+fn a_torn_batch_above_a_sealed_end_is_no_damage_after_a_restart() {
+    run(async {
+        let (fleet, network, manager) = disturbed(&["f1"], false, |nth, fleet| {
+            if nth == 3 {
+                fleet.listen("f1", "f1", "f1:1");
+            }
+            true
+        })
+        .await;
+        let torn = fleet.disk("f1").join("peerlog/n0/g1/6-7.batch");
+        std::fs::write(torn, b"torn").unwrap();
+        manager.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(network.parts(), [0, 1, 2, 3, 4]);
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+    });
+}
+
+/// The same after a seal that proved nothing: a row below the end was damaged
+/// before it, and a restart must not forget that.
+#[test]
+#[allow(clippy::disallowed_methods)] // Damages a file of a follower's disk.
+fn a_seal_over_damaged_rows_proves_nothing_after_a_restart() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let (follower, _) = counted(&fleet);
+        for seq in 1..=5 {
+            append(&follower, seq, 0, 10).await;
+        }
+        let damaged = fleet.disk("f1").join("peerlog/n0/g1/4-4.batch");
+        std::fs::write(damaged, b"damaged").unwrap();
+        for _ in 0..3 {
+            let seal = SealReq {
+                leader: "n0/g1".into(),
+                epoch: 1,
+            };
+            let sealed = counted(&fleet).0.seal(&seal).await.unwrap();
+            assert_eq!(sealed.fragment_epoch, 0);
+            assert_eq!(sealed.held_fragment_epoch, Some(1));
+        }
+    });
+}
