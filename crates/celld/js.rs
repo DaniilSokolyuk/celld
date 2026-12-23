@@ -8516,6 +8516,9 @@ fn forget_root_facet(root: &str, epoch: u64, slot: &Arc<crate::pool::Slot>, scop
 }
 
 async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet, String> {
+    let mut names = start.parent.facet_path.clone();
+    names.push(start.name.clone());
+    aborted_run_closed(&start.parent.root_scope, &names).await;
     let pending = if host.is_loaded_worker() {
         Some(PendingFacet::begin(
             &start.parent.root_scope,
@@ -8526,8 +8529,6 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
     };
     let slot = host.slot().await?;
     let file = open_facet_file(&start.parent, &start.name).await?;
-    let mut names = start.parent.facet_path.clone();
-    names.push(start.name.clone());
     let stream = crate::engine_api::facet_cell(&start.parent.root_scope, &names);
     let epoch = start.parent.epoch;
     let scope = facet_scope(
@@ -8756,6 +8757,61 @@ fn op_facet_fetch(
     rv.set(promise_for(scope, async_id));
 }
 
+/// A facet's database: its root and its path below it.
+type FacetKey = (String, Vec<String>);
+/// The close of an aborted facet run; `None` until it ends.
+type FacetClose = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// The facet closes still running, by the database each one releases. The
+/// next run of a facet opens its database only once its close has ended.
+static FACET_CLOSES: OnceLock<Mutex<HashMap<FacetKey, FacetClose>>> = OnceLock::new();
+
+fn facet_closes() -> std::sync::MutexGuard<'static, HashMap<FacetKey, FacetClose>> {
+    FACET_CLOSES
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("facet closes poisoned")
+}
+
+/// The entry of one close. It goes with the task, however that ends, or a later
+/// run would wait for a close that nobody reports.
+struct FacetCloseEntry(FacetKey, FacetClose);
+
+impl Drop for FacetCloseEntry {
+    fn drop(&mut self) {
+        let mut closes = facet_closes();
+        // A later run can have a close of its own.
+        if closes
+            .get(&self.0)
+            .is_some_and(|close| close.same_channel(&self.1))
+        {
+            closes.remove(&self.0);
+        }
+    }
+}
+
+async fn close_ended(mut close: FacetClose) -> Result<(), String> {
+    match close.wait_for(Option::is_some).await {
+        Ok(ended) => ended.clone().expect("an ended close has an outcome"),
+        Err(_) => Err("the facet close task ended".to_string()),
+    }
+}
+
+/// Wait until an aborted run of the facet let go of its database. A close that
+/// failed is in the log already, and leaves nothing to wait for.
+async fn aborted_run_closed(root: &str, names: &[String]) {
+    let key = (root.to_owned(), names.to_owned());
+    let close = facet_closes().get(&key).cloned();
+    if let Some(close) = close {
+        let _ = close_ended(close).await;
+    }
+}
+
+/// `__facet_abort(loader, className, parentScope, owner, name)`.
+///
+/// The close runs on a task of its own, not as an op of the calling event:
+/// `ctx.abort()` terminates that event, and `ctx.facets.abort()` lets it end,
+/// either of which would drop the op. The op only waits for the close.
 fn op_facet_abort(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -8778,7 +8834,10 @@ fn op_facet_abort(
             path.push(name.clone());
             (parent.root_scope, parent.epoch, path)
         });
-    let async_id = asyncrt::enqueue_on_own_task(async move {
+    let key = root
+        .as_ref()
+        .map(|(root, _, path)| (root.clone(), path.clone()));
+    let close = async move {
         let host = host?;
         let recorded = host.is_loaded_worker();
         let slot = host.slot().await?;
@@ -8816,9 +8875,23 @@ fn op_facet_abort(
         if let (true, Some((root, epoch, _))) = (recorded, &root) {
             forget_root_facet(root, *epoch, &slot, &facet_scope);
         }
-        outcome.map_err(|error| format!("abort facet: {error}"))?;
-        Ok(Vec::new())
+        outcome.map_err(|error| format!("abort facet: {error}"))
+    };
+    let (ended, closing) = tokio::sync::watch::channel(None);
+    let registered = key.map(|key| {
+        facet_closes().insert(key.clone(), closing.clone());
+        FacetCloseEntry(key, closing.clone())
     });
+    asyncrt::op_handle().spawn(async move {
+        let _registered = registered;
+        let outcome = close.await;
+        if let Err(error) = &outcome {
+            tracing::warn!(%error, "an aborted facet did not close");
+        }
+        let _ = ended.send(Some(outcome));
+    });
+    let async_id =
+        asyncrt::enqueue(async move { close_ended(closing).await.map(|()| Vec::<u8>::new()) });
     rv.set(promise_for(scope, async_id));
 }
 
@@ -8845,6 +8918,8 @@ fn op_facet_delete(
     let mut names = parent.facet_path.clone();
     names.push(name);
     let async_id = asyncrt::enqueue(async move {
+        // The instance before this one can have started it.
+        aborted_run_closed(&parent.root_scope, &names).await;
         let Some(sender) = FACET_TX.get() else {
             let (path, _) = open_facet_file(&parent, names.last().unwrap()).await?;
             for suffix in ["", "-wal", "-shm"] {

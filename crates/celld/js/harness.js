@@ -2271,6 +2271,8 @@ class DurableObjectFacets {
       error: undefined,
       owner: this._owner + ":" + this._next++,
       started: null,
+      // What `started` gives, for an abort that cannot wait for a reaction.
+      loaded: null,
       stub: null,
     };
     const barrier = this._barriers.get(name);
@@ -2288,11 +2290,15 @@ class DurableObjectFacets {
         const idSc = __sc_encode(id instanceof DurableObjectId
           ? [id._className, id.toString(), id.name] : String(id));
         // Keep the load alive after the startup callback and class are gone.
-        return [loader, meta.name, idSc, meta.propsSc, meta];
+        return record.loaded = [loader, meta.name, idSc, meta.propsSc, meta];
       });
     const invoke = async (operation) => {
       if (record.aborted) throw record.error;
-      return operation(await start());
+      const loaded = await start();
+      // The operation opens the database. A run that was aborted while its
+      // startup callback ran has none yet, and must not get one.
+      if (record.aborted) throw record.error;
+      return operation(loaded);
     };
     const target = {};
     // Methods share the loaded-worker RPC transport. A facet stub is not
@@ -2352,10 +2358,23 @@ class DurableObjectFacets {
     record.aborted = true;
     record.error = reason;
     this._running.delete(name);
-    const barrier = record.started === null ? Promise.resolve() : record.started
-      .then(([loader, className]) =>
-        __facet_abort(
-          loader, className, this._state._scope, record.owner, name), () => {});
+    // A loaded run closes now, not in a reaction: `ctx.abort()` terminates
+    // the calling event as soon as this returns. The host runs the close on
+    // its own, and the facet's next run waits for it there.
+    //
+    // A run without a class has opened nothing, and `invoke` lets it open
+    // nothing. The host can refuse an op of an event that is over; a reset
+    // that calls this still has to reset the object.
+    let barrier = Promise.resolve();
+    if (record.loaded !== null) {
+      const [loader, className] = record.loaded;
+      try {
+        barrier = __facet_abort(
+          loader, className, this._state._scope, record.owner, name);
+      } catch (error) {
+        barrier = Promise.reject(error);
+      }
+    }
     this._barriers.set(name, barrier);
     const clear = () => {
       if (this._barriers.get(name) === barrier) this._barriers.delete(name);
@@ -2365,6 +2384,13 @@ class DurableObjectFacets {
   }
   abort(name, reason) {
     this._abort(name, reason);
+  }
+  // A failed critical section reset the parent, or `ctx.abort()` stopped it.
+  // Its facets go with it, as workerd's do, so no run of the old instance
+  // keeps its timers, sockets, and database connection beside the run its
+  // replacement starts.
+  _abortAll(reason) {
+    for (const name of Array.from(this._running.keys())) this._abort(name, reason);
   }
   delete(name) {
     name = this._validName(name);
@@ -2893,6 +2919,7 @@ class DurableObjectState {
     if (this._aborted) return;
     this._aborted = true;
     __storage_cancel_pending_puts(this._scope);
+    this.facets._abortAll(error);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -2913,6 +2940,7 @@ class DurableObjectState {
     const message = reason instanceof Error
       ? reason.message
       : String(reason);
+    this.facets._abortAll(reason instanceof Error ? reason : new Error(message));
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
