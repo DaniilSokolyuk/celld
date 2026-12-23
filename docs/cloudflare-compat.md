@@ -115,6 +115,8 @@ The `tail` and `email` handlers are unavailable.
   later pull reports an abnormal close. The end of the connection alone
   discards nothing: the Worker reads the frames before the close, then the close.
   This includes a socket that the Worker got from a Durable Object.
+- An exception in a listener of an isolate-polled socket ends the socket, as in
+  workerd. The peer gets 1011, and the socket fires `error` and `close`.
 - `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,
   as workerd does.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect

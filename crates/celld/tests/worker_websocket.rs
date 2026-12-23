@@ -47,6 +47,7 @@ export default {
     server.addEventListener("message", (event) => {
       heard++;
       last = event.data;
+      if (last === "throw") throw new Error("stop");
       if (last === "leave") {
         const codes = [];
         for (const code of [999, 1004, 1005, 1006, 1015, 5000]) {
@@ -259,4 +260,42 @@ async fn what_an_object_said() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// A listener that throws ends its socket, as in workerd. The connection used
+/// to stay, with a full queue that nobody reads, until the event ended.
+#[test]
+fn a_listener_that_throws_ends_its_socket() {
+    run(listener_that_throws());
+}
+
+async fn listener_that_throws() {
+    let root = tempfile::tempdir().unwrap();
+    deploy(root.path()).await;
+    let (_node, address) = node(root.path()).await;
+    // The second client sends more than the queue takes (1 MiB).
+    for (name, more) in [("thrown", 0), ("flooded", 60)] {
+        let url = format!("ws://{address}/?n={name}");
+        let mut socket = ws_client::connect(&url, Default::default())
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .socket;
+        let words = std::iter::once(b"throw".to_vec());
+        for word in words.chain(std::iter::repeat_n(vec![b'a'; 60_000], more)) {
+            // The node can hang up in the middle.
+            if socket.write_frame(Frame::text(word.into())).await.is_err() {
+                break;
+            }
+        }
+        if more == 0 {
+            let frame = socket.read_frame().await.unwrap();
+            assert_eq!(frame.opcode, OpCode::Close);
+            assert_eq!(frame.payload[..2], 1011u16.to_be_bytes());
+        }
+        let told: serde_json::Value = serde_json::from_str(&heard(&address, name).await).unwrap();
+        let all = serde_json::json!({
+            "heard": 1, "last": "throw", "code": 1006, "reason": "Error: stop", "wasClean": false,
+        });
+        assert_eq!(told, all, "{name}");
+    }
 }
