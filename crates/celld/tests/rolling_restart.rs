@@ -516,6 +516,94 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
     });
 }
 
+/// The store comes back for a moment, fails again for longer than the grace,
+/// and comes back for good. The first node ran all that time but could not see
+/// its follower, which had no store to start with. It must not count that time.
+#[test]
+fn a_node_that_waited_through_a_second_outage_has_not_waited_for_its_follower() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [
+            ("CELLD_TTL_MS", "5000"),
+            ("CELLD_LOG_EVICT_BACKSTOP_MS", "30000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        store.refuse_rows();
+        let mut promised = Vec::new();
+        for cell in 0..CELLS {
+            let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
+            if reply.0 == 200 {
+                promised.push(cell);
+            }
+        }
+        assert!(promised.len() > CELLS / 2, "only {promised:?} were written");
+        first.kill().await;
+        second.kill().await;
+        store.accept_rows();
+        tokio::time::sleep(Duration::from_secs(27)).await;
+
+        let (child, log) = Node::spawn(root.path(), "first", &env);
+        logged_within(&log, "1 member(s) undecided", 30).await;
+        store.go_away();
+        // The grace is 20 seconds.
+        tokio::time::sleep(Duration::from_secs(26)).await;
+        store.come_back();
+        let (first, second) = tokio::join!(Node::ready(child, log), async {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            start("second").await
+        });
+        assert_eq!(store.count("%.loss.json"), 0);
+        for cell in promised {
+            first.assert_rows(cell, "a").await;
+            second.assert_rows(cell, "a").await;
+        }
+    });
+}
+
+/// Leave the lease of `node`, dead for long, whose log waits for a follower
+/// that is gone for good.
+async fn dead_with_a_lost_follower(store: &Store) {
+    let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
+    let record = serde_json::json!({
+        "node": "node", "addr": "127.0.0.1:1", "expires_ms": 1,
+        "ownership_index_generation": "g1",
+        "log": { "state": "open", "epoch": 1, "ensemble": ["gone"],
+                 "tiered": 0, "active": true },
+    });
+    let record = serde_json::to_vec(&record).unwrap();
+    bucket.put("nodes/node.json", record).await.unwrap();
+}
+
+/// The time in which the store fails does not count, but the rest does, so the
+/// wait for a follower that is gone ends with a store that mostly works.
+#[test]
+fn a_node_behind_a_flapping_store_gives_up_on_a_lost_follower() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        dead_with_a_lost_follower(&store).await;
+        let env = [("CELLD_TTL_MS", "5000")];
+        let (child, log) = Node::spawn(root.path(), "node", &env);
+        logged_within(&log, "1 member(s) undecided", 30).await;
+        let started = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            if store.count("%log/node/g1.e1.loss.json") == 1 {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(90));
+            store.go_away();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            store.come_back();
+        }
+        assert!(started.elapsed() > Duration::from_secs(20));
+        Node::ready(child, log).await;
+    });
+}
+
 /// A supervisor, or a probe that is shorter than the grace, kills a node while
 /// it waits for a follower that is gone for good. The next start must go on
 /// with the wait, or the node never runs again.
@@ -524,15 +612,7 @@ fn a_node_that_is_killed_while_it_waits_for_a_follower_starts_in_the_end() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let store = deploy(root.path()).await;
-        let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
-        let record = serde_json::json!({
-            "node": "node", "addr": "127.0.0.1:1", "expires_ms": 1,
-            "ownership_index_generation": "g1",
-            "log": { "state": "open", "epoch": 1, "ensemble": ["gone"],
-                     "tiered": 0, "active": true },
-        });
-        let record = serde_json::to_vec(&record).unwrap();
-        bucket.put("nodes/node.json", record).await.unwrap();
+        dead_with_a_lost_follower(&store).await;
 
         // The shortest grace, 20 seconds, needs a lease under 7.
         let env = [("CELLD_TTL_MS", "5000")];
