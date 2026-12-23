@@ -89,14 +89,15 @@ async fn node_with(
     durability: &str,
     env: &[(&str, &str)],
 ) -> (Child, String, String) {
-    let internal = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .unwrap()
-        .to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
         .current_dir(root)
         .args(["--no-control-plane", "--bucket", "celld-dev"])
-        .args(["--listen", "127.0.0.1:0", "--internal-listen", &internal])
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--internal-listen",
+            "127.0.0.1:0",
+        ])
         .env_clear()
         .env("CELLD_INTERNAL_DEV_STORE", root.join("objects.sqlite3"))
         .env("CELLD_WATCH", root.join(name))
@@ -109,10 +110,14 @@ async fn node_with(
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+    let mut public = None;
     while let Some(line) = lines.next_line().await.unwrap() {
-        if let Some(address) = line.strip_prefix("celld listening on ") {
-            let public = address.split_whitespace().next().unwrap().to_owned();
-            return (child, public, internal);
+        let address = |rest: &str| rest.split_whitespace().next().unwrap().to_owned();
+        if let Some(rest) = line.strip_prefix("celld listening on ") {
+            public = Some(address(rest));
+        }
+        if let Some(rest) = line.strip_prefix("celld internal listening on ") {
+            return (child, public.unwrap(), address(rest));
         }
     }
     panic!("the node exited before listening");

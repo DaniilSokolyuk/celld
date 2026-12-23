@@ -877,7 +877,8 @@ fn by_level(plan: &[celld_ltx::FileInfo]) -> String {
 
 struct HandoffSnapshot {
     max_txid: TXID,
-    data: Vec<u8>,
+    /// The encoded file, without a name on the disk.
+    file: celld_ltx::HostFile,
 }
 
 /// One resident cell's replication state: the `celld_ltx::Db` shadowing its WAL
@@ -1089,19 +1090,20 @@ fn note_proof(handle: &Cell) {
 }
 
 /// A writer that refuses to grow past its budget, so an oversized snapshot
-/// stops at the budget instead of materializing the whole database.
-struct BoundedWriter<'a> {
-    data: &'a mut Vec<u8>,
-    budget: usize,
+/// stops at the budget instead of writing the whole database.
+struct BoundedWriter {
+    file: celld_ltx::HostFile,
+    written: u64,
+    budget: u64,
 }
 
-impl std::io::Write for BoundedWriter<'_> {
+impl std::io::Write for BoundedWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.data.len().saturating_add(buf.len()) > self.budget {
-            self.data.resize(self.budget, 0);
+        self.written = self.written.saturating_add(buf.len() as u64);
+        if self.written > self.budget {
             return Err(std::io::Error::other("handoff snapshot exceeds its budget"));
         }
-        self.data.extend_from_slice(buf);
+        self.file.write_all(buf)?;
         Ok(buf.len())
     }
 
@@ -3842,9 +3844,10 @@ impl LtxRepl {
         let deadline = barrier_started_mono_ms.saturating_add(self.durability_timeout_ms);
         let mut artifact = None;
         if let Some(snapshot) = snapshot {
+            let max_txid = snapshot.max_txid;
             let published = asyncrt::timeout_at(
                 deadline,
-                self.publish_handoff_snapshot(cell, epoch, &snapshot),
+                self.publish_handoff_snapshot(cell, epoch, snapshot),
             )
             .await;
             if matches!(published, Ok(Ok(()))) && self.epoch_replicated(cell, epoch).await {
@@ -3857,7 +3860,7 @@ impl LtxRepl {
                 // records a false undrained tail without the per-cell credit.
                 // A failed snapshot does not credit: the L0 fallback reads
                 // `durable_txid` to choose which rows to upload.
-                credit_percell_upload(&handle, snapshot.max_txid.0);
+                credit_percell_upload(&handle, max_txid.0);
                 handle.handed_off_whole.store(true, Ordering::Relaxed);
                 artifact = Some(EvictionRestoreArtifact::Snapshot);
             } else {
@@ -4461,13 +4464,14 @@ impl LtxRepl {
         // cannot carry at a conservative store rate is not attempted, so a
         // whale does not allocate and time out on its whole image at every
         // retry; the L0 chain is its restore artifact, as for a paged cell.
-        // A larger one than an image that costs next to nothing hands off through its
-        // chain as well: the image was in memory whole, at every sleep of the cell.
+        // A database above `whole_image_bytes` hands off through its chain as well, or
+        // every sleep of the cell would upload the whole of it.
         let budget = self
             .snapshot_budget_bytes
             .load(Ordering::Relaxed)
             .min(self.whole_image_bytes.load(Ordering::Relaxed));
-        let budget = usize::try_from(budget).unwrap_or(usize::MAX);
+        let filesystem = self.ltx_host.filesystem();
+        let directory = self.db_path(&cell, epoch).parent().map(Path::to_path_buf);
         let snapshot = asyncrt::blocking(move || -> anyhow::Result<Option<HandoffSnapshot>> {
             let mut replica_slot = snapshot_handle.replica.lock().unwrap();
             let replica = replica_slot
@@ -4482,23 +4486,35 @@ impl LtxRepl {
             if durable_txid == TXID(0) {
                 return Ok(None);
             }
-            // The snapshot holds every page as it is before it writes the
-            // first byte, so the bounded writer refuses a large database
-            // only after the node has paid for all of it.
-            if db.database_size()? > budget as u64 {
+            // The bounded writer refuses a large database only after the node
+            // has read and compressed what fits the budget.
+            if db.database_size()? > budget {
                 snapshot_handle
                     .snapshot_declined
                     .store(true, Ordering::Relaxed);
                 return Ok(None);
             }
-            let mut data = Vec::new();
-            let position = match db.snapshot_to_writer(&mut BoundedWriter {
-                data: &mut data,
-                budget,
-            }) {
-                Ok(position) => position,
+            let mut refused = false;
+            let written = (|| -> celld_ltx::Result<_> {
+                let writer = BoundedWriter {
+                    file: filesystem.temporary_file(directory.as_deref())?,
+                    written: 0,
+                    budget,
+                };
+                let mut writer = std::io::BufWriter::with_capacity(256 * 1024, writer);
+                let written = db.snapshot_to_writer(&mut writer).and_then(|position| {
+                    std::io::Write::flush(&mut writer)?;
+                    Ok(position)
+                });
+                // Without another try to write what a failure left behind.
+                let (writer, _) = writer.into_parts();
+                refused = writer.written > budget;
+                Ok((written?, writer.file))
+            })();
+            let (position, file) = match written {
+                Ok(written) => written,
                 Err(error) => {
-                    if data.len() < budget {
+                    if !refused {
                         snapshot_handle
                             .snapshot_failed
                             .store(true, Ordering::Relaxed);
@@ -4524,7 +4540,7 @@ impl LtxRepl {
             );
             Ok(Some(HandoffSnapshot {
                 max_txid: position.txid,
-                data,
+                file,
             }))
         })
         .await
@@ -4538,35 +4554,36 @@ impl LtxRepl {
         &self,
         cell: &str,
         epoch: u64,
-        snapshot: &HandoffSnapshot,
+        HandoffSnapshot { max_txid, file }: HandoffSnapshot,
     ) -> anyhow::Result<()> {
         let started_mono_ms = asyncrt::mono_ms();
         let info = self
             .client_for(cell, epoch)
-            .write_ltx_file(
+            .write_ltx_file_from_file(
                 replica::SNAPSHOT_LEVEL,
                 TXID(1),
-                snapshot.max_txid,
-                &snapshot.data,
+                max_txid,
+                file,
+                self.ltx_host.clone(),
             )
             .await
             .map_err(|error| anyhow!("publish handoff snapshot: {error}"))?;
         anyhow::ensure!(
             info.level == replica::SNAPSHOT_LEVEL
                 && info.min_txid == TXID(1)
-                && info.max_txid == snapshot.max_txid,
+                && info.max_txid == max_txid,
             "handoff snapshot metadata does not match the closed database",
         );
         info!(
             event = "ltx_handoff_snapshot",
             cell,
             epoch,
-            max_txid = snapshot.max_txid.0,
+            max_txid = max_txid.0,
             bytes = info.size,
             elapsed_ms = asyncrt::mono_ms().saturating_sub(started_mono_ms),
             "published authoritative handoff snapshot"
         );
-        self.note_covered(cell, epoch, snapshot.max_txid.0);
+        self.note_covered(cell, epoch, max_txid.0);
         Ok(())
     }
 

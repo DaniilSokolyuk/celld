@@ -453,7 +453,7 @@ impl Db {
         let meta_path = Self::meta_path_for(&path);
 
         let open = |path: &Path| match vfs {
-            Some(vfs) => Connection::open_with_flags_and_vfs(path, OpenFlags::default(), vfs),
+            Some(vfs) => crate::paged_vfs::connect(path, OpenFlags::default(), vfs),
             None => Connection::open(path),
         };
         let conn = open(&path).map_err(sql_err)?;
@@ -1690,10 +1690,7 @@ impl Db {
 
         let mut out = Vec::with_capacity(pgnos.len());
         for pgno in pgnos {
-            let data = match page_map.get(&pgno) {
-                Some(&offset) => wal.page(offset, self.page_size)?,
-                None => self.read_db_page(pgno)?,
-            };
+            let data = self.newest_page(wal, page_map, pgno)?;
             out.push((pgno, data));
         }
         Ok(out)
@@ -1711,13 +1708,23 @@ impl Db {
         let lock = lock_pgno(self.page_size);
         let mut out = Vec::with_capacity(commit as usize);
         for pgno in (1..=commit).filter(|pgno| *pgno != lock) {
-            let data = match page_map.get(&pgno) {
-                Some(&offset) => wal.page(offset, self.page_size)?,
-                None => self.read_db_page(pgno)?,
-            };
+            let data = self.newest_page(wal, page_map, pgno)?;
             out.push((pgno, data));
         }
         Ok(out)
+    }
+
+    /// The newest version of a page: in the WAL, or in the database.
+    fn newest_page(
+        &self,
+        wal: &WalImage,
+        page_map: &HashMap<u32, i64>,
+        pgno: u32,
+    ) -> Result<Vec<u8>> {
+        match page_map.get(&pgno) {
+            Some(&offset) => wal.page(offset, self.page_size),
+            None => self.read_db_page(pgno),
+        }
     }
 
     /// Reads one page of the main database through the connection's VFS file,
@@ -2090,7 +2097,7 @@ impl Db {
 
     /// Writes a full database snapshot as an LTX file to `w` and returns the
     /// snapshot position. Ported from `DB.SnapshotReader` (db.go:1922-2021),
-    /// buffered rather than streamed, as described in `client/mod.rs`.
+    /// which takes the memory of one page and of the page index.
     ///
     /// The snapshot spans `MinTXID=1 .. MaxTXID=pos.TXID` (db.go:1996-1997). Its
     /// page set is the full DB (lock page skipped), and — being a snapshot — the
@@ -2125,18 +2132,6 @@ impl Db {
         };
         let (salt1, salt2) = rd.salt();
 
-        let pages = self.collect_snapshot_pages(&wal, &page_map, commit)?;
-
-        // A snapshot tracks the rolling post-apply checksum (MinTXID==1, no
-        // NoChecksum flag) — compute it the way decode_file verifies it.
-        let lock = lock_pgno(self.page_size);
-        let mut rolling: crate::Checksum = crate::CHECKSUM_FLAG;
-        for (p, d) in &pages {
-            if *p != lock {
-                rolling = crate::CHECKSUM_FLAG | (rolling ^ ltx::checksum_page(*p, d));
-            }
-        }
-
         let header = ltx::Header {
             version: ltx::VERSION,
             flags: 0,
@@ -2153,8 +2148,19 @@ impl Db {
             node_id: 0,
         };
 
-        let encoded = ltx::encode_file(&header, &pages, rolling)?;
-        w.write_all(&encoded)?;
+        // A snapshot tracks the rolling post-apply checksum (MinTXID==1, no
+        // NoChecksum flag), the way decode_file verifies it. The trailer has
+        // it, so one page at a time is enough.
+        let lock = lock_pgno(self.page_size);
+        let mut rolling: crate::Checksum = crate::CHECKSUM_FLAG;
+        let mut encoder = crate::codec::Encoder::new_legacy(w);
+        encoder.encode_header(header)?;
+        for pgno in (1..=commit).filter(|pgno| *pgno != lock) {
+            let data = self.newest_page(&wal, &page_map, pgno)?;
+            rolling = crate::CHECKSUM_FLAG | (rolling ^ ltx::checksum_page(pgno, &data));
+            encoder.encode_page(ltx::PageHeader { pgno, flags: 0 }, &data)?;
+        }
+        encoder.close(rolling)?;
 
         Ok(Pos::new(pos.txid, rolling))
     }

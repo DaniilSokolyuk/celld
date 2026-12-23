@@ -1183,5 +1183,55 @@ fn a_small_container_makes_small_handoff_snapshots() {
     }
 }
 
+/// A paged database shrinks below its cut while the background fill still walks
+/// to the old end, and grows again.
+#[test]
+fn a_paged_database_that_shrank_stays_small() {
+    run(async {
+        let first = Node::start_large().await;
+        first.sql(
+            "WITH RECURSIVE n(id) AS (SELECT 100 UNION ALL SELECT id + 1 FROM n WHERE id < 2000)
+             INSERT INTO base SELECT id, 0, randomblob(3000) FROM n;",
+        );
+        first.capture();
+        first.evict().await;
+        let paged = first.page_in("0").await;
+        let path = paged.ltx.db_path(CELL, 2);
+        let pages = || std::fs::metadata(&path).unwrap().len() / 4096;
+        let checkpoint = || {
+            paged.capture();
+            let handle = paged.handle();
+            let mut replica = handle.replica.lock().unwrap();
+            let db = managed_db_mut(&mut replica).unwrap();
+            db.checkpoint(celld_ltx::CheckpointMode::Truncate).unwrap();
+        };
+        let cut = pages();
+        paged.sql("DELETE FROM base WHERE id >= 100; VACUUM;");
+        checkpoint();
+        let small = pages();
+        assert!(small < cut / 10, "{small} of {cut}");
+        let vfs = paged.vfs.as_deref().unwrap();
+        let mut fill = celld_ltx::paged_vfs::Hydrator::open(vfs, &path).unwrap();
+        while !fill.step(256).unwrap().complete() {}
+        assert_eq!(pages(), small);
+
+        for round in 10..13 {
+            paged.write(round..=round);
+            paged.sql(
+                "INSERT INTO base SELECT id + 5000 + (SELECT max(id) FROM base), 1,
+                 randomblob(3000) FROM base LIMIT 20;",
+            );
+            checkpoint();
+        }
+        let (image, grown) = (paged.image(), pages());
+        paged.evict().await;
+        assert_eq!(paged.restored().await, image);
+        let other = start(&paged.directory.path().join("other"), paged.store.clone());
+        let other = other.restore_snapshot(CELL).await.unwrap().unwrap();
+        let restored = std::fs::metadata(other.path()).unwrap().len() / 4096;
+        assert_eq!(restored, grown);
+    });
+}
+
 #[path = "sleep_tests.rs"]
 mod sleep_tests;

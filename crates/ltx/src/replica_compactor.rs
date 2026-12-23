@@ -471,14 +471,14 @@ fn invalid(message: &'static str) -> Error {
     Error::Other(message.into())
 }
 
-struct ScratchReader {
+pub(crate) struct ScratchReader {
     file: crate::host::HostFile,
     offset: u64,
     len: u64,
 }
 
 impl ScratchReader {
-    fn new(mut file: crate::host::HostFile) -> std::io::Result<Self> {
+    pub(crate) fn new(mut file: crate::host::HostFile) -> std::io::Result<Self> {
         let len = file.file_len()?;
         Ok(Self {
             file,

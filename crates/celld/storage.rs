@@ -953,7 +953,7 @@ pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Re
 /// Every connection to a database that was paged in goes through its `vfs`.
 fn connect(path: impl AsRef<std::path::Path>, vfs: Option<&str>) -> rusqlite::Result<Connection> {
     match vfs {
-        Some(vfs) => Connection::open_with_flags_and_vfs(path, Default::default(), vfs),
+        Some(vfs) => celld_ltx::paged_vfs::connect(path, Default::default(), vfs),
         None => Connection::open(path),
     }
 }
@@ -4634,12 +4634,7 @@ pub fn persisted_alarm(
     vfs: Option<&str>,
 ) -> Option<(i64, i64, u32, u32)> {
     let connection = match vfs {
-        Some(vfs) => rusqlite::Connection::open_with_flags_and_vfs(
-            db_path,
-            rusqlite::OpenFlags::default(),
-            vfs,
-        )
-        .ok()?,
+        Some(vfs) => connect(db_path, Some(vfs)).ok()?,
         None => rusqlite::Connection::open_with_flags(
             db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
