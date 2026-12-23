@@ -238,6 +238,24 @@ fn a_rolling_update_of_pods_without_a_disk_loses_nothing() {
     assert!(proofs > 500, "only {proofs} proofs came from the fleet");
 }
 
+/// The store needs up to six seconds for a request now and then, and applies
+/// renewals that nobody waits for any more. A lease of ten seconds outlasts that.
+#[test]
+fn a_slow_store_ends_no_pod() {
+    let mut late = 0;
+    for seed in 0..60 {
+        let config = SimConfig {
+            ttl_ms: 10_000,
+            ..SimConfig::rollout(seed).slow_store()
+        };
+        let outcome = run(seed, &config);
+        assert_eq!(outcome.halts, [""; 0], "seed {seed}");
+        assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
+        late += outcome.stats.late_renewals;
+    }
+    assert!(late > 20, "only {late} renewals landed late");
+}
+
 /// A rolling update of `nodes` pods, one old pod away before its new one
 /// starts. Returns the pods replaced and the longest wait at a readiness gate.
 fn update(nodes: usize, memory: Memory) -> (u64, u64) {
@@ -490,6 +508,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::CleanupRetriesUnreadable => &["liveness"],
         Mutation::LostRelease => &["release-not-written"],
         Mutation::LeaveLastCopy => &["loss-after-kill"],
+        Mutation::ForgetLogStamp => &["fenced-by-itself"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -699,6 +718,11 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
                 ..rollout
             }
         }
+        // Only a slow store applies a renewal after its attempt has ended.
+        Mutation::ForgetLogStamp => SimConfig {
+            ttl_ms: 10_000,
+            ..SimConfig::rollout(0).slow_store()
+        },
         _ => crashing_and_pausing(),
     };
     let config = SimConfig {
@@ -714,7 +738,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
     let mut missing: Vec<&str> = expected.to_vec();
     // The old link rule needs so rare an overlap that its seeds are pinned.
     let first = if mutation == Mutation::LinkByCut {
-        880
+        380
     } else {
         0
     };

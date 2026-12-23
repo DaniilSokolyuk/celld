@@ -1,6 +1,6 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm | --rollout]
 //! [--killed SHARE] [--pod-start LO..HI] [--nodes N] [--surge true|false] [--fleet] [--memory ROOM] [--page-cache] [--mutation NAME] [--coverage] [--trace]
-//! [--strict]`
+//! [--strict] [--slow-store]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
 //! with its first violation or panic, and one line per watched property a
@@ -34,6 +34,7 @@ fn main() {
     let mut memory = None;
     let (mut nodes, mut surge, mut page_cache) = (None, None, false);
     let mut strict = false;
+    let mut slow_store = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -78,6 +79,8 @@ fn main() {
             "--nodes" => nodes = args.next().and_then(|s| s.parse().ok()),
             "--surge" => surge = args.next().and_then(|s| s.parse().ok()),
             "--strict" => strict = true,
+            // Some requests to the store take seconds.
+            "--slow-store" => slow_store = true,
             "--chaos" => config = SimConfig::chaos(),
             "--crashes" => {
                 let rate = args.next().and_then(|s| s.parse().ok());
@@ -94,6 +97,7 @@ fn main() {
         } else {
             config.clone()
         };
+        let base = if slow_store { base.slow_store() } else { base };
         let mut operator = base.operator.clone();
         operator.surge = surge.unwrap_or(operator.surge);
         operator.killed = killed.unwrap_or(operator.killed);
@@ -116,7 +120,7 @@ fn main() {
         let mut watched = std::collections::BTreeMap::<&str, u64>::new();
         // Per transition: the seeds that took it, and how often in all.
         let mut sum = celld_sim::Stats::default();
-        let mut slow_gates = 0;
+        let (mut slow_gates, mut halts) = (0, 0);
         let mut covered = std::collections::BTreeMap::<(&str, &str), (u64, u64)>::new();
         for seed in seeds {
             let outcome = run(seed, &config_for(seed));
@@ -129,6 +133,7 @@ fn main() {
             sum.dark_ms += s.dark_ms;
             sum.fleet_losses += s.fleet_losses;
             sum.longest_gate_ms = sum.longest_gate_ms.max(s.longest_gate_ms);
+            halts += outcome.halts.len();
             slow_gates += u64::from(s.longest_gate_ms > 30_000);
             for (transition, times) in &outcome.coverage {
                 let entry = covered.entry(*transition).or_default();
@@ -174,7 +179,7 @@ fn main() {
         println!(
             "requests {}, answered {}, failed {}, writes acknowledged {}, lost to a declared loss {}, \
              pods replaced {}, ms without a ready pod {}, longest wait at the gate {} ms, \
-             seeds with a wait above 30 s {slow_gates}",
+             seeds with a wait above 30 s {slow_gates}, processes that fenced themselves {halts}",
             sum.requests,
             sum.answered,
             sum.failed,

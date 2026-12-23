@@ -317,10 +317,14 @@ pub enum Mutation {
     /// still needs the follower, as celld did before c66c772. Caught by
     /// `rollout-loss`.
     LeaveLastCopy,
+    /// The shell does not say which log state a lease write carried, so the
+    /// core does not know its own record when the write lands late. Caught by
+    /// `fenced-by-itself`.
+    ForgetLogStamp,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 43] = [
+    pub const ALL: [Mutation; 44] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -364,6 +368,7 @@ impl Mutation {
         Mutation::CleanupRetriesUnreadable,
         Mutation::LostRelease,
         Mutation::LeaveLastCopy,
+        Mutation::ForgetLogStamp,
     ];
 }
 
@@ -620,6 +625,14 @@ impl SimConfig {
         }
     }
 
+    /// A store that needs seconds for a request now and then, for the whole run.
+    pub fn slow_store(mut self) -> Self {
+        self.faults.store_spike_probability = 0.05;
+        self.faults.store_spike_ms = 6_000;
+        self.chaos_ms = self.duration_ms;
+        self
+    }
+
     /// One configuration drawn from the seed (swarm testing). Each seed
     /// turns on a different subset of faults at different strengths, and
     /// sizes the fleet and the core differently, so a sweep reaches
@@ -835,6 +848,8 @@ pub struct Stats {
     pub partitions: u64,
     /// Bucket calls that failed, timed out or lost their answer.
     pub store_failures: u64,
+    /// Lease renewals that landed after their attempt had ended.
+    pub late_renewals: u64,
     /// Databases restored from the bucket: each one is checked for lost
     /// writes.
     pub restored: u64,

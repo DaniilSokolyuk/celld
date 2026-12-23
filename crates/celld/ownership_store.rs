@@ -236,6 +236,9 @@ pub(crate) struct NodeLogWire {
     pub(crate) claimed_ms: Option<u64>,
 }
 
+/// The log state in the body of a lease write, once the write has a body.
+pub type LogStamp = std::sync::Mutex<Option<celld_logic::log_tier::LogState>>;
+
 pub(crate) fn log_state_from_wire(
     log: &Option<NodeLogWire>,
 ) -> Option<celld_logic::log_tier::LogState> {
@@ -984,7 +987,7 @@ impl BucketOwnership {
         guard: CasGuard,
         record: &NodeLeaseRecord,
         authority_expires_ms: Option<u64>,
-        stamped: &mut Option<celld_logic::log_tier::LogState>,
+        stamped: &LogStamp,
     ) -> Result<LeaseCasOutcome, LeaseCasError> {
         // Both guards below stop the attempt before the transport, so the
         // record in the store is untouched and the core needs no readback
@@ -999,10 +1002,9 @@ impl BucketOwnership {
         // notification below reports THIS seq — the identity of the body
         // that landed — never a re-read of the slot.
         let (log_seq, log) = self.own_log.lock().unwrap().clone();
-        // Report the stamp through the out-parameter, synchronously,
-        // before the first await: a caller that times this future out
-        // still learns what the possibly-landed body carried.
-        *stamped = log_state_from_wire(&log);
+        // Report the stamp before the first await: a caller that gives up on
+        // this future still learns what the possibly-landed body carried.
+        *stamped.lock().unwrap() = log_state_from_wire(&log);
         let body = serde_json::to_vec(&NodeLeaseWire {
             node: record.node.clone(),
             expires_ms: record.expires_ms,
@@ -1053,7 +1055,15 @@ impl BucketOwnership {
         })?;
         match applied {
             Some(etag) => {
-                let _ = self.applied.send((etag.clone(), log_seq));
+                // The answer of an older write can come after that of a newer
+                // one, which must stay confirmed.
+                self.applied.send_if_modified(|applied| {
+                    let newer = log_seq >= applied.1;
+                    if newer {
+                        *applied = (etag.clone(), log_seq);
+                    }
+                    newer
+                });
                 Ok(LeaseCasOutcome::Applied { etag })
             }
             None => Ok(LeaseCasOutcome::Rejected),

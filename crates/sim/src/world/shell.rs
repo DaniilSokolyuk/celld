@@ -4,11 +4,11 @@
 
 use std::collections::VecDeque;
 
-use celld_logic::log_tier::LogState;
-use celld_logic::{Effect, Event, Failure, StopCause, Timer};
+use celld_logic::{Effect, Event, Failure, HaltReason, StopCause, Timer};
 
 use super::bucket::{Fate, StoreReq, STORE_TIMEOUT_MS};
 use super::node_log::LogWork;
+use super::shutdown;
 use super::{Pending, Work, World};
 use crate::store::Load;
 use crate::Mutation;
@@ -79,8 +79,7 @@ impl World {
             } => {
                 // The shell stamps the body with its own log slot when it
                 // writes it, whatever the core believed (`stamped_log_state`).
-                let p = self.machines[node].proc();
-                record.log_state = p.log.is_some().then_some(LogState::Open);
+                record.log_state = self.log_stamp(node);
                 // The lease body carries the node's load, sampled now.
                 let p = self.machines[node].proc();
                 let load = Load {
@@ -131,6 +130,7 @@ impl World {
                         failure,
                         at,
                         applies_after,
+                        ..
                     } => {
                         let result = Err(failure);
                         self.deliver(node, at.max(1), Event::NodeLogRecovered { op, result });
@@ -344,6 +344,12 @@ impl World {
             } => self.release(node, request, channel, result),
             Effect::Halt { reason, .. } => {
                 self.note(|| format!("n{node} halts: {reason:?}"));
+                let generation = shutdown::generation(node, self.machines[node].inc);
+                if reason == HaltReason::NodeLeaseMismatch
+                    && (self.store).wrote_its_lease(&self.machines[node].name, &generation)
+                {
+                    self.checker.fenced_by_itself(self.t, &self.who(node));
+                }
                 self.machines[node].proc_mut().halting = true;
             }
         }

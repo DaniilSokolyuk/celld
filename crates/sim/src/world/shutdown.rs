@@ -155,7 +155,11 @@ impl World {
                     && s.evicting() == 0
                     && s.releasing() == 0
                     && s.adopting() == 0;
-                if drained && self.token_decided(node) && self.last_copies_kept(node) {
+                if drained
+                    && self.token_decided(node)
+                    && self.last_copies_kept(node)
+                    && self.close_log(node)
+                {
                     return self.exit(node, None);
                 }
             }
@@ -178,10 +182,11 @@ impl World {
                 }
             }
             Phase::Closing => {
-                if self.all_uploaded(node) {
+                if self.all_uploaded(node) && self.close_log(node) {
                     // The marker is written only while the node still holds
                     // its lease.
-                    let marker = s
+                    let state = &self.machines[node].proc().state;
+                    let marker = state
                         .node_authoritative()
                         .then(|| generation(node, self.machines[node].inc));
                     return self.exit(node, marker);
@@ -207,8 +212,6 @@ impl World {
         self.note(|| format!("exit {who} (clean reload: {clean})"));
         // Release the drain token whether or not the drain completed.
         self.release_token(node);
-        // The graceful drain point: seal the log if the bucket has it all.
-        self.seal_own_log(node);
         self.machines[node].reload = marker;
         self.crash(node, false);
     }

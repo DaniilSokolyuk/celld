@@ -27,11 +27,13 @@ pub(super) enum Fate {
     /// `response_ms` later.
     Answered { request_ms: u64, response_ms: u64 },
     /// The caller hears `failure` after `at`. With `applies_after`, the
-    /// request still reaches the bucket then; nobody hears its answer.
+    /// request still reaches the bucket then; nobody hears its answer, unless
+    /// it is only `late`: it comes that long after the request applied.
     Failed {
         failure: Failure,
         at: u64,
         applies_after: Option<u64>,
+        late: Option<u64>,
     },
 }
 
@@ -193,12 +195,17 @@ impl World {
                 failure,
                 at,
                 applies_after,
+                late,
             } => {
                 self.stats.store_failures += 1;
                 let work = self.store_failed(node, &req, failure);
                 self.work(node, at.max(1), work);
+                // Only the renewal of a lease goes on after its bound
+                // (`late_lease_answer` in `actor/effects.rs`).
+                let late = late.filter(|_| matches!(req, StoreReq::CasLease { .. }));
+                self.stats.late_renewals += u64::from(late.is_some());
                 match applies_after {
-                    Some(request_ms) => (request_ms, None),
+                    Some(request_ms) => (request_ms, late),
                     None => return,
                 }
             }
@@ -262,6 +269,7 @@ impl World {
         };
         // Too slow: the caller gives up, and the request still applies, late.
         let slow = request_ms + response_ms > timeout;
+        let late = lost.is_none() && slow && request_ms + response_ms <= STORE_TIMEOUT_MS;
         let lost = lost.or(slow.then_some((Failure::Ambiguous, true)));
         match lost {
             None => Fate::Answered {
@@ -275,8 +283,15 @@ impl World {
                     Failure::Ambiguous => timeout,
                 },
                 applies_after: applies.then_some(request_ms),
+                late: late.then_some(response_ms),
             },
         }
+    }
+
+    /// What the shell tells the core of the log state in a lease write.
+    fn reported_stamp(&self, record: &NodeLeaseRecord) -> Option<LogState> {
+        let forgets = self.config.mutation == Some(Mutation::ForgetLogStamp);
+        record.log_state.filter(|_| !forgets)
     }
 
     /// What the caller hears when a call fails.
@@ -296,7 +311,7 @@ impl World {
                 now_ms: 0,
                 now_mono_ms: 0,
                 result: Err(failure),
-                stamped_log_state: record.log_state,
+                stamped_log_state: self.reported_stamp(record),
             }),
             StoreReq::ReadCapacityPeers { op } => core(Event::CapacityPeersRead {
                 op: *op,
@@ -392,8 +407,9 @@ impl World {
                 acks,
             } => {
                 let result = self.store.cas_lease(&guard, &record, load);
-                let opened = matches!(result, LeaseCasOutcome::Applied { .. })
-                    && record.log_state == Some(LogState::Open);
+                let applied = matches!(result, LeaseCasOutcome::Applied { .. });
+                let logged = applied && record.log_state.is_some();
+                let opened = applied && record.log_state == Some(LogState::Open);
                 let acks = acks.filter(|_| opened);
                 if let Some(log_epoch) = acks {
                     self.apply_activation(&record.generation, log_epoch);
@@ -403,9 +419,9 @@ impl World {
                     now_ms: 0,
                     now_mono_ms: 0,
                     result: Ok(result),
-                    stamped_log_state: record.log_state,
+                    stamped_log_state: self.reported_stamp(&record),
                 };
-                match opened {
+                match logged {
                     true => Work::Log(LogWork::LeaseApplied { event, acks }),
                     false => core(event),
                 }
