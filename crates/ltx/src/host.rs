@@ -37,6 +37,10 @@ pub struct HostDirEntry {
 /// The operations on one open injected file.
 pub trait HostFileIo: Send {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Writes `bytes` at `offset`, and leaves the file position behind them.
+    fn write_all_at(&mut self, _offset: u64, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     fn sync_all(&mut self) -> io::Result<()>;
     /// The file's current length, from the open handle (an `fstat`, not a
@@ -61,6 +65,10 @@ pub struct HostFile {
 impl HostFile {
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.inner.write_all(bytes)
+    }
+
+    pub fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all_at(offset, bytes)
     }
 
     pub fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -140,6 +148,12 @@ struct DirectFile {
 #[allow(clippy::disallowed_methods)]
 impl HostFileIo for DirectFile {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        std::io::Write::write_all(&mut self.file, bytes)
+    }
+
+    fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Seek as _;
+        self.file.seek(std::io::SeekFrom::Start(offset))?;
         std::io::Write::write_all(&mut self.file, bytes)
     }
 
