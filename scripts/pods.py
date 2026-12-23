@@ -17,11 +17,18 @@ their addresses. An image has celld as its entry point and is named by its tag:
     scripts/pods.py <run> oom new ready|at-once [times]
     scripts/pods.py <run> files new <limit of open files> <seconds>
 
-A last word `slow` makes each request to S3 take 0.4 s, and one in fifty 3 s."""
+    scripts/pods.py <run> lease new applied|unread|stopping [times]
+
+`lease` holds one renewal of one pod for 3.5 s, or until its next one comes, and then
+applies it: alone, with readbacks that take 3 s as well, or while the pod stops and
+closes its log.
+A last word `slow` makes each request to S3 take 0.4 s, and one in fifty 3 s.
+`slow-leases` holds one in six writes of a node lease for 2.6 to 4 s and then
+applies it, also when its client is gone, and one in six reads of one."""
 import http.client, http.server, json, os, random, resource, socket, subprocess, sys, threading, time, urllib.parse, collections
 
-SLOW = "slow" in sys.argv
-RUN, SCENARIO, ARGS = sys.argv[1], sys.argv[2], [a for a in sys.argv[3:] if a != "slow"]
+SLOW, SLOW_LEASES = "slow" in sys.argv, "slow-leases" in sys.argv
+RUN, SCENARIO, ARGS = sys.argv[1], sys.argv[2], [a for a in sys.argv[3:] if not a.startswith("slow")]
 IMAGES = os.environ.get("PODS_IMAGES", "celld-pods")
 P = f"celld-pods-{RUN}"
 OUT = os.path.join(os.environ.get("PODS_OUT", "target/pods"), RUN)
@@ -59,7 +66,8 @@ CONFIG = json.dumps({"name":"pods","main":"index.js","no_bundle":True,"compatibi
 # ---- the way to S3: one write of a key at a time, a latency, and a switch
 class S3(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    backend = None; refuse_rows = False; latency = 0.02; locks = collections.defaultdict(threading.Lock); refused = 0
+    backend = None; refuse_rows = False; latency = 0.02; locks = collections.defaultdict(threading.Lock); refused = 0; held = 0
+    victim = None; hold = 0; hold_for = 3.5; until_next = False; holding = threading.Event(); next_put = threading.Event(); slow_reads_until = 0
     local = threading.local()
     def log_message(self, *a): pass
     def body(self):
@@ -73,6 +81,14 @@ class S3(http.server.BaseHTTPRequestHandler):
     def go(self):
         body = self.body(); path = urllib.parse.unquote(self.path)
         time.sleep(S3.latency if not SLOW else 3 if random.random() < 0.02 else 0.4)
+        if "/nodes/" in path and "list-type" not in path and self.client_address[0] == S3.victim:
+            if self.command == "PUT" and S3.hold > 0:
+                S3.hold -= 1; S3.held += 1; S3.next_put.clear(); S3.holding.set(); S3.next_put.wait(S3.hold_for if not S3.until_next else 9)
+            elif self.command == "PUT" and not S3.next_put.is_set(): S3.next_put.set(); time.sleep(0.2)
+            elif self.command == "GET" and time.time() < S3.slow_reads_until: S3.held += 1; time.sleep(3)
+        if SLOW_LEASES and "/nodes/" in path and "list-type" not in path and random.random() < 1 / 6:
+            S3.held += 1
+            time.sleep(random.uniform(2.6, 4))
         if S3.refuse_rows and self.command in ("PUT", "POST") and ".ltx" in path:
             S3.refused += 1
             return self.answer(503, [("content-type", "application/xml")], b"<Error><Code>SlowDown</Code><Message>refused by the test</Message></Error>")
@@ -155,6 +171,9 @@ class Pod:
             time.sleep(0.1)
         return True
     def log(self): return docker("logs", self.name, check=False) + subprocess.run(["docker", "logs", self.name], capture_output=True, text=True).stderr
+    def fences(self):  # why the processes of this pod ended themselves
+        with open(f"{OUT}/{self.name}.{self.version}.log") as log:
+            return [line.split("SELF-FENCE: ")[1].split(" — ")[0] for line in log if "SELF-FENCE: " in line]
     def save(self):
         with open(f"{OUT}/{self.name}.{self.version}.log", "w") as f: f.write(self.log())
     def stop(self):    # a pod delete: SIGTERM, 45 s, SIGKILL, and the disk goes
@@ -311,7 +330,10 @@ def rolling():
             stops[f"{now}->{version}"] += [x["took"] for x in s]; say("rollout done", [(x["took"], x["code"], x["notes"]) for x in s], "dark", load.dark[began:])
             now = version; time.sleep(3)
     load.stop()
-    report("rolling", versions=versions, rounds=rounds, crashes=sum(p.crashes for p in pods), stops=stops, **load.result(pair[0]), loss_records=objects("*.loss.json"))
+    for p in pair: p.save()
+    report("rolling", versions=versions, rounds=rounds, crashes=sum(p.crashes for p in pods),
+           replaced=sum(len(s) for s in stops.values()), slow_leases=SLOW_LEASES, held_lease_requests=S3.held,
+           fences=dict(collections.Counter(f"{p.version}: {why}" for p in pods for why in p.fences())), stops=stops, **load.result(pair[0]), loss_records=objects("*.loss.json"))
 def oom():
     """One of the pair is killed by its memory limit and comes back; then the other one is replaced."""
     version, when = ARGS[0], ARGS[1]              # when: ready | at-once
@@ -374,6 +396,34 @@ def files():
            lost=sum(x not in (r["open"] or []) for x in acked) + sum(x not in (r["peer"] or []) for x in peer_acked), doubled=sum((r["open"] or []).count(x) > 1 for x in acked), acked=len(acked) + len(peer_acked),
            stop=stop, log_lines={k: log.count(k) for k in ("accept_failed", "SELF-FENCE", "Too many open files")})
 
+def lease():
+    """The store applies one renewal of a pod after its client gave up."""
+    version, case = ARGS[0], ARGS[1]
+    outcomes = collections.Counter(); stops = []; lost = 0
+    S3.until_next = case == "stopping"
+    for turn in range(int(ARGS[2]) if len(ARGS) > 2 else 5):
+        a, b = Pod(version), Pod(version); a.wait_ready(); b.wait_ready()
+        end = time.time() + 60
+        while "fleet acks enabled" not in a.log() and time.time() < end: time.sleep(0.3)
+        wrote = get(a.ip, f"/?cell=t{turn}&put=row")[0] == 200
+        time.sleep(1); S3.holding.clear(); S3.victim, S3.hold = a.ip, 1
+        # The first renewal of a stop says that the pod leaves. The pod closes its log
+        # while that one is on its way, and the store applies it just before the
+        # write that says so.
+        if case == "stopping": stops.append(a.stop()["took"])
+        else: S3.holding.wait(10)
+        if case == "unread": S3.slow_reads_until = time.time() + 9
+        if case != "stopping":
+            time.sleep(12)
+            alive = docker("inspect", "-f", "{{.State.Running}}", a.name) == "true"
+            a.stop() if alive else a.remove()
+        why = a.fences(); outcomes[why[0] if why else "went on"] += 1; say("turn", turn, why or "went on")
+        S3.hold = 0; S3.slow_reads_until = 0
+        rows = read_cells(b, [f"t{turn}"])[f"t{turn}"] or []
+        lost += wrote and "row" not in rows
+        b.stop()
+    report("lease", version=version, case=case, outcomes=dict(outcomes), held=S3.held, stops=stops, lost=lost)
+
 # ---- a network, S3 and the deployment
 resource.setrlimit(resource.RLIMIT_NOFILE, (65536, 65536))
 NET = f"10.{90 + sum(RUN.encode()) % 100}.{sum(b * (i + 7) for i, b in enumerate(RUN.encode())) % 250}"
@@ -399,7 +449,7 @@ try:
         if r.returncode == 0: break
         say("deploy", r.stdout[-300:], r.stderr[-600:]); time.sleep(2)
     else: raise RuntimeError("no deployment")
-    {"rows24": rows24, "rolling": rolling, "oom": oom, "files": files}[SCENARIO]()
+    {"rows24": rows24, "rolling": rolling, "oom": oom, "files": files, "lease": lease}[SCENARIO]()
 finally:
     for p in pods:
         if not p.gone:
