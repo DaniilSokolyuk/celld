@@ -60,8 +60,13 @@ impl Shell {
     /// A shell whose node holds a live lease, and so has begun confirming
     /// the cells on its disk: the `ReadLocalCells` effect waits in the inbox.
     pub fn leased(config: Config) -> Self {
+        Self::leased_as("node", config)
+    }
+
+    /// [`Shell::leased`] for one of several nodes.
+    pub fn leased_as(node: &str, config: Config) -> Self {
         let mut shell = Self {
-            state: State::new("node", config),
+            state: State::new(node, config),
             ..Self::new(config)
         };
         let now = shell.now;
