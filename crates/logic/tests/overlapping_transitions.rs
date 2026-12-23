@@ -576,3 +576,112 @@ fn an_alarm_that_no_entry_covers_takes_the_cell_back_from_its_eviction() {
         Some(Phase::Resident { .. })
     ));
 }
+
+/// The drain reserves "b" and fails the output that it still waits for. That
+/// ends the last work of "b", and makes room for the cell that waits for a
+/// place: "a" is evicted. The drain had "a" on its list too, and reserved it a
+/// second time. A reservation of a cell that has left never ends, and the
+/// process waits for the last one before it exits.
+#[test]
+fn a_drain_reserves_no_cell_that_left_while_it_reserved_another() {
+    let mut shell = Shell::new(Config {
+        max_resident: 2,
+        max_evictions: 2,
+        max_releases: 2,
+        ..config()
+    });
+    let a = shell.request("a");
+    let b = shell.request("b");
+    let alarm = |covered, now| Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: wake::AlarmSnapshot::without_wake(Some(now as i64 + 60_000)),
+        covered,
+        now_ms: now,
+        now_mono_ms: now,
+    };
+    let now = shell.now;
+    shell.send(alarm(false, now));
+    shell.finish(a);
+    // "c" finds no room, and nothing can go: "b" works, and no wake entry
+    // names the alarm of "a" yet.
+    shell.request("c");
+    shell.send(Event::OutputAt {
+        request: b,
+        channel: Channel::Response,
+        position: Some(1),
+        observed: None,
+        epoch: None,
+        now_mono_ms: now,
+    });
+    shell.finish(b);
+    shell.send(alarm(true, now));
+    assert_eq!(shell.state.handoffs_in_flight(), 0);
+
+    shell.send(Event::ReleaseAll);
+
+    for cell in ["a", "b"] {
+        shell.finish_eviction(cell);
+    }
+    assert_eq!(shell.state.quiescing(), 0);
+}
+
+/// A reload in place that finds two live epochs of a cell on the disk goes on
+/// with the newest one. Both took a place, and the place of the one that lost
+/// its entry never came back.
+#[test]
+fn a_reload_resumes_one_epoch_of_a_cell() {
+    let mut shell = Shell::new(config());
+    let now = shell.now;
+    shell.send(Event::StartNodeLease {
+        now_ms: now,
+        now_mono_ms: now,
+        spec: NodeLeaseSpec {
+            addr: "node:8081".into(),
+            peer_protocol: 1,
+            generation: "new".into(),
+            resume_generation: Some("old".into()),
+            ttl_ms: 30_000,
+        },
+    });
+    let op = shell.expect("a self lease read", |effect| match effect {
+        Effect::ReadSelfNodeLease { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::SelfNodeLeaseRead {
+        op,
+        now_ms: now,
+        now_mono_ms: now,
+        result: Ok(Some(NodeLeaseRecord {
+            node: "node".into(),
+            addr: "node:8081".into(),
+            expires_ms: now + 30_000,
+            peer_protocol: 1,
+            generation: "old".into(),
+            log_state: None,
+            etag: "e1".into(),
+        })),
+    });
+    let op = shell.expect("a lease write", |effect| match effect {
+        Effect::CasNodeLease { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::NodeLeaseCasCompleted {
+        op,
+        now_ms: now,
+        now_mono_ms: now,
+        result: Ok(LeaseCasOutcome::Applied { etag: "e2".into() }),
+        stamped_log_state: None,
+    });
+
+    shell.local_cells(&[("a", 6), ("a", 7), ("b", 3)]);
+
+    let restored: Vec<_> = (shell.inbox.iter())
+        .filter_map(|effect| match effect {
+            Effect::Restore { cell, spec, .. } => Some((cell.as_str(), spec.epoch)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored, [("a", 7), ("b", 3)]);
+    shell.settle();
+    assert_eq!(shell.state.occupied(), 2);
+}

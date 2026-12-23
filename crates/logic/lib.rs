@@ -2225,7 +2225,16 @@ impl State {
         // A preserved eviction copy is not a resumable epoch.
         cells.retain(|cell| cell.live);
         cells.sort();
-        cells.dedup();
+        // One cell can have more than one live epoch on the disk. The newest is
+        // the one that this node claimed last; two entries of one cell would
+        // take two places, and give one back.
+        cells.dedup_by(|later, kept| {
+            let same = later.id == kept.id;
+            if same {
+                kept.epoch = later.epoch;
+            }
+            same
+        });
         if cells.len() > self.config.max_resident || !self.cells.is_empty() {
             self.resuming = false;
             return;
@@ -6222,8 +6231,15 @@ impl State {
             },
         );
         for (id, _, _, _, _) in residents {
+            // A step for one cell can evict another one, because the end of its
+            // outputs makes room for a cell that waits. That one is on its way
+            // already, and a second reservation would never end.
+            in_flight = self.handoffs_in_flight();
             if in_flight >= self.config.max_releases {
                 return;
+            }
+            if !matches!(self.phase(&id), Some(Phase::Resident { .. })) {
+                continue;
             }
             let requests = self
                 .active_requests
@@ -6246,9 +6262,9 @@ impl State {
                 alarm,
                 keep_hibernatable: false,
             });
-            in_flight += 1;
             let _ = self.begin_eviction(&id, true, effects);
         }
+        in_flight = self.handoffs_in_flight();
         // A cell evicted before the drain kept its record on this node --
         // a sticky eviction, hibernation, or a release whose write failed
         // -- so a later request could resume locally. On a leaving node
