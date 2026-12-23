@@ -532,3 +532,47 @@ fn a_release_during_a_drain_counts_against_the_release_bound() {
 
     assert_eq!(shell.state.handoffs_in_flight(), 1);
 }
+
+/// Work that outlived its request sets an alarm, and its report comes after
+/// the proof of the eviction. No wake entry names the alarm yet.
+#[test]
+fn an_alarm_that_no_entry_covers_takes_the_cell_back_from_its_eviction() {
+    let mut shell = Shell::new(config());
+    let request = shell.request("a");
+    shell.finish(request);
+    shell.send(Event::Evict { cell: "a".into() });
+    let proof = shell.expect("an eviction proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Ok(()),
+    });
+    let stop = shell.expect("the eviction stop", |effect| match effect {
+        Effect::StopRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+
+    let now = shell.tick(1);
+    let observed = |covered| Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: wake::AlarmSnapshot::without_wake(Some(now as i64 + 5_000)),
+        covered,
+        now_ms: now,
+        now_mono_ms: now,
+    };
+    shell.send(observed(false));
+
+    let abandoned = shell.expect("the eviction to be abandoned", |effect| match effect {
+        Effect::AbandonEvictionStop { op, .. } => Some(*op),
+        _ => None,
+    });
+    assert_eq!(abandoned, stop);
+    shell.send(Event::RuntimeStopCancelled { op: stop });
+    shell.settle();
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Resident { .. })
+    ));
+}
