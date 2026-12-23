@@ -2269,6 +2269,7 @@ pub struct WorkerIsolate {
     /// cell, which is most of what sharing an isolate saves.
     realm: Realm,
     original_heap_limit: usize,
+    heap: Arc<HeapLimitState>,
     compat: Compat,
     /// Identity used to reclaim every dynamic Worker this isolate created.
     /// Named Worker Loader identity lives in this isolate's JavaScript heap,
@@ -2422,6 +2423,11 @@ const V8_HEAP_EMERGENCY_BYTES: usize = 16 * 1024 * 1024;
 /// fires once it no longer does.
 const HEAP_ADMISSION_SHARE: f64 = 0.9;
 
+/// Share of the heap limit from which an isolate takes no new cell and is the
+/// last choice for a request. Under `HEAP_RECOVERY_SHARE`, so that the cells
+/// that are there keep room to grow.
+const HEAP_PLACEMENT_SHARE: f64 = 0.6;
+
 /// Share of the heap limit under which a condemned isolate is condemned no
 /// more. Under `HEAP_ADMISSION_SHARE` by enough that recovery does not
 /// immediately re-admit into a heap that is about to fail again.
@@ -2433,8 +2439,10 @@ const HEAP_RECOVERY_SHARE: f64 = 0.75;
 /// condemned isolate on collecting than on serving.
 const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
 
-struct HeapLimitState {
+pub(crate) struct HeapLimitState {
     excessively_exceeded: AtomicBool,
+    /// What was in use at the end of the last turn, garbage included.
+    used: AtomicUsize,
     /// The limit V8 gave this isolate, before any emergency extension.
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
@@ -2447,6 +2455,12 @@ struct HeapLimitState {
 }
 
 impl HeapLimitState {
+    /// Whether placement prefers another isolate.
+    pub(crate) fn crowded(&self) -> bool {
+        self.excessively_exceeded.load(Ordering::Relaxed)
+            || self.used.load(Ordering::Relaxed) as f64 >= self.limit as f64 * HEAP_PLACEMENT_SHARE
+    }
+
     /// Whether a condemned isolate can pay for another forced collection.
     ///
     /// Rate-limited rather than once for each condemnation: the load can
@@ -4270,6 +4284,20 @@ pub struct HeapBytes {
 }
 
 impl Worker {
+    pub(crate) fn heap_gauge(&self) -> Option<Arc<HeapLimitState>> {
+        Some(self.inner.as_ref()?.heap.clone())
+    }
+
+    /// Note the heap use for placement. The caller holds the permit of this
+    /// worker, as for a turn, so the lock is free.
+    pub(crate) fn record_heap_use(&self) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        let used = inner.isolate.lock().get_heap_statistics().used_heap_size();
+        inner.heap.used.store(used, Ordering::Relaxed);
+    }
+
     /// The heap V8 reports for this isolate. Takes the isolate lock, so the
     /// caller must hold the pool's permit for this worker, exactly as a turn
     /// does; `None` once the isolate has been freed.
@@ -5965,6 +5993,7 @@ impl Worker {
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState {
             excessively_exceeded: AtomicBool::new(false),
+            used: AtomicUsize::new(0),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
             #[cfg(celld_internal_tests)]
@@ -5981,7 +6010,7 @@ impl Worker {
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
-        isolate.set_slot(heap_limit_state);
+        isolate.set_slot(heap_limit_state.clone());
         isolate.set_slot(runtime_state.clone());
         isolate.set_slot(Arc::new(ModuleRegistry::default()));
         isolate.set_slot(loader_owner.clone());
@@ -6259,6 +6288,7 @@ impl Worker {
                 runtime_state,
                 realm: Realm { context, fetch },
                 original_heap_limit,
+                heap: heap_limit_state,
                 compat,
                 loader_owner,
                 cells: storage::Cells::default(),
