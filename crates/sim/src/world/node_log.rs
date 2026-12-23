@@ -43,7 +43,7 @@
 //!   come back; once all are conclusively gone, it declares a bounded loss,
 //!   as production does. Both decide with `log_tier::fold_verdict` (`fold`).
 //!   A booting process answers for its disk while it waits for its own
-//!   predecessor (`recover_with_follower_listener`).
+//!   predecessor (`RecoveryListener`).
 //! - A member that fails an append degrades the shipper, which reopens the
 //!   log at the next log epoch with a new ensemble (`ensemble`). A joiner
 //!   holds only the rows from where the old epoch's shipping stopped, and a

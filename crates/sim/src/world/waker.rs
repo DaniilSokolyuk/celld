@@ -1,4 +1,4 @@
-//! The wake loops (`wake::run_periodic`): every second each process runs a
+//! The wake loops (`wake::run_scans`): every second each process runs a
 //! due scan and a cleanup pass over the bucket's wake entries, and the
 //! advisory waker role decides which one of them speaks for the fleet.
 //!
