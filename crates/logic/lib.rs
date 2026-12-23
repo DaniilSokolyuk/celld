@@ -3272,6 +3272,23 @@ impl State {
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
             }
         }
+        // Work that outlived its request can set an alarm after the eviction
+        // asked for its proof, and the report of that alarm comes after the
+        // proof. No wake entry names the alarm yet, so the cell goes on as it
+        // does for a request. A drain has nowhere to put it back.
+        if let Phase::Cleaning {
+            op,
+            cause: StopCause::Evict { .. },
+            ..
+        } = cell.phase
+        {
+            if at_ms.is_some() && !covered && !self.draining {
+                effects.push(Effect::AbandonEvictionStop {
+                    op,
+                    cell: id.to_string(),
+                });
+            }
+        }
         // Runtime observations can arrive before `AlarmFinished`. The alarm
         // handler removes its row before its consuming write is durable, so a
         // direct `None` must not replace `Firing` and delete the wake entry.
