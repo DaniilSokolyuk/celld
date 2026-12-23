@@ -69,6 +69,18 @@ pub trait LogTransport: Send + Sync + 'static {
         Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
     >;
 
+    /// Whether a node answers at its address, within `deadline`. A test
+    /// transport reaches everybody unless it says otherwise.
+    fn answers<'a>(
+        &'a self,
+        node: &'a str,
+        addr: &'a str,
+        deadline: std::time::Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        let _ = (node, addr, deadline);
+        Box::pin(async { true })
+    }
+
     /// Open one long-lived ordered byte stream to a member
     /// (the ordered-transport design). The default refuses, so
     /// every test transport keeps its request-shaped world unless a test
@@ -281,6 +293,12 @@ where
 /// ensemble keeps acknowledging on fewer (`NodeLogManager::healthy`), and
 /// `maintain` grows it back to this width when peers allow.
 const RECRUIT_FOLLOWERS: usize = 2;
+
+/// How long a node may take to answer before it is recruited.
+const RECRUIT_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+/// How many pairs of candidates one pass asks. A pass that finds nobody leaves
+/// the posture at the bucket, and the next one asks again.
+const RECRUIT_ROUNDS: usize = 4;
 
 /// Concurrent per-cell upload lanes during node-log recovery. The
 /// sequential version cost ~47 s for 180 entries on the lab fleet; more
@@ -2727,6 +2745,17 @@ impl LogTransport for SignedPeerTransport {
             }
             crate::peer_auth::validate_response(response.headers())?;
             Ok(response.bytes().await?)
+        })
+    }
+
+    fn answers<'a>(
+        &'a self,
+        node: &'a str,
+        addr: &'a str,
+        deadline: std::time::Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            crate::peer_probe::answers(&self.http, &self.auth, node, addr, deadline).await
         })
     }
 
@@ -6455,6 +6484,42 @@ impl NodeLogManager {
         );
     }
 
+    /// The first `RECRUIT_FOLLOWERS` of the candidates that answer.
+    ///
+    /// A lease says that a node lived a moment ago, not that it can be reached.
+    /// The host of a node that was removed answers nothing, not even a refusal,
+    /// and neither does one that the network does not let through yet. As a
+    /// follower such a node holds every write until its first append runs into
+    /// the backstop: the bucket proves them meanwhile, one flush of a bundle at
+    /// a time. Without a follower each write is proven at once by its own PUT.
+    async fn reachable(&self, candidates: Vec<Member>) -> Vec<Member> {
+        let current: BTreeSet<String> = {
+            let inner = self.inner.lock().unwrap();
+            (inner.iter().filter(|shipper| shipper.is_active()))
+                .flat_map(|shipper| shipper.members.iter().map(|member| member.node.clone()))
+                .collect()
+        };
+        let mut members = Vec::new();
+        for some in candidates.chunks(RECRUIT_FOLLOWERS).take(RECRUIT_ROUNDS) {
+            let answers = futures_util::future::join_all(some.iter().map(|member| async {
+                // The lane of a member at work judges it.
+                let answers = current.contains(&member.node)
+                    || self
+                        .transport
+                        .answers(&member.node, &member.addr, RECRUIT_ANSWER)
+                        .await;
+                answers.then(|| member.clone())
+            }))
+            .await;
+            members.extend(answers.into_iter().flatten());
+            if members.len() >= RECRUIT_FOLLOWERS {
+                members.truncate(RECRUIT_FOLLOWERS);
+                break;
+            }
+        }
+        members
+    }
+
     /// One ensemble-maintenance pass: if the shipper is absent, degraded,
     /// or under-strength while better peers exist, rebuild it. The order is
     /// the model's reconfiguration discipline, enforced against live
@@ -6517,22 +6582,24 @@ impl NodeLogManager {
             .filter(|peer| peer.expires_ms > now)
             .map(|peer| (peer.node.clone(), peer.addr.clone()))
             .collect();
-        let members: Vec<Member> = peers
+        let candidates: Vec<Member> = peers
             .into_iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
+            // A node that leaves is gone before its lease is.
+            .filter(|peer| !peer.draining)
             // Only a follower that cannot serve appends at all sits out a
             // term. A gray one is recruitable again at once, because the
             // latency rule can judge it again and the swap rate cap is what
             // bounds flapping.
             .filter(|peer| !self.health.lock().unwrap().quarantined(&peer.node, mono))
-            // Replication factor and the in-sync floor are separate numbers:
-            // recruit to the target, serve on one.
-            .take(RECRUIT_FOLLOWERS)
             .map(|peer| Member {
                 node: peer.node,
                 addr: peer.addr,
             })
             .collect();
+        // Replication factor and the in-sync floor are separate numbers:
+        // recruit to the target, serve on one.
+        let members = self.reachable(candidates).await;
         // Peer discovery is intentionally outside the transition guard.
         // Recheck the lifecycle after that await, then keep the snapshot,
         // publication, and successor installation in one critical section.

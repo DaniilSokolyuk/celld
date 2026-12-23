@@ -920,6 +920,46 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
     });
 }
 
+/// The host of a removed node answers nothing until its lease is over, and a
+/// node that starts in that time must not take it for a follower.
+#[test]
+fn a_node_that_does_not_answer_is_no_follower() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        // The lease and the backstop leave the time for a write to be held.
+        let env = [("CELLD_LOG_EVICT_BACKSTOP_MS", "8000")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let gone = start("gone").await;
+        let pid = gone.child.id().unwrap().to_string();
+        let signal = |how: &'static str| {
+            let pid = pid.clone();
+            async move {
+                let done = Command::new("kill").args([how, &pid]).status().await;
+                assert!(done.unwrap().success());
+            }
+        };
+        // It stays, with its lease and its port, and answers nothing.
+        signal("-STOP").await;
+        let node = start("node").await;
+        let began = Instant::now();
+        let mut slowest = Duration::ZERO;
+        while began.elapsed() < Duration::from_secs(6) {
+            let wrote = Instant::now();
+            let reply = node.get("/0?put=a").await.unwrap();
+            assert_eq!(reply.0, 200, "{}", reply.1);
+            slowest = slowest.max(wrote.elapsed());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(slowest < Duration::from_millis(1500), "{slowest:?}");
+
+        // It answers again, and the pair works as before.
+        signal("-CONT").await;
+        node.wait_for("fleet acks enabled").await;
+        assert_eq!(node.get("/0?put=b").await.unwrap().0, 200);
+    });
+}
+
 /// Write to every cell through `leader` while the bucket takes no rows, so
 /// that each write is in the log of `leader` and on its follower alone. The
 /// bucket is no proof here, so only a success is a promise.
