@@ -544,6 +544,19 @@ enum LossCause {
     Fold,
 }
 
+/// The file in the data directory that holds the [`FollowerWait`].
+const FOLLOWER_WAIT_FILE: &str = "follower-wait.json";
+
+/// How long earlier starts of this node ran while the log of its predecessor
+/// `session` waited for a follower. A supervisor or a probe can kill each of
+/// them before the grace is over. Without this the grace would start again
+/// every time, and a node whose follower is gone for good would never run.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct FollowerWait {
+    session: String,
+    waited_ms: u64,
+}
+
 /// Has a member's lease record been expired, or absent, for the whole grace?
 /// The grace counts from the expiry, but not from before `from_ms`: nobody
 /// could see the member then. The caller knows since when an absent record is
@@ -4127,6 +4140,10 @@ pub struct NodeLogManager {
     /// When this process began, in wall-clock milliseconds. Before it, this
     /// node was down and could not see whether a follower was up.
     started_ms: u64,
+    /// Where the wait for the followers of the predecessor is kept.
+    follower_wait_file: Option<PathBuf>,
+    /// The wait of the earlier starts, once the predecessor is known.
+    follower_wait: std::sync::OnceLock<FollowerWait>,
     bucket: Arc<Bucket>,
     ownership: Arc<crate::ownership_store::BucketOwnership>,
     ltx: Arc<crate::ltx_repl::LtxRepl>,
@@ -4668,6 +4685,8 @@ impl NodeLogManager {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
             started_ms: crate::ownership_store::now_ms(),
+            follower_wait_file: None,
+            follower_wait: std::sync::OnceLock::new(),
             live_log,
             bucket,
             ownership,
@@ -4729,6 +4748,7 @@ impl NodeLogManager {
                     == log_tier::TakeoverGate::RecoverFirst
             {
                 info!(session, "recovering a predecessor session's node log");
+                self.load_follower_wait(&session).await;
                 self.recover_as(&session, RecoverMode::Boot).await?;
             }
         } else if self.bucket.get(&lease_key(&self.node)).await?.is_none() {
@@ -5452,7 +5472,7 @@ impl NodeLogManager {
             // process that is older than the grace saw the member absent for
             // all of it. The boot tries again for longer than the grace, and
             // meanwhile answers for its own fragments.
-            let from_ms = self.started_ms;
+            let from_ms = self.started_ms.saturating_sub(self.earlier_wait_ms(dead));
             // A member without a lease record has no expiry to count from:
             // the dead-node sweep deletes the record of a node that never
             // opened a log, and a replaced pod never writes it again. Its
@@ -6016,6 +6036,79 @@ impl NodeLogManager {
     /// is ordinary dead-session recovery under other keys.
     pub async fn recover_self(&self) -> anyhow::Result<()> {
         self.ensure_predecessors_recovered().await
+    }
+
+    /// Keep the wait for the followers of a predecessor in `data_dir`.
+    pub fn with_follower_wait_in(mut self, data_dir: &std::path::Path) -> Self {
+        self.follower_wait_file = Some(data_dir.join(FOLLOWER_WAIT_FILE));
+        self
+    }
+
+    /// Run the recovery of the boot, its retries and the pauses between them,
+    /// and write down every second how long it has waited.
+    pub async fn remember_follower_wait<T>(&self, boot: impl std::future::Future<Output = T>) -> T {
+        tokio::pin!(boot);
+        loop {
+            crate::asyncrt::select_biased! {
+                "a boot that ends with the tick needs no later note of its wait";
+                output = &mut boot => return output,
+                _ = crate::asyncrt::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+            self.save_follower_wait().await;
+        }
+    }
+
+    /// How long earlier starts of this node waited for the followers of `dead`.
+    fn earlier_wait_ms(&self, dead: &str) -> u64 {
+        self.follower_wait
+            .get()
+            .filter(|wait| wait.session == dead)
+            .map_or(0, |wait| wait.waited_ms)
+    }
+
+    /// A file that is absent, damaged or about another session counts as no
+    /// wait, which only makes this one longer.
+    #[allow(clippy::disallowed_methods)] // The data directory of a real node.
+    async fn load_follower_wait(&self, session: &str) {
+        let Some(path) = self.follower_wait_file.clone() else {
+            return;
+        };
+        if self.follower_wait.get().is_some() {
+            return;
+        }
+        let bytes = crate::asyncrt::blocking(move || std::fs::read(path)).await;
+        let wait = bytes
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<FollowerWait>(&bytes.ok()?).ok())
+            .filter(|wait| wait.session == session)
+            .unwrap_or(FollowerWait {
+                session: session.to_string(),
+                waited_ms: 0,
+            });
+        let _ = self.follower_wait.set(wait);
+    }
+
+    #[allow(clippy::disallowed_methods)] // The data directory of a real node.
+    async fn save_follower_wait(&self) {
+        let (Some(path), Some(earlier)) = (&self.follower_wait_file, self.follower_wait.get())
+        else {
+            return;
+        };
+        let here_ms = crate::ownership_store::now_ms().saturating_sub(self.started_ms);
+        let wait = FollowerWait {
+            waited_ms: earlier.waited_ms.saturating_add(here_ms),
+            ..earlier.clone()
+        };
+        let path = path.clone();
+        let written = crate::asyncrt::blocking(move || {
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_vec(&wait)?)?;
+            std::fs::rename(&tmp, &path)
+        })
+        .await;
+        if let Ok(Err(error)) = written {
+            warn!(%error, "cannot write down the wait for a follower; a restart starts it again");
+        }
     }
 
     /// Is the fleet tier serving acknowledgements?
