@@ -283,6 +283,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     || lowered == "upgrade"
                     || lowered == "connection"
                     || lowered == "sec-websocket-accept"
+                    || is_peer_mark(&lowered)
                 {
                     continue;
                 }
