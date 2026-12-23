@@ -6,6 +6,7 @@
 //! path.
 use crate::asyncrt;
 use crate::engine_api::WsTarget;
+pub use crate::ws_memory::{WsLimit, WsReceiver, WsSender};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -575,16 +576,16 @@ pub struct FacetSocket {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct WsRegistry {
-    pub(crate) outputs: HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
+    pub(crate) outputs: HashMap<u64, WsSender>,
     pub metadata: HashMap<u64, WsMeta>,
     pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
 }
 impl WsRegistry {
     #[doc(hidden)]
-    pub fn register(&mut self, id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+    pub fn register(&mut self, id: u64, tx: WsSender) {
         if let Some(meta) = self.metadata.get_mut(&id) {
             for pending in meta.pending.drain(..) {
-                let _ = tx.send(pending);
+                tx.send(pending);
             }
         }
         self.outputs.insert(id, tx);
@@ -603,7 +604,7 @@ impl WsRegistry {
     pub fn emit(&mut self, id: u64, out: WsOut) {
         if let Some(tx) = self.outputs.get(&id) {
             tracing::debug!(ws_id = id, "queued outbound WebSocket frame");
-            let _ = tx.send(out);
+            tx.send(out);
         } else if let Some(meta) = self.metadata.get_mut(&id) {
             tracing::debug!(ws_id = id, "buffered pre-upgrade WebSocket frame");
             meta.pending.push(out);
@@ -629,6 +630,7 @@ pub(crate) struct WebSocketService {
     next_id: AtomicU64,
     auto_responses: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
     pull: Arc<WsPullRegistry>,
+    ledger: Arc<crate::ws_memory::WsLedger>,
     flush: Arc<WsFlushState>,
 }
 
@@ -640,6 +642,7 @@ impl Default for WebSocketService {
             next_id: AtomicU64::new(1),
             auto_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pull: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            ledger: crate::ws_memory::WsLedger::new(crate::machine::socket_memory_bytes()),
             flush: Arc::new(WsFlushState::default()),
         }
     }
@@ -776,12 +779,7 @@ pub(crate) fn ws_release_unanswered(id: u64, scope: &str) {
 /// backend that has no facet call to record it.
 #[cfg(celld_internal_tests)]
 #[doc(hidden)]
-pub fn ws_register_facet_for_test(
-    id: u64,
-    scope: &str,
-    facet: FacetSocket,
-    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
-) {
+pub fn ws_register_facet_for_test(id: u64, scope: &str, facet: FacetSocket, tx: WsSender) {
     ws_register_hibernatable_for_test(id, scope, tx);
     ws_attach_facet(id, scope, facet);
 }
@@ -792,17 +790,35 @@ pub fn ws_next_id() -> u64 {
         .next_id
         .fetch_add(1, Ordering::Relaxed)
 }
-pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+/// The queue of the frames for the peer of the socket `id`, within the limits of
+/// [`crate::ws_memory`]. The sender is for [`ws_register`].
+pub fn ws_queue(id: u64, scope: &str) -> (WsSender, WsReceiver) {
+    asyncrt::services().websockets().ledger.queue(id, scope)
+}
+
+/// Whether no frame for the socket can go out any more: a limit ended it, or it
+/// is closed. Such a frame should not wait for the output gate either. An
+/// application that goes on sending would fill the memory there.
+pub(crate) fn ws_is_over(id: u64) -> bool {
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    match registry.outputs.get(&id) {
+        Some(output) => output.is_over(),
+        None if registry.metadata.contains_key(&id) => false,
+        None => {
+            tracing::warn!(ws_id = id, "dropped a frame for a closed WebSocket");
+            true
+        }
+    }
+}
+
+pub fn ws_register(id: u64, tx: WsSender) {
     ws_registry().lock().unwrap().register(id, tx);
 }
 
 /// Install one hibernatable socket through a cfg-gated execution backend.
 #[cfg(celld_internal_tests)]
-pub(crate) fn ws_register_hibernatable_for_test(
-    id: u64,
-    scope: &str,
-    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
-) {
+pub(crate) fn ws_register_hibernatable_for_test(id: u64, scope: &str, tx: WsSender) {
     let registry = ws_registry();
     let mut registry = registry.lock().unwrap();
     registry.register(id, tx);
