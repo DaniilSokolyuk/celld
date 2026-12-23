@@ -468,6 +468,9 @@ pub enum Message {
     /// The log tier changed the folded log object the next lease write
     /// must carry (lease-fold): renew now so the change becomes durable.
     NudgeNodeLease,
+    /// The process has been told to stop. Its lease says so from now on, also
+    /// while it still waits for its turn to hand its cells away.
+    Leaving,
     /// Stop new internal routing while a clean same-node reload drains. The
     /// request shell has already stopped admission; this closes wake and
     /// service paths that do not pass through the HTTP gate.
@@ -2089,6 +2092,8 @@ pub struct Actor {
     /// Debug builds keep it. Release builds rely on the deterministic model,
     /// because this full-table scan is too expensive for production traffic.
     validate_invariants: bool,
+    /// Set for good by `Message::Leaving`.
+    leaving: bool,
     /// Keep a sample for `/state` even without a bucket to publish it to.
     live_load: Arc<crate::ownership_store::LiveLoad>,
     /// The shed reason last reported to the log, so a latch that holds for
@@ -2767,6 +2772,7 @@ impl Actor {
             publishes: 0,
             stops: 0,
             lease_spec,
+            leaving: false,
             live_load,
             logged_shed_reason: None,
             validate_invariants: cfg!(debug_assertions),
@@ -2894,7 +2900,7 @@ impl Actor {
         live.restoring
             .store(self.state.activation_backlog() as u64, Ordering::Relaxed);
         live.draining
-            .store(self.state.draining(), Ordering::Relaxed);
+            .store(self.leaving || self.state.draining(), Ordering::Relaxed);
         live.store_sample(metrics);
     }
 
@@ -3186,6 +3192,17 @@ impl Actor {
                         cell,
                         alarm,
                         covered,
+                        now_ms: now_ms(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    },
+                    out,
+                );
+            }
+            Message::Leaving => {
+                self.leaving = true;
+                self.live_load.draining.store(true, Ordering::Relaxed);
+                self.drive(
+                    Event::NudgeNodeLease {
                         now_ms: now_ms(),
                         now_mono_ms: crate::asyncrt::mono_ms(),
                     },

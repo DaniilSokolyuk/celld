@@ -5013,6 +5013,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // cells outside the current batch must remain reachable during handoff.
     app.draining
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = app.tx.send(Message::Leaving);
     let stall_window = std::time::Duration::from_millis(drain_ms);
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before

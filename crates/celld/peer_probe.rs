@@ -107,6 +107,29 @@ pub fn respond(node: &str, advertise: &str, challenge: &str) -> anyhow::Result<P
         .respond(node, advertise, challenge)
 }
 
+/// Whether `node` itself answers at `addr`, within `deadline`. A request is
+/// signed for one node, so another one at the same address refuses it.
+pub(crate) async fn answers(
+    client: &reqwest::Client,
+    auth: &crate::peer_auth::PeerAuth,
+    node: &str,
+    addr: &str,
+    deadline: std::time::Duration,
+) -> bool {
+    let path = "/peer/probe";
+    let request = client
+        .get(format!("http://{addr}{path}"))
+        .timeout(deadline)
+        .header("x-cells-probe-challenge", random_challenge());
+    let Ok(request) = auth.sign(request, "GET", path, &[], node) else {
+        return false;
+    };
+    request
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
+
 pub(crate) async fn probe(
     client: &reqwest::Client,
     node: &crate::ownership_store::NodeLeaseWire,
