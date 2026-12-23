@@ -970,6 +970,62 @@ pub fn open_with_fault_vfs_for_test(scope: &str, path: &str) -> anyhow::Result<(
     )
 }
 
+/// Keep the text of a REAL as every cell so far has stored it.
+///
+/// SQLite before 3.52 wrote 15 significant digits, and 17 since: `0.1 + 0.2`
+/// becomes `0.30000000000000004` and no longer `0.3`. An index or a generated
+/// column over such a text then holds keys that the expression does not
+/// produce any more. A lookup misses the row, and a node of the version before
+/// answers its UPDATE with "database disk image is malformed". Two versions
+/// serve one bucket during each deployment and after a rollback.
+///
+/// SQLite 3.55 ignores this option, so a move to it needs an answer for these
+/// indexes first. The test below fails then.
+fn keep_real_text(connection: &Connection) -> anyhow::Result<()> {
+    const DIGITS: std::ffi::c_int = 15;
+    let mut digits: std::ffi::c_int = 0;
+    // SAFETY: the connection is live, and the option takes an int and a
+    // pointer to an int. No statement has run on the connection yet.
+    let result = unsafe {
+        rusqlite::ffi::sqlite3_db_config(
+            connection.handle(),
+            rusqlite::ffi::SQLITE_DBCONFIG_FP_DIGITS,
+            DIGITS,
+            &mut digits as *mut std::ffi::c_int,
+        )
+    };
+    anyhow::ensure!(
+        result == rusqlite::ffi::SQLITE_OK && digits == DIGITS,
+        "failed to set the digits of a REAL as text"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod real_text_tests {
+    use super::*;
+
+    /// The key that SQLite 3.45 wrote into an index over `CAST(n AS TEXT)`.
+    #[test]
+    fn the_text_of_a_real_keeps_its_15_digits() {
+        let scope = "real-text";
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cell.db");
+        let cells = Cells::default();
+        let _installed = cells.install();
+        open(scope, path.to_str().unwrap()).unwrap();
+        let text = with(scope, |connection| {
+            connection
+                .query_row("SELECT CAST(0.1 + 0.2 AS TEXT)", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap()
+        });
+        assert_eq!(text.as_deref(), Some("0.3"));
+        close(scope);
+    }
+}
+
 fn finish_open(
     scope: &str,
     mut c: Connection,
@@ -999,6 +1055,7 @@ fn finish_open(
         result == rusqlite::ffi::SQLITE_OK,
         "failed to disable SQLite lookaside"
     );
+    keep_real_text(&c)?;
     if sqlite_vec {
         register_vec0_extension(&c)?;
     }
