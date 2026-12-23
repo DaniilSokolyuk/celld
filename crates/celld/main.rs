@@ -789,34 +789,32 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
 /// cron trigger fire once too. Boot and adoption both come through here, so
 /// a schedule change arrives with the deployment that carries it.
 fn spawn_cron_arm(app: AppHandle) {
-    let Some(cell) = app.runtime.as_ref().and_then(|runtime| runtime.cron_cell()) else {
+    let Some(runtime) = app.runtime.clone() else {
         return;
     };
+    let generation = runtime.generation();
+    let Some(cell) = generation.cron_cell() else {
+        return;
+    };
+    let generation = generation.id();
     tokio::spawn(async move {
-        // Routing needs node authority, exactly as the wake scan does.
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        while !app.healthy().await {
-            if Instant::now() >= deadline {
-                tracing::warn!(cell, "cron schedule not armed: no node authority");
-                return;
+        // Nothing else arms a schedule that is new, so this goes on until the
+        // cell has answered or another deployment is there, which arms its own.
+        let mut delay = std::time::Duration::from_millis(500);
+        while runtime.generation().id() == generation {
+            // Routing needs node authority, exactly as the wake scan does.
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            while !app.healthy().await && Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        // A failed arm leaves the schedule silent until the next adoption,
-        // so retry rather than log once. The backoff is bounded because a
-        // fleet that cannot route for a minute has a larger problem.
-        for attempt in 0..5 {
             match arm_cron_schedule(app.clone(), cell.clone()).await {
                 Ok(()) => return,
-                Err(error) if attempt == 4 => {
-                    tracing::error!(cell, %error, "cron schedule not armed");
-                }
                 Err(error) => {
-                    tracing::warn!(cell, %error, attempt, "cron arm failed, retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(5)))
-                        .await;
+                    tracing::warn!(cell, %error, "cron schedule not armed, retrying");
                 }
             }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(30));
         }
     });
 }
