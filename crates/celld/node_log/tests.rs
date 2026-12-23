@@ -424,6 +424,107 @@ fn a_node_that_has_just_started_gives_up_on_no_follower_of_another() {
     });
 }
 
+/// The lease record of `node`, as the bucket has it.
+async fn lease_of(fleet: &Fleet, node: &str) -> serde_json::Value {
+    let (bytes, _) = fleet.bucket.get(&lease_key(node)).await.unwrap().unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// A node that boots at a new address says so in the record of its dead
+/// session, where every release looks for it. Nothing else changes there.
+#[test]
+fn a_boot_publishes_its_address_and_no_lease() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &["n0"]).await;
+        let before = lease_of(&fleet, "n0").await;
+        let boot = |address: &str| {
+            let mut manager = fleet.manager("n0/g2").with_boot_address(address);
+            manager.assumed_silence_ms = 0;
+            manager
+        };
+
+        // This boot ends while it waits for n1.
+        boot("n0:2").recover_self().await.unwrap_err();
+        let after = lease_of(&fleet, "n0").await;
+        assert_eq!(after["addr"], "n0:2");
+        for field in ["expires_ms", "ownership_index_generation", "node"] {
+            assert_eq!(after[field], before[field], "{field}");
+        }
+        for field in ["epoch", "ensemble", "tiered", "active"] {
+            assert_eq!(after["log"][field], before["log"][field], "{field}");
+        }
+        let owner = fleet.manager("n2/g1").ownership.clone();
+        let lease = owner.read_node_lease("n0").await.unwrap().unwrap();
+        assert!(lease.expires_ms < crate::ownership_store::now_ms());
+
+        // The next one replaces what it left, also with the first address.
+        boot("n0:1").recover_self().await.unwrap_err();
+        assert_eq!(lease_of(&fleet, "n0").await["addr"], "n0:1");
+    });
+}
+
+/// The record of a process that can still renew its lease is not touched, nor
+/// the one of this session after a clean reload.
+#[test]
+fn a_boot_publishes_no_address_over_a_live_lease() {
+    run(async {
+        let fleet = Fleet::new();
+        let live = crate::ownership_store::now_ms() + 60_000;
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.expire("n0", live).await;
+        let next = fleet.manager("n0/g2").with_boot_address("n0:2");
+        let error = next.recover_self().await.unwrap_err();
+        assert!(error.to_string().contains("lease is live"), "{error:#}");
+        let reloaded = fleet.manager("n0/g1").with_boot_address("n0:2");
+        reloaded.recover_self().await.unwrap();
+        assert_eq!(lease_of(&fleet, "n0").await["addr"], "n0:1");
+
+        fleet.expire("n0", 1).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        next.recover_self().await.unwrap();
+        assert_eq!(lease_of(&fleet, "n0").await["addr"], "n0:2");
+    });
+}
+
+/// The follower comes back at a new address just before the grace of the old
+/// one ends, and does not answer the first ask there. Its silence at the old
+/// address says nothing about the new one. A node that got the old address is
+/// not the follower.
+#[test]
+fn silence_at_the_old_address_of_a_follower_does_not_count_at_the_new_one() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &["n0"]).await;
+        fleet.listen("stranger", "other", "n1:1");
+        let mut waits = fleet.manager("n0/g2");
+        waits.assumed_silence_ms = 0;
+        waits.recover_self().await.unwrap_err();
+        let grace = waits.member_grace_ms();
+        let silent = |ms| {
+            let mut asks = waits.follower_asks.lock().unwrap();
+            asks.get_mut("n0/g1")
+                .unwrap()
+                .silent_ms
+                .insert("n1".into(), ms);
+        };
+        silent(grace);
+
+        let mut comes = fleet.manager("n1/g2").with_boot_address("n1:2");
+        comes.assumed_silence_ms = 0;
+        comes.recover_self().await.unwrap_err();
+        waits.recover_self().await.unwrap_err();
+        assert_eq!(fleet.losses().await, [""; 0]);
+
+        // At the new address the silence ends the wait as at any other.
+        silent(grace);
+        waits.recover_self().await.unwrap();
+        assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
+    });
+}
+
 /// Only an interval between two asks in a row counts, and a long one counts as
 /// a short one. A follower that answers starts again.
 #[test]

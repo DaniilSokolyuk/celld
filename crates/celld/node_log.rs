@@ -602,6 +602,9 @@ const FOLLOWER_ASK_GAP_MS: u64 = 5_000;
 struct FollowerAsks {
     session: String,
     silent_ms: BTreeMap<String, u64>,
+    /// Where each member was asked.
+    #[serde(default)]
+    asked_at: BTreeMap<String, String>,
     /// When each member was last asked, on this process's clock. A pass takes
     /// these out and puts them back only if it got to the end of the asking.
     #[serde(skip)]
@@ -637,6 +640,19 @@ impl FollowerAsks {
     /// `member` lives, so its silence before proves nothing.
     fn heard(&mut self, member: &str) {
         self.silent_ms.remove(member);
+    }
+
+    fn asks_at(&self, member: &str, addr: &str) -> bool {
+        self.asked_at.get(member).is_some_and(|at| at == addr)
+    }
+
+    /// `member` is asked at `addr` from now on. A node publishes a new address
+    /// when it starts, so its silence at the one before proves nothing.
+    fn ask_at(&mut self, member: &str, addr: &str) {
+        if !self.asks_at(member, addr) {
+            self.asked_at.insert(member.to_string(), addr.to_string());
+            self.heard(member);
+        }
     }
 
     fn silent_for(&self, member: &str) -> u64 {
@@ -4364,6 +4380,9 @@ pub struct NodeLogManager {
     unanswered: last_copy::Unanswered,
     /// What the recoveries of dead sessions learned about silent followers.
     follower_asks: Mutex<BTreeMap<String, FollowerAsks>>,
+    /// Where the other nodes reach this process, until the lease record of
+    /// its predecessor says so (see `publish_boot_address`).
+    boot_address: Mutex<Option<String>>,
     /// Where the boot keeps those of its predecessor.
     follower_asks_file: Option<PathBuf>,
     /// All silence that this process has counted. A boot that still counts
@@ -4916,6 +4935,7 @@ impl NodeLogManager {
             session: session.to_string(),
             unanswered: Default::default(),
             follower_asks: Mutex::default(),
+            boot_address: Mutex::default(),
             follower_asks_file: None,
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
             epoch_blocked_since: Mutex::default(),
@@ -4963,6 +4983,64 @@ impl NodeLogManager {
         }
     }
 
+    /// Write the address of this process into the lease record of its
+    /// predecessor, once that lease is over.
+    ///
+    /// A node publishes a lease only after it has recovered its predecessor,
+    /// and for that it can need the disk of a node that starts at the same
+    /// time. If both have new addresses, each would ask the other one where
+    /// nobody listens, and declare the loss of rows that are intact.
+    ///
+    /// The record stays the one of the dead session: its expiry, generation
+    /// and log do not change, so it gives this process no right. Every release
+    /// asks a follower at the address in this record, and signs the request
+    /// for its name, so it takes no other node there for it. A process that
+    /// ends before it has a lease leaves an address where nobody answers, like
+    /// the one before, and the next one replaces it.
+    async fn publish_boot_address(&self) -> anyhow::Result<()> {
+        let Some(address) = self.boot_address.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let key = lease_key(&self.node);
+        for _ in 0..5 {
+            let Some((bytes, token)) = self.bucket.get(&key).await? else {
+                return Ok(());
+            };
+            let mut wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
+            let session = format!("{}/{}", self.node, wire.generation);
+            // A clean reload goes on with its own lease.
+            if session == self.session {
+                return Ok(());
+            }
+            let left_ms = (wire.expires_ms).saturating_sub(crate::ownership_store::now_ms());
+            if left_ms > 0 {
+                // Nobody gives up on a node with a live lease, and the process
+                // that holds it can still renew it. An open log keeps this one
+                // from a lease of its own, so it comes here again.
+                anyhow::ensure!(
+                    wire.log.as_ref().is_none_or(|log| log.state == "sealed"),
+                    "refusing to fence {session}: its lease is live (expires in {left_ms}ms)"
+                );
+                return Ok(());
+            }
+            let published = wire.addr == address || {
+                let before = std::mem::replace(&mut wire.addr, address.clone());
+                info!(
+                    session,
+                    before, address, "publishing the address of this boot"
+                );
+                let body = serde_json::to_vec(&wire)?;
+                // Without a token another node has just written, to recover the log.
+                (self.bucket.put_cas(&key, body, Some(&token)).await?).is_some()
+            };
+            if published {
+                *self.boot_address.lock().unwrap() = None;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the address of {} lost every CAS race", self.node)
+    }
+
     /// Recover the predecessor session's log, read from this NODE's own
     /// lease record: until our install replaces it, the record carries the
     /// predecessor's generation and folded state, and recovery-before-
@@ -4975,7 +5053,11 @@ impl NodeLogManager {
         if self.predecessors_clean.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let folded = read_record(&self.bucket, &self.node).await;
+        let folded = async {
+            self.publish_boot_address().await?;
+            read_record(&self.bucket, &self.node).await
+        };
+        let folded = folded.await;
         if folded.is_err() {
             self.break_follower_asks(&self.node);
         }
@@ -5754,7 +5836,8 @@ impl NodeLogManager {
                 let lease = self.ownership.read_node_lease(member).await;
                 let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
                 let expired_long_ago = lease_past_grace(&lease, now, grace_ms, absent_is_gone);
-                let before = asked_before.get(member).copied();
+                let moved = matches!(&lease, Ok(Some(lease)) if !asks.asks_at(member, &lease.addr));
+                let before = asked_before.get(member).copied().filter(|_| !moved);
                 // Silence: the store answered, and the member did not.
                 let mut silent = |asks: &mut FollowerAsks| {
                     let counted = asks.silent(member, before, mono_ms());
@@ -5784,6 +5867,7 @@ impl NodeLogManager {
                     }
                     continue;
                 };
+                asks.ask_at(member, &addr);
                 let seal = SealReq {
                     leader: dead.to_string(),
                     epoch: record.epoch,
@@ -6345,6 +6429,12 @@ impl NodeLogManager {
     /// start. Otherwise a node whose follower is gone for good would never run.
     pub fn with_follower_asks_in(mut self, data_dir: &std::path::Path) -> Self {
         self.follower_asks_file = Some(data_dir.join(FOLLOWER_ASKS_FILE));
+        self
+    }
+
+    /// Tell the other nodes during the boot that this one listens at `address`.
+    pub fn with_boot_address(self, address: &str) -> Self {
+        *self.boot_address.lock().unwrap() = Some(address.to_string());
         self
     }
 
