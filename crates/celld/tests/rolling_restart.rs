@@ -198,11 +198,13 @@ async fn deploy(root: &Path) -> Store {
     store
 }
 
-/// A lease of five minutes, and a stop that sits out more than that without
-/// progress. A node that waits for either is far over [`NO_WAIT`]; one that
-/// waits for neither is far below it, also on a machine under load.
-const LONG_WAITS: [(&str, &str); 2] = [
+/// A lease of five minutes, as long for an operation that waits for a
+/// successor, and a stop that sits out more than that without progress. A node
+/// that waits for any of them is far over [`NO_WAIT`]; one that waits for none
+/// is far below it, also on a machine under load.
+const LONG_WAITS: [(&str, &str); 3] = [
     ("CELLD_TTL_MS", "300000"),
+    ("CELLD_OPERATION_DEADLINE_MS", "300000"),
     ("CELLD_SHUTDOWN_TOTAL_MS", "600000"),
 ];
 const NO_WAIT: Duration = Duration::from_secs(120);
