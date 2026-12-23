@@ -4391,13 +4391,16 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
 /// own.
 const DRAIN_WINDOW_BYTES: usize = 16 << 20;
 
+/// Local L0 files, each with its transaction, in order.
+type DrainWindow = Vec<(u64, Vec<u8>)>;
+
 /// The next local L0 files above the replica's position, up to `through` and
 /// to about `max_bytes`. `None` means that the replica lost its database.
 fn read_drain_window(
     handle: &CellHandle,
     through: u64,
     max_bytes: usize,
-) -> Option<anyhow::Result<Vec<(u64, Vec<u8>)>>> {
+) -> Option<anyhow::Result<DrainWindow>> {
     let mut replica = handle.replica.lock().unwrap();
     let from = replica.as_mut()?.pos().txid.0 + 1;
     let db = replica.as_mut()?.db_mut()?;
@@ -4431,7 +4434,7 @@ fn read_drain_window(
 async fn upload_drain_window(
     handle: &CellHandle,
     captured: u64,
-    files: Vec<(u64, Vec<u8>)>,
+    files: DrainWindow,
 ) -> celld_ltx::Result<()> {
     #[cfg(not(all(test, celld_internal_tests)))]
     let _ = captured;
