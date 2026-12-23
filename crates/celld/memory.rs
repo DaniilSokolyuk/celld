@@ -32,6 +32,17 @@ pub fn sample() -> Sample {
     }
 }
 
+/// Only what the kernel charges, without the statistics of the allocator: cheap
+/// enough to take several times a second. `None` outside a cgroup.
+pub(crate) fn sample_cgroup() -> Option<Sample> {
+    cgroup_memory().map(|memory| Sample {
+        cgroup_working_set_bytes: Some(memory.working_set_bytes),
+        cgroup_current_bytes: Some(memory.current_bytes),
+        cgroup_unreclaimable_bytes: Some(memory.unreclaimable_bytes),
+        ..Sample::default()
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CgroupMemory {
     current_bytes: u64,

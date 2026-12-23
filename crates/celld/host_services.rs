@@ -202,6 +202,31 @@ impl HostServices {
         }
     }
 
+    /// Whether the memory ran out of room for one more cell since the sample
+    /// `before`, which still had it. The core then needs a new sample at once: a
+    /// burst fills the reserve of a small container within half a second. It
+    /// blocks.
+    pub fn memory_ran_out(
+        &self,
+        pressure: celld_logic::pressure::PressureConfig,
+        before: HostMetricsSample,
+    ) -> bool {
+        #[cfg(celld_internal_tests)]
+        if matches!(&self.metrics, MetricsBackend::Scripted(_)) {
+            return false;
+        }
+        let Some(now) = crate::memory::sample_cgroup() else {
+            return false;
+        };
+        let now = HostMetricsSample {
+            cgroup_working_set_bytes: now.cgroup_working_set_bytes,
+            cgroup_current_bytes: now.cgroup_current_bytes,
+            cgroup_unreclaimable_bytes: now.cgroup_unreclaimable_bytes,
+            ..HostMetricsSample::default()
+        };
+        pressure.ran_out(before.load(0), now.load(0))
+    }
+
     /// A sample for the core, which refuses and evicts cells by it. If this one
     /// would do either, the free pages of the allocator go back first and the
     /// second measurement counts. `before` is the sample that the core had last.

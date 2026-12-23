@@ -381,8 +381,9 @@ explicit threshold.
 A node opens another cell only while a reserve stays free for the cells that are
 open: 48 MiB, at most a quarter of the memory, or what the use grew by since the
 sample before, when that is more. A cell that no sample shows yet counts 4 MiB.
-Before a sample refuses or evicts a cell, celld returns the pages that jemalloc
-keeps free and measures again. The reserve is no
+celld also looks at the memory every 200 ms, and takes a sample early when the room
+for another cell went. Before a sample refuses or evicts a cell, celld returns the
+pages that jemalloc keeps free and measures again. The reserve is no
 guarantee: a cell that is open already is not refused, and one large transaction can
 take more than that.
 

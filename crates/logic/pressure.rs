@@ -251,6 +251,12 @@ impl PressureConfig {
             })
     }
 
+    /// Whether the room for one more cell went since `before`, the sample that
+    /// the core decides by. It must not wait for the next regular one then.
+    pub fn ran_out(self, before: Load, now: Load) -> bool {
+        self.admits(before, 0) && !self.admits(now.since(Some(before)), 0)
+    }
+
     /// Whether this sample refuses a cell or evicts one. The sampler asks
     /// before it hands the sample on: free pages of the allocator are no reason
     /// for either, so it purges them first and measures again.

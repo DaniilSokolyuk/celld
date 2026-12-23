@@ -140,3 +140,13 @@ fn the_sampler_acts_on_a_sample_only_when_it_closes_the_node() {
     assert!(!config.closes(between, false));
     assert!(config.closes(between, true));
 }
+
+#[test]
+fn a_burst_between_two_samples_is_seen_once() {
+    let (config, before) = pod(256, 110);
+    assert!(!config.ran_out(before, pod(256, 150).1));
+    // 185 used and 75 more to come do not fit.
+    assert!(config.ran_out(before, pod(256, 185).1));
+    // The core knows already that there is no room.
+    assert!(!config.ran_out(pod(256, 210).1, pod(256, 230).1));
+}
