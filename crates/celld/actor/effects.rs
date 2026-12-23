@@ -235,6 +235,7 @@ impl StepOutput {
                 }
                 CompletedEffect::plain(Event::NodeLeaseCasCompleted {
                     op,
+                    now_ms: now_ms(),
                     now_mono_ms: crate::asyncrt::mono_ms(),
                     result,
                     stamped_log_state,
