@@ -199,7 +199,21 @@ impl<'a> RecoveryFold<'a> {
         // The disk can have refused the last ones.
         let rows = self.take_window();
         stranded.extend(self.upload(rows).await?);
-        Ok(stranded)
+        // The rows of a cell can lie in several uploads, and the one that fills a
+        // hole can come after the rows behind it. Together they are in order.
+        let count = |stranded: &[Stranded]| stranded.iter().map(|s| s.rows.len()).sum::<usize>();
+        loop {
+            let before = count(&stranded);
+            if before == 0 {
+                return Ok(stranded);
+            }
+            self.wait_for_a_later_row(stranded);
+            let rows = self.take_window();
+            stranded = self.upload(rows).await?;
+            if count(&stranded) >= before {
+                return Ok(stranded);
+            }
+        }
     }
 
     /// Move the rows of many small cells to the disk. The later rows of a cell

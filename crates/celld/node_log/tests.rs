@@ -3085,3 +3085,60 @@ fn a_scratch_file_that_lost_a_block_fails_the_pass() {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     });
 }
+
+/// The row that fills a hole comes after the rows behind it, in another piece of
+/// a cell that is larger than a window. It must not be called lost.
+#[test]
+fn a_late_row_moves_the_rows_behind_it() {
+    run(async {
+        let bytes = page_row(1).len() as u64;
+        for spool in [1 << 30, 1] {
+            let fleet = Fleet::new();
+            let manager = fleet.manager("n2/g1");
+            let sizes = Sizes {
+                window: 4 * bytes,
+                spool,
+                object: 1 << 20,
+                cells: 0,
+            };
+            let mut fold = RecoveryFold::new(&manager, None, sizes);
+            for txid in [1, 2, 4, 5, 7, 8, 9, 10, 11, 12, 6, 3] {
+                fold.add("c".into(), 1, txid, page_row(txid));
+                if fold.is_full() {
+                    fold.next_window().await.unwrap();
+                }
+            }
+            let stranded = fold.finish().await.unwrap();
+            assert!(stranded.is_empty(), "{} left", stranded.len());
+            assert_eq!(fleet.restorable("c").await, Ok(12));
+        }
+    });
+}
+
+/// A node without a free descriptor cannot read the log that it holds. That is no
+/// damage: the seal fails, nothing is decided, and the next one finds every row.
+#[test]
+fn a_log_that_cannot_be_opened_for_a_moment_is_not_damaged() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let (follower, _) = counted(&fleet);
+        for seq in 1..=4 {
+            append(&follower, seq, 0, 10).await;
+        }
+        // One is left for the first, the second read, and so on: the state file
+        // comes first, and then the batches.
+        for free in 1..=5 {
+            let (follower, disk) = counted(&fleet);
+            let seal = SealReq {
+                leader: "n0/g1".into(),
+                epoch: 1,
+            };
+            disk.descriptors.store(free, Ordering::SeqCst);
+            assert!(follower.seal(&seal).await.is_err(), "{free}");
+            disk.descriptors.store(0, Ordering::SeqCst);
+            let sealed = follower.seal(&seal).await.unwrap();
+            assert_eq!((sealed.fragment_epoch, sealed.end), (1, 4), "{free}");
+        }
+    });
+}
