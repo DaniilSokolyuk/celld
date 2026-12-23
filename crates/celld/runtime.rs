@@ -2808,7 +2808,7 @@ impl StatelessRuntime {
                         return;
                     };
                     if reap {
-                        pool.reap();
+                        pool.reap(crate::ownership_store::node_is_shedding());
                         continue;
                     }
                     // A condemned isolate is freed as soon as it drains, not
