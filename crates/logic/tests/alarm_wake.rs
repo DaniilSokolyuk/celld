@@ -5,7 +5,7 @@ use celld_logic::pressure::PressureConfig;
 use celld_logic::wake::AlarmSnapshot;
 use celld_logic::{
     on_event, AdoptedCell, CasOutcome, Config, Effect, Event, Failure, OwnershipOnEvict, Phase,
-    RestoreOutcome, State, Timer, WakeHintScope,
+    RestoreOutcome, RestoredAlarm, State, Timer, WakeHintScope,
 };
 use std::collections::VecDeque;
 
@@ -320,4 +320,78 @@ fn a_moved_cell_leaves_no_alarm_behind() {
     assert!(matches!(state.phase(CELL), Some(Phase::Remote { .. })));
     let effects = settle(&mut state, due(timer, HOUR_MS), nothing);
     assert!(effects.is_empty(), "{effects:?}");
+}
+
+/// A runtime can fail to start for good, as when a deployment has dropped the
+/// class. The alarm that is due must not claim the cell again at once.
+#[test]
+fn a_due_alarm_of_a_cell_that_cannot_start_waits_a_minute() {
+    let starts = |effect: &Effect| matches!(effect, Effect::StartRuntime { .. });
+    let mut state = State::new("node", config());
+    let request = Event::RequestAt {
+        request: 1,
+        cell: CELL.into(),
+        now_mono_ms: 1,
+    };
+    let effects = settle(&mut state, request, |effect| {
+        matches!(effect, Effect::Restore { .. })
+    });
+    let op = effects.iter().find_map(|effect| match effect {
+        Effect::Restore { op, .. } => Some(*op),
+        _ => None,
+    });
+    let restored = Event::RestoreCompleted {
+        op: op.expect("the cell is restored"),
+        result: Ok(RestoreOutcome {
+            restored: true,
+            alarm: Some(RestoredAlarm {
+                at_ms: WALL_MS as i64,
+                covered: true,
+            }),
+        }),
+    };
+    let effects = settle(&mut state, restored, starts);
+    let early = alarm_timer(&effects);
+    let op = effects.iter().find_map(|effect| match effect {
+        Effect::StartRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+    let failed = Event::RuntimeStarted {
+        op: op.expect("the cell starts"),
+        isolate: None,
+        generation: 0,
+        result: Err(Failure::Definite),
+    };
+    let mut effects = on_event(&mut state, failed);
+    let stop = effects.iter().find_map(|effect| match effect {
+        Effect::StopRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+    let stopped = Event::RuntimeStopped {
+        op: stop.expect("the failed start is cleaned up"),
+    };
+    effects.extend(on_event(&mut state, stopped));
+    assert!(matches!(state.phase(CELL), Some(Phase::Dormant { .. })));
+
+    assert!(!starts_activation(&settle(
+        &mut state,
+        due(early, 0),
+        starts
+    )));
+    let (timer, at_mono_ms) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ScheduleTimer {
+                timer: timer @ Timer::CellAlarm { .. },
+                at_mono_ms,
+            } => Some((timer.clone(), *at_mono_ms)),
+            _ => None,
+        })
+        .expect("the alarm is not forgotten");
+    assert!(at_mono_ms >= 60_000, "{at_mono_ms}");
+    assert!(starts_activation(&settle(
+        &mut state,
+        due(timer, at_mono_ms),
+        starts
+    )));
 }

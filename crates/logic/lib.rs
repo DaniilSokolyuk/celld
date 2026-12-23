@@ -129,6 +129,10 @@ pub struct Claim {
 /// not about to start answering.
 pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 
+/// How long the alarm of a cell waits after its runtime has failed to start:
+/// about as long as a scan of the wake entries takes to come round.
+const FAILED_START_ALARM_MS: u64 = 60_000;
+
 /// The two local upper bounds on reusing an observed remote lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemoteLeaseDeadline {
@@ -4913,6 +4917,30 @@ impl State {
             // restores past them. A cleanup stop proves and closes the
             // database before the cell parks dormant.
             Err(_) => {
+                // An alarm that is due would claim the cell again at once, and
+                // each time the start can fail anew. It comes later under a new
+                // generation, which ends the timer of the restore.
+                if let Some(AlarmState::Armed {
+                    at_ms, generation, ..
+                }) = &mut cell.alarm
+                {
+                    *generation = self.next_timer_generation;
+                    self.next_timer_generation = self
+                        .next_timer_generation
+                        .checked_add(1)
+                        .expect("timer generation exhausted");
+                    let due_ms = u64::try_from(*at_ms).unwrap_or(0);
+                    let wait_ms = due_ms.saturating_sub(self.now_ms);
+                    effects.push(Effect::ScheduleTimer {
+                        timer: Timer::CellAlarm {
+                            cell: id.clone(),
+                            generation: *generation,
+                        },
+                        at_mono_ms: self
+                            .now_mono_ms
+                            .saturating_add(wait_ms.max(FAILED_START_ALARM_MS)),
+                    });
+                }
                 let next = self.cell_op(&id);
                 set_phase(
                     &mut self.occupied,
