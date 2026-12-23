@@ -435,6 +435,11 @@ struct Cell {
     /// which was already admitted finishes on this runtime.
     quiescing: bool,
     requests: BTreeSet<RequestId>,
+    /// The peers that refused the placement of this cell that is under way. A
+    /// fresh load sample can make a peer worth a try for other cells, but it
+    /// must not start this search again: a full fleet then refuses the cell
+    /// for ever, and this node never makes room for it.
+    capacity_refusals: BTreeSet<NodeId>,
     websockets: BTreeMap<WebSocketId, WebSocketKind>,
     waiting_for: Option<Activation>,
     waiting_activation: Option<ColdStart>,
@@ -639,6 +644,7 @@ impl Default for Cell {
             owner_log_recovery_attempts: 0,
             quiescing: false,
             requests: BTreeSet::new(),
+            capacity_refusals: BTreeSet::new(),
             websockets: BTreeMap::new(),
             waiting_for: None,
             waiting_activation: None,
@@ -680,6 +686,9 @@ struct ShedCut {
     bytes: u64,
     /// The residency the cut was taken at.
     cells: usize,
+    /// Of those, the cells still on their way in (`unweighed_cells`), whose
+    /// memory `bytes` does not hold yet.
+    unweighed: usize,
 }
 
 /// All authoritative coordination state for the first vertical slice.
@@ -2054,6 +2063,10 @@ impl State {
         result: Result<Route, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
+        // A forward at epoch zero only tries a peer, which can still refuse.
+        if !matches!(result, Ok(Route::Remote { epoch: 0, .. })) {
+            cell.capacity_refusals.clear();
+        }
         for request in std::mem::take(&mut cell.requests) {
             self.request_cells.remove(&request);
             if result == Ok(Route::Local) {
@@ -3665,12 +3678,17 @@ impl State {
         }
         if self.node_authoritative() {
             self.request_authorized(request, id, effects);
-            return;
+        } else {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeUnavailable),
+            });
         }
-        effects.push(Effect::Complete {
-            request,
-            result: Err(RequestError::NodeUnavailable),
-        });
+        // The shell cancels no request that has its answer, so a mark that
+        // stays after an answer given at once stays until the process ends.
+        if !self.request_cells.contains_key(&request) {
+            self.capacity_requests.remove(&request);
+        }
     }
 
     /// Route one event from an already-registered WebSocket. A regular or
@@ -4463,6 +4481,7 @@ impl State {
                     && peer.sampled_ms != 0
                     && !peer.pressured
                     && !peer.draining
+                    && !cell.capacity_refusals.contains(&peer.node)
                     && self
                         .capacity_rejections
                         .get(&peer.node)
@@ -4526,6 +4545,9 @@ impl State {
                 effects,
             );
         } else {
+            // Every peer has refused or has no room. If the wait here ends
+            // without a slot, the next search can ask them again.
+            cell.capacity_refusals.clear();
             self.activate_or_wait(
                 &id,
                 &mut cell,
@@ -6477,7 +6499,17 @@ impl State {
             // fresh baseline. The band absorbs the jitter of a live sample and
             // decides nothing about what a cut must achieve.
             let rose = sample_bytes > cut.bytes.saturating_add(cut.bytes / 100);
-            if cut_landed && !rose && !self.shedding_can_reach_resume_line(cut, sample_bytes) {
+            // A cell that was on its way in at the cut and has landed since
+            // hides what the cut gave back: one cell left, one came, and the
+            // sample is flat. Such a cut says nothing about the yield, so take
+            // a fresh one. Admission is closed while latched, so this happens
+            // only as often as the cells already in flight land.
+            let landed_since = self.unweighed_cells() < cut.unweighed;
+            if cut_landed
+                && !rose
+                && !landed_since
+                && !self.shedding_can_reach_resume_line(cut, sample_bytes)
+            {
                 return;
             }
         }
@@ -6489,8 +6521,25 @@ impl State {
             metric,
             bytes: sample_bytes,
             cells: load.resident_cells,
+            unweighed: self.unweighed_cells(),
         });
         self.shed_toward_floor(effects);
+    }
+
+    /// The cells that count as occupied but whose database and heap are not
+    /// open yet, so that no memory sample holds anything of theirs.
+    fn unweighed_cells(&self) -> usize {
+        (self.cells.values())
+            .filter(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::Acquiring { .. }
+                        | Phase::ReconcilingAcquire { .. }
+                        | Phase::Restoring { .. }
+                        | Phase::Starting { .. }
+                )
+            })
+            .count()
     }
 
     /// Is there a heap this walk down can still take back whole?
@@ -6870,6 +6919,9 @@ impl State {
         let Some(cell) = self.cells.get_mut(id) else {
             return;
         };
+        if rejected_sample.is_some() {
+            cell.capacity_refusals.insert(node.to_string());
+        }
         if matches!(
             &cell.phase,
             Phase::Remote {
