@@ -139,6 +139,10 @@ export default {
       return new Response(await room.stop().catch((error) => String(error)));
     }
     if (url.pathname === "/other") return env.ROOM.getByName("другая").fetch(request);
+    if (url.pathname === "/cut") {
+      // An emoji cut in half.
+      return new Response("", { headers: { "x-cut": "😀".slice(0, 1), "x-back": "й" } });
+    }
     const room = env.ROOM.getByName("комната");
     if (url.pathname === "/rpc") return new Response(await room["имя"]("ж"));
     if (url.pathname !== "/declined") return room.fetch(request);
@@ -246,6 +250,10 @@ async fn object_on_another_node_gets_every_header() {
     get(&first, "/anew").await;
     let other = head(&peer, b"GET /other HTTP/1.1\r\nHost: h\r\n\r\n").await;
     check("name".into(), other.contains(r#""другая"]"#), &other);
+
+    let cut = head(&first, b"GET /cut HTTP/1.1\r\nHost: h\r\n\r\n").await;
+    let whole = cut.contains("x-cut: \u{fffd}\r\n") && cut.contains("x-back: й\r\n");
+    check("cut".into(), whole, &cut);
 
     // A server that answers an upgrade with an ordinary response.
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
