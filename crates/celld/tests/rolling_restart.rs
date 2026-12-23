@@ -115,6 +115,18 @@ impl Store {
         self.execute("DROP TRIGGER refuse_cells");
     }
 
+    /// Fail every request until `come_back`. The view keeps a node that opens
+    /// the store from a new, empty table.
+    fn go_away(&self) {
+        self.execute(
+            "ALTER TABLE objects RENAME TO away; CREATE VIEW objects AS SELECT * FROM nowhere;",
+        );
+    }
+
+    fn come_back(&self) {
+        self.execute("DROP VIEW objects; ALTER TABLE away RENAME TO objects;");
+    }
+
     fn count(&self, pattern: &str) -> usize {
         let db = rusqlite::Connection::open(&self.0).unwrap();
         db.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -463,5 +475,23 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
             second.assert_rows(cell, "a").await;
         }
         assert_eq!(store.count("%.loss.json"), 0);
+    });
+}
+
+/// A supervisor restarts a node later after each exit. A node that waits for
+/// the store itself is there as soon as the store is.
+#[test]
+fn a_node_that_starts_without_the_store_waits_for_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        store.go_away();
+        let env = [("CELLD_BUCKET_WAIT_S", "60")];
+        let (node, ()) = tokio::join!(Node::start_with(root.path(), "node", &env), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            store.come_back();
+        });
+        assert!(node.logged("awaiting_bucket"));
+        assert_eq!(node.get("/0?put=a").await.unwrap().0, 200);
     });
 }

@@ -256,6 +256,44 @@ pub async fn validate_bucket(bucket: &Bucket) -> anyhow::Result<()> {
     })
 }
 
+/// [`validate_bucket`], and for up to `wait` again while the bucket gives no
+/// answer.
+///
+/// A store that fails for longer than a lease stops every node of the fleet. A
+/// node that exits at each start until the store is back leaves the next start
+/// to its supervisor, which waits longer each time: up to five minutes under
+/// Kubernetes. The nodes then come back that far apart, and recovery gives up
+/// on a follower that is not there yet, with the last writes on its disk. Nodes
+/// that wait here start together, when the store does.
+pub async fn wait_for_bucket(bucket: &Bucket, wait: Duration) -> anyhow::Result<()> {
+    let started = tokio::time::Instant::now();
+    let mut waited = false;
+    loop {
+        let error = match validate_bucket(bucket).await {
+            Ok(()) => {
+                if waited {
+                    let waited_ms = started.elapsed().as_millis() as u64;
+                    info!(event = "bucket_answers", waited_ms);
+                }
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        if started.elapsed() >= wait || !crate::bucket::is_no_answer(&error) {
+            return Err(error);
+        }
+        if !waited {
+            waited = true;
+            tracing::warn!(
+                event = "awaiting_bucket",
+                error = format!("{error:#}"),
+                "the bucket does not answer; the node starts when it does"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Validate storage issued by the Managed Control Plane and preserve the
 /// operator-visible failure vocabulary. Newly issued provider credentials can
 /// take a moment to propagate, so only the final rejection is authoritative.

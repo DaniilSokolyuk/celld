@@ -3810,7 +3810,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             if settings.control_plane {
                 fleet::validate_managed_bucket(&client).await?;
             } else {
-                fleet::validate_bucket(&client).await?;
+                let wait_s = celld::env_vars::optional::<u64>("CELLD_BUCKET_WAIT_S")?.unwrap_or(0);
+                fleet::wait_for_bucket(&client, std::time::Duration::from_secs(wait_s)).await?;
             }
             celld::wake_format::ensure_ready(&client).await?;
             // The list above proves the bucket answers; it does not prove the

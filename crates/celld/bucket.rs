@@ -330,6 +330,13 @@ pub fn cas_write_did_not_commit(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether the store gave no answer that a later try cannot change: a failed
+/// connection, a timeout or a 5xx. A rejected credential, a missing bucket and
+/// a wrong setting have variants of their own.
+pub(crate) fn is_no_answer(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<Error>(), Some(Error::Generic { .. }))
+}
+
 /// Split a `[s3://|gs://|az://]NAME[/PREFIX]` bucket spec into the
 /// backend, the bucket name and a normalized key prefix: empty, or
 /// slash-terminated. A spec without a scheme stays S3-compatible, and a

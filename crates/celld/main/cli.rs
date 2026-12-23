@@ -361,6 +361,8 @@ TUNING:
   CELLD_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
   CELLD_SHUTDOWN_TOTAL_MS         Complete process stop bound (default: {shutdown_total_ms})
                                   Internal shutdown waits scale with this bound
+  CELLD_BUCKET_WAIT_S             Wait at start for a bucket that gives no
+                                  answer, instead of an exit (default: 0)
   CELLD_READY_FLEET_GATE_MS       First-readiness wait for fleet capacity
                                   (default: 120000; 0 disables)
   CELLD_REBALANCE_INTERVAL_MS     Ownership balancing sample interval
