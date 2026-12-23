@@ -42,6 +42,15 @@ pub trait HostFileIo: Send {
     /// The file's current length, from the open handle (an `fstat`, not a
     /// path walk).
     fn file_len(&mut self) -> io::Result<u64>;
+    /// Cuts the file to its first `length` bytes, and writes on from there.
+    fn truncate(&mut self, _length: u64) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// Writes the file back and takes it out of the file cache, where a host has
+    /// one that counts as memory of the process.
+    fn leave_cache(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// One open file owned by an injected filesystem.
@@ -64,6 +73,14 @@ impl HostFile {
 
     pub fn file_len(&mut self) -> io::Result<u64> {
         self.inner.file_len()
+    }
+
+    pub fn truncate(&mut self, length: u64) -> io::Result<()> {
+        self.inner.truncate(length)
+    }
+
+    pub fn leave_cache(&mut self) -> io::Result<()> {
+        self.inner.leave_cache()
     }
 
     pub fn from_io(inner: impl HostFileIo + 'static) -> Self {
@@ -140,6 +157,24 @@ impl HostFileIo for DirectFile {
 
     fn file_len(&mut self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    fn truncate(&mut self, length: u64) -> io::Result<()> {
+        use std::io::Seek as _;
+        self.file.set_len(length)?;
+        self.file.seek(std::io::SeekFrom::Start(length)).map(|_| ())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leave_cache(&mut self) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        // The kernel drops only pages that are on the disk.
+        self.file.sync_data()?;
+        // SAFETY: the descriptor is open, and the advice changes no data.
+        unsafe {
+            libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+        Ok(())
     }
 }
 

@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 // One completed upload window per checkpoint amortizes the extra PUT without
 // coupling different sessions or changing the existing upload concurrency.
 const BATCH: usize = super::RECOVERY_UPLOAD_CONCURRENCY;
+/// What a successor process may have to check again.
+const CHECKPOINT_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 const IO_TIMEOUT: std::time::Duration = super::RECOVERY_HEARTBEAT;
 
 #[derive(Serialize, Deserialize)]
@@ -34,7 +36,10 @@ struct Checkpoint {
 pub(super) struct Progress {
     prefix: String,
     covered: BTreeMap<(String, u64), u64>,
-    pending: Vec<CoveredCell>,
+    /// What no checkpoint holds yet. A cell that uploads window after window is
+    /// here once.
+    pending: BTreeMap<(String, u64), u64>,
+    written_ms: Option<u64>,
     writable: bool,
 }
 
@@ -48,7 +53,8 @@ impl Progress {
         let mut progress = Self {
             prefix: format!("log/{session}/recovered/"),
             covered: BTreeMap::new(),
-            pending: Vec::new(),
+            pending: BTreeMap::new(),
+            written_ms: None,
             writable: true,
         };
         let listed = match asyncrt::timeout(IO_TIMEOUT, bucket.list(&progress.prefix)).await {
@@ -120,21 +126,30 @@ impl Progress {
     /// The in-memory watermark serves this process's next gather window;
     /// the checkpoint serves a successor process.
     pub async fn completed(&mut self, bucket: &Bucket, cell: CoveredCell) {
-        let through = self
-            .covered
-            .entry((cell.cell.clone(), cell.epoch))
-            .or_default();
+        let key = (cell.cell, cell.epoch);
+        let through = self.covered.entry(key.clone()).or_default();
         *through = (*through).max(cell.through);
         if !self.writable {
             return;
         }
-        self.pending.push(cell);
-        if self.pending.len() < BATCH {
+        self.pending.insert(key, *through);
+        // The uploads wait for this write. A recovery that goes through many
+        // windows would spend a quarter of its time here.
+        let now = asyncrt::mono_ms();
+        let lately = |at| now.saturating_sub(at) < CHECKPOINT_GAP.as_millis() as u64;
+        if self.pending.len() < BATCH || self.written_ms.is_some_and(lately) {
             return;
         }
+        self.written_ms = Some(now);
+        let cells = std::mem::take(&mut self.pending).into_iter();
+        let cells = cells.map(|((cell, epoch), through)| CoveredCell {
+            cell,
+            epoch,
+            through,
+        });
         let checkpoint = Checkpoint {
             version: 1,
-            cells: std::mem::take(&mut self.pending),
+            cells: cells.collect(),
         };
         let write = async {
             let bytes = serde_json::to_vec(&checkpoint)?;

@@ -44,9 +44,18 @@ use futures_util::StreamExt;
 use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
+use bundle_reader::Footer;
+use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailSource};
+use tail_reader::{LegacyTail, TailReader};
 
+mod bundle_reader;
+mod fragment;
 mod last_copy;
+mod recovery_fold;
 mod recovery_progress;
+mod recovery_spool;
+mod scratch;
+mod tail_reader;
 #[cfg(test)]
 mod tests;
 
@@ -311,7 +320,7 @@ const RECRUIT_ROUNDS: usize = 4;
 /// and at eight in flight the 2026-09-03 restart spent 388 s of its 403 s
 /// recovery in this phase; the bucket takes far more in flight than that.
 const RECOVERY_UPLOAD_CONCURRENCY: usize = 32;
-/// How many bytes of retained bundles one recovery gather window reads
+/// At most how many bytes one recovery gather window reads
 /// before it folds that window's rows into the per-cell layout and releases
 /// them. The whole-session gather held every row of every retained bundle
 /// until the last bundle was read: about 0.95 GB of process memory per GB
@@ -327,6 +336,21 @@ const RECOVERY_GATHER_WINDOW_BYTES: u64 = 512 * 1024 * 1024;
 /// One bundle for each window, so that the unit tests cross windows.
 #[cfg(test)]
 const RECOVERY_GATHER_WINDOW_BYTES: u64 = 1;
+
+/// The largest object that the flush of this release puts, unless it ends with a
+/// large row: the rows, and as much as a fifth of that for their places.
+#[cfg(not(test))]
+const ORDINARY_BUNDLE_BYTES: u64 = crate::ltx_repl::BUNDLE_BYTES as u64 * 6 / 5;
+/// Every bundle is a large one, so that the unit tests read them in ranges.
+#[cfg(test)]
+const ORDINARY_BUNDLE_BYTES: u64 = 0;
+
+/// The gather window of this node: a pod of 256 MiB has no room for the largest.
+fn recovery_window_bytes() -> u64 {
+    let room = crate::machine::recovery_window_bytes();
+    RECOVERY_GATHER_WINDOW_BYTES.min(room)
+}
+
 /// Per-cell coverage reads of the graceful seal and the uncovered-row scan
 /// stay below a small fleet's cell count, so a close does not fan out one
 /// listing per cell at once.
@@ -692,7 +716,38 @@ impl std::fmt::Display for UndecodableTail {
 struct Uploaded {
     count: usize,
     stranded: Vec<Stranded>,
+    /// How far each cell of these uploads is in the bucket now.
+    cells: Vec<recovery_progress::CoveredCell>,
 }
+
+impl Uploaded {
+    fn of(
+        cell: String,
+        epoch: u64,
+        through: u64,
+        count: usize,
+        stranded: Option<Stranded>,
+    ) -> Self {
+        Self {
+            count,
+            stranded: stranded.into_iter().collect(),
+            cells: vec![recovery_progress::CoveredCell {
+                cell,
+                epoch,
+                through,
+            }],
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.count += other.count;
+        self.stranded.extend(other.stranded);
+        self.cells.extend(other.cells);
+    }
+}
+
+/// The rows of one cell epoch by transaction.
+type CellRows = Vec<(u64, Vec<u8>)>;
 
 /// Rows of one cell epoch past a hole in its chain, which runs through
 /// `after`.
@@ -989,6 +1044,8 @@ impl LiveLogTransition<'_> {
 //   legacy tail:   "CLT1" u32 count entry*
 //   ranged tail:   "CLT2" u64 fragment_epoch u64 base u64 end
 //                  u8 complete u32 count entry*
+//   tail part:     "CLT3" u64 fragment_epoch u64 base u64 end
+//                  u8 complete u64 through u8 more u32 count entry*
 //   entry:         "CLE1" u64 seq u16 cell_len cell u64 cell_epoch
 //                  u64 txid u32 len bytes
 
@@ -997,6 +1054,7 @@ const APPEND_MAGIC: &[u8; 4] = b"CLA1";
 // does not prove that its retained range is complete.
 const LEGACY_TAIL_MAGIC: &[u8; 4] = b"CLT1";
 const TAIL_MAGIC: &[u8; 4] = b"CLT2";
+const TAIL_PART_MAGIC: &[u8; 4] = b"CLT3";
 const ENTRY_MAGIC: &[u8; 4] = b"CLE1";
 
 pub struct Entry {
@@ -1079,6 +1137,13 @@ pub fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
     out.extend_from_slice(&entry.bytes);
 }
 
+/// The size of these entries on the wire. A buffer that grows instead holds a
+/// large batch twice while it moves.
+fn encoded_len(entries: &[Entry]) -> usize {
+    let one = |entry: &Entry| 34 + entry.cell.len() + entry.bytes.len();
+    entries.iter().map(one).sum()
+}
+
 fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
     if take(buf, 4, "entry magic")? != ENTRY_MAGIC {
         return Err(anyhow!("log wire: bad entry magic"));
@@ -1099,7 +1164,7 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
 }
 
 pub fn encode_append(req: &AppendReq) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(encoded_len(&req.entries) + 64 + req.leader.len());
     out.extend_from_slice(APPEND_MAGIC);
     out.extend_from_slice(&(req.leader.len() as u16).to_le_bytes());
     out.extend_from_slice(req.leader.as_bytes());
@@ -1144,31 +1209,18 @@ fn decode_entries(buf: &mut &[u8], what: &str) -> anyhow::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-pub fn encode_tail_resp(resp: &TailResp) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(TAIL_MAGIC);
-    out.extend_from_slice(&resp.range.fragment_epoch.to_le_bytes());
-    out.extend_from_slice(&resp.range.base.to_le_bytes());
-    out.extend_from_slice(&resp.range.end.to_le_bytes());
-    out.push(u8::from(resp.range.complete));
-    out.extend_from_slice(&(resp.entries.len() as u32).to_le_bytes());
-    for entry in &resp.entries {
-        encode_entry(entry, &mut out);
-    }
-    out
-}
-
 pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
     let buf = &mut body;
-    match take(buf, 4, "tail magic")? {
+    let part = match take(buf, 4, "tail magic")? {
         magic if magic == LEGACY_TAIL_MAGIC => {
             return Ok(TailReply::Legacy {
                 entries: decode_entries(buf, "tail")?,
             });
         }
-        magic if magic == TAIL_MAGIC => {}
+        magic if magic == TAIL_MAGIC => false,
+        magic if magic == TAIL_PART_MAGIC => true,
         _ => return Err(anyhow!("log wire: bad tail magic")),
-    }
+    };
     let fragment_epoch = take_u64(buf, "tail fragment_epoch")?;
     let base = take_u64(buf, "tail base")?;
     let end = take_u64(buf, "tail end")?;
@@ -1184,6 +1236,16 @@ pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
         end,
         complete,
     };
+    if part {
+        let through = take_u64(buf, "tail part through")?;
+        let more = take(buf, 1, "tail part more")?[0] != 0;
+        return Ok(TailReply::Part(TailPart {
+            range,
+            through,
+            more,
+            entries: decode_entries(buf, "tail part")?,
+        }));
+    }
     let entries = decode_entries(buf, "tail")?;
     if range.complete && !tail_covers_sealed_range(range.base, range.end, &entries) {
         anyhow::bail!("log wire: complete tail does not cover its range");
@@ -1311,6 +1373,20 @@ pub struct TailWireReq {
     pub request: TailReq,
     #[serde(default)]
     tail_format: TailFormat,
+    /// Ask for a part. A follower that knows no parts ignores this and returns
+    /// all that it holds as `CLT2`, so one request serves both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part: Option<TailPartReq>,
+}
+
+/// The rows after a sequence, and not more than some bytes of them.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct TailPartReq {
+    after: u64,
+    /// The end of the range that the first part named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<u64>,
+    max_bytes: u64,
 }
 
 impl TailWireReq {
@@ -1318,39 +1394,23 @@ impl TailWireReq {
         Self {
             request,
             tail_format: TailFormat::Ranged,
+            part: None,
         }
     }
 
-    pub fn encode_response(&self, response: &TailResp) -> anyhow::Result<Vec<u8>> {
-        match self.tail_format {
-            TailFormat::Ranged => Ok(encode_tail_resp(response)),
-            TailFormat::Legacy => {
-                // A legacy reader cannot see an incomplete range or an absent
-                // fragment epoch. Stripping that evidence into a successful
-                // entries-only response would revive silent partial recovery.
-                anyhow::ensure!(
-                    response.range.fragment_epoch != 0
-                        && response.range.complete
-                        && tail_covers_sealed_range(
-                            response.range.base,
-                            response.range.end,
-                            &response.entries,
-                        ),
-                    "log wire: legacy tail cannot certify the retained range"
-                );
-                let mut out = Vec::new();
-                out.extend_from_slice(LEGACY_TAIL_MAGIC);
-                out.extend_from_slice(&(response.entries.len() as u32).to_le_bytes());
-                for entry in &response.entries {
-                    encode_entry(entry, &mut out);
-                }
-                Ok(out)
-            }
+    fn part(request: TailReq, after: u64, end: Option<u64>) -> Self {
+        Self {
+            part: Some(TailPartReq {
+                after,
+                end,
+                max_bytes: fragment::TAIL_PART_BYTES as u64,
+            }),
+            ..Self::ranged(request)
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TailRange {
     pub fragment_epoch: u64,
     pub base: u64,
@@ -1365,11 +1425,22 @@ pub struct TailResp {
     pub entries: Vec<Entry>,
 }
 
+/// Some of the rows of `range`, in order. Each part says again what the follower
+/// holds, so a reader sees when that changed between two of them.
+pub struct TailPart {
+    pub range: TailRange,
+    /// The last sequence that this part speaks for.
+    pub through: u64,
+    pub more: bool,
+    pub entries: Vec<Entry>,
+}
+
 /// An old response is decodable data, not evidence of either completeness
 /// or loss. Never synthesize a retained range from its returned entries.
 pub enum TailReply {
     Legacy { entries: Vec<Entry> },
     Ranged(TailResp),
+    Part(TailPart),
 }
 
 // ── The follower side ───────────────────────────────────────────────────────
@@ -1381,6 +1452,11 @@ pub struct FollowerState {
     pub base: u64,
     pub end: u64,
     pub sealed_to: u64,
+    /// A seal has proved every row up to `end`, which no later append moves. A
+    /// batch above it was never acknowledged, so after a restart a torn one says
+    /// nothing about the rows below. Only the state file carries this.
+    #[serde(default)]
+    pub proven: bool,
 }
 
 // A committed follower batch carries the state transition that its entries
@@ -1391,17 +1467,6 @@ pub struct FollowerState {
 //   batch: "CLB1" fragment_epoch base end sealed_to count entry* sha256
 const COMMITTED_BATCH_MAGIC: &[u8; 4] = b"CLB1";
 const COMMITTED_BATCH_DIGEST_LEN: usize = 32;
-
-struct CommittedBatch {
-    state: FollowerState,
-    entries: Vec<Entry>,
-}
-
-struct CommittedBatchScan {
-    batches: Vec<CommittedBatch>,
-    unreadable_ranges: Vec<(u64, u64)>,
-    unknown_unreadable_range: bool,
-}
 
 #[derive(Clone, Copy)]
 enum SuspectEnd {
@@ -1421,36 +1486,10 @@ struct LoadedFollowerState {
     disk_recovery_gap: Option<DiskRecoveryGap>,
 }
 
-impl CommittedBatchScan {
-    fn recovery_gap(&self, state: FollowerState) -> Option<DiskRecoveryGap> {
-        if state.fragment_epoch == 0 {
-            return None;
-        }
-        if self.unknown_unreadable_range {
-            return Some(DiskRecoveryGap {
-                fragment_epoch: state.fragment_epoch,
-                suspect_end: SuspectEnd::Unknown,
-            });
-        }
-        let suspect_end = self
-            .batches
-            .iter()
-            .filter(|batch| batch.state.fragment_epoch == state.fragment_epoch)
-            .map(|batch| batch.state.end)
-            .chain(self.unreadable_ranges.iter().map(|(_, last)| *last))
-            .max()
-            .filter(|end| *end > state.end)?;
-        Some(DiskRecoveryGap {
-            fragment_epoch: state.fragment_epoch,
-            suspect_end: SuspectEnd::Known(suspect_end),
-        })
-    }
-}
-
 fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
     use sha2::Digest as _;
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(encoded_len(entries) + 40 + COMMITTED_BATCH_DIGEST_LEN);
     out.extend_from_slice(COMMITTED_BATCH_MAGIC);
     out.extend_from_slice(&state.fragment_epoch.to_le_bytes());
     out.extend_from_slice(&state.base.to_le_bytes());
@@ -1463,49 +1502,6 @@ fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
     let digest = sha2::Sha256::digest(&out);
     out.extend_from_slice(&digest);
     out
-}
-
-fn decode_committed_batch(bytes: &[u8]) -> anyhow::Result<CommittedBatch> {
-    use sha2::Digest as _;
-
-    let payload_len = bytes
-        .len()
-        .checked_sub(COMMITTED_BATCH_DIGEST_LEN)
-        .ok_or_else(|| anyhow!("follower batch is shorter than its digest"))?;
-    let (payload, stored_digest) = bytes.split_at(payload_len);
-    let actual_digest = sha2::Sha256::digest(payload);
-    if actual_digest.as_slice() != stored_digest {
-        anyhow::bail!("follower batch digest mismatch");
-    }
-
-    let mut buf = payload;
-    if take(&mut buf, 4, "follower batch magic")? != COMMITTED_BATCH_MAGIC {
-        anyhow::bail!("bad follower batch magic");
-    }
-    let state = FollowerState {
-        fragment_epoch: take_u64(&mut buf, "follower batch epoch")?,
-        base: take_u64(&mut buf, "follower batch base")?,
-        end: take_u64(&mut buf, "follower batch end")?,
-        sealed_to: take_u64(&mut buf, "follower batch seal")?,
-    };
-    let entries = decode_entries(&mut buf, "follower batch")?;
-    let Some(first) = entries.first() else {
-        anyhow::bail!("follower batch has no entries");
-    };
-    let last = entries.last().expect("a non-empty batch has a last entry");
-    if state.fragment_epoch == 0 || state.base > state.end || state.end != last.seq {
-        anyhow::bail!("follower batch state does not cover its entries");
-    }
-    if entries
-        .windows(2)
-        .any(|pair| pair[1].seq != pair[0].seq.saturating_add(1))
-    {
-        anyhow::bail!("follower batch entries are not contiguous");
-    }
-    if first.seq <= state.base {
-        anyhow::bail!("follower batch starts at or below its base");
-    }
-    Ok(CommittedBatch { state, entries })
 }
 
 fn follower_batch_range(name: &str, suffix: &str) -> Option<(u64, u64)> {
@@ -1547,6 +1543,11 @@ pub struct FollowerStore {
     /// batch or a gap between valid batches. Keep that evidence beside the
     /// recovered state, so an empty recovered range cannot certify completeness.
     logs: Mutex<HashMap<String, LoadedFollowerState>>,
+    /// Where the rows of a fragment lie, for the followers that a tail or a
+    /// seal has read.
+    fragments: Mutex<HashMap<String, Arc<fragment::Fragment>>>,
+    /// The most that one part of a tail holds, unless it is one row.
+    part_bytes: usize,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
@@ -1577,6 +1578,13 @@ impl FollowerStore {
             bucket,
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
+            fragments: Default::default(),
+            // One row for each part, so that the unit tests cross parts.
+            part_bytes: if cfg!(test) {
+                1
+            } else {
+                fragment::TAIL_PART_BYTES
+            },
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             heard: Default::default(),
@@ -1751,10 +1759,14 @@ impl FollowerStore {
     /// The followed sessions whose fragment is not known to be closed. This asks
     /// the disk alone, so a log that was sealed since the last fragment GC is
     /// still among them. A state that cannot be read counts as open.
+    ///
+    /// Only the state files are read. The batches of a fragment can be larger
+    /// than the memory, and they cannot change the answer: no batch follows a
+    /// seal, and the GC writes the state of an empty fragment.
     pub fn open_sessions(&self) -> Vec<String> {
         let mut sessions = self.followed_sessions();
         sessions.retain(|session| {
-            self.load(session).map_or(true, |state| {
+            self.stored_state(session).map_or(true, |state| {
                 let closed = state.sealed_to >= state.fragment_epoch;
                 state.fragment_epoch != 0 && !(closed && state.base == state.end)
             })
@@ -1762,148 +1774,10 @@ impl FollowerStore {
         sessions
     }
 
-    fn scan_committed_batches(&self, leader: &str) -> anyhow::Result<CommittedBatchScan> {
-        let dir = self.dir(leader);
-        let read = match self.filesystem.read_dir(&dir) {
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            // A failed observation is retryable, not evidence of a damaged
-            // batch. Caching it as an unknown gap would reject healthy tails
-            // for the rest of the epoch and could declare a false loss.
-            Err(error) => return Err(error.into()),
-        };
-        let mut batches = Vec::new();
-        let mut unreadable_ranges = Vec::new();
-        let mut unknown_unreadable_range = false;
-        for item in read {
-            let Some(name) = item.file_name.to_str() else {
-                if item
-                    .path
-                    .extension()
-                    .is_some_and(|suffix| suffix == "batch")
-                {
-                    unknown_unreadable_range = true;
-                    warn!(
-                        leader,
-                        path = %item.path.display(),
-                        "follower batch has a non-UTF-8 name"
-                    );
-                }
-                continue;
-            };
-            if !name.ends_with(".batch") {
-                continue;
-            }
-            let Some((named_first, named_last)) = follower_batch_range(name, ".batch") else {
-                unknown_unreadable_range = true;
-                warn!(
-                    leader,
-                    path = %item.path.display(),
-                    "follower batch name does not contain a valid range"
-                );
-                continue;
-            };
-            if named_first > named_last {
-                unknown_unreadable_range = true;
-                warn!(
-                    leader,
-                    path = %item.path.display(),
-                    "follower batch name contains a reversed range"
-                );
-                continue;
-            }
-            let decoded = self
-                .filesystem
-                .read(&item.path)
-                .map_err(anyhow::Error::from)
-                .and_then(|bytes| decode_committed_batch(&bytes));
-            match decoded {
-                Ok(batch)
-                    if batch.entries.first().map(|entry| entry.seq) == Some(named_first)
-                        && batch.entries.last().map(|entry| entry.seq) == Some(named_last) =>
-                {
-                    batches.push(batch);
-                }
-                Ok(_) => {
-                    unreadable_ranges.push((named_first, named_last));
-                    warn!(
-                        leader,
-                        path = %item.path.display(),
-                        "follower batch filename does not match its committed range"
-                    );
-                }
-                Err(error) => {
-                    unreadable_ranges.push((named_first, named_last));
-                    warn!(
-                        leader,
-                        path = %item.path.display(),
-                        %error,
-                        "invalid committed follower batch ignored"
-                    );
-                }
-            }
-        }
-        batches.sort_by_key(|batch| batch.entries.first().map_or(0, |entry| entry.seq));
-        Ok(CommittedBatchScan {
-            batches,
-            unreadable_ranges,
-            unknown_unreadable_range,
-        })
-    }
-
-    /// Recover the newest checksum-valid state whose live suffix is complete.
-    /// The durable state file proves its prefix. A later batch can advance the
-    /// base past a missing prefix because its `base` is a bucket watermark;
-    /// every sequence above that base must still be present without a gap.
-    fn recover_committed_state(
-        &self,
-        seed: FollowerState,
-        batches: &[CommittedBatch],
-    ) -> FollowerState {
-        if seed.fragment_epoch == 0 {
-            return seed;
-        }
-        let mut candidates: Vec<&CommittedBatch> = batches
-            .iter()
-            .filter(|batch| {
-                batch.state.fragment_epoch == seed.fragment_epoch && batch.state.end > seed.end
-            })
-            .collect();
-        candidates.sort_by_key(|batch| std::cmp::Reverse(batch.state.end));
-        for candidate in candidates {
-            let mut covered = seed.end.max(candidate.state.base);
-            for batch in batches
-                .iter()
-                .filter(|batch| batch.state.fragment_epoch == seed.fragment_epoch)
-            {
-                let first = batch
-                    .entries
-                    .first()
-                    .expect("committed batches are non-empty")
-                    .seq;
-                let last = batch
-                    .entries
-                    .last()
-                    .expect("committed batches are non-empty")
-                    .seq;
-                if last <= covered {
-                    continue;
-                }
-                if first > covered.saturating_add(1) {
-                    break;
-                }
-                covered = covered.max(last);
-            }
-            if covered >= candidate.state.end {
-                return FollowerState {
-                    fragment_epoch: seed.fragment_epoch,
-                    base: seed.base.max(candidate.state.base),
-                    end: candidate.state.end,
-                    sealed_to: seed.sealed_to.max(candidate.state.sealed_to),
-                };
-            }
-        }
-        seed
+    /// The state file of a fragment, without the batches after it.
+    fn stored_state(&self, leader: &str) -> anyhow::Result<FollowerState> {
+        let bytes = (self.filesystem).read(&self.dir(leader).join("state.json"))?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     #[doc(hidden)]
@@ -1911,28 +1785,26 @@ impl FollowerStore {
         if let Some(loaded) = self.logs.lock().unwrap().get(leader) {
             return Ok(loaded.state);
         }
-        let seed = self
-            .filesystem
-            .read(&self.dir(leader).join("state.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        // Use one directory observation for both recovery and its evidence.
-        // A second scan could lose the invalid or later file that explains why
-        // recovery stopped, then certify the shortened state as complete.
-        let batch_scan = self.scan_committed_batches(leader)?;
-        let state = self.recover_committed_state(seed, &batch_scan.batches);
-        self.logs.lock().unwrap().insert(
-            leader.to_string(),
-            LoadedFollowerState {
-                state,
-                disk_recovery_gap: batch_scan.recovery_gap(state),
-            },
-        );
-        Ok(state)
+        let seed = match self.stored_state(leader) {
+            // Without its state a fragment looks like none at all.
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(fragment::is_short_of_resources) =>
+            {
+                return Err(error)
+            }
+            state => state.unwrap_or_default(),
+        };
+        let loaded = self.recover_from_disk(leader, seed)?;
+        self.logs.lock().unwrap().insert(leader.to_string(), loaded);
+        Ok(loaded.state)
     }
 
     fn cache_state(&self, leader: &str, state: FollowerState) {
+        if state.base == state.end {
+            self.fragments.lock().unwrap().remove(leader);
+        }
         let mut logs = self.logs.lock().unwrap();
         let disk_recovery_gap = logs.get(leader).and_then(|loaded| {
             let gap = loaded.disk_recovery_gap?;
@@ -2035,6 +1907,7 @@ impl FollowerStore {
                 base: first_seq.saturating_sub(1),
                 end: first_seq.saturating_sub(1),
                 sealed_to: state.sealed_to,
+                proven: false,
             },
         )
         .is_ok()
@@ -2227,11 +2100,12 @@ impl FollowerStore {
             base: log.base,
             end: log.end,
             sealed_to: log.sealed_to,
+            proven: state.proven,
         };
         // The truncate folds into the commit file's state. The watermark is
         // monotone per lane, so the burst's newest value is what applying
         // each frame's in turn would leave — capped below the burst's first
-        // accepted sequence, because `decode_committed_batch` rejects a
+        // accepted sequence, because `read_batch` rejects a
         // file whose first entry is at or below its base, and a later
         // frame's watermark can cover an earlier frame's range once the
         // bucket proves it mid-burst. The rest of the truncation arrives
@@ -2265,6 +2139,9 @@ impl FollowerStore {
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
             let write = self.filesystem.write(&path, &encoded);
+            // The body of the request, its entries, and this copy.
+            crate::memory::large_buffers_freed(3 * encoded.len());
+            drop(encoded);
             entry_write_us = mono_us().saturating_sub(write_started);
             let write = write.and_then(|()| {
                 let fsync_started = mono_us();
@@ -2289,6 +2166,7 @@ impl FollowerStore {
                     );
                     commit_ok = false;
                 }
+                crate::memory::drop_file_cache(&path);
                 entry_directory_us = mono_us().saturating_sub(directory_started);
             }
         }
@@ -2302,7 +2180,11 @@ impl FollowerStore {
             // Reclaim committed ranges only after the new base is durable.
             // The deletion is best-effort and needs no second directory sync:
             // a crash can retain covered files, which `tail` already hides.
-            let _ = self.remove_entries_below(&leader, new_state.base);
+            // While the bucket takes nothing the base stays, and the directory
+            // grows: reading it for each append would cost ever more.
+            if new_state.base > state.base {
+                let _ = self.remove_entries_below(&leader, new_state.base);
+            }
             Ok(FollowerPersistTiming::default())
         } else if new_state != state {
             // A duplicate append can still advance only the bucket watermark.
@@ -2353,6 +2235,7 @@ impl FollowerStore {
     pub async fn seal(&self, req: &SealReq) -> anyhow::Result<SealResp> {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
+        let just_read = !self.logs.lock().unwrap().contains_key(&req.leader);
         let state = self.load(&req.leader)?;
         let mut log = log_tier::FollowerLog {
             fragment_epoch: state.fragment_epoch,
@@ -2361,28 +2244,18 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let end = log.seal(req.epoch);
-        self.persist(
-            &req.leader,
-            FollowerState {
-                sealed_to: log.sealed_to,
-                ..state
-            },
-        )?;
+        let sealed = FollowerState {
+            sealed_to: log.sealed_to,
+            ..state
+        };
+        self.persist(&req.leader, sealed)?;
         // `fragment_epoch` is the field that older recovery callers already
         // use as their certificate. Inspect the frozen tail before returning
         // it, so a torn current fragment fails closed even when the caller
         // ignores the newer range fields. The actual epoch travels
         // separately so a new caller can still gather the readable prefix
         // and classify the incomplete fragment conclusively.
-        let tail = self.read_tail(&TailReq {
-            leader: req.leader.clone(),
-        })?;
-        let range = tail.range;
-        let retained_complete = range.fragment_epoch == state.fragment_epoch
-            && range.base == state.base
-            && range.end == end
-            && range.complete
-            && tail_covers_sealed_range(range.base, range.end, &tail.entries);
+        let retained_complete = end == state.end && self.prove(&req.leader, state, just_read)?;
         if !retained_complete {
             warn!(
                 leader = req.leader,
@@ -2391,6 +2264,12 @@ impl FollowerStore {
                 end,
                 "sealed follower cannot certify its incomplete retained range"
             );
+        } else if !sealed.proven && sealed.sealed_to >= sealed.fragment_epoch {
+            let proven = FollowerState {
+                proven: true,
+                ..sealed
+            };
+            self.persist(&req.leader, proven)?;
         }
         Ok(SealResp {
             end,
@@ -2458,6 +2337,7 @@ impl FollowerStore {
                         base: state.end,
                         end: state.end,
                         sealed_to: state.sealed_to.max(state.fragment_epoch),
+                        proven: state.proven,
                     },
                 )
                 .is_ok()
@@ -2469,192 +2349,6 @@ impl FollowerStore {
                 );
             }
         }
-    }
-
-    /// Return the range and its entries while append, seal, adoption, and GC
-    /// cannot change the fragment. The range and the data therefore describe
-    /// one follower state rather than two observations around a concurrent write.
-    pub async fn tail(&self, req: &TailReq) -> anyhow::Result<TailResp> {
-        let guard = self.guard(&req.leader);
-        let _held = guard.lock().await;
-        self.read_tail(req)
-    }
-
-    fn read_tail(&self, req: &TailReq) -> anyhow::Result<TailResp> {
-        // Entries above the persisted end are unacked debris a crash may
-        // legitimately tear (the entry syncs before the state does), and
-        // including or losing an unacked frame is free. A torn entry ABOVE
-        // the base and AT OR BELOW the end would be an acked frame's only
-        // local copy, so it is skipped LOUDLY — write-all means another
-        // member still has it, and the line attributes the anomaly.
-        let state = self.load(&req.leader)?;
-        let base = state.base;
-        let end = state.end;
-        let batch_scan = self.scan_committed_batches(&req.leader)?;
-        // A checksum-invalid batch above `base` is ambiguous after a restart:
-        // it can be an unacknowledged interrupted write, or a committed batch
-        // damaged after its acknowledgement. Treating it as complete can lose
-        // data, so the recovered gap stays until retransmission covers its end.
-        // Replay can use different batch boundaries and leave the torn file
-        // behind. Sequence coverage, not the health of every overlapping file,
-        // proves that its retained rows have replacements. An unparseable name
-        // still has no bounded range that replacement coverage can discharge.
-        let mut retained_files_complete =
-            !batch_scan.unknown_unreadable_range && self.recovered_disk_range_complete(&req.leader);
-        let mut entries: Vec<Entry> = batch_scan
-            .batches
-            .into_iter()
-            .filter(|batch| batch.state.fragment_epoch == state.fragment_epoch)
-            .flat_map(|batch| batch.entries)
-            .filter(|entry| entry.seq > base)
-            .collect();
-        let dir = self.dir(&req.leader);
-        match self.filesystem.read_dir(&dir) {
-            Ok(read) => {
-                for item in read {
-                    let name = item.file_name;
-                    let Some(name) = name.to_str() else { continue };
-                    if let Some(stem) = name.strip_suffix(".entry") {
-                        let Ok(sequence) = stem.parse::<u64>() else {
-                            retained_files_complete = false;
-                            warn!(
-                                leader = req.leader,
-                                path = %item.path.display(),
-                                "follower entry file name does not contain a valid sequence"
-                            );
-                            continue;
-                        };
-                        match self.filesystem.read(&item.path) {
-                            Ok(bytes) => match decode_entry(&mut bytes.as_slice()) {
-                                Ok(entry) => {
-                                    if entry.seq != sequence {
-                                        let retained = sequence > base && sequence <= end;
-                                        retained_files_complete &= !retained;
-                                        warn!(
-                                            leader = req.leader,
-                                            path = %item.path.display(),
-                                            named = sequence,
-                                            decoded = entry.seq,
-                                            "follower entry name does not match its contents"
-                                        );
-                                    } else if entry.seq > base {
-                                        entries.push(entry);
-                                    }
-                                }
-                                Err(error) => {
-                                    let retained = sequence > base && sequence <= end;
-                                    retained_files_complete &= !retained;
-                                    if retained {
-                                        warn!(
-                                            leader = req.leader,
-                                            path = %item.path.display(),
-                                            %error,
-                                            "torn entry at or below the fragment end skipped in tail"
-                                        );
-                                    }
-                                }
-                            },
-                            Err(error) => {
-                                let retained = sequence > base && sequence <= end;
-                                retained_files_complete &= !retained;
-                                if retained {
-                                    warn!(
-                                        leader = req.leader,
-                                        path = %item.path.display(),
-                                        %error,
-                                        "retained follower entry could not be read"
-                                    );
-                                }
-                            }
-                        }
-                    } else if name.ends_with(".entries") {
-                        let Some((named_first, named_last)) =
-                            follower_batch_range(name, ".entries")
-                                .filter(|(first, last)| first <= last)
-                        else {
-                            retained_files_complete = false;
-                            warn!(
-                                leader = req.leader,
-                                path = %item.path.display(),
-                                "follower batch file name does not contain a valid range"
-                            );
-                            continue;
-                        };
-                        let retained = named_first <= end && named_last > base;
-                        let Ok(bytes) = self.filesystem.read(&item.path) else {
-                            retained_files_complete &= !retained;
-                            if retained {
-                                warn!(
-                                    leader = req.leader,
-                                    path = %item.path.display(),
-                                    "retained follower batch could not be read"
-                                );
-                            }
-                            continue;
-                        };
-                        // Decode the batch until the tear, keeping every intact
-                        // entry. The first undecoded sequence starts at the
-                        // filename's range and follows the last decoded entry,
-                        // so the retained-tear classification is exact.
-                        let mut next = Some(named_first);
-                        let mut buf = bytes.as_slice();
-                        while !buf.is_empty() {
-                            match decode_entry(&mut buf) {
-                                Ok(entry) => {
-                                    next = Some(entry.seq + 1);
-                                    if entry.seq > base {
-                                        entries.push(entry);
-                                    }
-                                }
-                                Err(error) => {
-                                    let retained = next.is_some_and(|seq| seq > base && seq <= end);
-                                    retained_files_complete &= !retained;
-                                    if retained {
-                                        warn!(
-                                            leader = req.leader,
-                                            path = %item.path.display(),
-                                            %error,
-                                            "torn batch at or below the fragment end skipped in tail"
-                                        );
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                retained_files_complete = false;
-                if state.fragment_epoch != 0 {
-                    warn!(
-                        leader = req.leader,
-                        %error,
-                        "follower directory could not be read while building a tail"
-                    );
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        entries.sort_by_key(|entry| entry.seq);
-        // Batch files can overlap: a torn batch leaves its file above the
-        // persisted end, and the retransmission of its unanswered frames
-        // commits again under whatever batch boundaries the socket had
-        // then. One fragment sequence is one set of bytes — a leader
-        // assigns each sequence once per epoch and adoption clears an old
-        // epoch's files — so a repeated sequence is the same entry twice,
-        // never a conflict.
-        entries.dedup_by_key(|entry| entry.seq);
-        let complete = retained_files_complete && tail_covers_sealed_range(base, end, &entries);
-        Ok(TailResp {
-            range: TailRange {
-                fragment_epoch: state.fragment_epoch,
-                base,
-                end,
-                complete,
-            },
-            entries,
-        })
     }
 }
 
@@ -2795,6 +2489,8 @@ impl LogTransport for SignedPeerTransport {
             }
             crate::peer_auth::validate_response(response.headers())?;
             let mut answer = Vec::new();
+            // A buffer that grows holds a large answer twice while it moves.
+            let _ = answer.try_reserve_exact(response.content_length().unwrap_or(0) as usize);
             while let Some(bytes) = crate::asyncrt::timeout(PEER_PROGRESS_TIMEOUT, response.chunk())
                 .await
                 .map_err(|_| anyhow!("the answer stalled after {} bytes", answer.len()))??
@@ -3348,6 +3044,7 @@ async fn post_append_to(
         body_len,
         "append body encoded"
     );
+    crate::memory::large_buffers_freed(2 * body_len);
     match serde_json::from_slice(&bytes) {
         Ok(resp) => AppendSend::Answered(resp),
         // A 200 whose body is not an AppendResp is no celld follower.
@@ -4401,6 +4098,8 @@ pub struct NodeLogManager {
     follower_asks_file: Option<PathBuf>,
     /// See [`Self::with_own_address`].
     own_address: Option<String>,
+    /// The disk that the recoveries of this node may use.
+    scratch: Arc<scratch::Budget>,
     /// All silence that this process has counted. A boot that still counts
     /// comes to a decision.
     silence_counted_ms: std::sync::atomic::AtomicU64,
@@ -4954,6 +4653,7 @@ impl NodeLogManager {
             boot_address: Mutex::default(),
             follower_asks_file: None,
             own_address: None,
+            scratch: Arc::new(scratch::Budget::from_env()),
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
             epoch_blocked_since: Mutex::default(),
             #[cfg(test)]
@@ -4983,9 +4683,7 @@ impl NodeLogManager {
             #[cfg(all(test, celld_internal_tests))]
             shipper_injection_calls: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, celld_internal_tests))]
-            recovery_gather_window_bytes: std::sync::atomic::AtomicU64::new(
-                RECOVERY_GATHER_WINDOW_BYTES,
-            ),
+            recovery_gather_window_bytes: std::sync::atomic::AtomicU64::new(recovery_window_bytes()),
             #[cfg(all(test, celld_internal_tests))]
             recovery_gather_peak_bytes: std::sync::atomic::AtomicU64::new(0),
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
@@ -5317,22 +5015,6 @@ impl NodeLogManager {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// The tail POST: a JSON request, a binary response (the entries
-    /// dominate it).
-    async fn post_tail(&self, node: &str, addr: &str, req: &TailReq) -> anyhow::Result<TailReply> {
-        let bytes = self
-            .transport
-            .post(
-                node,
-                addr,
-                "/peer/log/tail",
-                serde_json::to_vec(&TailWireReq::ranged(req.clone()))?,
-                None,
-            )
-            .await?;
-        decode_tail_resp(&bytes).context(UndecodableTail)
-    }
-
     /// Node-log recovery, the model's StartRecovery/SealFollower/
     /// FinishRecovery in one pass: fence via CAS, seal every reachable
     /// member, gather their tails, require one matching member to return its
@@ -5356,7 +5038,6 @@ impl NodeLogManager {
         if gathered.is_empty() {
             return Ok(Uploaded::default());
         }
-        type CellRows = Vec<(u64, Vec<u8>)>;
         let mut groups: BTreeMap<(String, u64), CellRows> = BTreeMap::new();
         for ((cell, cell_epoch, txid), bytes) in gathered {
             groups
@@ -5372,80 +5053,97 @@ impl NodeLogManager {
                 !rows.is_empty()
             });
         }
-        let uploads = groups.into_iter().map(|((cell, cell_epoch), rows)| {
-            let ltx = self.ltx.clone();
-            async move {
-                let crate::ltx_repl::Chain {
-                    rows,
-                    through,
-                    hole,
-                } = ltx.chain_rows(&cell, cell_epoch, rows).await?;
-                let stranded = hole.map(|hole| Stranded {
-                    cell: cell.clone(),
-                    epoch: cell_epoch,
-                    after: hole.after,
-                    rows: hole.rows,
-                });
-                if rows.is_empty() {
-                    return anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, 0_usize, stranded));
-                }
-                let uploaded = rows.len();
-                let puts: Vec<(u64, u64, Vec<u8>)> =
-                    match crate::ltx_repl::LtxRepl::merge_l0_rows(&rows) {
-                        Some(merged) => {
-                            vec![(rows[0].0, rows[uploaded - 1].0, merged)]
-                        }
-                        None => rows
-                            .into_iter()
-                            .map(|(txid, bytes)| (txid, txid, bytes))
-                            .collect(),
-                    };
-                for (min_txid, max_txid, bytes) in puts {
-                    // Racing recoverers PUT the same idempotent keys, and
-                    // the object store answers the collision with a
-                    // retryable refusal, not corruption — one recoverer
-                    // backing off is all it takes to converge.
-                    let mut attempt = 0_u32;
-                    loop {
-                        match ltx
-                            .upload_raw_l0(&cell, cell_epoch, min_txid, max_txid, &bytes)
-                            .await
-                        {
-                            Ok(()) => break,
-                            Err(error) if attempt < 4 => {
-                                attempt += 1;
-                                let jitter = (min_txid.wrapping_mul(2654435761) >> 27) % 97;
-                                let wait = 150_u64 * (1 << attempt) + jitter;
-                                warn!(%error, cell, min_txid, attempt, "recovery upload refused; backing off");
-                                crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await;
-                            }
-                            Err(error) => {
-                                return Err(error).with_context(|| {
-                                    format!(
-                                        "recovery upload {cell} e{cell_epoch} \
-                                         t{min_txid}-{max_txid}"
-                                    )
-                                });
-                            }
-                        }
-                    }
-                }
-                anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, uploaded, stranded))
-            }
-        });
+        let uploads = groups
+            .into_iter()
+            .map(|((cell, epoch), rows)| self.upload_cell(cell, epoch, rows));
         let mut total = Uploaded::default();
         let mut uploads =
             futures_util::stream::iter(uploads).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
-        while let Some(uploaded) = futures_util::StreamExt::next(&mut uploads).await {
-            let (cell, uploaded, stranded) = uploaded?;
-            total.count += uploaded;
-            total.stranded.extend(stranded);
+        loop {
+            let next = futures_util::StreamExt::next(&mut uploads);
+            // One object of a slow store can outlast the claim.
+            let next = match claim.as_mut() {
+                Some((dead, beat, _)) => self.under_claim(dead, beat, next).await?,
+                None => next.await,
+            };
+            let Some(uploaded) = next else { break };
+            total.add(uploaded?);
             if let Some((dead, beat, progress)) = claim.as_mut() {
-                progress.completed(&self.bucket, cell).await;
+                for cell in total.cells.drain(..) {
+                    progress.completed(&self.bucket, cell).await;
+                }
                 self.beat_claim(dead, beat).await?;
             }
         }
         Ok(total)
+    }
+
+    /// Upload the rows of one cell epoch, in the order of their transactions.
+    async fn upload_cell(
+        &self,
+        cell: String,
+        cell_epoch: u64,
+        rows: CellRows,
+    ) -> anyhow::Result<Uploaded> {
+        let ltx = &self.ltx;
+        let crate::ltx_repl::Chain {
+            rows,
+            through,
+            hole,
+        } = ltx.chain_rows(&cell, cell_epoch, rows).await?;
+        let stranded = hole.map(|hole| Stranded {
+            cell: cell.clone(),
+            epoch: cell_epoch,
+            after: hole.after,
+            rows: hole.rows,
+        });
+        if rows.is_empty() {
+            return Ok(Uploaded::of(cell, cell_epoch, through, 0, stranded));
+        }
+        let uploaded = rows.len();
+        let puts: Vec<(u64, u64, Vec<u8>)> = match crate::ltx_repl::LtxRepl::merge_l0_rows(&rows) {
+            Some(merged) => {
+                let range = (rows[0].0, rows[uploaded - 1].0);
+                // An upload can take long, and needs only one copy.
+                drop(rows);
+                vec![(range.0, range.1, merged)]
+            }
+            None => rows
+                .into_iter()
+                .map(|(txid, bytes)| (txid, txid, bytes))
+                .collect(),
+        };
+        for (min_txid, max_txid, bytes) in puts {
+            // Racing recoverers PUT the same idempotent keys, and
+            // the object store answers the collision with a
+            // retryable refusal, not corruption — one recoverer
+            // backing off is all it takes to converge.
+            let mut attempt = 0_u32;
+            loop {
+                match ltx
+                    .upload_raw_l0(&cell, cell_epoch, min_txid, max_txid, &bytes)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(error) if attempt < 4 => {
+                        attempt += 1;
+                        let jitter = (min_txid.wrapping_mul(2654435761) >> 27) % 97;
+                        let wait = 150_u64 * (1 << attempt) + jitter;
+                        warn!(%error, cell, min_txid, attempt, "recovery upload refused; backing off");
+                        crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "recovery upload {cell} e{cell_epoch} \
+                                         t{min_txid}-{max_txid}"
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Uploaded::of(cell, cell_epoch, through, uploaded, stranded))
     }
 
     /// Did `session` record a loss, of a log epoch or of a bundle?
@@ -5818,7 +5516,7 @@ impl NodeLogManager {
             // inconclusive. Only a fully conclusive, witness-free epoch with
             // possible fleet acknowledgements may declare bounded loss.
             let mut inconclusive = 0_usize;
-            let mut gathered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
+            let mut sources: Vec<TailSource> = Vec::new();
             // "A blink is not death" applies to loss declaration too: a
             // member whose lease merely lapsed (a restart, a fleet-wide
             // power cycle) is NOT conclusively gone — its fsync'd fragments
@@ -5867,13 +5565,7 @@ impl NodeLogManager {
                     asks.heard(member);
                 }
                 let absent = matches!(&lease, Ok(None));
-                let addr = match lease {
-                    _ if *member == self.node && self.own_address.is_some() => {
-                        self.own_address.clone()
-                    }
-                    Ok(Some(lease)) => Some(lease.addr),
-                    _ => None,
-                };
+                let addr = self.address_of(member, lease);
                 let Some(addr) = addr else {
                     if absent && silent(&mut asks) {
                         warn!(
@@ -5924,24 +5616,17 @@ impl NodeLogManager {
                 };
                 let held_fragment_epoch =
                     sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
-                let tail = TailReq {
-                    leader: dead.to_string(),
-                };
-                let request = self.post_tail(member, &addr, &tail);
-                let mut tail = match self.under_claim(dead, &mut beat, request).await? {
-                    Ok(TailReply::Ranged(tail)) => tail,
-                    Ok(TailReply::Legacy { .. }) => {
-                        // A legacy body has no retained range, even when the
-                        // seal claims an empty or different fragment. Do not
-                        // turn missing evidence into conclusive amnesia through
-                        // the failed-read classifier below.
+                let mut reader = TailReader::new(member, &addr, dead, true);
+                let first = reader.next(self, Some(&mut beat)).await?;
+                let rows = match first {
+                    Ok(rows) => rows.unwrap_or_default(),
+                    // A legacy body has no retained range, even when the seal
+                    // claims an empty or different fragment. Do not turn missing
+                    // evidence into conclusive amnesia through the failed-read
+                    // classifier below.
+                    Err(error) if error.is::<LegacyTail>() => {
                         inconclusive += 1;
-                        warn!(
-                            member,
-                            dead,
-                            epoch = record.epoch,
-                            "recovery received a legacy tail without range evidence"
-                        );
+                        warn!(member, dead, epoch = record.epoch, %error, "recovery cannot use a tail");
                         continue;
                     }
                     Err(error) => {
@@ -5968,72 +5653,90 @@ impl NodeLogManager {
                         continue;
                     }
                 };
-                tail.entries.sort_by_key(|entry| entry.seq);
                 // A matching fragment epoch identifies the right fragment,
                 // but it does not prove that every retained sequence is still
                 // readable. The seal and tail responses must describe the same
                 // range, and the ranged tail must certify its own complete read.
-                // A legacy response was kept inconclusive above, so it cannot
-                // certify recovery or declare loss.
+                // This is what the first part says; the reader holds each later
+                // one to it, and the record is not sealed before the last.
+                let range = reader.range().unwrap_or_default();
+                let mut witness = false;
                 if held_fragment_epoch == record.epoch {
-                    match sealed.base {
-                        Some(base)
-                            if tail.range.fragment_epoch == held_fragment_epoch
-                                && tail.range.base == base
-                                && tail.range.end == sealed.end
-                                && tail.range.complete
-                                && sealed.fragment_epoch == held_fragment_epoch
-                                && tail_covers_sealed_range(base, sealed.end, &tail.entries) =>
-                        {
-                            complete_witnesses += 1;
-                        }
-                        Some(base)
-                            if tail.range.fragment_epoch == held_fragment_epoch
-                                && tail.range.base == base
-                                && tail.range.end == sealed.end
-                                && (!tail.range.complete
-                                    || !tail_covers_sealed_range(
-                                        base,
-                                        sealed.end,
-                                        &tail.entries,
-                                    )) =>
-                        {
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                "sealed follower returned an incomplete tail"
-                            );
-                        }
-                        Some(base) => {
-                            inconclusive += 1;
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                tail_epoch = tail.range.fragment_epoch,
-                                tail_base = tail.range.base,
-                                tail_end = tail.range.end,
-                                tail_complete = tail.range.complete,
-                                "sealed follower returned inconsistent tail metadata"
-                            );
-                        }
-                        None => {
-                            inconclusive += 1;
-                            warn!(
-                                dead,
-                                member, "sealed follower did not report its retained range"
-                            );
-                        }
+                    let agreed = range.fragment_epoch == held_fragment_epoch
+                        && sealed.base == Some(range.base)
+                        && range.end == sealed.end;
+                    if agreed && range.complete && sealed.fragment_epoch == held_fragment_epoch {
+                        witness = true;
+                        complete_witnesses += 1;
+                    } else if agreed && !range.complete {
+                        warn!(
+                            dead,
+                            member,
+                            base = range.base,
+                            end = sealed.end,
+                            "sealed follower returned an incomplete tail"
+                        );
+                    } else {
+                        inconclusive += 1;
+                        warn!(
+                            dead,
+                            member,
+                            base = sealed.base,
+                            end = sealed.end,
+                            tail_epoch = range.fragment_epoch,
+                            tail_base = range.base,
+                            tail_end = range.end,
+                            tail_complete = range.complete,
+                            "sealed follower returned inconsistent tail metadata"
+                        );
                     }
                 }
-                for entry in tail.entries {
-                    gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
-                }
+                let epoch = held_fragment_epoch;
+                sources.push(TailSource::new(member, reader, rows, epoch, witness));
             }
             self.keep_follower_asks(asks).await;
+            // The tails come to this node before anything else is folded. What
+            // lies on the own disk is here already, so it is taken first. One
+            // complete witness is enough, and a second one is only read when the
+            // first stops. A follower that is no witness can hold a row that is
+            // missing.
+            sources.sort_by_key(|source| (*source.member != self.node, !source.witness));
+            let mut unread = None;
+            let mut witnessed = false;
+            for source in &mut sources {
+                if source.witness && witnessed {
+                    continue;
+                }
+                let copied = if source.member == self.node {
+                    Ok(())
+                } else {
+                    let spare = recovery_fold::SPOOL_BYTES;
+                    source.copy(self, &mut beat, spare).await?
+                };
+                let Err(error) = copied else {
+                    if source.witness {
+                        witnessed = true;
+                        unread = None;
+                    }
+                    continue;
+                };
+                warn!(
+                    member = source.member,
+                    dead,
+                    epoch = record.epoch,
+                    %error,
+                    "recovery could not read a tail to its end"
+                );
+                if source.held_fragment_epoch == record.epoch {
+                    inconclusive += 1;
+                    complete_witnesses -= usize::from(source.witness);
+                    if !witnessed {
+                        unread = Some(error);
+                    }
+                }
+                source.witness = false;
+            }
+            let copied_bytes: u64 = sources.iter().map(TailSource::copied_bytes).sum();
             let members_ms = mono_ms().saturating_sub(pass_started);
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
             // credit, so this marker without a complete witness means that
@@ -6053,6 +5756,10 @@ impl NodeLogManager {
                 false,
             ) {
                 log_tier::FoldVerdict::Fold => {}
+                // The rows that a follower returned before it stopped are here,
+                // and may be nowhere else soon. They are folded, and then the
+                // pass fails: a chain that goes on is right under any verdict.
+                log_tier::FoldVerdict::Refuse if unread.is_some() => {}
                 log_tier::FoldVerdict::Refuse => {
                     // The count of a silence takes about as long as a claim
                     // lives without a heartbeat, and the next pass goes on with
@@ -6094,7 +5801,7 @@ impl NodeLogManager {
             // serial gather at 89-112 s over ~1,300 bundles — the whole
             // outage.
             //
-            // The bundles fold in WINDOWS of `RECOVERY_GATHER_WINDOW_BYTES`,
+            // The bundles fold in WINDOWS of `recovery_window_bytes`,
             // each read, uploaded per cell, and released before the next is
             // read, so the process holds one window of the session and not
             // the session (#957: the whole-session gather cost 0.95 GB of
@@ -6111,9 +5818,10 @@ impl NodeLogManager {
             // flush re-read from the same durable txid), and never a lower
             // range. Flush order is numeric (epoch, seq) order — a key sort
             // puts `e10-` before `e9-` — and the follower tails, the newest
-            // acked rows of the current epoch, fold with the LAST window;
-            // folded first, their txids would have raised the watermark
-            // over every bundled row behind them and orphaned the session.
+            // acked rows of the current epoch, fold with the LAST window and
+            // in windows after it; folded first, their txids would have raised
+            // the watermark over every bundled row behind them and orphaned
+            // the session.
             let bundle_metas = self
                 .bucket
                 .list(&format!("log/{dead}/bundle/"))
@@ -6123,7 +5831,16 @@ impl NodeLogManager {
             #[cfg(all(test, celld_internal_tests))]
             let window_bytes = self.recovery_gather_window_bytes.load(Ordering::SeqCst);
             #[cfg(not(all(test, celld_internal_tests)))]
-            let window_bytes = RECOVERY_GATHER_WINDOW_BYTES;
+            let window_bytes = recovery_window_bytes();
+            // One of these was flushed whole by a leader of before the bounded
+            // flush. It is read in ranges. A bundle of today is read at once, also
+            // when it is a little larger than the window of a small node.
+            let at_once = window_bytes.max(ORDINARY_BUNDLE_BYTES);
+            let large: BTreeSet<String> = bundle_metas
+                .iter()
+                .filter(|meta| meta.size > at_once)
+                .map(|meta| meta.location.as_ref().to_string())
+                .collect();
             let windows = gather_windows(
                 bundle_metas
                     .into_iter()
@@ -6132,16 +5849,36 @@ impl NodeLogManager {
                 window_bytes,
             );
             let window_count = windows.len();
-            // Loaded ahead of the first upload, as before the windows: a
-            // session with nothing to fold costs no checkpoint listing.
-            let mut progress: Option<recovery_progress::Progress> = None;
-            let mut count = 0_usize;
+            let mut fold =
+                RecoveryFold::new(self, Some((dead, beat)), Sizes::of_window(window_bytes));
             let mut bundles_ms = 0_u64;
-            let mut upload_ms = 0_u64;
-            let mut gathered_bytes = 0_u64;
-            let mut tail = Some(std::mem::take(&mut gathered));
             for (index, window) in windows.into_iter().enumerate() {
+                if index > 0 {
+                    fold.next_window().await?;
+                }
                 let fetch_started = mono_ms();
+                let (large, window): (Vec<_>, Vec<_>) =
+                    window.into_iter().partition(|key| large.contains(key));
+                for key in large {
+                    let mut footer = bundle_reader::FooterReader::open(&self.bucket, &key)
+                        .await
+                        .with_context(|| format!("read retained recovery bundle {key}"))?
+                        .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?
+                        .map_err(|error| {
+                            anyhow!("decode retained recovery bundle {key}: {error}")
+                        })?;
+                    let piece = bundle_reader::FOOTER_PIECE_BYTES;
+                    while let Some(rows) = footer.next(&self.bucket, piece).await? {
+                        let lost = fold
+                            .take_bundle(&key, rows, footer.data_len)
+                            .await?
+                            .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?;
+                        anyhow::ensure!(
+                            lost.is_empty(),
+                            "read a row from recovery bundle {key}: it overruns the data section"
+                        );
+                    }
+                }
                 let fetches = window.into_iter().map(|key| {
                     let bucket = self.bucket.clone();
                     async move {
@@ -6157,85 +5894,103 @@ impl NodeLogManager {
                 let mut fetches = futures_util::stream::iter(fetches)
                     .buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
                 while let Some(fetched) = futures_util::StreamExt::next(&mut fetches).await {
-                    self.beat_claim(dead, &mut beat).await?;
+                    fold.beat().await?;
                     let (key, bytes) = fetched?;
                     let rows = celld_ltx::bundle::decode_rows(&bytes)
                         .with_context(|| format!("decode retained recovery bundle {key}"))?;
                     for row in rows {
                         let payload = celld_ltx::bundle::slice(&bytes, &row)
-                            .with_context(|| format!("read a row from recovery bundle {key}"))?;
-                        gathered
-                            .entry((row.cell, row.cell_epoch, row.txid))
-                            .or_insert_with(|| payload.to_vec());
-                    }
-                }
-                drop(fetches);
-                if index + 1 == window_count {
-                    // The same bytes under the same key wherever a row is
-                    // held; the follower's copy stays the one uploaded, as
-                    // it was when the whole session folded at once.
-                    for (key, bytes) in tail.take().into_iter().flatten() {
-                        gathered.insert(key, bytes);
+                            .with_context(|| format!("read a row from recovery bundle {key}"))?
+                            .to_vec();
+                        fold.add(row.cell, row.cell_epoch, row.txid, payload);
                     }
                 }
                 bundles_ms += mono_ms().saturating_sub(fetch_started);
-                let held: u64 = gathered.values().map(|bytes| bytes.len() as u64).sum();
-                #[cfg(all(test, celld_internal_tests))]
-                self.recovery_gather_peak_bytes
-                    .fetch_max(held, Ordering::SeqCst);
-                gathered_bytes += held;
-                // Skip rows the drain points already folded into the
-                // per-cell prefix: one listing per cell bounds uploads to
-                // the true un-drained tail, so recovery cost tracks the
-                // flush window, not the epoch's age. The listed watermark is
-                // the end of the epoch's unbroken chain, so it covers
-                // everything at or below it. Cells
-                // drive concurrently — the sequential version cost the lab
-                // ~47 s for 180 entries — while rows within a cell stay
-                // ordered; any failure aborts the pass before the record
-                // can seal.
-                if gathered.is_empty() {
+            }
+            // The last bundles and the first rows of the tails share a window,
+            // so a small session still folds at once. One complete witness holds
+            // every acknowledged row, and a second one stands in when the first
+            // stops answering. Without a witness every follower gives what it
+            // has left.
+            let tails_started = mono_ms();
+            let has_witness = complete_witnesses > 0;
+            let mut tail_parts = 0_u64;
+            let mut witnessed = false;
+            let mut skipped = Vec::new();
+            for mut source in sources {
+                if witnessed || has_witness && !source.witness {
+                    skipped.push(source);
                     continue;
                 }
-                let upload_started = mono_ms();
-                if progress.is_none() {
-                    progress =
-                        Some(recovery_progress::Progress::load(self, dead, &mut beat).await?);
-                }
-                let loaded = progress
-                    .as_mut()
-                    .expect("the progress record is loaded before the first upload");
-                let uploaded = self
-                    .upload_gathered(
-                        std::mem::take(&mut gathered),
-                        Some((dead, &mut beat, loaded)),
-                    )
-                    .await?;
-                count += uploaded.count;
-                for stranded in uploaded.stranded {
-                    if index + 1 < window_count {
-                        // A later window can still fill the hole.
-                        for (txid, bytes) in stranded.rows {
-                            gathered.insert((stranded.cell.clone(), stranded.epoch, txid), bytes);
-                        }
-                        continue;
+                let read = fold.take_tail(&mut source).await?;
+                tail_parts += source.reader.parts;
+                let Err(error) = read else {
+                    if has_witness {
+                        unread = None;
+                        witnessed = true;
                     }
-                    // Every bundle was read. A witness holds every row that
-                    // the bucket does not; without one, each follower must
-                    // have a final fate, or its rows could fill the hole.
-                    anyhow::ensure!(
-                        complete_witnesses > 0 || inconclusive == 0,
-                        "node-log recovery for {dead}: {} e{} has no row after t{}, and \
-                         {inconclusive} member(s) undecided can still hold it",
-                        stranded.cell,
-                        stranded.epoch,
-                        stranded.after,
-                    );
-                    self.set_aside(dead, &stranded).await?;
-                    self.beat_claim(dead, &mut beat).await?;
+                    continue;
+                };
+                warn!(
+                    member = source.member,
+                    dead,
+                    epoch = record.epoch,
+                    %error,
+                    "recovery could not read a tail to its end"
+                );
+                if source.held_fragment_epoch == record.epoch {
+                    inconclusive += 1;
+                    complete_witnesses -= usize::from(source.witness);
+                    unread = Some(error);
                 }
-                upload_ms += mono_ms().saturating_sub(upload_started);
             }
+            // What was uploaded stays, and the next pass skips it. That includes
+            // the rows that are still in memory and on the disk.
+            if let Some(error) = unread {
+                if may_have_fleet_acks {
+                    fold.finish().await?;
+                    return Err(error.context(format!(
+                        "node-log recovery for {dead}: a follower stopped in the middle of its \
+                         tail, so its state is undecided; refusing to seal"
+                    )));
+                }
+            }
+            let mut stranded = fold.finish().await?;
+            // A follower that is no witness, of an earlier log epoch for example,
+            // can still hold the row that is missing. After the seal its copy is
+            // garbage. It answered in this pass, so a failure now is a reason to
+            // come back and not to go on without it.
+            if !stranded.is_empty() && !skipped.is_empty() {
+                fold.wait_for_a_later_row(stranded);
+                for mut source in skipped {
+                    let read = fold.take_tail(&mut source).await?;
+                    let read = read.and_then(|()| source.is_whole());
+                    read.with_context(|| {
+                        format!(
+                            "node-log recovery for {dead}: {} could hold a missing row",
+                            source.member
+                        )
+                    })?;
+                    tail_parts += source.reader.parts;
+                }
+                stranded = fold.finish().await?;
+            }
+            for stranded in stranded {
+                // Every bundle was read. A witness holds every row that
+                // the bucket does not; without one, each follower must
+                // have a final fate, or its rows could fill the hole.
+                anyhow::ensure!(
+                    complete_witnesses > 0 || inconclusive == 0,
+                    "node-log recovery for {dead}: {} e{} has no row after t{}, and \
+                     {inconclusive} member(s) undecided can still hold it",
+                    stranded.cell,
+                    stranded.epoch,
+                    stranded.after,
+                );
+                self.set_aside(dead, &stranded).await?;
+                fold.beat().await?;
+            }
+            let tails_ms = mono_ms().saturating_sub(tails_started);
             // The record is re-read for the token the beats moved.
             let mut sealed = false;
             for _ in 0..3 {
@@ -6270,14 +6025,18 @@ impl NodeLogManager {
             if sealed {
                 info!(
                     dead,
-                    entries = count,
+                    entries = fold.count,
                     pass = _attempt,
                     members_ms,
                     bundles_read,
                     windows = window_count,
-                    gathered_bytes,
+                    tail_parts,
+                    copied_bytes,
+                    gathered_bytes = fold.gathered_bytes,
+                    spooled_bytes = fold.spooled_bytes,
                     bundles_ms,
-                    upload_ms,
+                    tails_ms,
+                    upload_ms = fold.upload_ms,
                     total_ms = mono_ms().saturating_sub(pass_started),
                     "node log recovered and sealed"
                 );
@@ -6406,10 +6165,7 @@ impl NodeLogManager {
         // An Open record is always safe: the next incarnation's recovery
         // drains the bundles.
         let per_cell_complete = self.ltx.all_tails_tiered()
-            && match self.uncovered_bundle_rows().await {
-                Ok(uncovered) => uncovered.is_empty(),
-                Err(_) => false,
-            };
+            && matches!(self.has_uncovered_bundle_rows().await, Ok(false));
         if !log_tier::graceful_seal_allowed(
             &record,
             shipper.epoch,
@@ -6464,6 +6220,19 @@ impl NodeLogManager {
     pub fn with_own_address(mut self, address: &str) -> Self {
         self.own_address = Some(address.to_string());
         self
+    }
+
+    /// Where to ask `member`, whose lease record is `lease`.
+    fn address_of(
+        &self,
+        member: &str,
+        lease: anyhow::Result<Option<celld_logic::NodeLeaseRecord>>,
+    ) -> Option<String> {
+        match lease {
+            _ if member == self.node && self.own_address.is_some() => self.own_address.clone(),
+            Ok(Some(lease)) => Some(lease.addr),
+            _ => None,
+        }
     }
 
     /// All silence of followers that this process has counted.
@@ -7013,38 +6782,47 @@ impl NodeLogManager {
     /// it. Bounded per tick; rows come from the in-memory index when this
     /// incarnation wrote the bundle, one GET otherwise. An unreadable
     /// bundle is never deleted on a guess: it stays, and stays cheap.
-    /// Every retained bundle row above its (cell, epoch) per-cell
-    /// covered watermark — the rows a sealed record would ORPHAN. The
-    /// graceful seal refuses while any exist, and the reopen path folds
+    /// Is there a retained bundle row above its (cell, epoch) per-cell
+    /// covered watermark — a row a sealed record would ORPHAN? The
+    /// graceful seal refuses while any exists, and the reopen path folds
     /// them per-cell first (the healing pass). The previous barrier sealed
     /// over exactly this set: `all_synced_per_cell` counted
     /// bundle credits (the gate's counter must), so the old barrier
     /// never actually demanded the per-cell layout.
-    pub async fn uncovered_bundle_rows(
-        &self,
-    ) -> anyhow::Result<BTreeMap<(String, u64, u64), Vec<u8>>> {
-        self.uncovered_bundle_rows_for(None).await
+    pub async fn has_uncovered_bundle_rows(&self) -> anyhow::Result<bool> {
+        for (key, rows, data_len) in self.uncovered_bundle_rows(None).await? {
+            // A row that cannot be read is declared as a loss, and holds
+            // nothing back.
+            let (inside, lost) = split_at_end(rows, data_len);
+            self.declare_overrun(&key, &lost).await?;
+            let Some(row) = inside.first() else { continue };
+            // Its first row is enough to tell that the bundle is still there.
+            let read = bundle_reader::read_range(&self.bucket, &key, row.offset, row.len).await;
+            let read = read
+                .with_context(|| format!("read retained bundle {key} for the uncovered-row scan"));
+            if read?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// The same scan bounded to one cell. The reactivation fold uses the
-    /// complete process-session membership index, so it does not list the
-    /// bundle prefix or read a bundle that cannot contain the named cell.
-    async fn uncovered_bundle_rows_for(
+    /// The uncovered rows of each retained bundle, in flush order, without
+    /// their bytes: after an outage they can be more than fits in memory. The
+    /// number is where the data of the bundle ends. A scan
+    /// bounded to one cell uses the complete process-session membership index,
+    /// so it does not list the bundle prefix or read a bundle that cannot
+    /// contain the named cell.
+    async fn uncovered_bundle_rows(
         &self,
         only_cell: Option<&str>,
-    ) -> anyhow::Result<BTreeMap<(String, u64, u64), Vec<u8>>> {
+    ) -> anyhow::Result<Vec<(String, Vec<celld_ltx::bundle::BundleRow>, u64)>> {
         let prefix = format!("log/{}/bundle/", self.session);
-        let mut uncovered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
         // The index first, GETs only for the misses, and those
         // concurrently: the first cut GET every retained bundle serially
         // and blew systemd's stop budget — the graceful close timed out
         // into SIGKILL and the seal never happened at all.
-        // Where one bundle's rows come from: its payload, or the bounded
-        // index that already holds them.
-        enum Fetched {
-            Payload(bytes::Bytes),
-            Indexed(Vec<celld_ltx::bundle::BundleRow>),
-        }
+        type Rows = Vec<celld_ltx::bundle::BundleRow>;
         let candidates = match only_cell {
             Some(cell) => self.bundle_index.lock().unwrap().bundles_for(cell),
             None => self
@@ -7068,10 +6846,12 @@ impl NodeLogManager {
                 // dropped bundle reads as a bundle with no rows -- the same
                 // silent gap a failed read used to leave.
                 if let Some(rows) = indexed {
-                    return anyhow::Ok(Some((key, Fetched::Indexed(rows))));
+                    // This process wrote these rows, so they lie in the bundle.
+                    let data_len = u64::MAX;
+                    return anyhow::Ok(Some((key, Ok(Footer { rows, data_len }))));
                 }
-                match bucket.get(&key).await {
-                    Ok(Some((bytes, _))) => Ok(Some((key, Fetched::Payload(bytes)))),
+                match bundle_reader::read_footer(&bucket, &key).await {
+                    Ok(Some(footer)) => Ok(Some((key, footer))),
                     // Absent IS an answer: bundle GC deletes a bundle only
                     // once the per-cell layout covers every row it carries,
                     // so a listed-then-absent bundle carries nothing this
@@ -7097,30 +6877,22 @@ impl NodeLogManager {
             }
         }
         drop(fetches);
-        // Bundles whose bytes this pass read and could not use. They are
-        // declared together below, before the scan answers, so no caller
-        // proceeds past an undeclared loss.
-        let mut unreadable: BTreeMap<String, (String, Vec<celld_ltx::bundle::BundleRow>)> =
-            BTreeMap::new();
-        let mut bundles = Vec::new();
-        for (key, item) in fetched {
-            let (rows, bytes) = match item {
-                Fetched::Payload(bytes) => match celld_ltx::bundle::decode_rows(&bytes) {
-                    Ok(rows) => (rows, Some(bytes)),
-                    // The envelope is unreadable, so the object no longer
-                    // says what it held and the declaration cannot name a
-                    // row. Skipping it instead reported a bundle with no
-                    // rows, which seals over whatever it carried.
-                    Err(error) => {
-                        unreadable
-                            .entry(key)
-                            .or_insert_with(|| (error.to_string(), Vec::new()));
-                        continue;
-                    }
-                },
-                Fetched::Indexed(rows) => (rows, None),
-            };
-            bundles.push((key, rows, bytes));
+        // The order of the flushes is the order in which each cell wrote its
+        // rows, so that a fold can release one bundle before it reads the next.
+        fetched.sort_by_cached_key(|(key, _)| bundle_flush_order(key));
+        let mut bundles: Vec<(String, Rows, u64)> = Vec::new();
+        for (key, footer) in fetched {
+            match footer {
+                Ok(Footer { rows, data_len }) => bundles.push((key, rows, data_len)),
+                // The envelope is unreadable, so the object no longer
+                // says what it held and the declaration cannot name a
+                // row. Skipping it instead reported a bundle with no
+                // rows, which seals over whatever it carried. Declare
+                // before answering. A caller that seals or restores on
+                // this answer must do it against a durable record of what
+                // was lost.
+                Err(reason) => self.declare_bundle_loss(&key, &[], &reason).await?,
+            }
         }
 
         // A coverage watermark for a cell this node does not hold costs at
@@ -7153,63 +6925,39 @@ impl NodeLogManager {
         }
         drop(lookups);
 
-        for (key, rows, mut bytes) in bundles {
-            for row in rows {
-                if only_cell.is_some_and(|only| only != row.cell) {
-                    continue;
-                }
-                let cache_key = (row.cell.clone(), row.cell_epoch);
-                let watermark = covered.get(&cache_key).copied().unwrap_or_default();
+        for (_, rows, _) in &mut bundles {
+            rows.retain(|row| {
+                let watermark = covered.get(&(row.cell.clone(), row.cell_epoch));
                 // The twin-gated decision IS the predicate: a row the
                 // per-cell layout covers is deletable; anything else is
                 // exactly what a seal would orphan. Routing through
                 // bundle_deletable keeps this barrier inside the ratchet
                 // instead of an inline comparison free to drift again.
-                if !log_tier::bundle_deletable([(row.txid, watermark)]) {
-                    // Index-hit bundles were not fetched; an uncovered row
-                    // forces the one lazy GET its payload needs.
-                    if bytes.is_none() {
-                        // Same rule as the first pass: absence is an answer,
-                        // a failed read is not.
-                        bytes = self
-                            .bucket
-                            .get(&key)
-                            .await
-                            .with_context(|| {
-                                format!("read retained bundle {key} for the uncovered-row scan")
-                            })?
-                            .map(|(bytes, _)| bytes);
-                    }
-                    let Some(bytes) = bytes.as_ref() else {
-                        continue;
-                    };
-                    match celld_ltx::bundle::slice(bytes, &row) {
-                        Ok(payload) => {
-                            uncovered
-                                .entry((row.cell.clone(), row.cell_epoch, row.txid))
-                                .or_insert_with(|| payload.to_vec());
-                        }
-                        // The envelope decoded, and this row does not lie
-                        // inside the object. The row reached here only
-                        // because the per-cell layout does not cover it, so
-                        // this is one acknowledged row with no remaining
-                        // bucket copy, and the declaration can name it.
-                        Err(error) => {
-                            let entry = unreadable
-                                .entry(key.clone())
-                                .or_insert_with(|| (error.to_string(), Vec::new()));
-                            entry.1.push(row);
-                        }
-                    }
-                }
-            }
+                only_cell.is_none_or(|only| only == row.cell)
+                    && !log_tier::bundle_deletable([(
+                        row.txid,
+                        watermark.copied().unwrap_or_default(),
+                    )])
+            });
         }
-        // Declare before answering. A caller that seals or restores on this
-        // answer must do it against a durable record of what was lost.
-        for (key, (reason, rows)) in unreadable {
-            self.declare_bundle_loss(&key, &rows, &reason).await?;
+        bundles.retain(|(_, rows, _)| !rows.is_empty());
+        Ok(bundles)
+    }
+
+    /// Declare rows that their envelope places outside the data of the object.
+    /// They are here only because the per-cell layout does not cover them, so
+    /// each is an acknowledged row with no remaining bucket copy, and the
+    /// declaration can name it.
+    async fn declare_overrun(
+        &self,
+        key: &str,
+        lost: &[celld_ltx::bundle::BundleRow],
+    ) -> anyhow::Result<()> {
+        if lost.is_empty() {
+            return Ok(());
         }
-        Ok(uncovered)
+        let reason = "bundle: row overruns the data section";
+        self.declare_bundle_loss(key, lost, reason).await
     }
 
     /// Record a retained bundle that this session wrote and cannot read
@@ -7831,6 +7579,7 @@ impl NodeLogManager {
                 return false;
             }
         };
+        drop(entries);
         let rows = match celld_ltx::bundle::decode_rows(&body) {
             Ok(rows) => rows,
             Err(error) => {
@@ -7839,7 +7588,11 @@ impl NodeLogManager {
             }
         };
         let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
-        match self.bucket.put(&key, body).await {
+        let bytes = body.len();
+        let put = self.bucket.put(&key, body).await;
+        // The rows and the bundle.
+        crate::memory::large_buffers_freed(2 * bytes);
+        match put {
             Ok(()) => {
                 // The credit check: the PUT is unconditional, so by
                 // itself it proves nothing to the ack path — a healed
@@ -7983,7 +7736,6 @@ impl NodeLogManager {
         offset: u64,
         len: u64,
     ) -> anyhow::Result<Vec<u8>> {
-        use crate::bucket::{BlobConditions, BlobRange, BlobRead};
         let len = len.min(located.row.len.saturating_sub(offset));
         if len == 0 {
             return Ok(Vec::new());
@@ -7993,26 +7745,9 @@ impl NodeLogManager {
             .offset
             .checked_add(offset)
             .ok_or_else(|| anyhow!("bundle row range overflows"))?;
-        let BlobRead::Hit(mut blob) = self
-            .bucket
-            .get_blob(
-                &located.source,
-                BlobRange::Bounded {
-                    offset,
-                    length: len,
-                },
-                &BlobConditions::default(),
-            )
+        bundle_reader::read_range(&self.bucket, &located.source, offset, len)
             .await?
-        else {
-            anyhow::bail!("bundle {} vanished", located.source);
-        };
-        let mut bytes = Vec::new();
-        while let Some(chunk) = blob.body.next().await {
-            bytes.extend_from_slice(&chunk.map_err(|error| anyhow!(error))?);
-        }
-        anyhow::ensure!(bytes.len() as u64 == len, "bundle row range is short");
-        Ok(bytes)
+            .ok_or_else(|| anyhow!("bundle {} vanished", located.source))
     }
 
     /// How long a member that does not answer keeps a gather waiting, counted
@@ -8146,10 +7881,57 @@ impl NodeLogManager {
         Ok(())
     }
 
+    /// Read the whole tail of a follower and keep the rows of `cell`.
+    ///
+    /// A cell that was written during an outage of the store can have more of
+    /// them than fit in memory. Its epoch is closed and nothing writes it, so a
+    /// full window goes to the bucket at once, behind the rows of the bundles.
+    /// That is right under every verdict: these are the objects that the cell
+    /// itself would have written.
+    async fn gather_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        reader: &mut TailReader,
+        fold: &mut RecoveryFold<'_>,
+    ) -> anyhow::Result<anyhow::Result<()>> {
+        loop {
+            let rows = match reader.next(self, None).await? {
+                Ok(Some(rows)) => rows,
+                Ok(None) => return Ok(Ok(())),
+                Err(error) => return Ok(Err(error)),
+            };
+            if reader.range().unwrap_or_default().fragment_epoch != epoch {
+                return Ok(Ok(()));
+            }
+            for entry in rows.into_iter().filter(|entry| entry.cell == cell) {
+                fold.add(entry.cell, entry.cell_epoch, entry.txid, entry.bytes);
+                if fold.is_full() {
+                    if fold.count == 0 {
+                        self.gather_bundles(cell, fold).await?;
+                    }
+                    fold.next_window().await?;
+                }
+            }
+        }
+    }
+
+    /// Add the rows of `cell` that only the bundles of this session hold.
+    async fn gather_bundles(&self, cell: &str, fold: &mut RecoveryFold<'_>) -> anyhow::Result<()> {
+        for (key, rows, data_len) in self.uncovered_bundle_rows(Some(cell)).await? {
+            // A bundle that is gone holds none of them: absence is an answer, a
+            // failed read is not.
+            let lost = fold.take_bundle(&key, rows, data_len).await?;
+            self.declare_overrun(&key, &lost.unwrap_or_default())
+                .await?;
+        }
+        Ok(())
+    }
+
     /// One pass of `fold_cell`. False when the only thing in the way was
     /// this process's own shipper, or a log epoch that moved meanwhile.
     async fn fold_cell_once(&self, cell: &str) -> anyhow::Result<bool> {
-        let mut gathered = BTreeMap::new();
+        let mut fold = RecoveryFold::new(self, None, Sizes::of_window(recovery_window_bytes()));
         // Sampled before the followers are read: with no round out, their
         // answers are final unless the shipper resumes, which a declaration
         // checks again.
@@ -8186,22 +7968,15 @@ impl NodeLogManager {
                     continue;
                 }
             };
-            let mut tail = match self
-                .post_tail(
-                    member,
-                    &addr,
-                    &TailReq {
-                        leader: self.session.clone(),
-                    },
-                )
-                .await
-            {
-                Ok(TailReply::Ranged(tail)) => tail,
-                Ok(TailReply::Legacy { .. }) => {
-                    warn!(
-                        cell,
-                        member, "live-session fold received a legacy tail without range evidence"
-                    );
+            // The leader lives, so its fragments are not sealed.
+            let mut reader = TailReader::new(member, &addr, &self.session, false);
+            let read = self
+                .gather_cell(cell, record.epoch, &mut reader, &mut fold)
+                .await?;
+            match read {
+                Ok(()) => {}
+                Err(error) if error.is::<LegacyTail>() => {
+                    warn!(cell, member, %error, "live-session fold cannot use a tail");
                     undecided.push(member);
                     continue;
                 }
@@ -8219,9 +7994,8 @@ impl NodeLogManager {
                     }
                     continue;
                 }
-            };
-            tail.entries.sort_by_key(|entry| entry.seq);
-            let range = tail.range;
+            }
+            let range = reader.range().unwrap_or_default();
             if range.fragment_epoch != record.epoch {
                 warn!(
                     cell,
@@ -8232,7 +8006,7 @@ impl NodeLogManager {
                 );
                 continue;
             }
-            if range.complete && tail_covers_sealed_range(range.base, range.end, &tail.entries) {
+            if range.complete {
                 complete_witnesses += 1;
             } else {
                 warn!(
@@ -8243,14 +8017,6 @@ impl NodeLogManager {
                     tail_complete = range.complete,
                     "live-session fold rejected an incomplete follower tail"
                 );
-            }
-            for entry in tail.entries {
-                if entry.cell != cell {
-                    continue;
-                }
-                gathered
-                    .entry((entry.cell, entry.cell_epoch, entry.txid))
-                    .or_insert(entry.bytes);
             }
         }
         // Activation is durable before the epoch's first fleet credit. An
@@ -8313,12 +8079,12 @@ impl NodeLogManager {
         // the old fragments. An earlier snapshot could miss that bundle and
         // then accept a newer inactive epoch or already-truncated tail as
         // empty, losing the acknowledged rows that enabled the transition.
-        gathered.extend(self.uncovered_bundle_rows_for(Some(cell)).await?);
-        if gathered.is_empty() {
+        self.gather_bundles(cell, &mut fold).await?;
+        let stranded = fold.finish().await?;
+        if fold.gathered_bytes == 0 {
             return Ok(true);
         }
-        let uploaded = self.upload_gathered(gathered, None).await?;
-        for stranded in &uploaded.stranded {
+        for stranded in &stranded {
             // This process is alive, so a hole can be a source that this pass
             // did not see. Only a loss that the session recorded explains one,
             // and only when no follower is undecided and no flush is out;
@@ -8339,7 +8105,7 @@ impl NodeLogManager {
         }
         info!(
             cell,
-            uploaded = uploaded.count,
+            uploaded = fold.count,
             "folded a quietly stranded tail before reactivation"
         );
         Ok(true)

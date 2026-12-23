@@ -284,18 +284,33 @@ follower starts again when its address changes. A node of an older release does
 not publish its address during startup: if both nodes of a pair get new
 addresses at once, at least one of them needs this release.
 
-A follower returns all that it holds of the dead node in one answer: normally a
-few seconds of writes, and after an outage of the store everything that was
-written in it. Recovery waits at most 60 seconds for the first byte and 10
-seconds for the next ones, and has no limit for the whole. Both nodes hold the
-answer in memory.
+A follower returns what it holds of the dead node in parts of about 4 MiB:
+normally a few seconds of writes, and after an outage of the store everything
+that was written in it. A transaction that is larger is a part of its own.
+Recovery waits at most 60 seconds for the first byte of a part and 10 seconds for
+the next ones. It asks for a part that is lost again for 30 seconds, and keeps
+the parts before it. A node from before the parts gets, or returns, the whole in
+one answer, and then both nodes hold it in memory.
 
-Recovery of a large dead node can take minutes. It reads retained bundles in
-windows of at most 512 MiB and uploads and releases each window before the next,
-so memory does not grow with the session; a cell with rows in several windows
-receives one object per window. A failed or timed-out attempt does not fail
-waiting requests: the cell retries with a backoff (`CELLD_RECOVERY_RETRY_MS`,
-default 1000), and the requests fail with a resolve error only after
+Recovery of a large dead node can take minutes. It first copies the tail of a
+follower to its own disk, unless that is the disk it lies on, because the
+follower can be replaced meanwhile; without room it reads the tail from the
+follower to the end, and if the follower then leaves with its disk before that,
+the rows that were not read yet are lost. That is so with
+`CELLD_RECOVERY_SCRATCH_MB=0`, on a full disk, and for the part of a tail above
+about 1.75 GiB with the default. If the follower stops in the middle, its rows
+until then are kept and the attempt fails. It reads retained bundles and the
+tail in windows, and uploads and releases each window before the next, so memory
+does not grow with the session. A window is a sixteenth of the memory at which
+the node begins to shed cells (`CELLD_MAX_RSS_MB`), at least 8 MiB and at most
+512 MiB: 13 MiB in a container of 256 MiB. A window with rows of many small
+cells goes to a scratch file first, at most 256 MiB, and then each cell uploads
+its share of that, so a cell receives one object per 256 MiB and not one per
+window. All recoveries of a node share `CELLD_RECOVERY_SCRATCH_MB` of disk
+(default 2048) and leave 512 MiB of the file system free. Without room each
+window goes to the bucket. A failed or timed-out attempt does not fail waiting
+requests: the cell retries with a backoff (`CELLD_RECOVERY_RETRY_MS`, default
+1000), and the requests fail with a resolve error only after
 `CELLD_RECOVERY_RETRIES` (default 240) attempts.
 
 ### Rows past a missing one

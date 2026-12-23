@@ -1035,3 +1035,28 @@ fn a_failed_snapshot_after_retention_proves_the_l0_chain() {
         assert_eq!(length, 4_000_000);
     });
 }
+
+/// A write waits a fixed time for its proof from the capture that covers it. A
+/// bundle that ends before the newest rows of a cell covers no ticket of it.
+#[test]
+fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
+    run(async {
+        let node = Node::start(CELL).await;
+        let top = node.write(1..=3);
+        let handle = node.handle();
+        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let capture = |max_bytes| {
+            let work = vec![((node.cell.clone(), node.epoch), handle.clone())];
+            capture_bundle(work, max_bytes)
+        };
+        let first = capture(1);
+        assert_eq!((first.entries.len(), first.credits[0].1), (1, None));
+        assert!(first.full.is_some());
+        assert!(handle.capture_seq.load(Ordering::SeqCst) < ticket);
+
+        let all = capture(usize::MAX);
+        assert_eq!((all.credits[0].1, all.credits[0].2), (Some(ticket), top));
+        assert!(all.full.is_none());
+        assert_eq!(handle.capture_seq.load(Ordering::SeqCst), ticket);
+    });
+}
