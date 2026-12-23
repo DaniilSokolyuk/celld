@@ -1259,20 +1259,11 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         // upgrades, the two splice and the hop copies
                         // bytes. The handshake fields are dropped because
                         // the client-facing 101 regenerates them.
-                        let response_headers = response
-                            .headers()
-                            .iter()
+                        let response_headers = header_pairs(response.headers())
                             .filter(|(header, _)| {
-                                let header = header.as_str();
                                 header != "upgrade"
                                     && header != "connection"
                                     && header != "sec-websocket-accept"
-                            })
-                            .filter_map(|(header, value)| {
-                                value
-                                    .to_str()
-                                    .ok()
-                                    .map(|value| (header.to_string(), value.to_string()))
                             })
                             .collect();
                         abort.disarm();
@@ -1308,16 +1299,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             message.to_string(),
                         )));
                     }
-                    let response_headers = response
-                        .headers()
-                        .iter()
-                        .filter_map(|(header, value)| {
-                            value
-                                .to_str()
-                                .ok()
-                                .map(|value| (header.to_string(), value.to_string()))
-                        })
-                        .collect();
+                    let response_headers = header_pairs(response.headers()).collect();
                     let stream = forwarder_response_stream(
                         peer_tunnel::response_stream(response.into_body()),
                         abort,
@@ -1549,6 +1531,17 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
     let _ = reply.send(result);
 }
 
+/// The headers as JavaScript sees them. A value is UTF-8 here, as in workerd,
+/// and a byte that is not becomes U+FFFD. HTTP allows any byte in a value, and
+/// leaving such a value out would take a header, or a whole `Cookie` with its
+/// other cookies, from the Worker without a word.
+fn header_pairs(headers: &hyper::HeaderMap) -> impl Iterator<Item = (String, String)> + '_ {
+    headers.iter().map(|(name, value)| {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        (name.to_string(), value)
+    })
+}
+
 async fn request_payload(
     request: Request<Incoming>,
     trust_forwarded_headers: bool,
@@ -1558,16 +1551,7 @@ async fn request_payload(
     let body = collect_limited_body(body, max_body_bytes)
         .await
         .map_err(|error| Box::new(body_read_error("request", error)))?;
-    let headers = parts
-        .headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
+    let headers = header_pairs(&parts.headers).collect();
     Ok((
         request_url(&parts, trust_forwarded_headers),
         parts.method.to_string(),
@@ -1757,16 +1741,7 @@ fn ingress_payload_parts(
     max_body_bytes: usize,
 ) -> Result<IngressPayloadParts, String> {
     let (parts, body) = request.into_parts();
-    let headers: Vec<(String, String)> = parts
-        .headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
+    let headers: Vec<(String, String)> = header_pairs(&parts.headers).collect();
     let url = request_url(&parts, trust_forwarded_headers);
     let method = parts.method.to_string();
     let declared = parts
