@@ -4,17 +4,160 @@
 //! layout. One window of them is in memory at a time.
 
 use super::recovery_spool::{read_segment, Rows, Spool};
+use super::scratch::{Scratch, Segment};
 use super::*;
+use std::collections::VecDeque;
 
 /// A follower whose rows a recovery takes.
 pub(super) struct TailSource {
     pub(super) member: String,
     pub(super) reader: TailReader,
-    /// The rows of its first part.
-    pub(super) rows: Vec<Entry>,
+    /// The parts that no fold has taken yet, on the disk of this node, and then
+    /// the last one that was read.
+    copied: VecDeque<Segment>,
+    scratch: Option<Scratch>,
+    rows: Vec<Entry>,
     pub(super) held_fragment_epoch: u64,
     /// The seal and the first part certify the whole range.
     pub(super) witness: bool,
+    /// The follower stopped in the middle. What it returned before is here.
+    stopped: bool,
+}
+
+impl TailSource {
+    pub(super) fn new(
+        member: &str,
+        reader: TailReader,
+        rows: Vec<Entry>,
+        held_fragment_epoch: u64,
+        witness: bool,
+    ) -> Self {
+        Self {
+            member: member.into(),
+            reader,
+            copied: VecDeque::new(),
+            scratch: None,
+            rows,
+            held_fragment_epoch,
+            witness,
+            stopped: false,
+        }
+    }
+
+    /// Copy the tail to the disk of this node. The fold can take minutes, at the
+    /// pace of the uploads, and a follower that goes away meanwhile with its disk
+    /// may have the only copy.
+    ///
+    /// Without room the rest stays with the follower, and the fold reads it
+    /// there. The inner error says that the follower stopped. The outer one is
+    /// the end of the pass.
+    pub(super) async fn copy(
+        &mut self,
+        manager: &NodeLogManager,
+        beat: &mut ClaimBeat,
+        spare: u64,
+    ) -> anyhow::Result<anyhow::Result<()>> {
+        loop {
+            // The last part stays in memory: a small tail needs no disk.
+            let next = if self.reader.is_done() {
+                return Ok(Ok(()));
+            } else {
+                let rows = std::mem::take(&mut self.rows);
+                match self.keep(manager, rows, spare).await {
+                    Ok(()) => self.reader.next(manager, Some(&mut *beat)).await?,
+                    Err(error) => {
+                        info!(member = self.member, %error, "a tail stays with its follower");
+                        return Ok(Ok(()));
+                    }
+                }
+            };
+            match next {
+                Ok(rows) => self.rows = rows.unwrap_or_default(),
+                Err(error) => {
+                    self.stopped = true;
+                    return Ok(Err(error));
+                }
+            }
+        }
+    }
+
+    pub(super) fn copied_bytes(&self) -> u64 {
+        self.scratch.as_ref().map_or(0, |scratch| scratch.length)
+    }
+
+    pub(super) fn is_whole(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.stopped, "it stopped in the middle of its tail");
+        Ok(())
+    }
+
+    /// Write one part. When there is no room it stays in memory.
+    async fn keep(
+        &mut self,
+        manager: &NodeLogManager,
+        rows: Vec<Entry>,
+        spare: u64,
+    ) -> std::io::Result<()> {
+        let bytes = encoded_len(&rows) as u64;
+        let rows = Arc::new(rows);
+        let part = rows.clone();
+        let kept = async {
+            if self.scratch.is_none() {
+                self.scratch = Some(Scratch::open(manager)?);
+            }
+            let scratch = self.scratch.as_mut().expect("it was opened");
+            let write = move |writer: &mut scratch::Writer| {
+                let mut buffer = Vec::new();
+                for entry in part.iter() {
+                    buffer.clear();
+                    encode_entry(entry, &mut buffer);
+                    writer.put(&buffer)?;
+                }
+                writer.end();
+                Ok(())
+            };
+            scratch.append(bytes, spare, write).await
+        };
+        let kept = kept.await;
+        match kept {
+            Ok(segments) => {
+                self.copied.extend(segments);
+                crate::memory::large_buffers_freed(2 * bytes as usize);
+                Ok(())
+            }
+            Err(error) => {
+                self.rows = Arc::into_inner(rows).ok_or_else(|| {
+                    std::io::Error::other("a part of a tail is still being written")
+                })?;
+                Err(error)
+            }
+        }
+    }
+
+    /// The next rows, in the order of their sequences, from the disk first.
+    async fn next(
+        &mut self,
+        manager: &NodeLogManager,
+        beat: Option<&mut ClaimBeat>,
+    ) -> anyhow::Result<anyhow::Result<Option<Vec<Entry>>>> {
+        if let (Some(segment), Some(scratch)) = (self.copied.pop_front(), &mut self.scratch) {
+            let bytes = scratch.read(segment).await?;
+            let mut rest = bytes.as_slice();
+            let mut rows = Vec::new();
+            while !rest.is_empty() {
+                rows.push(decode_entry(&mut rest)?);
+            }
+            return Ok(Ok(Some(rows)));
+        }
+        self.scratch = None;
+        let rows = std::mem::take(&mut self.rows);
+        if !rows.is_empty() {
+            return Ok(Ok(Some(rows)));
+        }
+        if self.stopped {
+            return Ok(Ok(None));
+        }
+        self.reader.next(manager, beat).await
+    }
 }
 
 /// The rows that lie in the first `data_len` bytes of a bundle, and the others.
@@ -30,6 +173,10 @@ pub(super) fn split_at_end(
         end.is_some_and(|end| end <= data_len)
     })
 }
+
+/// The scratch file of the small cells. The copy of a tail leaves this much of the
+/// disk budget to it.
+pub(super) const SPOOL_BYTES: u64 = 256 << 20;
 
 /// When a window goes to the bucket, and when to the disk.
 ///
@@ -55,7 +202,7 @@ impl Sizes {
     pub(super) fn of_window(window: u64) -> Self {
         Self {
             window,
-            spool: 256 << 20,
+            spool: SPOOL_BYTES,
             object: 1 << 20,
             cells: RECOVERY_UPLOAD_CONCURRENCY,
         }
@@ -412,20 +559,19 @@ impl<'a> RecoveryFold<'a> {
         &mut self,
         source: &mut TailSource,
     ) -> anyhow::Result<anyhow::Result<()>> {
-        let mut rows = std::mem::take(&mut source.rows);
         loop {
+            let beat = self.claim.as_mut().map(|(_, beat)| beat);
+            let rows = match source.next(self.manager, beat).await? {
+                Ok(Some(rows)) => rows,
+                Ok(None) => return Ok(Ok(())),
+                Err(error) => return Ok(Err(error)),
+            };
             for entry in rows {
                 self.add(entry.cell, entry.cell_epoch, entry.txid, entry.bytes);
                 if self.is_full() {
                     self.next_window().await?;
                 }
             }
-            let beat = self.claim.as_mut().map(|(_, beat)| beat);
-            rows = match source.reader.next(self.manager, beat).await? {
-                Ok(Some(rows)) => rows,
-                Ok(None) => return Ok(Ok(())),
-                Err(error) => return Ok(Err(error)),
-            };
         }
     }
 }

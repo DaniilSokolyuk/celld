@@ -58,6 +58,11 @@ impl TailReader {
         self.range
     }
 
+    /// Every part was read.
+    pub(super) fn is_done(&self) -> bool {
+        self.done
+    }
+
     /// The next rows in the order of their sequences, or `None` after the last
     /// of them. Only then has a complete range been read whole.
     ///

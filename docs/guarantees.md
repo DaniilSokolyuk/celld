@@ -292,18 +292,23 @@ the next ones. It asks for a part that is lost again for 30 seconds, and keeps
 the parts before it. A node from before the parts gets, or returns, the whole in
 one answer, and then both nodes hold it in memory.
 
-Recovery of a large dead node can take minutes. It reads retained bundles and
-the parts of the followers in windows, and uploads and releases each window
-before the next, so memory does not grow with the session. A window is a
-sixteenth of the memory at which the node begins to shed cells
-(`CELLD_MAX_RSS_MB`), at least 8 MiB and at most 512 MiB: 13 MiB in a container
-of 256 MiB. A window with rows of many small cells goes to a scratch file first,
-at most 256 MiB beside the log itself, and then each cell uploads its share of
-that, so a cell receives one object per 256 MiB and not one per window. If the
-disk takes no rows, each window goes to the bucket. A failed or timed-out
-attempt does not fail waiting requests: the cell retries with a backoff
-(`CELLD_RECOVERY_RETRY_MS`, default 1000), and the requests fail with a resolve
-error only after `CELLD_RECOVERY_RETRIES` (default 240) attempts.
+Recovery of a large dead node can take minutes. It first copies the tail of a
+follower to its own disk, unless that is the disk it lies on, because the
+follower can be replaced meanwhile; without room it reads the tail from the
+follower to the end. If the follower stops in the middle, its rows until then
+are kept and the attempt fails. It reads retained bundles and the tail in
+windows, and uploads and releases each window before the next, so memory does
+not grow with the session. A window is a sixteenth of the memory at which the
+node begins to shed cells (`CELLD_MAX_RSS_MB`), at least 8 MiB and at most 512
+MiB: 13 MiB in a container of 256 MiB. A window with rows of many small cells
+goes to a scratch file first, at most 256 MiB, and then each cell uploads its
+share of that, so a cell receives one object per 256 MiB and not one per window.
+All recoveries of a node share `CELLD_RECOVERY_SCRATCH_MB` of disk (default
+2048) and leave 512 MiB of the file system free. Without room each window goes
+to the bucket. A failed or timed-out attempt does not fail waiting requests: the
+cell retries with a backoff (`CELLD_RECOVERY_RETRY_MS`, default 1000), and the
+requests fail with a resolve error only after `CELLD_RECOVERY_RETRIES` (default
+240) attempts.
 
 ### Rows past a missing one
 

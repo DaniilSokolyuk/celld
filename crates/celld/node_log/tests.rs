@@ -3,6 +3,7 @@
 //! Recovery of a dead session's log, over a local bucket and real follower
 //! stores that a test takes down, brings back, or moves to another address.
 
+use super::recovery_fold::SPOOL_BYTES;
 use super::*;
 use crate::ownership_store::{BucketOwnership, NodeLeaseWire, NodeLogWire};
 
@@ -3177,5 +3178,69 @@ fn a_footer_is_read_in_pieces() {
             let reader = bundle_reader::FooterReader::open(&fleet.bucket, key).await;
             assert!(reader.unwrap().unwrap().is_err(), "{key}");
         }
+    });
+}
+
+/// Recover `n0`, whose log has bundles beside the tail, and take the follower
+/// away with its disk when the first of them is in the layout of the cells.
+async fn follower_leaves_during_the_fold(limit: u64) -> (anyhow::Result<()>, Result<u64, String>) {
+    let (fleet, _, mut manager) = disturbed(&["f1"], false, |_, _| true).await;
+    for seq in 1..=30 {
+        fleet
+            .bundle_at("n0/g1", seq, &format!("b{seq}"), &[1])
+            .await;
+    }
+    let mut budget = scratch::Budget::from_env();
+    budget.limit = limit;
+    manager.scratch = Arc::new(budget);
+    let leaves = async {
+        while fleet.keys("cells/").await.is_empty() {
+            crate::asyncrt::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        fleet.network.0.lock().unwrap().remove("f1:1");
+    };
+    let (recovered, ()) = futures_util::join!(manager.recover("n0/g1"), leaves);
+    assert_eq!(fleet.sealed("n0").await, recovered.is_ok());
+    assert_eq!(fleet.losses().await, [""; 0]);
+    (recovered, fleet.restorable("c").await)
+}
+
+/// The bundles of a large log take minutes to fold. A follower that is replaced
+/// meanwhile has given its rows away before that.
+#[test]
+fn a_follower_may_leave_when_its_tail_is_copied() {
+    run(async {
+        let (recovered, rows) = follower_leaves_during_the_fold(1 << 40).await;
+        recovered.unwrap();
+        assert_eq!(rows, Ok(5));
+        // Without room the rest is still with the follower. The pass fails, and
+        // what this node has is in the bucket.
+        let (recovered, rows) = follower_leaves_during_the_fold(SPOOL_BYTES).await;
+        let error = recovered.unwrap_err();
+        assert!(error.to_string().contains("undecided"), "{error:#}");
+        assert_eq!(rows, Ok(1));
+    });
+}
+
+/// A follower stops in the middle of its tail. The rows that it has returned are
+/// folded behind the bundles before the pass fails, because they can be the only
+/// copy now.
+#[test]
+fn the_rows_of_a_follower_that_stopped_are_kept() {
+    run(async {
+        let (fleet, _, manager) = disturbed(&["f1"], false, |nth, fleet| {
+            if nth == 4 {
+                fleet.network.0.lock().unwrap().remove("f1:1");
+            }
+            true
+        })
+        .await;
+        fleet.bundle("n0/g1", "d", &[1, 2]).await;
+        let error = manager.recover("n0/g1").await.unwrap_err();
+        assert!(error.to_string().contains("undecided"), "{error:#}");
+        assert!(!fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(3));
+        assert_eq!(fleet.restorable("d").await, Ok(2));
     });
 }

@@ -5691,15 +5691,52 @@ impl NodeLogManager {
                         );
                     }
                 }
-                sources.push(TailSource {
-                    member: member.clone(),
-                    reader,
-                    rows,
-                    held_fragment_epoch,
-                    witness,
-                });
+                let epoch = held_fragment_epoch;
+                sources.push(TailSource::new(member, reader, rows, epoch, witness));
             }
             self.keep_follower_asks(asks).await;
+            // The tails come to this node before anything else is folded. What
+            // lies on the own disk is here already, so it is taken first. One
+            // complete witness is enough, and a second one is only read when the
+            // first stops. A follower that is no witness can hold a row that is
+            // missing.
+            sources.sort_by_key(|source| (*source.member != self.node, !source.witness));
+            let mut unread = None;
+            let mut witnessed = false;
+            for source in &mut sources {
+                if source.witness && witnessed {
+                    continue;
+                }
+                let copied = if source.member == self.node {
+                    Ok(())
+                } else {
+                    let spare = recovery_fold::SPOOL_BYTES;
+                    source.copy(self, &mut beat, spare).await?
+                };
+                let Err(error) = copied else {
+                    if source.witness {
+                        witnessed = true;
+                        unread = None;
+                    }
+                    continue;
+                };
+                warn!(
+                    member = source.member,
+                    dead,
+                    epoch = record.epoch,
+                    %error,
+                    "recovery could not read a tail to its end"
+                );
+                if source.held_fragment_epoch == record.epoch {
+                    inconclusive += 1;
+                    complete_witnesses -= usize::from(source.witness);
+                    if !witnessed {
+                        unread = Some(error);
+                    }
+                }
+                source.witness = false;
+            }
+            let copied_bytes: u64 = sources.iter().map(TailSource::copied_bytes).sum();
             let members_ms = mono_ms().saturating_sub(pass_started);
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
             // credit, so this marker without a complete witness means that
@@ -5719,6 +5756,10 @@ impl NodeLogManager {
                 false,
             ) {
                 log_tier::FoldVerdict::Fold => {}
+                // The rows that a follower returned before it stopped are here,
+                // and may be nowhere else soon. They are folded, and then the
+                // pass fails: a chain that goes on is right under any verdict.
+                log_tier::FoldVerdict::Refuse if unread.is_some() => {}
                 log_tier::FoldVerdict::Refuse => {
                     // The count of a silence takes about as long as a claim
                     // lives without a heartbeat, and the next pass goes on with
@@ -5874,7 +5915,6 @@ impl NodeLogManager {
             let tails_started = mono_ms();
             let has_witness = complete_witnesses > 0;
             let mut tail_parts = 0_u64;
-            let mut unread = None;
             let mut witnessed = false;
             let mut skipped = Vec::new();
             for mut source in sources {
@@ -5904,9 +5944,11 @@ impl NodeLogManager {
                     unread = Some(error);
                 }
             }
-            // What was uploaded stays, and the next pass skips it.
+            // What was uploaded stays, and the next pass skips it. That includes
+            // the rows that are still in memory and on the disk.
             if let Some(error) = unread {
                 if may_have_fleet_acks {
+                    fold.finish().await?;
                     return Err(error.context(format!(
                         "node-log recovery for {dead}: a follower stopped in the middle of its \
                          tail, so its state is undecided; refusing to seal"
@@ -5921,7 +5963,9 @@ impl NodeLogManager {
             if !stranded.is_empty() && !skipped.is_empty() {
                 fold.wait_for_a_later_row(stranded);
                 for mut source in skipped {
-                    fold.take_tail(&mut source).await?.with_context(|| {
+                    let read = fold.take_tail(&mut source).await?;
+                    let read = read.and_then(|()| source.is_whole());
+                    read.with_context(|| {
                         format!(
                             "node-log recovery for {dead}: {} could hold a missing row",
                             source.member
@@ -5987,6 +6031,7 @@ impl NodeLogManager {
                     bundles_read,
                     windows = window_count,
                     tail_parts,
+                    copied_bytes,
                     gathered_bytes = fold.gathered_bytes,
                     spooled_bytes = fold.spooled_bytes,
                     bundles_ms,
