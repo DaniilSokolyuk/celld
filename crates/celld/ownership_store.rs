@@ -959,6 +959,37 @@ impl BucketOwnership {
         }
     }
 
+    /// Write the record of a cell again, for `node` at `epoch` as it is, so that a
+    /// takeover that has read it before fails and reads it anew. False when the
+    /// cell belongs to somebody else by now.
+    pub(crate) async fn fence_owner(
+        &self,
+        cell: &str,
+        node: &str,
+        epoch: u64,
+    ) -> anyhow::Result<bool> {
+        let Some(current) = self.read_owner(cell).await? else {
+            return Ok(false);
+        };
+        let owner = current.node.as_deref();
+        if current.epoch != epoch || owner.is_some_and(|owner| owner != node) {
+            return Ok(false);
+        }
+        // Equal bytes can have an equal etag, so the mark names this moment. Every
+        // reader ignores it.
+        let body = serde_json::json!({
+            "node": owner.unwrap_or_default(),
+            "epoch": epoch,
+            "fence": format!("{}/{}", self.node, now_ms()),
+        });
+        let key = format!("cells/{cell}/own.json");
+        let written = self
+            .bucket
+            .put_cas(&key, serde_json::to_vec(&body)?, Some(&current.etag))
+            .await?;
+        Ok(written.is_some())
+    }
+
     pub async fn cas_owner(
         &self,
         cell: &str,

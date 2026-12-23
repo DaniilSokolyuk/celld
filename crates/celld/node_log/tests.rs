@@ -3535,6 +3535,108 @@ fn an_own_disk_without_a_proof_gives_its_rows_and_the_loss_is_recorded() {
     });
 }
 
+/// Another node has recovered the log without this disk, and sealed it with a
+/// loss. The rows here still go to the cells that nobody has taken since.
+#[test]
+fn the_own_disk_gives_its_rows_to_a_log_that_another_node_gave_up() {
+    run(async {
+        for proof in [true, false] {
+            let crashed = Crashed::new().await;
+            for (cell, owner, epoch) in [("taken", "n3", 2), ("c/f", "n2", 1)] {
+                crashed.files(cell, 1, 1..=3);
+                if cell == "taken" {
+                    crashed.owner(cell, owner, epoch).await;
+                }
+            }
+            let other = crashed.fleet.manager("n3/g1");
+            other.ensure_recovered(Some("n2")).await.unwrap();
+            assert!(crashed.fleet.sealed("n2").await);
+            assert_eq!(crashed.fleet.restorable("c").await, Ok(2));
+
+            if !proof {
+                let before = crashed.fleet.manager("n2/g9");
+                before.ltx.session_disk.begin("n2/g9");
+            }
+            // This node has seen the log sealed, and is about to take the cell.
+            let seen = other.ownership.read_owner("c").await.unwrap().unwrap();
+            crashed.recovers("n2/g1", false).await.unwrap();
+            let guard = celld_logic::CasGuard::Match(seen.etag);
+            let taken = other.ownership.cas_owner("c", guard, 2).await.unwrap();
+            assert_eq!(taken, celld_logic::CasOutcome::Rejected);
+            let owner = other.ownership.read_owner("c").await.unwrap().unwrap();
+            assert_eq!((owner.node.as_deref(), owner.epoch), (Some("n2"), 1));
+            assert!(crashed.fleet.sealed("n2").await);
+            assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
+            assert_eq!(crashed.fleet.restorable("c/f").await, Ok(3));
+            let keys = crashed.fleet.keys("cells/taken/ltx/").await;
+            assert_eq!(keys, [""; 0]);
+            let key = "log/n2/g0.e1.loss.json";
+            let (loss, _) = crashed.fleet.bucket.get(key).await.unwrap().unwrap();
+            let loss: serde_json::Value = serde_json::from_slice(&loss).unwrap();
+            // `taken` lacks rows, so the disk is not the whole answer.
+            assert_eq!(loss["own_disk_complete"], false);
+            assert_eq!(loss["own_disk_rows"], 6);
+            assert_eq!(loss["own_disk_left"][0]["cell"], "taken");
+            assert_eq!(loss["own_disk_left"][0]["last_txid"], 3);
+        }
+    });
+}
+
+/// The boot ends after it has opened the log again. Whoever takes a cell now waits,
+/// another node can seal the log once more, and the next boot still gives its rows.
+/// The record of the loss never says less than before.
+#[test]
+fn a_boot_that_ends_after_it_opened_the_log_again_loses_nothing() {
+    run(async {
+        for stranger_seals in [true, false] {
+            let crashed = Crashed::new().await;
+            let other = crashed.fleet.manager("n3/g1");
+            other.ensure_recovered(Some("n2")).await.unwrap();
+            let reopened = |age_ms: u64| {
+                let fleet = &crashed.fleet;
+                async move {
+                    let folded = read_record(&fleet.bucket, "n2").await.unwrap().unwrap();
+                    let then = crate::ownership_store::now_ms() - age_ms;
+                    let open = log_tier::reopen_recovery(&folded.record, "n2", then).unwrap();
+                    let (wire, acks) = (&folded.wire, folded.may_have_fleet_acks);
+                    let written =
+                        write_dead_record(&fleet.bucket, "n2/g0", wire, &open, acks, &folded.token);
+                    assert!(written.await.unwrap().is_some());
+                }
+            };
+            reopened(0).await;
+            let waits = std::time::Duration::from_secs(1);
+            let takeover = other.ensure_recovered(Some("n2"));
+            let takeover = crate::asyncrt::timeout(waits, takeover).await;
+            assert!(!matches!(takeover, Ok(Ok(()))), "a takeover did not wait");
+            if stranger_seals {
+                // The claim is stale by now.
+                let (bytes, _) = (crashed.fleet.bucket.get(&lease_key("n2")).await)
+                    .unwrap()
+                    .unwrap();
+                let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+                lease.log.as_mut().unwrap().claimed_ms = Some(1);
+                let body = serde_json::to_vec(&lease).unwrap();
+                crashed
+                    .fleet
+                    .bucket
+                    .put(&lease_key("n2"), body)
+                    .await
+                    .unwrap();
+                other.ensure_recovered(Some("n2")).await.unwrap();
+                assert!(crashed.fleet.sealed("n2").await);
+            }
+            crashed.recovers("n2/g1", true).await.unwrap();
+            assert!(crashed.fleet.sealed("n2").await);
+            assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
+            assert_eq!(crashed.fleet.losses().await, ["log/n2/g0.e1.loss.json"]);
+            // A boot after that finds nothing to add, and takes nothing back.
+            crashed.recovers("n2/g2", true).await.unwrap();
+            assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
+        }
+    });
+}
+
 /// A stopped cell is no gap when its rows arrived since, or lie here. A cell
 /// that went on elsewhere with all its rows is none either.
 #[test]

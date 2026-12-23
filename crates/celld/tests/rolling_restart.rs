@@ -843,6 +843,89 @@ fn a_node_that_was_killed_needs_only_its_own_disk() {
     });
 }
 
+/// Another node was quicker and recovers the log of the first one, whose disk it
+/// does not have. The first one comes back in the middle of that, or when the log
+/// is sealed and the loss recorded. Its rows are intact either way.
+async fn another_node_recovers_the_log_first(proof: bool, sealed: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let env = short_lease();
+    let pair = if proof {
+        KilledPair::with_proof(root.path(), &env).await
+    } else {
+        KilledPair::new(root.path(), &env).await
+    };
+    let (child, log) = Node::spawn(root.path(), "stranger", &env);
+    let lease = "SELECT count(*) FROM objects WHERE key LIKE '%nodes/first.json'
+                 AND json_extract(CAST(body AS TEXT), '$.log.claimant') = 'stranger'";
+    let claimed = || {
+        pair.store
+            .with(|db| db.query_row(lease, [], |row| row.get::<_, u32>(0)))
+    };
+    let started = Instant::now();
+    while claimed() == 0 {
+        assert!(
+            started.elapsed() < RECOVERY_LIMIT,
+            "{}",
+            log.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if sealed {
+        while pair.store.count("%log/first/%.loss.json") == 0 {
+            assert!(
+                started.elapsed() < RECOVERY_LIMIT,
+                "{}",
+                log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let first = Node::start_with(root.path(), "first", &env).await;
+    // The other cells are those of the second one. It never comes back, and this
+    // disk had them as its follower, so they can be given up with the log.
+    let own: Vec<_> = (pair.promised.iter().copied())
+        .filter(|cell| *cell < CELLS)
+        .collect();
+    let mut lost = Vec::new();
+    for cell in &own {
+        if first.rows(*cell).await != "a" {
+            lost.push(cell);
+        }
+    }
+    let show = |log: &Mutex<String>| {
+        let log = log.lock().unwrap();
+        let words = ["node_log", "own disk", "loss", "recover", "took"];
+        let lines = log
+            .lines()
+            .filter(|line| words.iter().any(|word| line.contains(word)));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let (theirs, ours) = (show(&log), show(&first.log));
+    drop(child);
+    let count = own.len();
+    let missing = lost.len();
+    assert!(
+        lost.is_empty(),
+        "lost {missing} of {count}: {lost:?}\n{theirs}\n--\n{ours}"
+    );
+}
+
+#[test]
+fn a_node_that_comes_back_while_another_one_recovers_its_log_loses_nothing() {
+    run(another_node_recovers_the_log_first(true, false));
+}
+
+#[test]
+fn a_node_that_comes_back_to_a_log_that_another_one_gave_up_loses_nothing() {
+    run(another_node_recovers_the_log_first(true, true));
+}
+
+#[test]
+fn a_node_without_a_proof_gives_its_rows_to_a_log_that_another_one_gave_up() {
+    run(another_node_recovers_the_log_first(false, true));
+}
+
 /// The same with a disk that is empty: the wait and the record of the loss.
 #[test]
 fn a_node_that_lost_its_disk_waits_and_records_the_loss() {
