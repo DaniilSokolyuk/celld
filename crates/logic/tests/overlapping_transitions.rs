@@ -576,3 +576,51 @@ fn an_alarm_that_no_entry_covers_takes_the_cell_back_from_its_eviction() {
         Some(Phase::Resident { .. })
     ));
 }
+
+/// The drain reserves "b" and fails the output that it still waits for. That
+/// ends the last work of "b", and makes room for the cell that waits for a
+/// place: "a" is evicted. The drain had "a" on its list too, and reserved it a
+/// second time. A reservation of a cell that has left never ends, and the
+/// process waits for the last one before it exits.
+#[test]
+fn a_drain_reserves_no_cell_that_left_while_it_reserved_another() {
+    let mut shell = Shell::new(Config {
+        max_resident: 2,
+        max_evictions: 2,
+        max_releases: 2,
+        ..config()
+    });
+    let a = shell.request("a");
+    let b = shell.request("b");
+    let alarm = |covered, now| Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: wake::AlarmSnapshot::without_wake(Some(now as i64 + 60_000)),
+        covered,
+        now_ms: now,
+        now_mono_ms: now,
+    };
+    let now = shell.now;
+    shell.send(alarm(false, now));
+    shell.finish(a);
+    // "c" finds no room, and nothing can go: "b" works, and no wake entry
+    // names the alarm of "a" yet.
+    shell.request("c");
+    shell.send(Event::OutputAt {
+        request: b,
+        channel: Channel::Response,
+        position: Some(1),
+        observed: None,
+        epoch: None,
+        now_mono_ms: now,
+    });
+    shell.finish(b);
+    shell.send(alarm(true, now));
+    assert_eq!(shell.state.handoffs_in_flight(), 0);
+
+    shell.send(Event::ReleaseAll);
+
+    for cell in ["a", "b"] {
+        shell.finish_eviction(cell);
+    }
+    assert_eq!(shell.state.quiescing(), 0);
+}
