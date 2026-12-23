@@ -3244,3 +3244,39 @@ fn the_rows_of_a_follower_that_stopped_are_kept() {
         assert_eq!(fleet.restorable("d").await, Ok(2));
     });
 }
+
+/// The parts of a tail that was copied come from the own disk and ask nobody. A
+/// slow disk must not cost the claim, because the copy goes with it.
+#[test]
+fn the_claim_is_renewed_while_a_copy_is_folded() {
+    run(async {
+        let (fleet, _, manager) = disturbed(&["f1"], false, |_, _| true).await;
+        claimed(&fleet, "n2", 0).await;
+        let mut reader = TailReader::new("f1", "f1:1", "n0/g1", true);
+        let mut beat = ClaimBeat::new();
+        let first = reader
+            .next(&manager, Some(&mut beat))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut source = TailSource::new("f1", reader, first.unwrap(), 1, true);
+        source.copy(&manager, &mut beat, 0).await.unwrap().unwrap();
+        assert!(source.copied_bytes() > 0);
+
+        claimed(&fleet, "n2", 20_000).await;
+        beat.due_mono_ms = 0;
+        let sizes = Sizes::of_window(1 << 20);
+        let mut fold = RecoveryFold::new(&manager, Some(("n0/g1", beat)), sizes);
+        fold.take_tail(&mut source).await.unwrap().unwrap();
+        assert!(claim_age_ms(&fleet).await < 10_000);
+    });
+}
+
+#[test]
+fn a_disk_that_does_not_tell_its_free_space_costs_no_budget() {
+    let mut budget = scratch::Budget::from_env();
+    (budget.limit, budget.free) = (100, 0);
+    let root = tempfile::tempdir().unwrap();
+    assert!(budget.take(60, 0, &root.path().join("absent")).is_err());
+    assert!(budget.take(100, 0, root.path()).is_ok());
+}

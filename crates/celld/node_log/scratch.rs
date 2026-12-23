@@ -29,7 +29,7 @@ impl Budget {
         }
     }
 
-    fn take(&self, bytes: u64, spare: u64, directory: &Path) -> std::io::Result<()> {
+    pub(super) fn take(&self, bytes: u64, spare: u64, directory: &Path) -> std::io::Result<()> {
         let full = |why| Err(std::io::Error::new(std::io::ErrorKind::StorageFull, why));
         let limit = self.limit.saturating_sub(spare);
         let taken = self
@@ -40,11 +40,13 @@ impl Budget {
         if taken.is_err() {
             return full("the recoveries of this node use their share of the disk");
         }
-        if free_bytes(directory)? < self.free.saturating_add(bytes) {
-            self.used.fetch_sub(bytes, Ordering::SeqCst);
-            return full("the disk has no room to spare for a recovery");
-        }
-        Ok(())
+        let result = match free_bytes(directory) {
+            Ok(free) if free >= self.free.saturating_add(bytes) => return Ok(()),
+            Ok(_) => full("the disk has no room to spare for a recovery"),
+            Err(error) => Err(error),
+        };
+        self.used.fetch_sub(bytes, Ordering::SeqCst);
+        result
     }
 }
 

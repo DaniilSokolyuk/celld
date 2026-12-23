@@ -58,6 +58,10 @@ impl TailReader {
         self.range
     }
 
+    pub(super) fn leader(&self) -> &str {
+        &self.leader
+    }
+
     /// Every part was read.
     pub(super) fn is_done(&self) -> bool {
         self.done

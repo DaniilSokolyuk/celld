@@ -63,7 +63,10 @@ impl TailSource {
                 return Ok(Ok(()));
             } else {
                 let rows = std::mem::take(&mut self.rows);
-                match self.keep(manager, rows, spare).await {
+                let leader = self.reader.leader().to_string();
+                let kept = self.keep(manager, rows, spare);
+                // A slow disk can outlast the claim.
+                match manager.under_claim(&leader, beat, kept).await?? {
                     Ok(()) => self.reader.next(manager, Some(&mut *beat)).await?,
                     Err(error) => {
                         info!(member = self.member, %error, "a tail stays with its follower");
@@ -90,13 +93,14 @@ impl TailSource {
         Ok(())
     }
 
-    /// Write one part. When there is no room it stays in memory.
+    /// Write one part. When there is no room it stays in memory, and the inner
+    /// error says why.
     async fn keep(
         &mut self,
         manager: &NodeLogManager,
         rows: Vec<Entry>,
         spare: u64,
-    ) -> std::io::Result<()> {
+    ) -> anyhow::Result<std::io::Result<()>> {
         let bytes = encoded_len(&rows) as u64;
         let rows = Arc::new(rows);
         let part = rows.clone();
@@ -122,13 +126,13 @@ impl TailSource {
             Ok(segments) => {
                 self.copied.extend(segments);
                 crate::memory::large_buffers_freed(2 * bytes as usize);
-                Ok(())
+                Ok(Ok(()))
             }
             Err(error) => {
-                self.rows = Arc::into_inner(rows).ok_or_else(|| {
-                    std::io::Error::other("a part of a tail is still being written")
-                })?;
-                Err(error)
+                // Without its rows the pass must not go on.
+                self.rows = Arc::into_inner(rows)
+                    .ok_or_else(|| anyhow!("a part of a tail was lost while it was written"))?;
+                Ok(Err(error))
             }
         }
     }
@@ -324,7 +328,7 @@ impl<'a> RecoveryFold<'a> {
     /// Fold a window and release it. A later window can still fill a hole.
     pub(super) async fn next_window(&mut self) -> anyhow::Result<()> {
         let mut rows = self.take_window();
-        self.spool(&mut rows).await;
+        self.spool(&mut rows).await?;
         let mut stranded = self.upload(rows).await?;
         let spooled = self.spool.as_ref().map_or(0, Spool::length);
         if spooled >= self.sizes.spool || spooled > 0 && self.no_spool {
@@ -339,7 +343,7 @@ impl<'a> RecoveryFold<'a> {
         let mut rows = self.take_window();
         // The last rows of the cells on the disk belong into the same objects.
         if self.spool.is_some() {
-            self.spool(&mut rows).await;
+            self.spool(&mut rows).await?;
         }
         let mut stranded = self.upload(rows).await?;
         stranded.extend(self.drain_spool().await?);
@@ -366,9 +370,9 @@ impl<'a> RecoveryFold<'a> {
     /// Move the rows of many small cells to the disk. The later rows of a cell
     /// that has some there follow them, or they would arrive before them. When
     /// the disk takes none, they stay, and the spool is to be drained first.
-    async fn spool(&mut self, rows: &mut Rows) {
+    async fn spool(&mut self, rows: &mut Rows) -> anyhow::Result<()> {
         let Some(small) = self.take_small_cells(rows) else {
-            return;
+            return Ok(());
         };
         let small = Arc::new(small);
         if self.spool.is_none() {
@@ -378,7 +382,13 @@ impl<'a> RecoveryFold<'a> {
             }
         }
         let written = match &mut self.spool {
-            Some(spool) => spool.write(small.clone()).await,
+            Some(spool) => {
+                let write = spool.write(small.clone());
+                match &mut self.claim {
+                    Some((dead, beat)) => self.manager.under_claim(dead, beat, write).await?,
+                    None => write.await,
+                }
+            }
             None => Err(std::io::ErrorKind::NotFound.into()),
         };
         let bytes = small.values().map(Vec::len).sum::<usize>();
@@ -397,6 +407,7 @@ impl<'a> RecoveryFold<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     fn take_small_cells(&self, rows: &mut Rows) -> Option<Rows> {
@@ -566,6 +577,8 @@ impl<'a> RecoveryFold<'a> {
                 Ok(None) => return Ok(Ok(())),
                 Err(error) => return Ok(Err(error)),
             };
+            // Parts that come from the own disk ask nobody.
+            self.beat().await?;
             for entry in rows {
                 self.add(entry.cell, entry.cell_epoch, entry.txid, entry.bytes);
                 if self.is_full() {
