@@ -133,6 +133,30 @@ pub struct Claim {
 /// not about to start answering.
 pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 
+/// How long the activity of a broken instance may take to answer, before it is
+/// cancelled for the next one.
+const BROKEN_ACTIVITY_MS: u64 = 1_000;
+/// The least time between two replacements of the runtime of one cell.
+const BROKEN_AGAIN_MS: u64 = 5_000;
+
+/// Why a resident cell gets another runtime at the same epoch, in the order in
+/// which cells go. A cell can have all of these reasons at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SwapReason {
+    /// Its heap is full, and the whole isolate is to go. Forced at once.
+    CondemnedHeap,
+    /// Its database failed. Forced after `BROKEN_ACTIVITY_MS`.
+    Broken,
+    /// It runs an old deployment. Forced at the maximum age.
+    Generation,
+}
+
+impl SwapReason {
+    fn is_urgent(self) -> bool {
+        self != Self::Generation
+    }
+}
+
 /// How long the alarm of a cell waits after its runtime has failed to start:
 /// about as long as a scan of the wake entries takes to come round.
 const FAILED_START_ALARM_MS: u64 = 60_000;
@@ -508,6 +532,14 @@ struct Cell {
     swapping: bool,
     /// A forced swap already cancelled this cell's activity. It asks once.
     swap_cancelled: bool,
+    /// The swap has a reason that cannot wait, and a place in that bound. It
+    /// keeps the place until the next runtime serves, when the reason is gone.
+    swap_urgent: bool,
+    /// Since when the instance is of no use (`Event::RuntimeBroken`).
+    broken_mono_ms: Option<u64>,
+    /// When the runtime started, and when a broken one was last replaced.
+    started_mono_ms: u64,
+    replaced_mono_ms: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
     /// carrying any other generation has been outlived and expires nothing.
     queued_generation: Option<u64>,
@@ -663,6 +695,10 @@ impl Default for Cell {
             generation: 0,
             swapping: false,
             swap_cancelled: false,
+            swap_urgent: false,
+            broken_mono_ms: None,
+            started_mono_ms: 0,
+            replaced_mono_ms: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
             last_used_mono_ms: 0,
@@ -1595,7 +1631,7 @@ impl State {
                     cell.phase
                 ));
             }
-            if cell.swap_cancelled && !cell.swapping {
+            if (cell.swap_cancelled || cell.swap_urgent) && !cell.swapping {
                 return Err(format!("cell {id:?} carries a swap flag without swapping"));
             }
             let is_activation_queued = activation_queued.contains(id);
@@ -3420,8 +3456,13 @@ impl State {
             // covered for the successor; the timer below keeps it live should
             // the cell stay after all. A cell that is not in memory waits for
             // the drain, which gives its record away.
+            //
+            // A broken instance would only fail it too, and use up a retry. One
+            // that goes at once would be cut in it.
             Phase::Resident { .. } | Phase::EnsuringDurability { .. }
-                if self.alarms_held.is_some() =>
+                if self.alarms_held.is_some()
+                    || cell.broken_mono_ms.is_some()
+                    || cell.swap_urgent =>
             {
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
@@ -5040,6 +5081,7 @@ impl State {
             Ok(()) => {
                 cell.isolate = isolate;
                 cell.generation = generation;
+                cell.started_mono_ms = self.now_mono_ms;
                 let next = self.cell_op(&id);
                 set_phase(
                     &mut self.occupied,
@@ -5156,6 +5198,7 @@ impl State {
                 // generation `runtime_started` recorded.
                 cell.swapping = false;
                 cell.swap_cancelled = false;
+                cell.swap_urgent = false;
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
             Err(_) => {
@@ -5589,13 +5632,14 @@ impl State {
     /// window is over, and hand off nothing.
     ///
     /// A cell that the swap has cut already goes on with it, and so does one in
-    /// a condemned heap, which answers nothing.
+    /// a condemned heap and one with a broken instance, which answer nothing.
     fn hold_alarms(&mut self, unwaited_classes: Vec<String>, effects: &mut Vec<Effect>) {
         self.alarms_held = Some(unwaited_classes.into_iter().collect());
         for id in self.swap_nominations() {
             let mut cell = self.cells.remove(&id).expect("nominated cell listed above");
             if !cell.swap_cancelled
                 && !self.in_condemned_heap(&cell)
+                && cell.broken_mono_ms.is_none()
                 && self.serves_on_the_old_generation(&id)
             {
                 self.withdraw_swap(&id, &mut cell, effects);
@@ -5626,60 +5670,80 @@ impl State {
     /// a Cloudflare deployment does to every object unconditionally. The
     /// hibernatable sockets survive either way.
     ///
-    /// A cell in a condemned heap goes first and is forced at once. The shell
-    /// starts it again in another heap.
+    /// Two kinds of cells do not wait like that ([`SwapReason`]): those in a
+    /// condemned heap, which the shell starts again in another heap, and those
+    /// whose instance is broken. They have a bound of their own, because a cell
+    /// that waits for its age can hold a place of the other bound for long.
     fn pump_swap(&mut self, effects: &mut Vec<Effect>) {
         if !self.condemned_heaps.is_empty() {
             let housed: BTreeSet<_> = self.cells.values().filter_map(|c| c.isolate).collect();
             self.condemned_heaps.retain(|heap| housed.contains(heap));
         }
-        if (self.current_generation == 0 && self.condemned_heaps.is_empty())
-            || self.draining
-            || self.fenced
-            || !self.node_authoritative()
-        {
+        if self.draining || self.fenced || !self.node_authoritative() {
             return;
         }
-        let current = self.current_generation;
-        let forced_by_age = self
-            .now_mono_ms
-            .saturating_sub(self.generation_changed_mono_ms)
-            >= self.swap_max_age_ms;
-        let in_flight = self.cells.values().filter(|cell| cell.swapping).count();
-        let room = self.config.max_releases.saturating_sub(in_flight);
-        let mut stale: Vec<(bool, CellId)> = self
-            .cells
-            .iter()
-            .filter(|(id, cell)| {
-                matches!(cell.phase, Phase::Resident { .. })
-                    && !cell.swapping
-                    && !cell.quiescing
-                    && cell.releasing.is_none()
-                    && (self.in_condemned_heap(cell)
-                        || (current != 0
-                            && self.alarms_held.is_none()
-                            && cell.generation != current
-                            && (forced_by_age || !self.serves_beside_its_alarm(id, cell))))
-            })
-            .map(|(id, cell)| (!self.in_condemned_heap(cell), id.clone()))
-            .collect();
-        stale.sort();
-        for (_, id) in stale.into_iter().take(room) {
-            let cell = self.cells.get_mut(&id).expect("stale cell listed above");
+        let mut waiting: Vec<(SwapReason, CellId)> = Vec::new();
+        let mut hastened: Vec<CellId> = Vec::new();
+        let (mut urgent_room, mut room) = (self.config.max_releases, self.config.max_releases);
+        for (id, cell) in &self.cells {
+            let resident = matches!(cell.phase, Phase::Resident { .. });
+            let reason = if resident {
+                self.swap_reason(cell)
+            } else {
+                None
+            };
+            let urgent = reason.is_some_and(SwapReason::is_urgent);
+            if cell.swapping {
+                if cell.swap_urgent || urgent {
+                    urgent_room = urgent_room.saturating_sub(1);
+                } else {
+                    room = room.saturating_sub(1);
+                }
+                if urgent && !cell.swap_urgent {
+                    hastened.push(id.clone());
+                }
+            } else if let Some(reason) = reason {
+                // Only a deployment waits for an alarm that runs.
+                let goes = reason.is_urgent()
+                    || self.swap_is_forced(id, cell)
+                    || !self.serves_beside_its_alarm(id, cell);
+                if goes && !cell.quiescing && cell.releasing.is_none() {
+                    waiting.push((reason, id.clone()));
+                }
+            }
+        }
+        for id in hastened {
+            let cell = self.cells.get_mut(&id).expect("listed above");
+            cell.swap_urgent = true;
+        }
+        waiting.sort();
+        for (reason, id) in waiting {
+            let room = if reason.is_urgent() {
+                &mut urgent_room
+            } else {
+                &mut room
+            };
+            if *room == 0 {
+                continue;
+            }
+            *room -= 1;
+            let cell = self.cells.get_mut(&id).expect("listed above");
             cell.swapping = true;
+            cell.swap_urgent = reason.is_urgent();
             cell.quiescing = true;
+            if cell.broken_mono_ms.is_some() {
+                cell.replaced_mono_ms = Some(self.now_mono_ms);
+            }
             self.quiescing_cells.insert(id);
         }
         for id in self.swap_nominations() {
             if !self.swap_safe_point(&id) {
-                let eager = self.swap_is_eager(&id);
                 let cell = self.cells.get(&id).expect("nominated cell listed above");
                 let alarm = match cell.alarm {
                     Some(AlarmState::Firing { op, .. }) => Some(op),
                     _ => None,
                 };
-                let forced = forced_by_age || eager || self.in_condemned_heap(cell);
-                if !forced || cell.swap_cancelled {
+                if !self.swap_is_forced(&id, cell) || cell.swap_cancelled {
                     continue;
                 }
                 let requests = self
@@ -5732,6 +5796,53 @@ impl State {
                 cause: StopCause::Swap,
                 bounded: false,
             });
+        }
+    }
+
+    /// Why a resident cell needs another runtime now, the strongest first.
+    fn swap_reason(&self, cell: &Cell) -> Option<SwapReason> {
+        if self.in_condemned_heap(cell) {
+            return Some(SwapReason::CondemnedHeap);
+        }
+        let again = cell
+            .replaced_mono_ms
+            .is_none_or(|last| self.now_mono_ms.saturating_sub(last) >= BROKEN_AGAIN_MS);
+        if cell.broken_mono_ms.is_some() && again {
+            return Some(SwapReason::Broken);
+        }
+        // A node that leaves moves no cell for a deployment (`hold_alarms`).
+        (self.alarms_held.is_none() && self.on_old_generation(cell))
+            .then_some(SwapReason::Generation)
+    }
+
+    /// Whether the activity of a cell that moves is cancelled now. The age and
+    /// the class say this only of a cell on an old generation.
+    fn swap_is_forced(&self, id: &str, cell: &Cell) -> bool {
+        let since = |then: u64| self.now_mono_ms.saturating_sub(then);
+        self.in_condemned_heap(cell)
+            || cell
+                .broken_mono_ms
+                .is_some_and(|then| since(then) >= BROKEN_ACTIVITY_MS)
+            || (self.on_old_generation(cell)
+                && (self.swap_is_eager(id)
+                    || since(self.generation_changed_mono_ms) >= self.swap_max_age_ms))
+    }
+
+    /// Before the first announcement no cell is on an old generation.
+    fn on_old_generation(&self, cell: &Cell) -> bool {
+        self.current_generation != 0 && cell.generation != self.current_generation
+    }
+
+    fn runtime_broken(&mut self, id: &str, at_mono_ms: u64) {
+        if let Some(cell) = self.cells.get_mut(id) {
+            // An eviction can still give up and keep the instance.
+            let lives = matches!(
+                cell.phase,
+                Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+            );
+            if lives && at_mono_ms >= cell.started_mono_ms {
+                cell.broken_mono_ms.get_or_insert(at_mono_ms);
+            }
         }
     }
 
@@ -5952,6 +6063,7 @@ impl State {
                 .get_mut(&id)
                 .expect("nominated cell listed above");
             cell.swapping = false;
+            cell.swap_urgent = false;
             cell.swap_cancelled = false;
             cell.quiescing = false;
             self.quiescing_cells.remove(&id);
@@ -7409,6 +7521,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             EvictError::Cancelled(EvictCancellation::Activity),
             &mut effects,
         ),
+        Event::RuntimeBroken { cell, at_mono_ms } => state.runtime_broken(&cell, at_mono_ms),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
         Event::EvictRequested {
             request,
@@ -7552,6 +7665,14 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     ) {
         cell.swapping = false;
         cell.swap_cancelled = false;
+        cell.swap_urgent = false;
+    }
+    // The next runtime opens the database again.
+    if !matches!(
+        &phase,
+        Phase::Resident { .. } | Phase::EnsuringDurability { .. } | Phase::Cleaning { .. }
+    ) {
+        cell.broken_mono_ms = None;
     }
     match (
         phase_occupies_capacity(&cell.phase),
