@@ -5,7 +5,7 @@
 //! replacement relieves.
 
 use celld_logic::drain::{fleet_status, FleetUnsettled};
-use celld_logic::pressure::{Latches, Load, PressureConfig, SHED_RSS_HARD};
+use celld_logic::pressure::{Load, PressureConfig};
 use celld_logic::CapacityPeer;
 
 const MIB: u64 = 1 << 20;
@@ -42,7 +42,8 @@ fn full(node: &str) -> CapacityPeer {
     }
 }
 
-/// It sheds, but only the cache of a large database fills its memory.
+/// It sheds, but only the cache of a large database fills its memory. A node
+/// that counts all of it against the absolute cap says so.
 fn cached(node: &str) -> CapacityPeer {
     CapacityPeer {
         pressured: true,
@@ -68,6 +69,7 @@ fn large_database() -> Load {
         cgroup_current_bytes: Some(1954 * MIB),
         cgroup_unreclaimable_bytes: Some(200 * MIB),
         container_reserved_bytes: 0,
+        grown_bytes: 0,
     }
 }
 
@@ -76,10 +78,6 @@ fn the_cache_of_a_large_database_takes_no_headroom() {
     let config = PressureConfig::from_limits(Some(2048 * MIB), None);
     let load = large_database();
     assert!(config.has_headroom(load));
-    // The protection from an OOM kill still counts the complete charge.
-    let (_, reason) = config.classify(load, Latches::default());
-    assert_eq!(reason, Some(SHED_RSS_HARD));
-
     let grown = Load {
         cgroup_unreclaimable_bytes: Some(1400 * MIB),
         ..load

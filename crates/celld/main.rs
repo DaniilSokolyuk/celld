@@ -3776,6 +3776,9 @@ fn node_bucket(
 const DEFAULT_MAX_CONCURRENT_RELEASES: usize = 128;
 /// The actor refreshes the counts a node lease publishes once per sample.
 const LOAD_SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the sampler looks whether the memory still has room, between two
+/// full samples.
+const MEMORY_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
 /// How often a node with balancing off samples the fleet leases for the
 /// bucket-format gate: the balancing default, one shared fleet sample.
 const FORMAT_GATE_SAMPLE_MS: u64 = 5_000;
@@ -4766,6 +4769,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let services = celld::asyncrt::services();
     let initial_sample = tokio::task::spawn_blocking(move || services.sample_metrics()).await?;
     actor.store_load_sample(initial_sample);
+    let pressure = actor.pressure();
     // The core is a serial ownership actor, not a Worker executor. It owns the
     // node lease timer, so ingress, proxy retries, and restore completions must
     // not consume every scheduler turn it needs. Its isolated single-thread
@@ -4785,18 +4789,33 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         })?;
 
     // The sampler is a plain ticker: it measures and posts, and decides
-    // nothing. Everything downstream of the numbers -- the latch, the target,
-    // which cell goes -- is in the core, so a sample sequence replays.
+    // nothing but whether the allocator has to give its free pages back first.
+    // Everything downstream of the numbers -- the latch, the target, which cell
+    // goes -- is in the core, so a sample sequence replays.
     {
         celld::asyncrt::spawn(async move {
-            let mut tick = celld::asyncrt::interval(LOAD_SAMPLE_PERIOD);
+            let mut before = initial_sample;
+            let mut tick = celld::asyncrt::interval(MEMORY_CHECK_PERIOD);
             tick.set_missed_tick_behavior(celld::asyncrt::MissedTickBehavior::Delay);
             // The seed sample above takes the CPU baseline. Sampling again on
             // the immediate tick divides CPU clock ticks by too little time and
             // spikes the load.
             tick.tick().await;
+            let checks = LOAD_SAMPLE_PERIOD.as_millis() / MEMORY_CHECK_PERIOD.as_millis();
+            let mut checked = 0;
             loop {
                 tick.tick().await;
+                checked += 1;
+                if checked < checks {
+                    let services = celld::asyncrt::services();
+                    let ran_out = tokio::task::spawn_blocking(move || {
+                        services.memory_ran_out(pressure, before)
+                    });
+                    if !ran_out.await.unwrap_or(false) {
+                        continue;
+                    }
+                }
+                checked = 0;
                 // What SQLite freed when a cell stopped stays on the C
                 // allocator's free lists, and the sample would count it as
                 // the node's: 5,000 hibernated cells kept RSS at 1.6 GB with
@@ -4805,18 +4824,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 // walks every free chunk.
                 let _ = tokio::task::spawn_blocking(celld::memory::trim_c_heap_if_retained).await;
                 let services = celld::asyncrt::services();
-                let sample =
-                    match tokio::task::spawn_blocking(move || services.sample_metrics()).await {
-                        Ok(sample) => sample,
-                        Err(error) => {
-                            tracing::warn!(
-                                event = "load_sample_failed",
-                                %error,
-                                "process load sample failed"
-                            );
-                            continue;
-                        }
-                    };
+                let sample = match tokio::task::spawn_blocking(move || {
+                    services.sample_to_decide(pressure, Some(before))
+                })
+                .await
+                {
+                    Ok(sample) => sample,
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "load_sample_failed",
+                            %error,
+                            "process load sample failed"
+                        );
+                        continue;
+                    }
+                };
+                before = sample;
                 if sample_tx.send(Message::SampleLoad(sample)).is_err() {
                     return;
                 }

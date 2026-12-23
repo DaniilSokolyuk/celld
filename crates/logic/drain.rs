@@ -102,7 +102,7 @@ pub fn joining_contributes_successor_capacity(
 ///   it is replaced, which waits for this readiness.
 /// - In a larger fleet the other nodes are successors too, so it waits for
 ///   them. A peer with headroom that sheds all the same has only file cache in
-///   its way. That cache stays for as long as a database is open, so waiting
+///   its way: it counts all of that against its absolute cap. The cache stays for as long as a database is open, so waiting
 ///   does not help, and the joining node can take the cells instead.
 fn waits_for_memory(
     peer: &crate::CapacityPeer,

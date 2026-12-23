@@ -32,6 +32,17 @@ pub fn sample() -> Sample {
     }
 }
 
+/// Only what the kernel charges, without the statistics of the allocator: cheap
+/// enough to take several times a second. `None` outside a cgroup.
+pub(crate) fn sample_cgroup() -> Option<Sample> {
+    cgroup_memory().map(|memory| Sample {
+        cgroup_working_set_bytes: Some(memory.working_set_bytes),
+        cgroup_current_bytes: Some(memory.current_bytes),
+        cgroup_unreclaimable_bytes: Some(memory.unreclaimable_bytes),
+        ..Sample::default()
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CgroupMemory {
     current_bytes: u64,
@@ -100,21 +111,30 @@ fn cgroup_memory_from_stat(current_bytes: u64, stat: &str, inactive_key: &str) -
     // that back too: at the limit it moves active pages to the inactive list
     // and drops them. Only a page that still has to reach the disk is not
     // free yet. Memory of a tmpfs is on neither list, so it stays charged.
-    let [active, dirty, writeback] = if inactive_key == "total_inactive_file" {
-        ["total_active_file", "total_dirty", "total_writeback"]
+    // Reclaimable slab is the cache of names and inodes of those files.
+    let [active, slab, dirty, writeback] = if inactive_key == "total_inactive_file" {
+        ["total_active_file", "", "total_dirty", "total_writeback"]
     } else {
-        ["active_file", "file_dirty", "file_writeback"]
+        [
+            "active_file",
+            "slab_reclaimable",
+            "file_dirty",
+            "file_writeback",
+        ]
     }
     .map(|key| memory_stat_value(stat, key).unwrap_or_default());
     CgroupMemory {
         current_bytes,
         working_set_bytes,
-        unreclaimable_bytes: working_set_bytes
-            .checked_sub(active)
-            .unwrap_or(working_set_bytes)
-            .saturating_add(dirty)
-            .saturating_add(writeback)
-            .min(working_set_bytes),
+        // A page that was just written is on the inactive list, so the dirty
+        // ones come off the whole cache and not off the active part.
+        unreclaimable_bytes: current_bytes
+            .checked_sub(
+                (inactive_file_bytes.saturating_add(active))
+                    .saturating_sub(dirty.saturating_add(writeback))
+                    .saturating_add(slab),
+            )
+            .unwrap_or(working_set_bytes),
     }
 }
 
@@ -136,6 +156,11 @@ pub(crate) fn cgroup_limit_bytes() -> Option<u64> {
             }
         }
     }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_limit_bytes() -> Option<u64> {
     None
 }
 
@@ -337,6 +362,38 @@ fn trim_c_heap() {
 #[cfg(not(target_os = "linux"))]
 fn trim_c_heap() {}
 
+/// The container size, in bytes, up to which freed pages go back after a second.
+const SHORT_DECAY_LIMIT_BYTES: u64 = 1 << 30;
+
+/// Does a node in a container of `limit` bytes give its freed pages back sooner?
+/// jemalloc keeps them for 10 seconds, and under steady writes that was 44 MB that
+/// nobody used in a container of 256 MiB. A larger node has the room and keeps the
+/// default. So does one whose operator set a decay in `_RJEM_MALLOC_CONF`.
+fn short_decay(limit: Option<u64>, configured: &str) -> bool {
+    limit.is_some_and(|limit| limit <= SHORT_DECAY_LIMIT_BYTES) && !configured.contains("decay_ms")
+}
+
+/// Give freed pages back after one second, and to the kernel at once instead of
+/// through the "muzzy" state, in which they still count as resident.
+fn set_decay() {
+    let decays = [("dirty_decay_ms", 1_000_isize), ("muzzy_decay_ms", 0)];
+    for (name, ms) in decays {
+        // The arenas to come, and then the ones that the start has used. The others
+        // answer with an error and take the default when they are created.
+        let set = |key: String| {
+            let key = format!("{key}\0");
+            // SAFETY: the key ends in a NUL, and both controls take an `ssize_t`.
+            unsafe { tikv_jemalloc_ctl::raw::write(key.as_bytes(), ms) }
+        };
+        if let Err(error) = set(format!("arenas.{name}")) {
+            tracing::warn!(%error, name, "the allocator keeps its default decay");
+        }
+        for arena in 0..tikv_jemalloc_ctl::arenas::narenas::read().unwrap_or(0) {
+            let _ = set(format!("arena.{arena}.{name}"));
+        }
+    }
+}
+
 /// Ask jemalloc to give freed pages back on a timer. Its 10-second decay runs
 /// only when a thread next calls the allocator, which a node that just shed its
 /// working set does not do. This repairs what RSS reports, not the decision.
@@ -346,6 +403,10 @@ fn trim_c_heap() {}
 /// retention is never purged, and the absolute cap in `PressureConfig` is the
 /// only thing between the process and a kill by the operating system.
 pub fn tune_allocator() {
+    let configured = std::env::var("_RJEM_MALLOC_CONF").unwrap_or_default();
+    if short_decay(cgroup_limit_bytes(), &configured) {
+        set_decay();
+    }
     if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
         tracing::warn!(
             %error,
@@ -400,6 +461,28 @@ fn give_back_after(bytes: u64, window: u64) {
     }
 }
 
+/// Give the free pages of the allocator back before they close a node to new
+/// cells or evict one. It walks every arena, so it runs on a blocking thread,
+/// and only when enough would return.
+/// Returns what the allocator kept.
+pub fn purge_if_retained() -> Option<u64> {
+    const WORTH_A_PURGE: u64 = 4 << 20;
+    tikv_jemalloc_ctl::epoch::advance().ok()?;
+    // Unlike `allocator_slack_bytes`, without metadata and the holes in pages
+    // that are in use: no purge returns those. 4096 is `MALLCTL_ARENAS_ALL`.
+    let control = |name: &[u8]| {
+        // SAFETY: each of these is a `size_t`, and the names end with a zero.
+        unsafe { tikv_jemalloc_ctl::raw::read::<usize>(name) }.unwrap_or_default() as u64
+    };
+    let kept = (control(b"stats.arenas.4096.pdirty\0") + control(b"stats.arenas.4096.pmuzzy\0"))
+        .saturating_mul(control(b"arenas.page\0"));
+    if kept < WORTH_A_PURGE {
+        return None;
+    }
+    purge_allocator();
+    Some(kept)
+}
+
 fn purge_allocator() {
     // 4096 is `MALLCTL_ARENAS_ALL`.
     let name = c"arena.4096.purge";
@@ -411,6 +494,35 @@ fn purge_allocator() {
     };
     if error != 0 {
         tracing::debug!(error, "the allocator did not give its free pages back");
+    }
+}
+
+#[cfg(test)]
+mod decay_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_small_container_without_a_setting_gets_the_short_decay() {
+        let mib = |mib: u64| Some(mib << 20);
+        assert!(short_decay(mib(256), ""));
+        assert!(short_decay(mib(1024), "narenas:2"));
+        assert!(!short_decay(mib(1025), ""));
+        assert!(!short_decay(None, ""));
+        assert!(!short_decay(mib(256), "dirty_decay_ms:5000"));
+    }
+
+    #[test]
+    fn the_short_decay_reaches_the_arenas_in_use_and_the_ones_to_come() {
+        let read = |key: &str| {
+            // SAFETY: both controls return an `ssize_t`.
+            unsafe { tikv_jemalloc_ctl::raw::read::<isize>(key.as_bytes()) }.unwrap()
+        };
+        assert_eq!(read("arena.0.dirty_decay_ms\0"), 10_000);
+        set_decay();
+        for arenas in ["arena.0", "arenas"] {
+            assert_eq!(read(&format!("{arenas}.dirty_decay_ms\0")), 1_000);
+            assert_eq!(read(&format!("{arenas}.muzzy_decay_ms\0")), 0);
+        }
     }
 }
 
@@ -454,6 +566,8 @@ mod tests {
         give_back_after(freed, freed / 16);
         let kept = allocator_slack_bytes();
         assert!(kept < freed / 8, "{kept}");
+        // Nothing is left that a purge before a decision would return.
+        assert!(purge_if_retained().is_none_or(|kept| kept < freed / 8));
         for buffer in buffers.iter().skip(1).step_by(2) {
             // SAFETY: these are the buffers that were not freed above.
             unsafe { tikv_jemallocator::Jemalloc.dealloc(*buffer, layout) };
@@ -481,7 +595,7 @@ mod tests {
                 "inactive_file 500\nfile_dirty 500\n",
                 "inactive_file",
                 500,
-                500,
+                1000,
             ),
             // cgroup v1 has the sums of the whole hierarchy.
             (
@@ -489,6 +603,13 @@ mod tests {
                 "total_inactive_file",
                 800,
                 240,
+            ),
+            // The names of many small files.
+            (
+                "slab_reclaimable 90\ninactive_file 200\n",
+                "inactive_file",
+                800,
+                710,
             ),
             // The two files are read one after the other.
             (

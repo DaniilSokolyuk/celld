@@ -39,6 +39,7 @@ fn pressured(name: &str) -> Shell {
             pressure: PressureConfig {
                 high_bytes: Some(100),
                 rss_hard_bytes: None,
+                limit_bytes: None,
             },
             ..config()
         },
@@ -53,6 +54,7 @@ fn pressured(name: &str) -> Shell {
             cgroup_current_bytes: None,
             cgroup_unreclaimable_bytes: None,
             container_reserved_bytes: 0,
+            grown_bytes: 0,
         },
         now_mono_ms,
     });
