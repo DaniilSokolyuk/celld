@@ -2795,3 +2795,66 @@ fn a_part_that_does_not_fit_is_an_answer() {
         assert_eq!(leader.fleet.losses().await, [""; 0]);
     });
 }
+
+/// A leader of before the bounded flush put its whole backlog into one bundle. It
+/// is read in ranges, and never whole.
+#[test]
+fn a_bundle_larger_than_a_window_is_read_in_ranges() {
+    use celld_ltx::bundle::BundleRow;
+    let row = |offset: u64, len| BundleRow {
+        cell: "c".into(),
+        cell_epoch: 1,
+        txid: offset + 1,
+        offset,
+        len,
+    };
+    let rows = vec![
+        row(0, 4),
+        row(4, 4),
+        row(8, 4),
+        row(12, 50),
+        row(70, 2),
+        row(62, 2),
+    ];
+    let lengths = |max| {
+        let ranges = bundle_reader::ranges(rows.clone(), max);
+        let length = |range: &Vec<BundleRow>| range.iter().map(|row| row.len).sum::<u64>();
+        ranges.iter().map(length).collect::<Vec<_>>()
+    };
+    // The bytes between two rows of another cell are not read.
+    assert_eq!(lengths(8), [8, 4, 50, 2, 2]);
+    assert_eq!(lengths(1_000), [64, 2]);
+}
+
+/// A footer that is longer than the first read, and one that is damaged.
+#[test]
+fn a_footer_is_read_whatever_its_length() {
+    run(async {
+        let fleet = Fleet::new();
+        let entries: Vec<_> = (1..=6_000)
+            .map(|txid| celld_ltx::bundle::BundleEntry {
+                cell: "c".repeat(60),
+                cell_epoch: 1,
+                txid,
+                bytes: vec![1; 10],
+            })
+            .collect();
+        let whole = celld_ltx::bundle::encode(&entries).unwrap();
+        fleet.bucket.put("long", whole.clone()).await.unwrap();
+        let footer = bundle_reader::read_footer(&fleet.bucket, "long").await;
+        let footer = footer.unwrap().unwrap().unwrap();
+        assert_eq!((footer.rows.len(), footer.data_len), (6_000, 60_000));
+
+        for (key, body) in [
+            ("cut", whole[..whole.len() - 1].to_vec()),
+            ("tiny", vec![1; 3]),
+            ("huge", [&[0xff; 4][..], b"CLB1"].concat()),
+        ] {
+            fleet.bucket.put(key, body).await.unwrap();
+            let footer = bundle_reader::read_footer(&fleet.bucket, key).await;
+            assert!(footer.unwrap().unwrap().is_err(), "{key}");
+        }
+        let gone = bundle_reader::read_footer(&fleet.bucket, "gone").await;
+        assert!(gone.unwrap().is_none());
+    });
+}

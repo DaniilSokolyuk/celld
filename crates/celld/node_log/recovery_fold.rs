@@ -16,6 +16,20 @@ pub(super) struct TailSource {
     pub(super) witness: bool,
 }
 
+/// The rows that lie in the first `data_len` bytes of a bundle, and the others.
+pub(super) fn split_at_end(
+    rows: Vec<celld_ltx::bundle::BundleRow>,
+    data_len: u64,
+) -> (
+    Vec<celld_ltx::bundle::BundleRow>,
+    Vec<celld_ltx::bundle::BundleRow>,
+) {
+    rows.into_iter().partition(|row| {
+        let end = row.offset.checked_add(row.len);
+        end.is_some_and(|end| end <= data_len)
+    })
+}
+
 pub(super) struct RecoveryFold<'a> {
     manager: &'a NodeLogManager,
     /// The dead session and the claim on it. The fold of one cell behind a
@@ -138,6 +152,39 @@ impl<'a> RecoveryFold<'a> {
     /// Fold the last window. What it returns waits for rows that nobody has.
     pub(super) async fn finish(&mut self) -> anyhow::Result<Vec<Stranded>> {
         self.upload().await
+    }
+
+    /// Fold these rows of a bundle, one range at a time. Returns those that do not
+    /// lie in its first `data_len` bytes, or `None` when the bundle is gone.
+    pub(super) async fn take_bundle(
+        &mut self,
+        key: &str,
+        rows: Vec<celld_ltx::bundle::BundleRow>,
+        data_len: u64,
+    ) -> anyhow::Result<Option<Vec<celld_ltx::bundle::BundleRow>>> {
+        let (rows, lost) = split_at_end(rows, data_len);
+        for range in bundle_reader::ranges(rows, self.window_bytes) {
+            if self.is_full() {
+                self.next_window().await?;
+            }
+            let (first, last) = (&range[0], &range[range.len() - 1]);
+            let start = first.offset;
+            let length = last.offset + last.len - start;
+            let read = bundle_reader::read_range(&self.manager.bucket, key, start, length)
+                .await
+                .with_context(|| format!("read rows of the retained bundle {key}"))?;
+            let Some(bytes) = read else {
+                return Ok(None);
+            };
+            self.beat().await?;
+            for row in range {
+                let at = (row.offset - start) as usize;
+                let payload = bytes[at..at + row.len as usize].to_vec();
+                self.add(row.cell, row.cell_epoch, row.txid, payload);
+            }
+            crate::memory::large_buffers_freed(bytes.len());
+        }
+        Ok(Some(lost))
     }
 
     /// Fold every row that a follower returns, in the order of the sequences,

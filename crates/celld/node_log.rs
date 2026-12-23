@@ -44,9 +44,11 @@ use futures_util::StreamExt;
 use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
-use recovery_fold::{RecoveryFold, TailSource};
+use bundle_reader::Footer;
+use recovery_fold::{split_at_end, RecoveryFold, TailSource};
 use tail_reader::{LegacyTail, TailReader};
 
+mod bundle_reader;
 mod fragment;
 mod last_copy;
 mod recovery_fold;
@@ -2317,39 +2319,6 @@ fn bundle_flush_order(key: &str) -> (u64, u64, String) {
         Some((epoch, seq)) => (epoch, seq, String::new()),
         None => (u64::MAX, u64::MAX, key.to_string()),
     }
-}
-
-/// How much of the end of a bundle is read for its footer. It holds the rows of
-/// thousands of transactions.
-const BUNDLE_FOOTER_BYTES: u64 = 256 << 10;
-
-/// The rows that a retained bundle names, or `None` when the bundle is gone. The
-/// inner error is the reason why the object names none: it is damaged.
-///
-/// The payload stays in the bucket, because many bundles are read at once.
-async fn bundle_rows(
-    bucket: &Bucket,
-    key: &str,
-) -> anyhow::Result<Option<Result<Vec<celld_ltx::bundle::BundleRow>, String>>> {
-    use crate::bucket::{BlobConditions, BlobRange, BlobRead};
-    let range = BlobRange::Suffix(BUNDLE_FOOTER_BYTES);
-    let always = BlobConditions::default();
-    if let BlobRead::Hit(mut blob) = bucket.get_blob(key, range, &always).await? {
-        let mut end = Vec::new();
-        while let Some(chunk) = blob.body.next().await {
-            end.extend_from_slice(&chunk.map_err(|error| anyhow!(error))?);
-        }
-        if let Ok(rows) = celld_ltx::bundle::decode_rows(&end) {
-            return Ok(Some(Ok(rows)));
-        }
-    }
-    // A longer footer, or damage: only the whole object tells.
-    let Some((bytes, _)) = bucket.get(key).await? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        celld_ltx::bundle::decode_rows(&bytes).map_err(|error| error.to_string()),
-    ))
 }
 
 /// Split the listed bundles, `(key, size)`, into the gather windows of a
@@ -5762,6 +5731,13 @@ impl NodeLogManager {
             let window_bytes = self.recovery_gather_window_bytes.load(Ordering::SeqCst);
             #[cfg(not(all(test, celld_internal_tests)))]
             let window_bytes = recovery_window_bytes();
+            // One of these was flushed whole by a leader of before the bounded
+            // flush. It is read in ranges.
+            let large: BTreeSet<String> = bundle_metas
+                .iter()
+                .filter(|meta| meta.size > window_bytes)
+                .map(|meta| meta.location.as_ref().to_string())
+                .collect();
             let windows = gather_windows(
                 bundle_metas
                     .into_iter()
@@ -5777,6 +5753,25 @@ impl NodeLogManager {
                     fold.next_window().await?;
                 }
                 let fetch_started = mono_ms();
+                let (large, window): (Vec<_>, Vec<_>) =
+                    window.into_iter().partition(|key| large.contains(key));
+                for key in large {
+                    let footer = bundle_reader::read_footer(&self.bucket, &key)
+                        .await
+                        .with_context(|| format!("read retained recovery bundle {key}"))?
+                        .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?
+                        .map_err(|error| {
+                            anyhow!("decode retained recovery bundle {key}: {error}")
+                        })?;
+                    let lost = fold
+                        .take_bundle(&key, footer.rows, footer.data_len)
+                        .await?
+                        .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?;
+                    anyhow::ensure!(
+                        lost.is_empty(),
+                        "read a row from recovery bundle {key}: it overruns the data section"
+                    );
+                }
                 let fetches = window.into_iter().map(|key| {
                     let bucket = self.bucket.clone();
                     async move {
@@ -6683,10 +6678,17 @@ impl NodeLogManager {
     /// bundle credits (the gate's counter must), so the old barrier
     /// never actually demanded the per-cell layout.
     pub async fn has_uncovered_bundle_rows(&self) -> anyhow::Result<bool> {
-        for (key, rows) in self.uncovered_bundle_rows(None).await? {
+        for (key, rows, data_len) in self.uncovered_bundle_rows(None).await? {
             // A row that cannot be read is declared as a loss, and holds
             // nothing back.
-            if !self.read_bundle_rows(&key, rows).await?.is_empty() {
+            let (inside, lost) = split_at_end(rows, data_len);
+            self.declare_overrun(&key, &lost).await?;
+            let Some(row) = inside.first() else { continue };
+            // Its first row is enough to tell that the bundle is still there.
+            let read = bundle_reader::read_range(&self.bucket, &key, row.offset, row.len).await;
+            let read = read
+                .with_context(|| format!("read retained bundle {key} for the uncovered-row scan"));
+            if read?.is_some() {
                 return Ok(true);
             }
         }
@@ -6694,14 +6696,15 @@ impl NodeLogManager {
     }
 
     /// The uncovered rows of each retained bundle, in flush order, without
-    /// their bytes: after an outage they can be more than fits in memory. A scan
+    /// their bytes: after an outage they can be more than fits in memory. The
+    /// number is where the data of the bundle ends. A scan
     /// bounded to one cell uses the complete process-session membership index,
     /// so it does not list the bundle prefix or read a bundle that cannot
     /// contain the named cell.
     async fn uncovered_bundle_rows(
         &self,
         only_cell: Option<&str>,
-    ) -> anyhow::Result<Vec<(String, Vec<celld_ltx::bundle::BundleRow>)>> {
+    ) -> anyhow::Result<Vec<(String, Vec<celld_ltx::bundle::BundleRow>, u64)>> {
         let prefix = format!("log/{}/bundle/", self.session);
         // The index first, GETs only for the misses, and those
         // concurrently: the first cut GET every retained bundle serially
@@ -6731,10 +6734,12 @@ impl NodeLogManager {
                 // dropped bundle reads as a bundle with no rows -- the same
                 // silent gap a failed read used to leave.
                 if let Some(rows) = indexed {
-                    return anyhow::Ok(Some((key, Ok(rows))));
+                    // This process wrote these rows, so they lie in the bundle.
+                    let data_len = u64::MAX;
+                    return anyhow::Ok(Some((key, Ok(Footer { rows, data_len }))));
                 }
-                match bundle_rows(&bucket, &key).await {
-                    Ok(Some(rows)) => Ok(Some((key, rows))),
+                match bundle_reader::read_footer(&bucket, &key).await {
+                    Ok(Some(footer)) => Ok(Some((key, footer))),
                     // Absent IS an answer: bundle GC deletes a bundle only
                     // once the per-cell layout covers every row it carries,
                     // so a listed-then-absent bundle carries nothing this
@@ -6763,10 +6768,10 @@ impl NodeLogManager {
         // The order of the flushes is the order in which each cell wrote its
         // rows, so that a fold can release one bundle before it reads the next.
         fetched.sort_by_cached_key(|(key, _)| bundle_flush_order(key));
-        let mut bundles: Vec<(String, Rows)> = Vec::new();
-        for (key, rows) in fetched {
-            match rows {
-                Ok(rows) => bundles.push((key, rows)),
+        let mut bundles: Vec<(String, Rows, u64)> = Vec::new();
+        for (key, footer) in fetched {
+            match footer {
+                Ok(Footer { rows, data_len }) => bundles.push((key, rows, data_len)),
                 // The envelope is unreadable, so the object no longer
                 // says what it held and the declaration cannot name a
                 // row. Skipping it instead reported a bundle with no
@@ -6788,7 +6793,7 @@ impl NodeLogManager {
         // this barrier exists to avoid.
         // Each key's highest row is what its coverage must reach.
         let mut cells: BTreeMap<(String, u64), u64> = BTreeMap::new();
-        for row in bundles.iter().flat_map(|(_, rows)| rows.iter()) {
+        for row in bundles.iter().flat_map(|(_, rows, _)| rows.iter()) {
             if only_cell.is_some_and(|only| only != row.cell) {
                 continue;
             }
@@ -6808,7 +6813,7 @@ impl NodeLogManager {
         }
         drop(lookups);
 
-        for (_, rows) in &mut bundles {
+        for (_, rows, _) in &mut bundles {
             rows.retain(|row| {
                 let watermark = covered.get(&(row.cell.clone(), row.cell_epoch));
                 // The twin-gated decision IS the predicate: a row the
@@ -6823,47 +6828,24 @@ impl NodeLogManager {
                     )])
             });
         }
-        bundles.retain(|(_, rows)| !rows.is_empty());
+        bundles.retain(|(_, rows, _)| !rows.is_empty());
         Ok(bundles)
     }
 
-    /// Read these rows of one bundle. A bundle that is gone holds none: absence
-    /// is an answer, a failed read is not.
-    async fn read_bundle_rows(
+    /// Declare rows that their envelope places outside the data of the object.
+    /// They are here only because the per-cell layout does not cover them, so
+    /// each is an acknowledged row with no remaining bucket copy, and the
+    /// declaration can name it.
+    async fn declare_overrun(
         &self,
         key: &str,
-        rows: Vec<celld_ltx::bundle::BundleRow>,
-    ) -> anyhow::Result<Vec<(celld_ltx::bundle::BundleRow, Vec<u8>)>> {
-        let fetched =
-            self.bucket.get(key).await.with_context(|| {
-                format!("read retained bundle {key} for the uncovered-row scan")
-            })?;
-        let Some((bytes, _)) = fetched else {
-            return Ok(Vec::new());
-        };
-        let mut read = Vec::new();
-        // The envelope decoded, and these rows do not lie inside the object.
-        // They are here only because the per-cell layout does not cover them, so
-        // each is an acknowledged row with no remaining bucket copy, and the
-        // declaration can name it.
-        let mut lost = Vec::new();
-        let mut reason = String::new();
-        for row in rows {
-            match celld_ltx::bundle::slice(&bytes, &row) {
-                Ok(payload) => {
-                    let payload = payload.to_vec();
-                    read.push((row, payload));
-                }
-                Err(error) => {
-                    reason = error.to_string();
-                    lost.push(row);
-                }
-            }
+        lost: &[celld_ltx::bundle::BundleRow],
+    ) -> anyhow::Result<()> {
+        if lost.is_empty() {
+            return Ok(());
         }
-        if !lost.is_empty() {
-            self.declare_bundle_loss(key, &lost, &reason).await?;
-        }
-        Ok(read)
+        let reason = "bundle: row overruns the data section";
+        self.declare_bundle_loss(key, lost, reason).await
     }
 
     /// Record a retained bundle that this session wrote and cannot read
@@ -7642,7 +7624,6 @@ impl NodeLogManager {
         offset: u64,
         len: u64,
     ) -> anyhow::Result<Vec<u8>> {
-        use crate::bucket::{BlobConditions, BlobRange, BlobRead};
         let len = len.min(located.row.len.saturating_sub(offset));
         if len == 0 {
             return Ok(Vec::new());
@@ -7652,26 +7633,9 @@ impl NodeLogManager {
             .offset
             .checked_add(offset)
             .ok_or_else(|| anyhow!("bundle row range overflows"))?;
-        let BlobRead::Hit(mut blob) = self
-            .bucket
-            .get_blob(
-                &located.source,
-                BlobRange::Bounded {
-                    offset,
-                    length: len,
-                },
-                &BlobConditions::default(),
-            )
+        bundle_reader::read_range(&self.bucket, &located.source, offset, len)
             .await?
-        else {
-            anyhow::bail!("bundle {} vanished", located.source);
-        };
-        let mut bytes = Vec::new();
-        while let Some(chunk) = blob.body.next().await {
-            bytes.extend_from_slice(&chunk.map_err(|error| anyhow!(error))?);
-        }
-        anyhow::ensure!(bytes.len() as u64 == len, "bundle row range is short");
-        Ok(bytes)
+            .ok_or_else(|| anyhow!("bundle {} vanished", located.source))
     }
 
     /// How long a member that does not answer keeps a gather waiting, counted
@@ -7842,13 +7806,12 @@ impl NodeLogManager {
 
     /// Add the rows of `cell` that only the bundles of this session hold.
     async fn gather_bundles(&self, cell: &str, fold: &mut RecoveryFold<'_>) -> anyhow::Result<()> {
-        for (key, rows) in self.uncovered_bundle_rows(Some(cell)).await? {
-            if fold.is_full() {
-                fold.next_window().await?;
-            }
-            for (row, payload) in self.read_bundle_rows(&key, rows).await? {
-                fold.add(row.cell, row.cell_epoch, row.txid, payload);
-            }
+        for (key, rows, data_len) in self.uncovered_bundle_rows(Some(cell)).await? {
+            // A bundle that is gone holds none of them: absence is an answer, a
+            // failed read is not.
+            let lost = fold.take_bundle(&key, rows, data_len).await?;
+            self.declare_overrun(&key, &lost.unwrap_or_default())
+                .await?;
         }
         Ok(())
     }
