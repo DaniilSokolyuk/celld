@@ -1137,12 +1137,12 @@ impl RuntimeManager {
             .replication
             .as_ref()
             .context("clean reload requires replication")?;
-        let keep: BTreeSet<_> = cells
+        let resident: BTreeSet<_> = cells
             .iter()
             .map(|cell| (cell.id.clone(), cell.epoch))
             .collect();
         anyhow::ensure!(
-            keep.len() == cells.len(),
+            resident.len() == cells.len(),
             "clean reload resident inventory contains duplicates"
         );
         let mut closes = futures_util::stream::iter(cells.iter().cloned())
@@ -1173,12 +1173,14 @@ impl RuntimeManager {
                         .close_for_reload(&cell.id, cell.epoch, resumes)
                         .await?;
                     runtime.facets.forget(&cell.id, cell.epoch);
-                    anyhow::Ok(())
+                    anyhow::Ok(resumes.then_some((cell.id, cell.epoch)))
                 }
             })
             .buffer_unordered(128);
-        while let Some(result) = closes.next().await {
-            result?;
+        // The next process opens a cell that keeps no file as any other cell.
+        let mut keep = BTreeSet::new();
+        while let Some(kept) = closes.next().await {
+            keep.extend(kept?);
         }
         let pruned = replication.prune_stale_live(&keep)?;
         Ok(pruned)

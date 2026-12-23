@@ -28,7 +28,8 @@ import { DurableObject } from "cloudflare:workers";
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname !== "/d1") return env.ROOM.get(env.ROOM.idFromName("one")).fetch(request);
+    const room = url.searchParams.get("room") ?? "one";
+    if (url.pathname !== "/d1") return env.ROOM.get(env.ROOM.idFromName(room)).fetch(request);
     await env.DB.exec("CREATE TABLE IF NOT EXISTS said (id INTEGER PRIMARY KEY, what TEXT)");
     const what = url.searchParams.get("say");
     if (what) await env.DB.prepare("INSERT INTO said (what) VALUES (?)").bind(what).run();
@@ -364,7 +365,8 @@ fn a_large_facet_is_paged_in() {
 
 /// A database above 4 MiB goes on with the chain of its last epoch, and its files do not
 /// say where that began. A clean reload that kept the epoch of the object locked such a
-/// facet out: it had no file, and the bucket had that epoch already.
+/// facet out: it had no file, and the bucket had that epoch already. The other objects of
+/// the node resume, although one could not.
 #[test]
 fn a_clean_reload_opens_the_facets_that_went_on_with_a_chain() {
     RUNTIME.block_on(async {
@@ -377,12 +379,14 @@ fn a_clean_reload_opens_the_facets_that_went_on_with_a_chain() {
             let (_, scope) = said(&address, &format!("?say=a{}", size(large_root))).await;
             said(&address, &format!("facet?say=a{}", size(large_facet))).await;
             said(&address, "facet?name=small&say=a").await;
+            said(&address, "?room=other&say=a").await;
+            let all = ["?", "facet?", "facet?name=small&", "?room=other&"];
             let mut rows = "a".to_string();
             for turn in 1..=3 {
                 // Asleep, awake, and then the reload.
                 evict(&internal, &scope, "").await;
                 rows += &format!(",b{turn}");
-                for path in ["?", "facet?", "facet?name=small&"] {
+                for path in all {
                     let (now, _) = said(&address, &format!("{path}say=b{turn}")).await;
                     assert_eq!(now, rows, "{path} {large_root} {large_facet}");
                 }
@@ -390,9 +394,17 @@ fn a_clean_reload_opens_the_facets_that_went_on_with_a_chain() {
                 let answer = reqwest::Client::new().post(url).send().await.unwrap();
                 assert!(answer.status().is_success());
                 first.wait().await.unwrap();
+                let certificate = root.join("node/.clean-reload.json");
+                assert!(certificate.exists(), "{large_root} {large_facet}");
+                let left = root.join("node").read_dir().unwrap().filter(|entry| {
+                    let cell = entry.as_ref().unwrap().path().join("ltx");
+                    let mut epochs = cell.read_dir().into_iter().flatten();
+                    epochs.any(|epoch| epoch.unwrap().path().join("db.sqlite").exists())
+                });
+                assert_eq!(left.count(), 1, "the other object keeps its file");
                 (first, address, internal) = node(root).await;
                 rows += &format!(",c{turn}");
-                for path in ["?", "facet?", "facet?name=small&"] {
+                for path in all {
                     let (now, _) = said(&address, &format!("{path}say=c{turn}")).await;
                     assert_eq!(now, rows, "{path} {large_root} {large_facet}");
                 }
