@@ -521,6 +521,36 @@ pub struct WsMeta {
     /// facet accepted, dialed, or bound. `None` for a socket of an ordinary
     /// cell. `scope` then names the facet.
     pub facet: Option<FacetSocket>,
+    /// The isolates that cached this socket's JS object. Unregistering the
+    /// socket queues its id on each, so the isolate drops the object; the
+    /// host runs no JS there itself.
+    pub(crate) holders: Vec<std::sync::Weak<WsReleases>>,
+}
+
+/// The sockets an isolate cached that the host has since unregistered. The
+/// isolate owns it and drains it as a cell event begins; a registry entry
+/// holds it weakly, so a dropped isolate leaves nothing behind.
+#[derive(Default)]
+pub(crate) struct WsReleases(std::sync::Mutex<Vec<u64>>);
+
+impl WsReleases {
+    pub(crate) fn take(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl WsMeta {
+    /// Record that `releases`'s isolate cached this socket.
+    pub(crate) fn hold(&mut self, releases: &Arc<WsReleases>) {
+        self.holders.retain(|holder| holder.strong_count() > 0);
+        if !self
+            .holders
+            .iter()
+            .any(|holder| std::ptr::eq(holder.as_ptr(), Arc::as_ptr(releases)))
+        {
+            self.holders.push(Arc::downgrade(releases));
+        }
+    }
 }
 
 /// Where the events of a facet's socket go, and what proves their output.
@@ -562,7 +592,11 @@ impl WsRegistry {
 
     fn unregister(&mut self, id: u64) -> Option<WsMeta> {
         self.outputs.remove(&id);
-        self.metadata.remove(&id)
+        let meta = self.metadata.remove(&id)?;
+        for releases in meta.holders.iter().filter_map(std::sync::Weak::upgrade) {
+            releases.0.lock().unwrap().push(id);
+        }
+        Some(meta)
     }
 
     #[doc(hidden)]
@@ -782,6 +816,7 @@ pub(crate) fn ws_register_hibernatable_for_test(
             pending: Vec::new(),
             auto_response_at: None,
             facet: None,
+            holders: Vec::new(),
         },
     );
 }
@@ -801,6 +836,7 @@ pub fn ws_register_outbound(id: u64, scope: &str, facet: Option<FacetSocket>) {
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet,
+                holders: Vec::new(),
             });
             true
         } else {
