@@ -440,3 +440,38 @@ fn a_late_release_does_not_forget_the_epoch_that_followed_it() {
     assert_eq!(shell.state.phase("a"), Some(&Phase::Dormant { epoch: 2 }));
     assert_eq!(shell.state.releasing(), 1, "only the release of b is left");
 }
+
+/// Every cell of a full node has an alarm that is due soon. A cell that waits
+/// for a place takes one of them, and does not wait until its deadline.
+#[test]
+fn a_full_node_gives_up_a_cell_whose_alarm_is_near() {
+    let mut shell = Shell::new(Config {
+        max_resident: 1,
+        alarm_resident_ms: 3_600_000,
+        ..config()
+    });
+    let a = shell.request("a");
+    let (now_ms, now_mono_ms) = (shell.now, shell.now);
+    shell.send(Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: wake::AlarmSnapshot::without_wake(Some(now_ms as i64 + 600_000)),
+        covered: true,
+        now_ms,
+        now_mono_ms,
+    });
+    shell.finish(a);
+    shell.send(Event::Evict { cell: "a".into() });
+    assert!(
+        matches!(shell.state.phase("a"), Some(Phase::Resident { .. })),
+        "a node with room keeps the cell"
+    );
+
+    shell.request("b");
+    shell.finish_eviction("a");
+    shell.settle();
+
+    assert!(matches!(
+        shell.state.phase("b"),
+        Some(Phase::Resident { .. })
+    ));
+}
