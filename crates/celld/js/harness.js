@@ -10689,7 +10689,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   _startPump() {
     if (this._pumping) return;
     this._pumping = true;
-    this._pump().catch(() => {});
+    this._pump().catch((error) => this._listenerFailed(error)).catch(() => {});
+  }
+  // A listener threw. As in workerd, that is the end of the socket: with nobody
+  // to ask for another frame, the host would hold the connection and a full
+  // queue for as long as the event lives.
+  _listenerFailed(error) {
+    __log("error", `WebSocket listener failed: ${error?.stack || error}`);
+    if (this.readyState === WebSocket.READY_STATE_CLOSED) return;
+    __ws_close(this._id, 1011, "WebSocket listener failed");
+    this._dispatchClose(1006, String(error), false);
   }
   // Drain the host queue for an isolate-polled socket. Each `__ws_next` is an
   // ordinary async op the request owns; a request that retires with the
