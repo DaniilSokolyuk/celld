@@ -4411,6 +4411,7 @@ impl State {
                     && peer.peer_protocol == self.config.peer_protocol
                     && peer.sampled_ms != 0
                     && !peer.pressured
+                    && !peer.draining
                     && self
                         .capacity_rejections
                         .get(&peer.node)
