@@ -1,5 +1,5 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm | --rollout]
-//! [--killed SHARE] [--pod-start LO..HI] [--fleet] [--memory ROOM] [--mutation NAME] [--coverage] [--trace]
+//! [--killed SHARE] [--pod-start LO..HI] [--nodes N] [--surge true|false] [--fleet] [--memory ROOM] [--page-cache] [--mutation NAME] [--coverage] [--trace]
 //! [--strict]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
@@ -8,7 +8,8 @@
 //! seed's configuration from the seed itself, and so does `--rollout`, which
 //! replaces pods that keep no disk, one at a time. `--mutation` plants a known
 //! bug, named as in `Mutation`, to watch a check catch it. `--memory` gives
-//! each node a memory ceiling that about `ROOM` cells fit under.
+//! each node a memory ceiling that about `ROOM` cells fit under, and
+//! `--page-cache` makes the database of the first cell larger than that memory.
 //! `--coverage` prints every phase transition a range took, with how many
 //! seeds took it.
 //!
@@ -31,6 +32,7 @@ fn main() {
     let mut mutation = None;
     let mut coverage = false;
     let mut memory = None;
+    let (mut nodes, mut surge, mut page_cache) = (None, None, false);
     let mut strict = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -72,6 +74,9 @@ fn main() {
                 let room = args.next().and_then(|s| s.parse().ok());
                 memory = Some(Memory::with_room(room.expect("--memory ROOM")));
             }
+            "--page-cache" => page_cache = true,
+            "--nodes" => nodes = args.next().and_then(|s| s.parse().ok()),
+            "--surge" => surge = args.next().and_then(|s| s.parse().ok()),
             "--strict" => strict = true,
             "--chaos" => config = SimConfig::chaos(),
             "--crashes" => {
@@ -90,6 +95,7 @@ fn main() {
             config.clone()
         };
         let mut operator = base.operator.clone();
+        operator.surge = surge.unwrap_or(operator.surge);
         operator.killed = killed.unwrap_or(operator.killed);
         operator.pod_start_ms = pod_start.unwrap_or(operator.pod_start_ms);
         SimConfig {
@@ -97,7 +103,8 @@ fn main() {
             mutation,
             operator,
             fleet: base.fleet || fleet,
-            memory: memory.or(base.memory),
+            nodes: nodes.unwrap_or(base.nodes),
+            memory: (memory.or(base.memory)).map(|m| Memory { page_cache, ..m }),
             ..base
         }
     };
@@ -108,9 +115,21 @@ fn main() {
         let (total, mut failed, mut unexpected) = (seeds.end - seeds.start, 0, 0);
         let mut watched = std::collections::BTreeMap::<&str, u64>::new();
         // Per transition: the seeds that took it, and how often in all.
+        let mut sum = celld_sim::Stats::default();
+        let mut slow_gates = 0;
         let mut covered = std::collections::BTreeMap::<(&str, &str), (u64, u64)>::new();
         for seed in seeds {
             let outcome = run(seed, &config_for(seed));
+            let s = &outcome.stats;
+            sum.requests += s.requests;
+            sum.answered += s.answered;
+            sum.failed += s.failed;
+            sum.acked_writes += s.acked_writes;
+            sum.replaced += s.replaced;
+            sum.dark_ms += s.dark_ms;
+            sum.fleet_losses += s.fleet_losses;
+            sum.longest_gate_ms = sum.longest_gate_ms.max(s.longest_gate_ms);
+            slow_gates += u64::from(s.longest_gate_ms > 30_000);
             for (transition, times) in &outcome.coverage {
                 let entry = covered.entry(*transition).or_default();
                 entry.0 += 1;
@@ -151,6 +170,19 @@ fn main() {
         println!(
             "{} phase transitions taken; phases never entered: {never:?}",
             covered.len()
+        );
+        println!(
+            "requests {}, answered {}, failed {}, writes acknowledged {}, lost to a declared loss {}, \
+             pods replaced {}, ms without a ready pod {}, longest wait at the gate {} ms, \
+             seeds with a wait above 30 s {slow_gates}",
+            sum.requests,
+            sum.answered,
+            sum.failed,
+            sum.acked_writes,
+            sum.fleet_losses,
+            sum.replaced,
+            sum.dark_ms,
+            sum.longest_gate_ms
         );
         println!("{failed} of {total} seeds failed");
         println!("{unexpected} of {total} seeds failed in a way that is not known");

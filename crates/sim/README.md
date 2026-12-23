@@ -10,7 +10,8 @@ how each part follows production; `src/checks.rs`, `src/checks/` and
 It comes from meln1k/cellDST at 677a09da, with the later corrections of its
 model that fit this core. Added here: pods that are replaced by one with a new
 name and an empty disk, handlers of alarms that outlive the operation deadline,
-the grace of a silent follower, the last copy of a dead log, and
+the readiness gate that a rollout waits for, the file cache of a large
+database, the grace of a silent follower, the last copy of a dead log, and
 `/evict?release`.
 
 ## Run it
@@ -27,7 +28,8 @@ target/sim/celld-sim --rollout --killed 0.5 --pod-start 500..3000 --seeds 0..100
 
 `--swarm` draws the fleet, its settings and its faults from the seed.
 `--rollout` is our production: a small fleet of pods without a disk, replaced
-one at a time. The profile `sim` checks `State::validate` after each event;
+one at a time, each once the readiness gate of the last one has opened. With
+`--memory ROOM --page-cache` the first database is larger than the memory. The profile `sim` checks `State::validate` after each event;
 `sim-unvalidated` is the core as it ships.
 
 `FAIL` is a broken property. `WATCH` is a property that never fails a run. `NEW`
