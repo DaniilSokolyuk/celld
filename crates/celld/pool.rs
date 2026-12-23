@@ -76,11 +76,7 @@ struct RunningTurns {
 
 static RUNNING_TURNS: std::sync::LazyLock<RunningTurns> = std::sync::LazyLock::new(|| {
     let workers = tokio::runtime::Handle::current().metrics().num_workers();
-    RunningTurns {
-        workers: tokio::sync::Semaphore::new(running_turns(workers)),
-        beyond: tokio::sync::Semaphore::new(64),
-        changed_ms: AtomicU64::new(0),
-    }
+    RunningTurns::new(running_turns(workers), 64)
 });
 
 /// The right of one turn to run.
@@ -95,6 +91,14 @@ impl RunningTurns {
     /// turns hold all of them. A container whose CPU quota is used up stands
     /// still for less than 100 ms at a time, so short turns do not look so.
     const STALL_MS: u64 = 250;
+
+    fn new(workers: usize, beyond: usize) -> Self {
+        Self {
+            workers: tokio::sync::Semaphore::new(workers),
+            beyond: tokio::sync::Semaphore::new(beyond),
+            changed_ms: AtomicU64::new(0),
+        }
+    }
 
     async fn acquire(&'static self) -> RunningTurn {
         const OPEN: &str = "the permits of the turns are never closed";
@@ -117,7 +121,16 @@ impl RunningTurns {
             match crate::asyncrt::timeout_at(deadline_ms, &mut permit).await {
                 Ok(permit) => return running(permit.expect(OPEN), false),
                 Err(_) if self.changed_ms.load(Ordering::Relaxed) == changed_ms => {
-                    return running(self.beyond.acquire().await.expect(OPEN), true);
+                    // The turn keeps its place in the queue of the workers. A
+                    // permit that comes free is given to it there, and it must
+                    // take it, or a worker is idle while turns wait.
+                    crate::asyncrt::select_biased! {
+                        "a turn on a worker costs less than one on a thread of its own";
+                        permit = &mut permit => return running(permit.expect(OPEN), false),
+                        permit = self.beyond.acquire() => {
+                            return running(permit.expect(OPEN), true);
+                        }
+                    }
                 }
                 Err(_) => {}
             }
@@ -1098,6 +1111,36 @@ const _: fn() = || {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    /// Long turns hold every permit, and another turn waits. The first of them
+    /// that ends lets it run, whichever kind it is.
+    #[test]
+    fn a_waiting_turn_takes_the_first_permit_of_either_kind() {
+        crate::asyncrt::unit_test_runtime().block_on(async {
+            for worker_ends in [true, false] {
+                let turns: &'static RunningTurns = Box::leak(Box::new(RunningTurns::new(1, 1)));
+                let on_worker = turns.acquire().await;
+                let beyond = turns.acquire().await;
+                assert!(!on_worker.beyond && beyond.beyond);
+
+                let mut waiting = Box::pin(turns.acquire());
+                let stalled = std::time::Duration::from_millis(2 * RunningTurns::STALL_MS);
+                assert!(crate::asyncrt::timeout(stalled, &mut waiting)
+                    .await
+                    .is_err());
+                let _runs_on = if worker_ends {
+                    drop(on_worker);
+                    beyond
+                } else {
+                    drop(beyond);
+                    on_worker
+                };
+                let turn = crate::asyncrt::timeout(stalled, waiting).await;
+                let turn = turn.expect("the turn did not take the free permit");
+                assert_eq!(turn.beyond, !worker_ends);
+            }
+        });
+    }
 
     #[test]
     fn a_node_of_any_size_keeps_a_worker_out_of_its_turns() {
