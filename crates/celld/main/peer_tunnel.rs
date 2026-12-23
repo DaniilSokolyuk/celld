@@ -65,6 +65,14 @@ pub(crate) struct TunnelControl {
     pub(crate) capacity_handoff: bool,
 }
 
+/// A control field that an application chose: the name of an object, or of an
+/// RPC method. It is UTF-8 on the wire, and `HeaderValue::to_str` takes only
+/// ASCII, which left an object with a name like `комната` without `ctx.id.name`.
+fn text(headers: &hyper::HeaderMap, field: &str) -> Option<String> {
+    let value = headers.get(field)?;
+    String::from_utf8(value.as_bytes().to_vec()).ok()
+}
+
 pub(crate) fn is_tunnel_request(request: &Request<Incoming>) -> bool {
     request
         .headers()
@@ -171,11 +179,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             };
             let control = TunnelControl {
                 scope,
-                name: inner
-                    .headers()
-                    .get(NAME_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_string),
+                name: text(inner.headers(), NAME_HEADER),
                 request_id: inner
                     .headers()
                     .get(REQUEST_ID_HEADER)
@@ -555,21 +559,12 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             else {
                 return Ok::<_, Infallible>(peer_response(malformed_scope()));
             };
-            let name = inner
-                .headers()
-                .get(NAME_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string);
+            let name = text(inner.headers(), NAME_HEADER);
             let structured = inner
                 .headers()
                 .get(hyper::header::CONTENT_TYPE)
                 .is_some_and(|value| value.as_bytes() == b"application/octet-stream");
-            let Some(method) = inner
-                .headers()
-                .get(METHOD_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
-            else {
+            let Some(method) = text(inner.headers(), METHOD_HEADER) else {
                 return Ok::<_, Infallible>(peer_response(response(
                     StatusCode::BAD_REQUEST,
                     "RPC method header is missing",
