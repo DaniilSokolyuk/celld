@@ -77,9 +77,7 @@ impl LocalStore {
             held: Arc::default(),
         };
         let connection = store.open_file()?;
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
-            .map_err(db_error)?;
+        enter_wal(&connection)?;
         connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS objects (
@@ -267,6 +265,25 @@ impl LocalStore {
             },
         )?;
         Ok(())
+    }
+}
+
+/// Turn the write-ahead log on. SQLite does not wait here: when two processes
+/// open a new file at once, one of them gets "database is locked" at once,
+/// whatever its busy timeout is.
+#[allow(clippy::disallowed_methods)] // Only at the start, before any runtime work.
+fn enter_wal(connection: &Connection) -> object_store::Result<()> {
+    let began = std::time::Instant::now();
+    loop {
+        match connection.pragma_update(None, "journal_mode", "WAL") {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && began.elapsed() < Duration::from_secs(30) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done.map_err(db_error),
+        }
     }
 }
 

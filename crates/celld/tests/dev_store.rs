@@ -126,3 +126,21 @@ async fn write_and_read(file: &Path) {
     };
     tokio::join!(lane(0), lane(1));
 }
+
+/// The supervisor of `celld dev` and its node open a new store at once.
+#[test]
+fn a_new_store_opens_for_many_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    for round in 0..200 {
+        let file = root.path().join(round.to_string());
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    open_local_bucket(&file).unwrap();
+                });
+            }
+        });
+    }
+}
