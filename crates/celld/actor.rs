@@ -399,7 +399,7 @@ impl Ownership {
         guard: CasGuard,
         mut record: NodeLeaseRecord,
         authority_expires_ms: Option<u64>,
-        stamped: &mut Option<celld_logic::log_tier::LogState>,
+        stamped: &crate::ownership_store::LogStamp,
     ) -> Result<LeaseCasOutcome, Failure> {
         match self {
             Self::Memory(memory) => {
@@ -417,7 +417,7 @@ impl Ownership {
                 let etag = format!("e{}", memory.next_etag);
                 memory.next_etag += 1;
                 record.etag = etag.clone();
-                *stamped = record.log_state;
+                *stamped.lock().unwrap() = record.log_state;
                 memory.leases.insert(record.node.clone(), record);
                 Ok(LeaseCasOutcome::Applied { etag })
             }

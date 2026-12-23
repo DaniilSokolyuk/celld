@@ -7,6 +7,7 @@ use crate::ownership_store::now_ms;
 use celld_logic::{CasGuard, Event, Failure, LeaseCasOutcome, NodeLeaseRecord, OpId};
 use futures_util::stream::FuturesUnordered;
 use std::future::Future;
+use std::sync::Arc;
 use tokio_util::time::{delay_queue, DelayQueue};
 
 enum EffectJob {
@@ -44,6 +45,37 @@ pub(crate) enum LeaseRequest {
 /// expiry, where the answer can no longer preserve authority.
 fn lease_attempt_bound(remaining_ms: u64) -> std::time::Duration {
     std::time::Duration::from_millis((remaining_ms / 2).clamp(250, 2_500).min(remaining_ms))
+}
+
+type LeaseWrite = std::pin::Pin<Box<dyn Future<Output = Result<LeaseCasOutcome, Failure>> + Send>>;
+
+/// The answer of a renewal that came after its bound. A renewal that answered in
+/// time leaves nothing here, and the core ignores the failure this reports.
+async fn late_lease_answer(
+    op: OpId,
+    overdue: tokio::sync::oneshot::Receiver<LeaseWrite>,
+) -> CompletedEffect {
+    let result = match overdue.await {
+        Ok(write) => {
+            let result = write.await;
+            if matches!(result, Ok(LeaseCasOutcome::Applied { .. })) {
+                tracing::info!(
+                    event = "node_lease_late_answer",
+                    op,
+                    "the store applied a node lease renewal after its bound"
+                );
+            }
+            result
+        }
+        Err(_) => Err(Failure::Definite),
+    };
+    CompletedEffect::plain(Event::NodeLeaseCasCompleted {
+        op,
+        now_ms: now_ms(),
+        now_mono_ms: crate::asyncrt::mono_ms(),
+        result,
+        stamped_log_state: None,
+    })
 }
 
 /// Futures and timer arms emitted by one Actor transition.
@@ -89,6 +121,15 @@ impl StepOutput {
 
     pub(crate) fn lease(&mut self, request: LeaseRequest, ownership: &Ownership) {
         let ownership = ownership.clone();
+        let (overdue, late) = tokio::sync::oneshot::channel();
+        let late_answer = match &request {
+            LeaseRequest::Cas {
+                op,
+                authority_expires_ms: Some(_),
+                ..
+            } => Some(late_lease_answer(*op, late)),
+            _ => None,
+        };
         let future: EffectFuture = match request {
             LeaseRequest::ReadSelf {
                 op,
@@ -158,41 +199,34 @@ impl StepOutput {
                 // remaining authority (see `lease_attempt_bound`) and map timeout
                 // to Ambiguous — the same conservative outcome a lost
                 // response already produces, so safety is unchanged.
-                // The stamp survives a timed-out attempt: the backend
-                // writes it through the out-parameter synchronously at
-                // serialization, before the transport await, so even a
-                // dropped future has reported what the possibly-landed
-                // body carried.
-                let mut stamped_log_state = None;
+                //
+                // The write goes on after that. The store can still apply it,
+                // and its answer is then the best proof of the lease: a store
+                // that needs three seconds for a write can need as long for
+                // each readback.
+                let stamped = Arc::new(crate::ownership_store::LogStamp::default());
+                let stamp = stamped.clone();
+                let mut write: LeaseWrite = Box::pin(async move {
+                    ownership
+                        .cas_node_lease(guard, record, authority_expires_ms, &stamp)
+                        .await
+                });
                 let result = match authority_expires_ms {
                     Some(expires_ms) => {
                         let bound = lease_attempt_bound(expires_ms.saturating_sub(now_ms()));
-                        match crate::asyncrt::timeout(
-                            bound,
-                            ownership.cas_node_lease(
-                                guard,
-                                record,
-                                authority_expires_ms,
-                                &mut stamped_log_state,
-                            ),
-                        )
-                        .await
-                        {
+                        match crate::asyncrt::timeout(bound, &mut write).await {
                             Ok(result) => result,
-                            Err(_) => Err(Failure::Ambiguous),
+                            Err(_) => {
+                                let _ = overdue.send(write);
+                                Err(Failure::Ambiguous)
+                            }
                         }
                     }
-                    None => {
-                        ownership
-                            .cas_node_lease(
-                                guard,
-                                record,
-                                authority_expires_ms,
-                                &mut stamped_log_state,
-                            )
-                            .await
-                    }
+                    None => write.await,
                 };
+                // Set when the write was serialized, before its transport, so an
+                // attempt without an answer has it too.
+                let stamped_log_state = *stamped.lock().unwrap();
                 let completed_ms = now_ms();
                 let elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(attempt_started_mono_ms);
                 let prior_authority_headroom_ms = authority_expires_ms
@@ -243,6 +277,9 @@ impl StepOutput {
             }),
         };
         self.effects.push(EffectJob::Lease(future));
+        if let Some(late_answer) = late_answer {
+            self.effects.push(EffectJob::Lease(Box::pin(late_answer)));
+        }
     }
 
     // Binary test harnesses compile the library without cfg(test).
@@ -436,6 +473,65 @@ mod tests {
             // The timer can fire a few milliseconds late on a busy machine.
             assert!(now_ms < expires_ms + 100, "the readback outlived the lease");
         }
+    }
+
+    /// The store needs three seconds for a renewal. The attempt ends before
+    /// that, and the write goes on.
+    #[tokio::test]
+    async fn the_answer_of_a_renewal_comes_after_the_end_of_its_attempt() {
+        use super::super::MemoryOwnership;
+        use std::collections::BTreeMap;
+
+        crate::asyncrt::unit_test_runtime();
+        let record = NodeLeaseRecord {
+            node: "n".to_owned(),
+            addr: "n:1".to_owned(),
+            expires_ms: now_ms() + 10_000,
+            peer_protocol: 1,
+            generation: "g".to_owned(),
+            log_state: None,
+            etag: "e0".to_owned(),
+        };
+        let memory = Arc::new(tokio::sync::Mutex::new(MemoryOwnership {
+            node: "n".to_owned(),
+            owners: BTreeMap::new(),
+            leases: BTreeMap::from([("n".to_owned(), record.clone())]),
+            next_etag: 1,
+        }));
+        let slow = memory.clone().lock_owned().await;
+        crate::asyncrt::spawn(async move {
+            crate::asyncrt::sleep(std::time::Duration::from_secs(3)).await;
+            drop(slow);
+        })
+        .detach();
+        let mut out = StepOutput::default();
+        out.lease(
+            LeaseRequest::Cas {
+                op: 7,
+                guard: CasGuard::Match("e0".to_owned()),
+                record,
+                authority_expires_ms: Some(now_ms() + 6_000),
+            },
+            &Ownership::Memory(memory),
+        );
+        let jobs = out.effects.drain(..).map(|job| match job {
+            EffectJob::Lease(future) | EffectJob::Spawn(future) => future,
+        });
+        let mut answers: FuturesUnordered<_> = jobs.collect();
+        let mut results = Vec::new();
+        while let Some(done) = answers.next().await {
+            let Event::NodeLeaseCasCompleted { op: 7, result, .. } = done.event else {
+                panic!("the write has another answer");
+            };
+            results.push(result);
+        }
+        assert!(
+            matches!(
+                results[..],
+                [Err(Failure::Ambiguous), Ok(LeaseCasOutcome::Applied { .. })]
+            ),
+            "{results:?}"
+        );
     }
 
     #[test]
