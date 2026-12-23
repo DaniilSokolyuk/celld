@@ -70,10 +70,15 @@ export class Room {
 
 /// The node, its public address and its internal one.
 async fn node(root: &Path) -> (Child, String, String) {
-    node_with(root, "node", "bucket").await
+    node_with(root, "node", "bucket", &[]).await
 }
 
-async fn node_with(root: &Path, name: &str, durability: &str) -> (Child, String, String) {
+async fn node_with(
+    root: &Path,
+    name: &str,
+    durability: &str,
+    env: &[(&str, &str)],
+) -> (Child, String, String) {
     let internal = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .unwrap()
@@ -88,6 +93,7 @@ async fn node_with(root: &Path, name: &str, durability: &str) -> (Child, String,
         .env("CELLD_NODE", name)
         .env("CELLD_DURABILITY", durability)
         .env("RUST_LOG", "warn")
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -242,6 +248,42 @@ async fn end(bucket: &celld::bucket::Bucket, scope: &str, epoch: u64) -> Point {
     Point { epoch, txid }
 }
 
+/// A node that took over a cell in its first second, or whose view of the fleet
+/// failed, loaded the whole database into its memory, whatever its size.
+#[test]
+fn a_new_node_pages_a_large_cell_that_it_opens_at_once() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let bucket = deploy(root).await;
+        let (mut first, address, _) = node(root).await;
+        let (_, scope) = said(&address, "?say=a").await;
+        let pid = first.id().unwrap().to_string();
+        let stop = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(stop.unwrap().success());
+        first.wait().await.unwrap();
+
+        rusqlite::Connection::open(root.join("objects.sqlite3"))
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM objects WHERE key = 'fleet/capacity-v1.json';
+                 CREATE TRIGGER refuse BEFORE INSERT ON objects
+                 WHEN NEW.key = 'fleet/capacity-v1.json'
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+            )
+            .unwrap();
+        // Every database is above this limit.
+        let env = [("CELLD_LTX_PAGED_MIN_MB", "0")];
+        let (_second, address, _) = node_with(root, "second", "bucket", &env).await;
+        assert_eq!(said(&address, "?say=b").await.0, "a,b");
+        // A clone opens its epoch with a snapshot, and a paged cell goes on from
+        // the transaction where the last epoch ended.
+        let keys = keys(&bucket, &format!("cells/{scope}/ltx/e2/")).await;
+        let snapshot = keys.iter().find(|key| key.contains("/0000000000000001-"));
+        assert!(!keys.is_empty() && snapshot.is_none(), "{keys:?}");
+    });
+}
+
 /// The databases of the facets have histories of their own, and nothing says
 /// which of their transactions belong to one of the object.
 #[test]
@@ -327,8 +369,9 @@ fn the_log_of_a_dead_owner_does_not_reach_a_restored_cell() {
     RUNTIME.block_on(async {
         let root = tempfile::tempdir().unwrap();
         let bucket = deploy(root.path()).await;
-        let (mut dead, first, first_internal) = node_with(root.path(), "first", "fleet").await;
-        let (_second, second, second_internal) = node_with(root.path(), "second", "fleet").await;
+        let (mut dead, first, first_internal) = node_with(root.path(), "first", "fleet", &[]).await;
+        let (_second, second, second_internal) =
+            node_with(root.path(), "second", "fleet", &[]).await;
         let bundles = async || keys(&bucket, "log/first/").await.len();
         let mut scope = String::new();
         for _ in 0..200 {

@@ -4775,7 +4775,6 @@ mod handoff_directory_tests {
             sampled_ms: NOW,
             owned_cells: Some(0),
             placement_weight: None,
-            bucket_format: None,
             resident_cells: 0,
             host_websockets: 0,
             rss_bytes: 1,

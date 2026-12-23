@@ -1371,13 +1371,6 @@ pub struct LtxRepl {
     /// SQLite VFS) instead of downloading the whole chain, and continue its
     /// chain from the cut. On unless `CELLD_LTX_PAGED=0`.
     paged_restore: AtomicBool,
-    /// Whether every live lease in the fleet reads a paged epoch
-    /// (`celld_logic::format`). Off until the fleet sampler has seen every
-    /// lease at `BUCKET_FORMAT`, so a node in a rolling update clones a whale
-    /// the way the old release does instead of writing an epoch the old
-    /// release cannot restore. `CELLD_LTX_PAGED` is the operator's switch;
-    /// this one is the fleet's.
-    paged_fleet: AtomicBool,
     /// The chain size, in bytes, from which a restore pages instead of
     /// cloning (`CELLD_LTX_PAGED_MIN_MB`). Below it the clone is cheaper:
     /// one download the node can afford, no fault path, no hydration.
@@ -1706,7 +1699,6 @@ impl LtxRepl {
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
             compaction_min_bytes: compaction.map_or(u64::MAX, |config| config.min_bytes),
             paged_restore: AtomicBool::new(config.paged_restore),
-            paged_fleet: AtomicBool::new(false),
             paged_min_bytes: AtomicU64::new(config.paged_min_bytes),
             hydrate_bytes_per_s: config.hydrate_bytes_per_s,
             hydrations: Arc::new(Semaphore::new(1)),
@@ -2685,10 +2677,7 @@ impl LtxRepl {
                 // cloned: the plan is over the chain's cached listings, so
                 // deciding costs no request.
                 let mut paged_plan = None;
-                if allow_paged
-                    && self.paged_restore.load(Ordering::Relaxed)
-                    && self.paged_fleet.load(Ordering::Relaxed)
-                {
+                if allow_paged && self.paged_restore.load(Ordering::Relaxed) {
                     let plan_started = asyncrt::mono_ms();
                     let plan = replica::calc_restore_plan(&chain, TXID(0))
                         .await
@@ -3160,20 +3149,19 @@ impl LtxRepl {
     #[cfg(all(test, celld_internal_tests))]
     pub fn set_paged_restore_for_test(&self, on: bool) {
         self.paged_restore.store(on, Ordering::Relaxed);
-        self.paged_fleet.store(on, Ordering::Relaxed);
         self.paged_min_bytes.store(0, Ordering::Relaxed);
     }
 
-    /// The fleet's answer to "can every live node read a paged epoch". The
-    /// fleet sampler sets it from the leases; returns the prior value so the
-    /// caller logs a transition once.
-    pub fn set_paged_fleet(&self, ready: bool) -> bool {
-        self.paged_fleet.swap(ready, Ordering::Relaxed)
+    /// `CELLD_LTX_PAGED` for a test that runs nodes of both kinds in one
+    /// process.
+    #[doc(hidden)]
+    pub fn set_paged_restore(&self, on: bool) {
+        self.paged_restore.store(on, Ordering::Relaxed);
     }
 
-    /// Whether this node would page a large takeover now.
-    pub fn paged_fleet(&self) -> bool {
-        self.paged_fleet.load(Ordering::Relaxed)
+    #[doc(hidden)]
+    pub fn paged_restore(&self) -> bool {
+        self.paged_restore.load(Ordering::Relaxed)
     }
 
     /// The VFS the actor's connection must open through, for a resident

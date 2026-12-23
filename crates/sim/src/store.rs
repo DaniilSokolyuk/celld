@@ -28,8 +28,7 @@ use celld_logic::epoch_gc::ListedEpoch;
 use celld_logic::log_tier::{self, LogRecord, LogState};
 use celld_logic::wake::{waker_may_claim, AlarmSnapshot, PublicationId, Retirement};
 use celld_logic::{
-    format::BUCKET_FORMAT, CapacityPeer, CasGuard, CasOutcome, Epoch, LeaseCasOutcome,
-    NodeLeaseRecord, OwnerRecord,
+    CapacityPeer, CasGuard, CasOutcome, Epoch, LeaseCasOutcome, NodeLeaseRecord, OwnerRecord,
 };
 
 use crate::chain::{Link, Walk};
@@ -386,7 +385,6 @@ impl Store {
                 sampled_ms: load.sampled_ms,
                 owned_cells: Some(load.owned),
                 placement_weight: Some(1),
-                bucket_format: Some(BUCKET_FORMAT),
                 resident_cells: load.resident,
                 host_websockets: 0,
                 rss_bytes: load.memory,

@@ -740,15 +740,13 @@ fn concurrent_captures_drains_and_folds_lose_nothing() {
 
 /// Pages every restore, as `CELLD_LTX_PAGED_MIN_MB=0` does.
 fn start_paged(watch: &Path, store: Arc<Store>, hydrate_mbps: &str) -> LtxRepl {
-    let ltx = start_with(watch, store, |name| {
+    start_with(watch, store, |name| {
         Ok(match name {
             "CELLD_LTX_PAGED_MIN_MB" => Some("0".into()),
             "CELLD_LTX_HYDRATE_MBPS" => Some(hydrate_mbps.into()),
             _ => None,
         })
-    });
-    ltx.set_paged_fleet(true);
-    ltx
+    })
 }
 
 /// Every row of the database, with the content of the pages behind the cut.

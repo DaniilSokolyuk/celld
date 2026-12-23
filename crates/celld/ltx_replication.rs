@@ -18,17 +18,6 @@ pub struct Replication {
 }
 
 impl Replication {
-    /// See `LtxRepl::set_paged_fleet`: the fleet sampler's answer to whether
-    /// every live lease reads a paged epoch.
-    pub fn set_paged_fleet(&self, ready: bool) -> bool {
-        self.ltx.set_paged_fleet(ready)
-    }
-
-    /// Whether this node would page a large takeover now.
-    pub fn paged_fleet(&self) -> bool {
-        self.ltx.paged_fleet()
-    }
-
     pub fn start(
         bucket: crate::bucket::Bucket,
         watch: &Path,

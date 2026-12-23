@@ -78,9 +78,7 @@ const CAPACITY_PREVIOUS_INTERVALS: u64 = 3;
 /// intervals. A claim that outlives its own displaced sample therefore
 /// leaves every other node with nothing at all. A refresher that dies inside
 /// its claim never releases it, so under the flat timeout alone the whole
-/// fleet lost the sample for 30 s: its format gate closed and its balancing
-/// stopped, and on 2026-09-07 a rolling update's first takeover after the
-/// old release expired cloned a whale that had to page. Bind the claim to
+/// fleet lost the sample for 30 s, and its balancing stopped. Bind the claim to
 /// the interval the displaced sample already covers, and a dead refresher
 /// costs no more than the reader's own tolerance. The flat timeout stays as
 /// the ceiling for a fleet whose interval is minutes; a scan that outlasts
@@ -132,7 +130,7 @@ impl CapacitySample {
 enum CapacitySampleWire {
     /// A refresh is in flight. `previous` is the sample it replaces, so a
     /// reader whose tick lands inside the refresh keeps the view it had a
-    /// tick ago instead of closing its format gate for an interval.
+    /// tick ago instead of none for an interval.
     Refreshing {
         expires_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,7 +149,6 @@ impl NodeLeaseWire {
             sampled_ms: self.load.sampled_ms,
             owned_cells: self.load.owned_cells,
             placement_weight: self.load.placement_weight,
-            bucket_format: self.load.bucket_format,
             resident_cells: self.load.resident_cells,
             host_websockets: self.load.host_websockets,
             rss_bytes: self.load.rss_bytes,
@@ -261,13 +258,6 @@ pub struct NodeLoadWire {
     /// nodes' weights. `None` from a node that predates rebalancing.
     #[serde(default)]
     pub placement_weight: Option<u64>,
-    /// The newest bucket format this node reads
-    /// (`celld_logic::format::BUCKET_FORMAT`). `None` from a release before
-    /// the field, which reads format 1. A node writes a newer format only
-    /// while every live lease reads it, so a rolling update never leaves a
-    /// cell an old node cannot restore.
-    #[serde(default)]
-    pub bucket_format: Option<u16>,
     pub resident_cells: usize,
     pub host_websockets: usize,
     pub rss_bytes: u64,
@@ -777,8 +767,7 @@ impl BucketOwnership {
     /// leases age while the real nodes keep renewing, and nodes started
     /// together renew in lock-step, so a view a few seconds old shows every
     /// lease dead in the same second. On the 2026-09-05 fleet a reader that
-    /// judged at its own clock closed its format gate on a third of its
-    /// ticks and skipped balancing on them.
+    /// judged at its own clock skipped balancing on a third of its ticks.
     pub async fn read_shared_capacity_peers(
         &self,
         sample_ms: u64,
@@ -789,7 +778,7 @@ impl BucketOwnership {
         // sample unavailable. Ticks on nodes started together stay aligned
         // for hours, so the race is the common case, not the exception: on
         // the 2026-09-05 fleet two of three nodes lost it every other tick
-        // and closed their format gate each time.
+        // and had no view of the fleet each time.
         for attempt in 0..2 {
             match self.read_or_claim_capacity_sample(sample_ms).await? {
                 Some(peers) => return Ok(peers),
@@ -1078,7 +1067,6 @@ impl BucketOwnership {
                 sampled_ms: now_ms(),
                 owned_cells: owned_cells(&self.live),
                 placement_weight: placement_weight(&self.live),
-                bucket_format: Some(celld_logic::format::BUCKET_FORMAT),
                 resident_cells: self.live.resident_cells.load(Ordering::Relaxed),
                 host_websockets: self.live.host_websockets.load(Ordering::Relaxed),
                 rss_bytes,
@@ -1336,7 +1324,6 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
         sampled_ms: now_ms(),
         owned_cells: owned_cells(live),
         placement_weight: placement_weight(live),
-        bucket_format: Some(celld_logic::format::BUCKET_FORMAT),
         rss_bytes,
         in_use_bytes: Some(in_use_bytes),
         cgroup_working_set_bytes: sample.cgroup_working_set_bytes,
