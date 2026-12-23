@@ -2266,7 +2266,7 @@ impl State {
             }
         }
         // An ownership-only handoff claim lands `Dormant`: it takes no
-        // residency slot, so place_unowned admits it above the cap and
+        // residency slot, so place_unserved admits it above the cap and
         // the phase carries the exemption.
         let dormant = !cell.requests.is_empty()
             && cell
@@ -4022,10 +4022,12 @@ impl State {
         });
     }
 
-    /// Place a genuinely unowned cell. Ordinary ingress may look for fleet
-    /// capacity before waiting locally; a capacity handoff must either reserve
-    /// a real local slot now or explicitly refuse so its caller can traverse.
-    fn place_unowned(
+    /// Place a cell that nobody serves: one without an owner, or one whose
+    /// owner is dead and has left nothing to recover. Ordinary ingress may look
+    /// for fleet capacity before waiting locally; a capacity handoff must either
+    /// reserve a real local slot now or explicitly refuse so its caller can
+    /// traverse. A full node therefore never passes on what a peer sent to it.
+    fn place_unserved(
         &mut self,
         id: &str,
         cell: &mut Cell,
@@ -4220,7 +4222,7 @@ impl State {
                     self.cells.insert(id, cell);
                     return;
                 };
-                self.place_unowned(
+                self.place_unserved(
                     &id,
                     &mut cell,
                     Claim {
@@ -4270,7 +4272,7 @@ impl State {
                 }
             }
             Ok(None) => {
-                self.place_unowned(
+                self.place_unserved(
                     &id,
                     &mut cell,
                     Claim {
@@ -4578,17 +4580,16 @@ impl State {
                     return;
                 };
                 let prior = record.node.clone();
-                self.activate_or_wait(
+                self.place_unserved(
                     id,
                     cell,
-                    Activation::Claim(Claim {
+                    Claim {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: true,
                         prior,
                         reconciles: 0,
-                    }),
-                    WhenFull::ShedToAdmit,
+                    },
                     effects,
                 );
             }
@@ -4628,17 +4629,16 @@ impl State {
                     return;
                 };
                 let prior = owner.node.clone();
-                self.activate_or_wait(
+                self.place_unserved(
                     &id,
                     &mut cell,
-                    Activation::Claim(Claim {
+                    Claim {
                         guard: CasGuard::Match(owner.etag),
                         epoch,
                         takeover: true,
                         prior,
                         reconciles: 0,
-                    }),
-                    WhenFull::ShedToAdmit,
+                    },
                     effects,
                 );
                 cell.owner_log_recovery_attempts = 0;
