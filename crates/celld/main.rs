@@ -4277,6 +4277,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         "CELLD_DURABILITY must be `bucket` or `fleet`"
     );
     let mut durability_owner = DurabilityOwnerSelection::new(follower.clone());
+    let mut log_manager = None;
     if let Ownership::Bucket(bucket_ownership) = &actor.ownership {
         if let (Some(replication), Some(spec)) = (
             app.runtime
@@ -4309,6 +4310,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             );
             let manager = Arc::new(manager.with_follower_asks_in(&data_dir));
             *actor.node_log.lock().unwrap() = Some(manager.clone());
+            log_manager = Some(manager.clone());
             // Recovery-before-install is fatal for every posture: the
             // predecessor's folded state lives in the lease record this
             // session is about to replace, and the install writes a fresh
@@ -4488,6 +4490,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             let bucket = ownership.bucket_client();
             let gate_node = node.clone();
             let gate_flag = app.fleet_ready.clone();
+            let gate_logs = log_manager.clone();
             let max_restoring = max_activations as u64;
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
@@ -4503,7 +4506,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     // Judge lease and token expiry after the I/O. A slow list
                     // must not make a record live at the time before the read.
                     let now_ms = celld::ownership_store::now_ms();
-                    let status = match (&current, &peers) {
+                    let mut status = match (&current, &peers) {
                         (Ok(current), Ok(peers)) => celld_logic::drain::fleet_status(
                             current.as_ref().and_then(|current| current.token.as_ref()),
                             &gate_node,
@@ -4516,6 +4519,30 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         _ => Err(celld_logic::drain::FleetUnsettled::Unreadable),
                     };
                     let waited_ms = started.elapsed().as_millis() as u64;
+                    // Readiness is the signal to stop another pod, and that
+                    // one can hold the last copy of a dead pod's writes.
+                    if let (true, Some(logs), Ok(peers)) = (status.is_ok(), &gate_logs, &peers) {
+                        let live = (peers.iter())
+                            .filter(|peer| peer.expires_ms > now_ms)
+                            .map(|peer| peer.node.clone())
+                            .collect();
+                        if let Some(session) = logs.log_on_a_live_follower(&live).await {
+                            // A log that nobody can recover must not hold a
+                            // rollout for ever.
+                            if waited_ms >= gate_ms {
+                                tracing::error!(
+                                    event = "ready_with_an_open_log",
+                                    session,
+                                    waited_ms,
+                                    "the log of a dead session is still open; \
+                                     a stop of its follower now can lose acknowledged writes"
+                                );
+                            } else {
+                                status =
+                                    Err(celld_logic::drain::FleetUnsettled::LastCopy { session });
+                            }
+                        }
+                    }
                     if status.is_ok() {
                         let readiness_reason = if peers.as_ref().ok().is_some_and(|peers| {
                             celld_logic::drain::joining_contributes_successor_capacity(
@@ -5030,6 +5057,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             shutdown_connection_tx,
         );
     }
+    // The disk of this node goes with its pod, so a stop first recovers the
+    // logs of dead sessions that need it. The listeners stay open meanwhile:
+    // the recovery, here or on a peer, asks this node for the rows.
+    let last_copies = celld::node_log::LastCopies::default();
+    let keeper = match (shutdown_mode, log_manager, follower.clone()) {
+        (ShutdownMode::Handoff, Some(manager), Some(store)) => Some(tokio::spawn(
+            manager.keep_last_copies(store, last_copies.clone()),
+        )),
+        _ => {
+            *last_copies.lock().unwrap() = Some(Vec::new());
+            None
+        }
+    };
     let mut drain_token_hold: Option<celld::drain_token::Hold> = None;
     let handoff_started = if shutdown_mode == ShutdownMode::Handoff {
         // An alarm that comes due now is the successor's. The handlers that
@@ -5362,7 +5402,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 ShutdownMode::Preserve => shell_drained && core_drained,
             };
             if completely_drained {
-                break true;
+                let settled =
+                    (last_copies.lock().unwrap().as_ref()).is_some_and(|open| open.is_empty());
+                if settled {
+                    break true;
+                }
+                // Nothing here can stall: a lease ends and a recovery does its
+                // work within the bound, or the bound ends the wait.
+                stall_deadline = handoff_deadline;
             }
             // A preserve drain keeps its objects resident, so a socket an
             // object holds into its container never ends on its own and
@@ -5382,7 +5429,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             celld::asyncrt::select! {
                 _ = tokio::time::sleep_until(stall_deadline) => {
                     process_deadline_fired = tokio::time::Instant::now() >= handoff_deadline;
-                    break false;
+                    break completely_drained;
                 },
                 _ = handoff.tick() => {}
                 connection = shutdown_connection_rx.recv() => {
@@ -5479,6 +5526,20 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
+    if let Some(keeper) = keeper {
+        keeper.abort();
+    }
+    match &*last_copies.lock().unwrap() {
+        Some(sessions) if sessions.is_empty() => {}
+        sessions => tracing::error!(
+            event = "shutdown_leaves_the_last_copy",
+            sessions = ?sessions.as_deref().unwrap_or_default(),
+            looked = sessions.is_some(),
+            shutdown_total_ms,
+            "this node stops while the logs of dead sessions still need its disk; \
+             acknowledged writes are lost if the disk goes away with it"
+        ),
+    }
     let _ = connection_drain_tx.send(true);
     let _ = drain_connection_tx.send(true);
     // Release the token whether or not the drain completed: the process is
