@@ -2668,7 +2668,8 @@ async fn internal_handoff(request: Request<Incoming>, app: AppHandle) -> HttpRep
                 published: false,
             },
         ),
-        Ok(HandoffAttempt::Accepted(_)) | Ok(HandoffAttempt::Refused) | Err(_) => {
+        Ok(HandoffAttempt::Accepted(_) | HandoffAttempt::Refused | HandoffAttempt::Leaving)
+        | Err(_) => {
             return peer_response(response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "handoff capacity unavailable",
