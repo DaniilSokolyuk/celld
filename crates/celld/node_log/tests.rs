@@ -2014,6 +2014,8 @@ struct CountingDisk {
     descriptors: std::sync::atomic::AtomicUsize,
     /// The end of the path that the disk does not give.
     broken: Mutex<Option<&'static str>>,
+    /// How long each read takes, in milliseconds.
+    slow_ms: std::sync::atomic::AtomicU64,
 }
 
 impl CountingDisk {
@@ -2046,6 +2048,8 @@ impl celld_ltx::HostFileIo for CountingFile {
 impl celld_ltx::FileSystem for CountingDisk {
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
         self.answers(path)?;
+        let slow = self.slow_ms.load(Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(slow));
         let left = self.descriptors.load(Ordering::SeqCst);
         if left > 0 {
             self.descriptors.store(left.max(2) - 1, Ordering::SeqCst);
@@ -3853,5 +3857,89 @@ fn the_claim_is_renewed_during_a_slow_read_of_a_copy() {
             .unwrap()
             .unwrap();
         assert!(claim_age_ms(&fleet).await < 10_000);
+    });
+}
+
+/// A follower on a slow disk with ten rows of `n0/g1`, each in a file of its own,
+/// and a runtime with one worker, as on a small node.
+#[allow(clippy::disallowed_methods)] // The test has a runtime of its own.
+fn on_one_worker<F: std::future::Future<Output = ()> + Send + 'static>(
+    test: impl FnOnce(Arc<FollowerStore>, Arc<CountingDisk>) -> F + Send + 'static,
+) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let (follower, disk) = counted(&fleet);
+        for seq in 1..=10 {
+            append(&follower, seq, 0, 1024).await;
+        }
+        tokio::spawn(test(Arc::new(follower), disk)).await.unwrap();
+    });
+}
+
+fn seal_of_n0() -> SealReq {
+    SealReq {
+        leader: "n0/g1".into(),
+        epoch: 1,
+    }
+}
+
+/// The proof of a large log must not stop what else the thread serves.
+#[test]
+#[allow(clippy::disallowed_methods)] // The test has a runtime of its own.
+fn a_seal_leaves_the_thread_to_other_requests() {
+    on_one_worker(|follower, disk| async move {
+        disk.slow_ms.store(50, Ordering::SeqCst);
+        let served = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = served.clone();
+        let others = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        follower.seal(&seal_of_n0()).await.unwrap();
+        let served = served.load(Ordering::SeqCst);
+        others.abort();
+        assert!(served > 5, "{served} in half a second");
+    });
+}
+
+/// The node that asked has given up and asks again. The proof goes on meanwhile,
+/// and its answer is the one for both.
+#[test]
+#[allow(clippy::disallowed_methods)] // The test has a runtime of its own.
+fn a_repeated_seal_takes_the_proof_that_runs() {
+    on_one_worker(|follower, disk| async move {
+        let whole = 10 * 1024;
+        let read = |disk: &CountingDisk| disk.bytes.swap(0, Ordering::SeqCst);
+        read(&disk);
+        disk.slow_ms.store(30, Ordering::SeqCst);
+        let seals = (0..3).map(|_| {
+            let follower = follower.clone();
+            tokio::spawn(async move { follower.seal(&seal_of_n0()).await.unwrap() })
+        });
+        for sealed in futures_util::future::join_all(seals).await {
+            let sealed = sealed.unwrap();
+            assert_eq!((sealed.fragment_epoch, sealed.end), (1, 10));
+        }
+        let bytes = read(&disk);
+        assert!((whole..2 * whole).contains(&bytes), "{bytes}");
+
+        // One that comes later proves the disk anew.
+        follower.seal(&seal_of_n0()).await.unwrap();
+        assert!(read(&disk) >= whole);
+
+        // Unless nobody has heard the answer, and then only once.
+        (follower.proofs.lock().unwrap().values_mut()).for_each(|proof| proof.unheard = true);
+        follower.seal(&seal_of_n0()).await.unwrap();
+        assert_eq!(read(&disk), 0);
+        follower.seal(&seal_of_n0()).await.unwrap();
+        assert!(read(&disk) >= whole);
     });
 }

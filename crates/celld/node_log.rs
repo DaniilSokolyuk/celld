@@ -1469,6 +1469,15 @@ struct FollowerPersistTiming {
 /// persists the seal mark before it sends the response, so the mark survives a
 /// follower restart. The store also reads the former flat layout during an
 /// upgrade.
+/// A seal has read a whole fragment, which can take longer than the node that
+/// asked for it waits.
+#[derive(Clone, Copy)]
+struct Proof {
+    ended_ms: u64,
+    /// Nobody waited for the answer.
+    unheard: bool,
+}
+
 pub struct FollowerStore {
     root: PathBuf,
     filesystem: Arc<dyn celld_ltx::FileSystem>,
@@ -1481,6 +1490,8 @@ pub struct FollowerStore {
     /// Where the rows of a fragment lie, for the followers that a tail or a
     /// seal has read.
     fragments: Mutex<HashMap<String, Arc<fragment::Fragment>>>,
+    /// The last proof of each leader that a seal has asked for.
+    proofs: Mutex<HashMap<String, Proof>>,
     /// The most that one part of a tail holds, unless it is one row.
     part_bytes: usize,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
@@ -1518,6 +1529,7 @@ impl FollowerStore {
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
             fragments: Default::default(),
+            proofs: Default::default(),
             // One row for each part, so that the unit tests cross parts.
             part_bytes: if cfg!(test) {
                 1
@@ -2196,9 +2208,15 @@ impl FollowerStore {
     /// this follower must refuse the sealed epoch forever, including across
     /// a restart.
     pub async fn seal(&self, req: &SealReq) -> anyhow::Result<SealResp> {
+        let arrived_ms = mono_ms();
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
-        let just_read = !self.logs.lock().unwrap().contains_key(&req.leader);
+        // A proof that ended while this one waited for it, or whose answer came too
+        // late, is the answer. To start over would be too late again, for ever.
+        // After any other one the disk can have failed, so it is read again.
+        let known = self.proofs.lock().unwrap().remove(&req.leader);
+        let known = known.filter(|proof| proof.unheard || proof.ended_ms > arrived_ms);
+        let just_read = known.is_some() || !self.logs.lock().unwrap().contains_key(&req.leader);
         let Some(state) = self.load_to_answer(&req.leader)? else {
             return Ok(SealResp {
                 end: 0,
@@ -2226,6 +2244,12 @@ impl FollowerStore {
         // separately so a new caller can still gather the readable prefix
         // and classify the incomplete fragment conclusively.
         let retained_complete = end == state.end && self.prove(&req.leader, state, just_read)?;
+        let now = mono_ms();
+        let proof = Proof {
+            ended_ms: known.map_or(now, |proof| proof.ended_ms),
+            unheard: now - arrived_ms >= PEER_ANSWER_TIMEOUT.as_millis() as u64,
+        };
+        (self.proofs.lock().unwrap()).insert(req.leader.clone(), proof);
         if !retained_complete {
             warn!(
                 leader = req.leader,

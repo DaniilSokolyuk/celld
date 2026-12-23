@@ -381,7 +381,14 @@ impl FollowerStore {
 
     /// Read the directory of `leader`, one file at a time. `known` holds pieces
     /// that this process has proved before, whose files are not read again.
+    ///
+    /// A large log takes minutes on a small node, and the thread serves other
+    /// requests: the health check is one of them.
     fn scan(&self, leader: &str, known: Option<&Fragment>) -> anyhow::Result<Scan> {
+        crate::asyncrt::in_place(|| self.scan_here(leader, known))
+    }
+
+    fn scan_here(&self, leader: &str, known: Option<&Fragment>) -> anyhow::Result<Scan> {
         let mut scan = Scan {
             batches: Vec::new(),
             unreadable_ranges: Vec::new(),
