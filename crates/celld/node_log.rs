@@ -4741,6 +4741,9 @@ impl NodeLogManager {
                 self.load_follower_asks(&session).await;
                 self.recover_as(&session, RecoverMode::Boot).await?;
             }
+            if session != self.session {
+                self.offer_own_disk(&session).await?;
+            }
         } else if self.bucket.get(&lease_key(&self.node)).await?.is_none() {
             declare_absent_lease(&self.bucket, &self.node, &self.node).await?;
         }
@@ -4754,6 +4757,7 @@ impl NodeLogManager {
                     "recovering the last session of this disk"
                 );
                 self.recover_as(&last.session, RecoverMode::Boot).await?;
+                self.offer_own_disk(&last.session).await?;
             }
         }
         // The install about to follow erases the record's only pointer to
@@ -5288,6 +5292,39 @@ impl NodeLogManager {
         self.recover_serial(dead, mode).await
     }
 
+    /// The last step of a recovery that this node has the claim of. False when
+    /// every write lost to another one.
+    async fn seal_claimed(&self, dead: &str, tiered: u64) -> anyhow::Result<bool> {
+        for _ in 0..3 {
+            // The record is read again for the token that the beats moved.
+            let Some(current) = read_record(&self.bucket, dead).await? else {
+                return Ok(true);
+            };
+            if current.record.state == LogState::Sealed {
+                return Ok(true);
+            }
+            anyhow::ensure!(
+                log_tier::recovery_claimed_by(&current.record, &self.node),
+                "node-log recovery for {dead} was taken over by another node"
+            );
+            let Some(done) = log_tier::finish_recovery(&current.record, tiered) else {
+                break;
+            };
+            let written = write_dead_record(
+                &self.bucket,
+                dead,
+                &current.wire,
+                &done,
+                current.may_have_fleet_acks,
+                &current.token,
+            );
+            if written.await?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Refresh the claim's heartbeat once `RECOVERY_HEARTBEAT` has passed.
     /// An error means another node took the claim over because this one
     /// looked stale; the gather stops and the caller re-resolves.
@@ -5754,8 +5791,8 @@ impl NodeLogManager {
                     )
                 }
                 log_tier::FoldVerdict::DeclareLoss => {
-                    let rows = own_disk.as_ref().map_or(0, |disk| disk.rows());
-                    self.declare_epoch_loss(dead, &record, LossCause::Recovery, rows)
+                    let disk = own_disk.as_deref();
+                    self.declare_epoch_loss(dead, &record, LossCause::Recovery, disk)
                         .await?;
                 }
             }
@@ -5971,38 +6008,7 @@ impl NodeLogManager {
                 fold.beat().await?;
             }
             let tails_ms = mono_ms().saturating_sub(tails_started);
-            // The record is re-read for the token the beats moved.
-            let mut sealed = false;
-            for _ in 0..3 {
-                let Some(current) = read_record(&self.bucket, dead).await? else {
-                    return Ok(());
-                };
-                if current.record.state == LogState::Sealed {
-                    return Ok(());
-                }
-                anyhow::ensure!(
-                    log_tier::recovery_claimed_by(&current.record, &self.node),
-                    "node-log recovery for {dead} was taken over by another node"
-                );
-                let Some(done) = log_tier::finish_recovery(&current.record, record.tiered) else {
-                    break;
-                };
-                if write_dead_record(
-                    &self.bucket,
-                    dead,
-                    &current.wire,
-                    &done,
-                    current.may_have_fleet_acks,
-                    &current.token,
-                )
-                .await?
-                .is_some()
-                {
-                    sealed = true;
-                    break;
-                }
-            }
-            if sealed {
+            if self.seal_claimed(dead, record.tiered).await? {
                 info!(
                     dead,
                     entries = fold.count,
@@ -7748,7 +7754,7 @@ impl NodeLogManager {
         leader: &str,
         record: &log_tier::LogRecord,
         cause: LossCause,
-        own_disk_rows: usize,
+        own_disk: Option<&own_disk::OwnDisk>,
     ) -> anyhow::Result<()> {
         let (cause, note) = match cause {
             LossCause::Recovery => (
@@ -7762,7 +7768,7 @@ impl NodeLogManager {
                  leader no longer ships; acked writes it held may be unrecovered",
             ),
         };
-        let loss = serde_json::json!({
+        let mut loss = serde_json::json!({
             "leader": leader,
             "epoch": record.epoch,
             "declared_at_ms": crate::ownership_store::now_ms(),
@@ -7770,12 +7776,17 @@ impl NodeLogManager {
             "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
             "cause": cause,
             "note": note,
-            // Rows that this node took from its own disk. Nothing proves that
-            // they were the last ones.
-            "own_disk_rows": own_disk_rows,
         });
+        // Nothing proves that these rows were the last ones.
+        if let Some(disk) = own_disk {
+            disk.note_in(&mut loss);
+        }
         let key = format!("log/{leader}.e{}.loss.json", record.epoch);
         if !self.create_loss_record(&key, &loss).await? {
+            // An earlier pass has recorded it, and perhaps without this disk.
+            if let Some(disk) = own_disk.filter(|disk| disk.rows() > 0) {
+                self.amend_loss(leader, record.epoch, disk).await?;
+            }
             return Ok(());
         }
         warn!(
@@ -8050,7 +8061,7 @@ impl NodeLogManager {
                     }
                     shipper.retire("a fold declares the loss of the log epoch");
                 }
-                self.declare_epoch_loss(&self.session, &record, LossCause::Fold, 0)
+                self.declare_epoch_loss(&self.session, &record, LossCause::Fold, None)
                     .await?;
             }
         }

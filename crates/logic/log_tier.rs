@@ -192,6 +192,24 @@ pub fn start_recovery(record: &LogRecord, claimant: &str, now_ms: u64) -> Option
     })
 }
 
+/// Recover a sealed log once more, for rows that turned up after the seal.
+///
+/// A takeover reads the ownership record of its cell, then this record, and then
+/// writes the first one. One that has read this record already still takes the log
+/// for sealed, so before a row goes up, the caller must move the ownership record
+/// under it. Every takeover that begins later waits for the next seal.
+pub fn reopen_recovery(record: &LogRecord, claimant: &str, now_ms: u64) -> Option<LogRecord> {
+    if record.state != LogState::Sealed {
+        return None;
+    }
+    Some(LogRecord {
+        state: LogState::Recovering,
+        claimant: Some(claimant.to_string()),
+        claimed_ms: Some(now_ms),
+        ..record.clone()
+    })
+}
+
 /// Whether `claimant` owns the recovery in progress.
 pub fn recovery_claimed_by(record: &LogRecord, claimant: &str) -> bool {
     record.state == LogState::Recovering && record.claimant.as_deref() == Some(claimant)

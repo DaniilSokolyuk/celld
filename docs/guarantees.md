@@ -248,6 +248,11 @@ Recovery has these limits:
   to the first gap, and records the loss with their number (`own_disk_rows`).
   Rows of a cell that another node, or a later epoch, has since are not
   uploaded, and when the bucket lacks them the disk proves nothing.
+  When another node was first, and sealed the log with a loss because it does
+  not have this disk, the node opens that log again before it opens its cells,
+  adds the rows in the same way, and notes them in the loss record
+  (`own_disk_rows`, `own_disk_complete`). A cell that somebody has taken over by
+  then stays as it is.
 - Recovery gives up on a follower that it cannot reach three lease lifetimes (at
   least 20 seconds, and longer with `CELLD_FOLLOWER_GRACE_S`) after the
   follower's lease expired. If the follower has no lease record, the same time

@@ -7,15 +7,46 @@ use super::*;
 use crate::ltx_repl::LocalRows;
 
 /// The rows that the bucket does not have, by cell.
+#[derive(Default)]
 pub(super) struct OwnDisk {
     pub(super) cells: Vec<LocalRows>,
+    /// Rows of cells that went on without them. They stay where they are.
+    left: Vec<LocalRows>,
     /// Every row that the session acknowledged is here or in the bucket.
     pub(super) complete: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum Look {
+    Whole,
+    /// A row is missing or damaged.
+    Broken,
+    /// The bucket lacks rows, and the cell has another owner or epoch now.
+    WentOn,
 }
 
 impl OwnDisk {
     pub(super) fn rows(&self) -> usize {
         self.cells.iter().map(|cell| cell.files.len()).sum()
+    }
+
+    /// Add to the record of a loss what this disk had. Rows that an earlier pass
+    /// has given are in the bucket, so they are not among these.
+    pub(super) fn note_in(&self, loss: &mut serde_json::Value) {
+        let before = loss["own_disk_rows"].as_u64().unwrap_or(0);
+        loss["own_disk_rows"] = (before + self.rows() as u64).into();
+        loss["own_disk_complete"] = self.complete.into();
+        if !self.left.is_empty() {
+            let left = self.left.iter().map(|rows| {
+                serde_json::json!({
+                    "cell": rows.cell,
+                    "cell_epoch": rows.epoch,
+                    "first_txid": rows.files.first().map(|(txid, _)| txid),
+                    "last_txid": rows.files.last().map(|(txid, _)| txid),
+                })
+            });
+            loss["own_disk_left"] = left.collect();
+        }
     }
 }
 
@@ -48,8 +79,8 @@ impl NodeLogManager {
             return Ok(None);
         }
         let mut disk = OwnDisk {
-            cells: Vec::new(),
             complete: true,
+            ..Default::default()
         };
         let ltx = self.ltx.clone();
         let (local, readable) = crate::asyncrt::blocking(move || ltx.local_rows())
@@ -62,8 +93,12 @@ impl NodeLogManager {
         loop {
             let look = self.under_claim(dead, beat, looks.next()).await?;
             let Some(look) = look else { break };
-            let (rows, whole) = look?;
-            disk.complete &= whole;
+            let (rows, look) = look?;
+            disk.complete &= look == Look::Whole;
+            if look == Look::WentOn {
+                disk.left.push(rows);
+                continue;
+            }
             disk.cells
                 .extend(Some(rows).filter(|rows| !rows.files.is_empty()));
         }
@@ -116,6 +151,118 @@ impl NodeLogManager {
         Ok(if retired { u64::MAX } else { listed })
     }
 
+    /// Another node can have recovered the log of `dead` without this disk, while
+    /// this one was down or waited for it, and recorded a loss. Give the cells what
+    /// is here before one of them opens.
+    pub(super) async fn offer_own_disk(&self, dead: &str) -> anyhow::Result<()> {
+        // Without a loss the bucket has every acknowledged row.
+        let records = self.bucket.list(&format!("log/{dead}.")).await?;
+        let is_loss = |key: &str| key.ends_with(".loss.json");
+        if !records.iter().any(|meta| is_loss(meta.location.as_ref())) {
+            return Ok(());
+        }
+        for _ in 0..3 {
+            let Some(folded) = read_record(&self.bucket, dead).await? else {
+                return Ok(());
+            };
+            let now = crate::ownership_store::now_ms();
+            let Some(open) = log_tier::reopen_recovery(&folded.record, &self.node, now) else {
+                self.recover_as(dead, RecoverMode::Boot).await?;
+                continue;
+            };
+            let written = write_dead_record(
+                &self.bucket,
+                dead,
+                &folded.wire,
+                &open,
+                folded.may_have_fleet_acks,
+                &folded.token,
+            );
+            if written.await?.is_none() {
+                continue;
+            }
+            let mut beat = ClaimBeat::new();
+            let disk = loop {
+                // Who owns a cell counts from here on, not what a pass saw before.
+                *self.own_disk.lock().unwrap() = None;
+                let Some(disk) = self.own_disk(dead, &mut beat).await? else {
+                    break Arc::default();
+                };
+                if self.fence_cells(dead, &disk, &mut beat).await? {
+                    break disk;
+                }
+            };
+            if disk.rows() > 0 {
+                let sizes = Sizes::of_window(recovery_window_bytes());
+                let mut fold = RecoveryFold::new(self, Some((dead, beat)), sizes);
+                fold.take_own_disk(&disk).await?;
+                let stranded = fold.finish().await?;
+                anyhow::ensure!(
+                    stranded.is_empty(),
+                    "the rows of {dead} on the own disk do not continue the bucket"
+                );
+            }
+            if disk.rows() + disk.left.len() > 0 {
+                self.amend_loss(dead, folded.record.epoch, &disk).await?;
+                warn!(
+                    dead,
+                    rows = disk.rows(),
+                    cells_that_went_on = disk.left.len(),
+                    complete = disk.complete,
+                    "a loss was recorded without the own disk; its rows are in the bucket now"
+                );
+            }
+            if self.seal_claimed(dead, folded.record.tiered).await? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the own disk could not give its rows of {dead}: the log record moved")
+    }
+
+    /// Keep every takeover of these cells out until the log is sealed again: one
+    /// that found it sealed before fails, and a later one waits. False when a cell
+    /// was taken first.
+    async fn fence_cells(
+        &self,
+        dead: &str,
+        disk: &OwnDisk,
+        beat: &mut ClaimBeat,
+    ) -> anyhow::Result<bool> {
+        let node = split_node(dead);
+        let root = |cell: &str| cell.split('/').next().unwrap_or(cell).to_string();
+        let cells: BTreeSet<(String, u64)> = (disk.cells.iter())
+            .map(|rows| (root(&rows.cell), rows.epoch))
+            .collect();
+        let fences = cells.into_iter().map(|(cell, epoch)| async move {
+            self.ownership.fence_owner(&cell, node, epoch).await
+        });
+        let mut fences =
+            futures_util::stream::iter(fences).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
+        while let Some(fenced) = self.under_claim(dead, beat, fences.next()).await? {
+            if !fenced? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The record of a loss stays, and says what came back.
+    pub(super) async fn amend_loss(
+        &self,
+        dead: &str,
+        epoch: u64,
+        disk: &OwnDisk,
+    ) -> anyhow::Result<()> {
+        let key = format!("log/{dead}.e{epoch}.loss.json");
+        let Some((bytes, _)) = self.bucket.get(&key).await? else {
+            return Ok(());
+        };
+        let mut loss: serde_json::Value = serde_json::from_slice(&bytes)?;
+        disk.note_in(&mut loss);
+        self.bucket.put(&key, serde_json::to_vec(&loss)?).await?;
+        Ok(())
+    }
+
     /// Does the record give the cell to `node` at this epoch, or to nobody since?
     async fn is_owner(&self, node: &str, cell: &str, epoch: u64) -> anyhow::Result<bool> {
         let root = cell.split('/').next().unwrap_or(cell);
@@ -125,13 +272,12 @@ impl NodeLogManager {
         }))
     }
 
-    /// The rows that the bucket lacks, up to the first that is missing or damaged,
-    /// and whether there was none.
+    /// The rows that the bucket lacks, up to the first that is missing or damaged.
     async fn uncovered(
         &self,
         node: &str,
         mut rows: LocalRows,
-    ) -> anyhow::Result<(LocalRows, bool)> {
+    ) -> anyhow::Result<(LocalRows, Look)> {
         let last = rows.files.last().map_or(0, |(txid, _)| *txid);
         let covered = self.covered(&rows.cell, rows.epoch, last).await?;
         rows.files.retain(|(txid, _)| *txid > covered);
@@ -144,8 +290,7 @@ impl NodeLogManager {
                 rows = rows.files.len(),
                 "the own disk has rows of a cell that went on without them"
             );
-            rows.files.clear();
-            return Ok((rows, false));
+            return Ok((rows, Look::WentOn));
         }
         let count = rows.files.len();
         let filesystem = crate::asyncrt::fs();
@@ -178,6 +323,6 @@ impl NodeLogManager {
                 "the own disk has a gap or a damaged file"
             );
         }
-        Ok((rows, whole))
+        Ok((rows, if whole { Look::Whole } else { Look::Broken }))
     }
 }
