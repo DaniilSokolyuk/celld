@@ -44,10 +44,12 @@ use futures_util::StreamExt;
 use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
+use recovery_fold::{RecoveryFold, TailSource};
 use tail_reader::{LegacyTail, TailReader};
 
 mod fragment;
 mod last_copy;
+mod recovery_fold;
 mod recovery_progress;
 mod tail_reader;
 #[cfg(test)]
@@ -314,7 +316,7 @@ const RECRUIT_ROUNDS: usize = 4;
 /// and at eight in flight the 2026-09-03 restart spent 388 s of its 403 s
 /// recovery in this phase; the bucket takes far more in flight than that.
 const RECOVERY_UPLOAD_CONCURRENCY: usize = 32;
-/// How many bytes of retained bundles one recovery gather window reads
+/// At most how many bytes one recovery gather window reads
 /// before it folds that window's rows into the per-cell layout and releases
 /// them. The whole-session gather held every row of every retained bundle
 /// until the last bundle was read: about 0.95 GB of process memory per GB
@@ -330,6 +332,13 @@ const RECOVERY_GATHER_WINDOW_BYTES: u64 = 512 * 1024 * 1024;
 /// One bundle for each window, so that the unit tests cross windows.
 #[cfg(test)]
 const RECOVERY_GATHER_WINDOW_BYTES: u64 = 1;
+
+/// The gather window of this node: a pod of 256 MiB has no room for the largest.
+fn recovery_window_bytes() -> u64 {
+    let room = crate::machine::recovery_window_bytes();
+    RECOVERY_GATHER_WINDOW_BYTES.min(room)
+}
+
 /// Per-cell coverage reads of the graceful seal and the uncovered-row scan
 /// stay below a small fleet's cell count, so a close does not fan out one
 /// listing per cell at once.
@@ -2257,6 +2266,39 @@ fn bundle_flush_order(key: &str) -> (u64, u64, String) {
         Some((epoch, seq)) => (epoch, seq, String::new()),
         None => (u64::MAX, u64::MAX, key.to_string()),
     }
+}
+
+/// How much of the end of a bundle is read for its footer. It holds the rows of
+/// thousands of transactions.
+const BUNDLE_FOOTER_BYTES: u64 = 256 << 10;
+
+/// The rows that a retained bundle names, or `None` when the bundle is gone. The
+/// inner error is the reason why the object names none: it is damaged.
+///
+/// The payload stays in the bucket, because many bundles are read at once.
+async fn bundle_rows(
+    bucket: &Bucket,
+    key: &str,
+) -> anyhow::Result<Option<Result<Vec<celld_ltx::bundle::BundleRow>, String>>> {
+    use crate::bucket::{BlobConditions, BlobRange, BlobRead};
+    let range = BlobRange::Suffix(BUNDLE_FOOTER_BYTES);
+    let always = BlobConditions::default();
+    if let BlobRead::Hit(mut blob) = bucket.get_blob(key, range, &always).await? {
+        let mut end = Vec::new();
+        while let Some(chunk) = blob.body.next().await {
+            end.extend_from_slice(&chunk.map_err(|error| anyhow!(error))?);
+        }
+        if let Ok(rows) = celld_ltx::bundle::decode_rows(&end) {
+            return Ok(Some(Ok(rows)));
+        }
+    }
+    // A longer footer, or damage: only the whole object tells.
+    let Some((bytes, _)) = bucket.get(key).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        celld_ltx::bundle::decode_rows(&bytes).map_err(|error| error.to_string()),
+    ))
 }
 
 /// Split the listed bundles, `(key, size)`, into the gather windows of a
@@ -4559,9 +4601,7 @@ impl NodeLogManager {
             #[cfg(all(test, celld_internal_tests))]
             shipper_injection_calls: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, celld_internal_tests))]
-            recovery_gather_window_bytes: std::sync::atomic::AtomicU64::new(
-                RECOVERY_GATHER_WINDOW_BYTES,
-            ),
+            recovery_gather_window_bytes: std::sync::atomic::AtomicU64::new(recovery_window_bytes()),
             #[cfg(all(test, celld_internal_tests))]
             recovery_gather_peak_bytes: std::sync::atomic::AtomicU64::new(0),
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
@@ -4891,7 +4931,10 @@ impl NodeLogManager {
                 let puts: Vec<(u64, u64, Vec<u8>)> =
                     match crate::ltx_repl::LtxRepl::merge_l0_rows(&rows) {
                         Some(merged) => {
-                            vec![(rows[0].0, rows[uploaded - 1].0, merged)]
+                            let range = (rows[0].0, rows[uploaded - 1].0);
+                            // An upload can take long, and needs only one copy.
+                            drop(rows);
+                            vec![(range.0, range.1, merged)]
                         }
                         None => rows
                             .into_iter()
@@ -4934,7 +4977,14 @@ impl NodeLogManager {
         let mut total = Uploaded::default();
         let mut uploads =
             futures_util::stream::iter(uploads).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
-        while let Some(uploaded) = futures_util::StreamExt::next(&mut uploads).await {
+        loop {
+            let next = futures_util::StreamExt::next(&mut uploads);
+            // One object of a slow store can outlast the claim.
+            let next = match claim.as_mut() {
+                Some((dead, beat, _)) => self.under_claim(dead, beat, next).await?,
+                None => next.await,
+            };
+            let Some(uploaded) = next else { break };
             let (cell, uploaded, stranded) = uploaded?;
             total.count += uploaded;
             total.stranded.extend(stranded);
@@ -5316,7 +5366,7 @@ impl NodeLogManager {
             // inconclusive. Only a fully conclusive, witness-free epoch with
             // possible fleet acknowledgements may declare bounded loss.
             let mut inconclusive = 0_usize;
-            let mut gathered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
+            let mut sources: Vec<TailSource> = Vec::new();
             // "A blink is not death" applies to loss declaration too: a
             // member whose lease merely lapsed (a restart, a fleet-wide
             // power cycle) is NOT conclusively gone — its fsync'd fragments
@@ -5419,7 +5469,7 @@ impl NodeLogManager {
                     sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
                 let mut reader = TailReader::new(member, &addr, dead, true);
                 let first = reader.next(self, Some(&mut beat)).await?;
-                let mut rows = match first {
+                let rows = match first {
                     Ok(rows) => rows.unwrap_or_default(),
                     // A legacy body has no retained range, even when the seal
                     // claims an empty or different fragment. Do not turn missing
@@ -5459,7 +5509,7 @@ impl NodeLogManager {
                 // readable. The seal and tail responses must describe the same
                 // range, and the ranged tail must certify its own complete read.
                 // This is what the first part says; the reader holds each later
-                // one to it, and the follower counts after the last.
+                // one to it, and the record is not sealed before the last.
                 let range = reader.range().unwrap_or_default();
                 let mut witness = false;
                 if held_fragment_epoch == record.epoch {
@@ -5468,6 +5518,7 @@ impl NodeLogManager {
                         && range.end == sealed.end;
                     if agreed && range.complete && sealed.fragment_epoch == held_fragment_epoch {
                         witness = true;
+                        complete_witnesses += 1;
                     } else if agreed && !range.complete {
                         warn!(
                             dead,
@@ -5491,31 +5542,13 @@ impl NodeLogManager {
                         );
                     }
                 }
-                let read = loop {
-                    for entry in rows {
-                        gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
-                    }
-                    rows = match reader.next(self, Some(&mut beat)).await? {
-                        Ok(Some(rows)) => rows,
-                        Ok(None) => break Ok(()),
-                        Err(error) => break Err(error),
-                    };
-                };
-                match read {
-                    Ok(()) => complete_witnesses += usize::from(witness),
-                    Err(error) => {
-                        warn!(
-                            member,
-                            dead,
-                            epoch = record.epoch,
-                            %error,
-                            "recovery could not read a tail to its end"
-                        );
-                        if held_fragment_epoch == record.epoch {
-                            inconclusive += 1;
-                        }
-                    }
-                }
+                sources.push(TailSource {
+                    member: member.clone(),
+                    reader,
+                    rows,
+                    held_fragment_epoch,
+                    witness,
+                });
             }
             self.keep_follower_asks(asks).await;
             let members_ms = mono_ms().saturating_sub(pass_started);
@@ -5578,7 +5611,7 @@ impl NodeLogManager {
             // serial gather at 89-112 s over ~1,300 bundles — the whole
             // outage.
             //
-            // The bundles fold in WINDOWS of `RECOVERY_GATHER_WINDOW_BYTES`,
+            // The bundles fold in WINDOWS of `recovery_window_bytes`,
             // each read, uploaded per cell, and released before the next is
             // read, so the process holds one window of the session and not
             // the session (#957: the whole-session gather cost 0.95 GB of
@@ -5595,9 +5628,10 @@ impl NodeLogManager {
             // flush re-read from the same durable txid), and never a lower
             // range. Flush order is numeric (epoch, seq) order — a key sort
             // puts `e10-` before `e9-` — and the follower tails, the newest
-            // acked rows of the current epoch, fold with the LAST window;
-            // folded first, their txids would have raised the watermark
-            // over every bundled row behind them and orphaned the session.
+            // acked rows of the current epoch, fold with the LAST window and
+            // in windows after it; folded first, their txids would have raised
+            // the watermark over every bundled row behind them and orphaned
+            // the session.
             let bundle_metas = self
                 .bucket
                 .list(&format!("log/{dead}/bundle/"))
@@ -5607,7 +5641,7 @@ impl NodeLogManager {
             #[cfg(all(test, celld_internal_tests))]
             let window_bytes = self.recovery_gather_window_bytes.load(Ordering::SeqCst);
             #[cfg(not(all(test, celld_internal_tests)))]
-            let window_bytes = RECOVERY_GATHER_WINDOW_BYTES;
+            let window_bytes = recovery_window_bytes();
             let windows = gather_windows(
                 bundle_metas
                     .into_iter()
@@ -5616,15 +5650,12 @@ impl NodeLogManager {
                 window_bytes,
             );
             let window_count = windows.len();
-            // Loaded ahead of the first upload, as before the windows: a
-            // session with nothing to fold costs no checkpoint listing.
-            let mut progress: Option<recovery_progress::Progress> = None;
-            let mut count = 0_usize;
+            let mut fold = RecoveryFold::new(self, Some((dead, beat)), window_bytes);
             let mut bundles_ms = 0_u64;
-            let mut upload_ms = 0_u64;
-            let mut gathered_bytes = 0_u64;
-            let mut tail = Some(std::mem::take(&mut gathered));
             for (index, window) in windows.into_iter().enumerate() {
+                if index > 0 {
+                    fold.next_window().await?;
+                }
                 let fetch_started = mono_ms();
                 let fetches = window.into_iter().map(|key| {
                     let bucket = self.bucket.clone();
@@ -5641,85 +5672,79 @@ impl NodeLogManager {
                 let mut fetches = futures_util::stream::iter(fetches)
                     .buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
                 while let Some(fetched) = futures_util::StreamExt::next(&mut fetches).await {
-                    self.beat_claim(dead, &mut beat).await?;
+                    fold.beat().await?;
                     let (key, bytes) = fetched?;
                     let rows = celld_ltx::bundle::decode_rows(&bytes)
                         .with_context(|| format!("decode retained recovery bundle {key}"))?;
                     for row in rows {
                         let payload = celld_ltx::bundle::slice(&bytes, &row)
-                            .with_context(|| format!("read a row from recovery bundle {key}"))?;
-                        gathered
-                            .entry((row.cell, row.cell_epoch, row.txid))
-                            .or_insert_with(|| payload.to_vec());
-                    }
-                }
-                drop(fetches);
-                if index + 1 == window_count {
-                    // The same bytes under the same key wherever a row is
-                    // held; the follower's copy stays the one uploaded, as
-                    // it was when the whole session folded at once.
-                    for (key, bytes) in tail.take().into_iter().flatten() {
-                        gathered.insert(key, bytes);
+                            .with_context(|| format!("read a row from recovery bundle {key}"))?
+                            .to_vec();
+                        fold.add(row.cell, row.cell_epoch, row.txid, payload);
                     }
                 }
                 bundles_ms += mono_ms().saturating_sub(fetch_started);
-                let held: u64 = gathered.values().map(|bytes| bytes.len() as u64).sum();
-                #[cfg(all(test, celld_internal_tests))]
-                self.recovery_gather_peak_bytes
-                    .fetch_max(held, Ordering::SeqCst);
-                gathered_bytes += held;
-                // Skip rows the drain points already folded into the
-                // per-cell prefix: one listing per cell bounds uploads to
-                // the true un-drained tail, so recovery cost tracks the
-                // flush window, not the epoch's age. The listed watermark is
-                // the end of the epoch's unbroken chain, so it covers
-                // everything at or below it. Cells
-                // drive concurrently — the sequential version cost the lab
-                // ~47 s for 180 entries — while rows within a cell stay
-                // ordered; any failure aborts the pass before the record
-                // can seal.
-                if gathered.is_empty() {
+            }
+            // The last bundles and the first rows of the tails share a window,
+            // so a small session still folds at once. One complete witness holds
+            // every acknowledged row, and a second one stands in when the first
+            // stops answering. Without a witness every follower gives what it
+            // has left.
+            let tails_started = mono_ms();
+            let has_witness = complete_witnesses > 0;
+            let mut tail_parts = 0_u64;
+            let mut unread = None;
+            for mut source in sources {
+                if has_witness && !source.witness {
                     continue;
                 }
-                let upload_started = mono_ms();
-                if progress.is_none() {
-                    progress =
-                        Some(recovery_progress::Progress::load(self, dead, &mut beat).await?);
-                }
-                let loaded = progress
-                    .as_mut()
-                    .expect("the progress record is loaded before the first upload");
-                let uploaded = self
-                    .upload_gathered(
-                        std::mem::take(&mut gathered),
-                        Some((dead, &mut beat, loaded)),
-                    )
-                    .await?;
-                count += uploaded.count;
-                for stranded in uploaded.stranded {
-                    if index + 1 < window_count {
-                        // A later window can still fill the hole.
-                        for (txid, bytes) in stranded.rows {
-                            gathered.insert((stranded.cell.clone(), stranded.epoch, txid), bytes);
-                        }
-                        continue;
+                let read = fold.take_tail(&mut source).await?;
+                tail_parts += source.reader.parts;
+                let Err(error) = read else {
+                    if has_witness {
+                        unread = None;
+                        break;
                     }
-                    // Every bundle was read. A witness holds every row that
-                    // the bucket does not; without one, each follower must
-                    // have a final fate, or its rows could fill the hole.
-                    anyhow::ensure!(
-                        complete_witnesses > 0 || inconclusive == 0,
-                        "node-log recovery for {dead}: {} e{} has no row after t{}, and \
-                         {inconclusive} member(s) undecided can still hold it",
-                        stranded.cell,
-                        stranded.epoch,
-                        stranded.after,
-                    );
-                    self.set_aside(dead, &stranded).await?;
-                    self.beat_claim(dead, &mut beat).await?;
+                    continue;
+                };
+                warn!(
+                    member = source.member,
+                    dead,
+                    epoch = record.epoch,
+                    %error,
+                    "recovery could not read a tail to its end"
+                );
+                if source.held_fragment_epoch == record.epoch {
+                    inconclusive += 1;
+                    complete_witnesses -= usize::from(source.witness);
+                    unread = Some(error);
                 }
-                upload_ms += mono_ms().saturating_sub(upload_started);
             }
+            // What was uploaded stays, and the next pass skips it.
+            if let Some(error) = unread {
+                if may_have_fleet_acks {
+                    return Err(error.context(format!(
+                        "node-log recovery for {dead}: a follower stopped in the middle of its \
+                         tail, so its state is undecided; refusing to seal"
+                    )));
+                }
+            }
+            for stranded in fold.finish().await? {
+                // Every bundle was read. A witness holds every row that
+                // the bucket does not; without one, each follower must
+                // have a final fate, or its rows could fill the hole.
+                anyhow::ensure!(
+                    complete_witnesses > 0 || inconclusive == 0,
+                    "node-log recovery for {dead}: {} e{} has no row after t{}, and \
+                     {inconclusive} member(s) undecided can still hold it",
+                    stranded.cell,
+                    stranded.epoch,
+                    stranded.after,
+                );
+                self.set_aside(dead, &stranded).await?;
+                fold.beat().await?;
+            }
+            let tails_ms = mono_ms().saturating_sub(tails_started);
             // The record is re-read for the token the beats moved.
             let mut sealed = false;
             for _ in 0..3 {
@@ -5754,14 +5779,16 @@ impl NodeLogManager {
             if sealed {
                 info!(
                     dead,
-                    entries = count,
+                    entries = fold.count,
                     pass = _attempt,
                     members_ms,
                     bundles_read,
                     windows = window_count,
-                    gathered_bytes,
+                    tail_parts,
+                    gathered_bytes = fold.gathered_bytes,
                     bundles_ms,
-                    upload_ms,
+                    tails_ms,
+                    upload_ms = fold.upload_ms,
                     total_ms = mono_ms().saturating_sub(pass_started),
                     "node log recovered and sealed"
                 );
@@ -5890,10 +5917,7 @@ impl NodeLogManager {
         // An Open record is always safe: the next incarnation's recovery
         // drains the bundles.
         let per_cell_complete = self.ltx.all_tails_tiered()
-            && match self.uncovered_bundle_rows().await {
-                Ok(uncovered) => uncovered.is_empty(),
-                Err(_) => false,
-            };
+            && matches!(self.has_uncovered_bundle_rows().await, Ok(false));
         if !log_tier::graceful_seal_allowed(
             &record,
             shipper.epoch,
@@ -6483,38 +6507,39 @@ impl NodeLogManager {
     /// it. Bounded per tick; rows come from the in-memory index when this
     /// incarnation wrote the bundle, one GET otherwise. An unreadable
     /// bundle is never deleted on a guess: it stays, and stays cheap.
-    /// Every retained bundle row above its (cell, epoch) per-cell
-    /// covered watermark — the rows a sealed record would ORPHAN. The
-    /// graceful seal refuses while any exist, and the reopen path folds
+    /// Is there a retained bundle row above its (cell, epoch) per-cell
+    /// covered watermark — a row a sealed record would ORPHAN? The
+    /// graceful seal refuses while any exists, and the reopen path folds
     /// them per-cell first (the healing pass). The previous barrier sealed
     /// over exactly this set: `all_synced_per_cell` counted
     /// bundle credits (the gate's counter must), so the old barrier
     /// never actually demanded the per-cell layout.
-    pub async fn uncovered_bundle_rows(
-        &self,
-    ) -> anyhow::Result<BTreeMap<(String, u64, u64), Vec<u8>>> {
-        self.uncovered_bundle_rows_for(None).await
+    pub async fn has_uncovered_bundle_rows(&self) -> anyhow::Result<bool> {
+        for (key, rows) in self.uncovered_bundle_rows(None).await? {
+            // A row that cannot be read is declared as a loss, and holds
+            // nothing back.
+            if !self.read_bundle_rows(&key, rows).await?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// The same scan bounded to one cell. The reactivation fold uses the
-    /// complete process-session membership index, so it does not list the
-    /// bundle prefix or read a bundle that cannot contain the named cell.
-    async fn uncovered_bundle_rows_for(
+    /// The uncovered rows of each retained bundle, in flush order, without
+    /// their bytes: after an outage they can be more than fits in memory. A scan
+    /// bounded to one cell uses the complete process-session membership index,
+    /// so it does not list the bundle prefix or read a bundle that cannot
+    /// contain the named cell.
+    async fn uncovered_bundle_rows(
         &self,
         only_cell: Option<&str>,
-    ) -> anyhow::Result<BTreeMap<(String, u64, u64), Vec<u8>>> {
+    ) -> anyhow::Result<Vec<(String, Vec<celld_ltx::bundle::BundleRow>)>> {
         let prefix = format!("log/{}/bundle/", self.session);
-        let mut uncovered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
         // The index first, GETs only for the misses, and those
         // concurrently: the first cut GET every retained bundle serially
         // and blew systemd's stop budget — the graceful close timed out
         // into SIGKILL and the seal never happened at all.
-        // Where one bundle's rows come from: its payload, or the bounded
-        // index that already holds them.
-        enum Fetched {
-            Payload(bytes::Bytes),
-            Indexed(Vec<celld_ltx::bundle::BundleRow>),
-        }
+        type Rows = Vec<celld_ltx::bundle::BundleRow>;
         let candidates = match only_cell {
             Some(cell) => self.bundle_index.lock().unwrap().bundles_for(cell),
             None => self
@@ -6538,10 +6563,10 @@ impl NodeLogManager {
                 // dropped bundle reads as a bundle with no rows -- the same
                 // silent gap a failed read used to leave.
                 if let Some(rows) = indexed {
-                    return anyhow::Ok(Some((key, Fetched::Indexed(rows))));
+                    return anyhow::Ok(Some((key, Ok(rows))));
                 }
-                match bucket.get(&key).await {
-                    Ok(Some((bytes, _))) => Ok(Some((key, Fetched::Payload(bytes)))),
+                match bundle_rows(&bucket, &key).await {
+                    Ok(Some(rows)) => Ok(Some((key, rows))),
                     // Absent IS an answer: bundle GC deletes a bundle only
                     // once the per-cell layout covers every row it carries,
                     // so a listed-then-absent bundle carries nothing this
@@ -6567,30 +6592,22 @@ impl NodeLogManager {
             }
         }
         drop(fetches);
-        // Bundles whose bytes this pass read and could not use. They are
-        // declared together below, before the scan answers, so no caller
-        // proceeds past an undeclared loss.
-        let mut unreadable: BTreeMap<String, (String, Vec<celld_ltx::bundle::BundleRow>)> =
-            BTreeMap::new();
-        let mut bundles = Vec::new();
-        for (key, item) in fetched {
-            let (rows, bytes) = match item {
-                Fetched::Payload(bytes) => match celld_ltx::bundle::decode_rows(&bytes) {
-                    Ok(rows) => (rows, Some(bytes)),
-                    // The envelope is unreadable, so the object no longer
-                    // says what it held and the declaration cannot name a
-                    // row. Skipping it instead reported a bundle with no
-                    // rows, which seals over whatever it carried.
-                    Err(error) => {
-                        unreadable
-                            .entry(key)
-                            .or_insert_with(|| (error.to_string(), Vec::new()));
-                        continue;
-                    }
-                },
-                Fetched::Indexed(rows) => (rows, None),
-            };
-            bundles.push((key, rows, bytes));
+        // The order of the flushes is the order in which each cell wrote its
+        // rows, so that a fold can release one bundle before it reads the next.
+        fetched.sort_by_cached_key(|(key, _)| bundle_flush_order(key));
+        let mut bundles: Vec<(String, Rows)> = Vec::new();
+        for (key, rows) in fetched {
+            match rows {
+                Ok(rows) => bundles.push((key, rows)),
+                // The envelope is unreadable, so the object no longer
+                // says what it held and the declaration cannot name a
+                // row. Skipping it instead reported a bundle with no
+                // rows, which seals over whatever it carried. Declare
+                // before answering. A caller that seals or restores on
+                // this answer must do it against a durable record of what
+                // was lost.
+                Err(reason) => self.declare_bundle_loss(&key, &[], &reason).await?,
+            }
         }
 
         // A coverage watermark for a cell this node does not hold costs at
@@ -6603,7 +6620,7 @@ impl NodeLogManager {
         // this barrier exists to avoid.
         // Each key's highest row is what its coverage must reach.
         let mut cells: BTreeMap<(String, u64), u64> = BTreeMap::new();
-        for row in bundles.iter().flat_map(|(_, rows, _)| rows.iter()) {
+        for row in bundles.iter().flat_map(|(_, rows)| rows.iter()) {
             if only_cell.is_some_and(|only| only != row.cell) {
                 continue;
             }
@@ -6623,63 +6640,62 @@ impl NodeLogManager {
         }
         drop(lookups);
 
-        for (key, rows, mut bytes) in bundles {
-            for row in rows {
-                if only_cell.is_some_and(|only| only != row.cell) {
-                    continue;
-                }
-                let cache_key = (row.cell.clone(), row.cell_epoch);
-                let watermark = covered.get(&cache_key).copied().unwrap_or_default();
+        for (_, rows) in &mut bundles {
+            rows.retain(|row| {
+                let watermark = covered.get(&(row.cell.clone(), row.cell_epoch));
                 // The twin-gated decision IS the predicate: a row the
                 // per-cell layout covers is deletable; anything else is
                 // exactly what a seal would orphan. Routing through
                 // bundle_deletable keeps this barrier inside the ratchet
                 // instead of an inline comparison free to drift again.
-                if !log_tier::bundle_deletable([(row.txid, watermark)]) {
-                    // Index-hit bundles were not fetched; an uncovered row
-                    // forces the one lazy GET its payload needs.
-                    if bytes.is_none() {
-                        // Same rule as the first pass: absence is an answer,
-                        // a failed read is not.
-                        bytes = self
-                            .bucket
-                            .get(&key)
-                            .await
-                            .with_context(|| {
-                                format!("read retained bundle {key} for the uncovered-row scan")
-                            })?
-                            .map(|(bytes, _)| bytes);
-                    }
-                    let Some(bytes) = bytes.as_ref() else {
-                        continue;
-                    };
-                    match celld_ltx::bundle::slice(bytes, &row) {
-                        Ok(payload) => {
-                            uncovered
-                                .entry((row.cell.clone(), row.cell_epoch, row.txid))
-                                .or_insert_with(|| payload.to_vec());
-                        }
-                        // The envelope decoded, and this row does not lie
-                        // inside the object. The row reached here only
-                        // because the per-cell layout does not cover it, so
-                        // this is one acknowledged row with no remaining
-                        // bucket copy, and the declaration can name it.
-                        Err(error) => {
-                            let entry = unreadable
-                                .entry(key.clone())
-                                .or_insert_with(|| (error.to_string(), Vec::new()));
-                            entry.1.push(row);
-                        }
-                    }
+                only_cell.is_none_or(|only| only == row.cell)
+                    && !log_tier::bundle_deletable([(
+                        row.txid,
+                        watermark.copied().unwrap_or_default(),
+                    )])
+            });
+        }
+        bundles.retain(|(_, rows)| !rows.is_empty());
+        Ok(bundles)
+    }
+
+    /// Read these rows of one bundle. A bundle that is gone holds none: absence
+    /// is an answer, a failed read is not.
+    async fn read_bundle_rows(
+        &self,
+        key: &str,
+        rows: Vec<celld_ltx::bundle::BundleRow>,
+    ) -> anyhow::Result<Vec<(celld_ltx::bundle::BundleRow, Vec<u8>)>> {
+        let fetched =
+            self.bucket.get(key).await.with_context(|| {
+                format!("read retained bundle {key} for the uncovered-row scan")
+            })?;
+        let Some((bytes, _)) = fetched else {
+            return Ok(Vec::new());
+        };
+        let mut read = Vec::new();
+        // The envelope decoded, and these rows do not lie inside the object.
+        // They are here only because the per-cell layout does not cover them, so
+        // each is an acknowledged row with no remaining bucket copy, and the
+        // declaration can name it.
+        let mut lost = Vec::new();
+        let mut reason = String::new();
+        for row in rows {
+            match celld_ltx::bundle::slice(&bytes, &row) {
+                Ok(payload) => {
+                    let payload = payload.to_vec();
+                    read.push((row, payload));
+                }
+                Err(error) => {
+                    reason = error.to_string();
+                    lost.push(row);
                 }
             }
         }
-        // Declare before answering. A caller that seals or restores on this
-        // answer must do it against a durable record of what was lost.
-        for (key, (reason, rows)) in unreadable {
-            self.declare_bundle_loss(&key, &rows, &reason).await?;
+        if !lost.is_empty() {
+            self.declare_bundle_loss(key, &lost, &reason).await?;
         }
-        Ok(uncovered)
+        Ok(read)
     }
 
     /// Record a retained bundle that this session wrote and cannot read
@@ -7618,12 +7634,18 @@ impl NodeLogManager {
     }
 
     /// Read the whole tail of a follower and keep the rows of `cell`.
+    ///
+    /// A cell that was written during an outage of the store can have more of
+    /// them than fit in memory. Its epoch is closed and nothing writes it, so a
+    /// full window goes to the bucket at once, behind the rows of the bundles.
+    /// That is right under every verdict: these are the objects that the cell
+    /// itself would have written.
     async fn gather_cell(
         &self,
         cell: &str,
         epoch: u64,
         reader: &mut TailReader,
-        gathered: &mut BTreeMap<(String, u64, u64), Vec<u8>>,
+        fold: &mut RecoveryFold<'_>,
     ) -> anyhow::Result<anyhow::Result<()>> {
         loop {
             let rows = match reader.next(self, None).await? {
@@ -7635,16 +7657,34 @@ impl NodeLogManager {
                 return Ok(Ok(()));
             }
             for entry in rows.into_iter().filter(|entry| entry.cell == cell) {
-                let key = (entry.cell, entry.cell_epoch, entry.txid);
-                gathered.entry(key).or_insert(entry.bytes);
+                fold.add(entry.cell, entry.cell_epoch, entry.txid, entry.bytes);
+                if fold.is_full() {
+                    if fold.count == 0 {
+                        self.gather_bundles(cell, fold).await?;
+                    }
+                    fold.next_window().await?;
+                }
             }
         }
+    }
+
+    /// Add the rows of `cell` that only the bundles of this session hold.
+    async fn gather_bundles(&self, cell: &str, fold: &mut RecoveryFold<'_>) -> anyhow::Result<()> {
+        for (key, rows) in self.uncovered_bundle_rows(Some(cell)).await? {
+            if fold.is_full() {
+                fold.next_window().await?;
+            }
+            for (row, payload) in self.read_bundle_rows(&key, rows).await? {
+                fold.add(row.cell, row.cell_epoch, row.txid, payload);
+            }
+        }
+        Ok(())
     }
 
     /// One pass of `fold_cell`. False when the only thing in the way was
     /// this process's own shipper, or a log epoch that moved meanwhile.
     async fn fold_cell_once(&self, cell: &str) -> anyhow::Result<bool> {
-        let mut gathered = BTreeMap::new();
+        let mut fold = RecoveryFold::new(self, None, recovery_window_bytes());
         // Sampled before the followers are read: with no round out, their
         // answers are final unless the shipper resumes, which a declaration
         // checks again.
@@ -7684,7 +7724,7 @@ impl NodeLogManager {
             // The leader lives, so its fragments are not sealed.
             let mut reader = TailReader::new(member, &addr, &self.session, false);
             let read = self
-                .gather_cell(cell, record.epoch, &mut reader, &mut gathered)
+                .gather_cell(cell, record.epoch, &mut reader, &mut fold)
                 .await?;
             match read {
                 Ok(()) => {}
@@ -7792,12 +7832,12 @@ impl NodeLogManager {
         // the old fragments. An earlier snapshot could miss that bundle and
         // then accept a newer inactive epoch or already-truncated tail as
         // empty, losing the acknowledged rows that enabled the transition.
-        gathered.extend(self.uncovered_bundle_rows_for(Some(cell)).await?);
-        if gathered.is_empty() {
+        self.gather_bundles(cell, &mut fold).await?;
+        let stranded = fold.finish().await?;
+        if fold.gathered_bytes == 0 {
             return Ok(true);
         }
-        let uploaded = self.upload_gathered(gathered, None).await?;
-        for stranded in &uploaded.stranded {
+        for stranded in &stranded {
             // This process is alive, so a hole can be a source that this pass
             // did not see. Only a loss that the session recorded explains one,
             // and only when no follower is undecided and no flush is out;
@@ -7818,7 +7858,7 @@ impl NodeLogManager {
         }
         info!(
             cell,
-            uploaded = uploaded.count,
+            uploaded = fold.count,
             "folded a quietly stranded tail before reactivation"
         );
         Ok(true)

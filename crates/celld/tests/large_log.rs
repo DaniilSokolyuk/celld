@@ -3,7 +3,7 @@
 // The test drives real node processes outside the execution domain.
 #![allow(clippy::disallowed_methods)]
 
-//! A store that takes no rows for so long that they do not fit in memory.
+//! The log of a dead node that is larger than the memory of its neighbour.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -60,7 +60,8 @@ const CEILING_MB: &str = "204";
 const ROW: usize = 1_000_000;
 const CELLS: usize = 4;
 /// An idle node of a debug build has about 100 MB.
-const LEADER_MB: u64 = 400;
+const LEADER_MB: u64 = 350;
+const FOLLOWER_MB: u64 = 350;
 
 type Log = Arc<Mutex<String>>;
 
@@ -234,21 +235,57 @@ async fn assert_kept(node: &Node, kept: &[Vec<String>]) {
     }
 }
 
-/// The rows wait on the disk of the leader, and its flushes must not read all of
-/// them each time that they try again.
+const RECOVERED: &str = "node log recovered and sealed";
+
+/// Neither node may hold the backlog: the leader while the store takes nothing,
+/// and the follower while it recovers the log of the leader.
 #[test]
-fn a_leader_does_not_hold_the_backlog_of_an_outage() {
+fn a_log_larger_than_the_memory_is_written_and_recovered() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let (mut leader, follower, kept) = write_in_an_outage(root, 160).await;
         let leading = leader.peak_mb.load(Ordering::SeqCst);
-        println!("the leader held {leading} MB");
-        // The bucket takes rows again, and the flushes catch up.
-        sql(root, "DROP TRIGGER refuse;");
-        leader.wait_for("flushed a bundle").await;
         leader.child.kill().await.unwrap();
+        sql(root, "DROP TRIGGER refuse;");
+        follower.wait_for(RECOVERED).await;
+        let recovering = follower.peak_mb.load(Ordering::SeqCst);
+        eprintln!("the leader held {leading} MB, and the follower {recovering} MB");
         assert_kept(&follower, &kept).await;
         assert!(leading < LEADER_MB, "the leader held {leading} MB");
+        assert!(
+            recovering < FOLLOWER_MB,
+            "the follower held {recovering} MB"
+        );
+    });
+}
+
+/// The process that recovers is killed when a part of the rows is in the store,
+/// and it has the only copy of the others. It starts again on its disk.
+#[test]
+fn a_recovery_that_is_killed_in_the_middle_goes_on() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (mut leader, mut follower, kept) = write_in_an_outage(root, 100).await;
+        leader.child.kill().await.unwrap();
+        let objects = || {
+            let db = rusqlite::Connection::open(root.join("objects.sqlite3")).unwrap();
+            db.busy_timeout(Duration::from_secs(10)).unwrap();
+            let count = "SELECT count(*) FROM objects WHERE key LIKE '%.ltx'";
+            db.query_row(count, [], |row| row.get::<_, i64>(0)).unwrap()
+        };
+        let before = objects();
+        sql(root, "DROP TRIGGER refuse;");
+        let started = Instant::now();
+        while objects() < before + 6 {
+            assert!(started.elapsed().as_secs() < 90, "{}", follower.log());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        follower.child.kill().await.unwrap();
+        assert!(!follower.log().contains(RECOVERED), "it was too late");
+        let follower = Node::start(root, "second").await;
+        assert_kept(&follower, &kept).await;
+        assert!(follower.log().contains(RECOVERED), "{}", follower.log());
     });
 }

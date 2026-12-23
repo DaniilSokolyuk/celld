@@ -2208,6 +2208,8 @@ fn a_follower_that_loses_its_disk_between_two_parts_certifies_nothing() {
 
         manager.ensure_recovered(Some("n0")).await.unwrap();
         assert_eq!(fleet.losses().await, [FOLD_LOSS]);
+        // The parts of the first pass are in the bucket.
+        assert_eq!(fleet.restorable("c").await, Ok(2));
     });
 }
 
@@ -2404,5 +2406,23 @@ fn a_retried_tail_folds_behind_the_bundles() {
         assert_eq!(fleet.restorable("c").await, Ok(5));
         assert_eq!(fleet.restorable("d").await, Ok(5));
         assert_eq!(fleet.losses().await, [""; 0]);
+    });
+}
+
+/// A leader that lives folds a cell whose rows fill many windows, from its
+/// bundles and from its follower, while other rows arrive and the bucket covers
+/// some of them.
+#[test]
+fn a_live_fold_goes_through_windows() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await.bundled(&[1, 2]).await;
+        leader.fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        leader.fleet.expire("f1", u64::MAX / 2).await;
+        let follower = leader.fleet.listen("f1", "f1", "f1:1");
+        acknowledge(&follower, &[2, 3, 4, 5, 6]).await;
+        leader.manager.fold_cell("c").await.unwrap();
+        assert_eq!(leader.fleet.restorable("c").await, Ok(6));
+        assert_eq!(leader.fleet.losses().await, [""; 0]);
+        assert!(!leader.manager.has_uncovered_bundle_rows().await.unwrap());
     });
 }

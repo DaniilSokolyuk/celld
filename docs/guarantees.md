@@ -275,19 +275,23 @@ its own predecessor recovery completes, so nodes that restart together can
 recover acknowledged writes from surviving follower disks. It accepts
 application requests and new follower appends only after startup completes.
 
-A follower returns all that it holds of the dead node in one answer: normally a
-few seconds of writes, and after an outage of the store everything that was
-written in it. Recovery waits at most 60 seconds for the first byte and 10
-seconds for the next ones, and has no limit for the whole. Both nodes hold the
-answer in memory.
+A follower returns what it holds of the dead node in parts of about 4 MiB:
+normally a few seconds of writes, and after an outage of the store everything
+that was written in it. A transaction that is larger is a part of its own.
+Recovery waits at most 60 seconds for the first byte of a part and 10 seconds for
+the next ones. It asks for a part that is lost again for 30 seconds, and keeps
+the parts before it. A node from before the parts gets, or returns, the whole in
+one answer, and then both nodes hold it in memory.
 
-Recovery of a large dead node can take minutes. It reads retained bundles in
-windows of at most 512 MiB and uploads and releases each window before the next,
-so memory does not grow with the session; a cell with rows in several windows
-receives one object per window. A failed or timed-out attempt does not fail
-waiting requests: the cell retries with a backoff (`CELLD_RECOVERY_RETRY_MS`,
-default 1000), and the requests fail with a resolve error only after
-`CELLD_RECOVERY_RETRIES` (default 240) attempts.
+Recovery of a large dead node can take minutes. It reads retained bundles and
+the parts of the followers in windows, and uploads and releases each window
+before the next, so memory does not grow with the session. A window is a
+sixteenth of the memory at which the node begins to shed cells
+(`CELLD_MAX_RSS_MB`), at least 8 MiB and at most 512 MiB: 13 MiB in a container
+of 256 MiB. A cell with rows in several windows receives one object per window.
+A failed or timed-out attempt does not fail waiting requests: the cell retries
+with a backoff (`CELLD_RECOVERY_RETRY_MS`, default 1000), and the requests fail
+with a resolve error only after `CELLD_RECOVERY_RETRIES` (default 240) attempts.
 
 ### Rows past a missing one
 
