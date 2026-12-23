@@ -114,6 +114,7 @@ The `tail` and `email` handlers are unavailable.
 - If the isolate stops polling, celld discards unread frames during cleanup. A
   later pull reports an abnormal close. The end of the connection alone
   discards nothing: the Worker reads the frames before the close, then the close.
+  This includes a socket that the Worker got from a Durable Object.
 - `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,
   as workerd does.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect

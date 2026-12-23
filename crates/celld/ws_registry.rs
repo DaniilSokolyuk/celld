@@ -361,6 +361,12 @@ impl WsPullSender {
             .map_err(|error| error.0.frame)
     }
 
+    /// Wait until the receiver took the terminal event or is gone.
+    pub async fn closed(&self) {
+        let tx = self.state.lock().unwrap().tx.clone();
+        tx.closed().await;
+    }
+
     /// Queue the one terminal event without waiting for data capacity.
     ///
     /// The shared state orders the close against a data sender that already
