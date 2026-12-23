@@ -6070,7 +6070,8 @@ impl State {
         // most of the node and pin it at its ceiling -- trading a real
         // admission failure for a saved activation. Under pressure the node
         // takes the wake.
-        if self.alarm_is_imminent(cell) && !self.shedding && !self.draining {
+        let room = !self.shedding && !self.draining && self.capacity_waiters.is_empty();
+        if self.alarm_is_imminent(cell) && room {
             return Err(EvictRefusal::AlarmImminent);
         }
         if self.is_active(id) {
