@@ -367,8 +367,8 @@ USAGE:
 
 For each cell, the report builds the restore chain the way a restore does
 and prints the candidates: the epochs below the chain's base, except the
-newest epoch, the epoch before it, and each epoch whose newest object is
-younger than the grace. This command reads the bucket and writes nothing.
+newest epoch, the epoch before it, and each epoch that was written or
+superseded within the grace. This command reads the bucket and writes nothing.
 
 The owners delete fewer, later, or none: only a node with a positive
 CELLD_LTX_RETENTION_SECS deletes, in either CELLD_DURABILITY mode, with
