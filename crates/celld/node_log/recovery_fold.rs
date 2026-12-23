@@ -563,6 +563,25 @@ impl<'a> RecoveryFold<'a> {
         self.carried = self.held;
     }
 
+    /// Fold the rows of the last session on this disk.
+    pub(super) async fn take_own_disk(&mut self, disk: &own_disk::OwnDisk) -> anyhow::Result<()> {
+        for cell in &disk.cells {
+            for (txid, path) in &cell.files {
+                let (path, filesystem) = (path.clone(), crate::asyncrt::fs());
+                let bytes = crate::asyncrt::blocking(move || filesystem.read(&path)).await;
+                let bytes = bytes.map_err(|error| anyhow!("{error}"))?;
+                let bytes = bytes
+                    .with_context(|| format!("read t{txid} of {} from the own disk", cell.cell))?;
+                self.add(cell.cell.clone(), cell.epoch, *txid, bytes);
+                if self.is_full() {
+                    self.next_window().await?;
+                }
+                self.beat().await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Fold every row that a follower returns, in the order of the sequences,
     /// which is the order in which each cell wrote them. The inner error says
     /// that the follower could not be read to its end.

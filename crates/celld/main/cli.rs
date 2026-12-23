@@ -372,6 +372,9 @@ TUNING:
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (disabled unless set)
   CELLD_RECOVERY_RETRY_MS         Dead-owner recovery retry backoff (default: 1000)
   CELLD_RECOVERY_RETRIES          Recovery retries before a request fails (default: 240)
+  CELLD_FOLLOWER_GRACE_S          Longer wait for a silent follower of a dead node
+                                  before its writes are given up (default: three
+                                  lease lifetimes, at least 20 s)
   CELLD_RECOVERY_SCRATCH_MB       Disk for the recoveries of dead nodes (default: 2048;
                                   0 uses none; 512 MiB always stay free)
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)

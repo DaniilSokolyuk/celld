@@ -581,24 +581,20 @@ impl FollowerStore {
         Ok(taken)
     }
 
-    /// Answer a tail in the form that the peer asked for. The range and the rows
-    /// are read while append, seal, adoption, and GC cannot change the fragment,
+    /// Answer with one part of a tail. The range and the rows are read while append, seal, adoption, and GC cannot change the fragment,
     /// so they describe one state of the follower.
     ///
     /// Entries above the end are unacknowledged debris of a crash: including or
     /// losing one is free. A row above the base and at or below the end that
     /// cannot be read would be the only local copy of an acknowledged one, so it
     /// makes the range incomplete.
-    pub async fn answer_tail(&self, req: &TailWireReq) -> anyhow::Result<Vec<u8>> {
-        let leader = &req.request.leader;
+    pub async fn answer_tail(&self, req: &TailReq) -> anyhow::Result<Vec<u8>> {
+        let leader = &req.leader;
         let guard = self.guard(leader);
         let _held = guard.lock().await;
         let state = self.load(leader)?;
-        let part = req.part.as_ref();
-        let fragment = self.fragment(leader, state, part.and_then(|part| part.end))?;
-        let end = part
-            .and_then(|part| part.end)
-            .map_or(state.end, |end| end.min(state.end));
+        let fragment = self.fragment(leader, state, req.end)?;
+        let end = req.end.map_or(state.end, |end| end.min(state.end));
         let base = state.base.min(end);
         let range = TailRange {
             fragment_epoch: state.fragment_epoch,
@@ -606,40 +602,17 @@ impl FollowerStore {
             end,
             complete: self.recovered_disk_range_complete(leader) && fragment.covers(base, end),
         };
+        let after = req.after.max(state.base);
+        let max = req.max_bytes.min(self.part_bytes as u64) as usize;
         let mut out = Vec::new();
-        let (after, max) = match part {
-            Some(part) => {
-                out.extend_from_slice(TAIL_PART_MAGIC);
-                let max = part.max_bytes.min(self.part_bytes as u64) as usize;
-                (part.after.max(state.base), max)
-            }
-            None if matches!(req.tail_format, TailFormat::Ranged) => {
-                out.extend_from_slice(TAIL_MAGIC);
-                (state.base, usize::MAX)
-            }
-            None => {
-                // A legacy reader cannot see an incomplete range or an absent
-                // fragment epoch. Stripping that evidence into a successful
-                // entries-only response would revive silent partial recovery.
-                anyhow::ensure!(
-                    range.fragment_epoch != 0 && range.complete,
-                    "log wire: legacy tail cannot certify the retained range"
-                );
-                out.extend_from_slice(LEGACY_TAIL_MAGIC);
-                (state.base, usize::MAX)
-            }
-        };
-        if part.is_some() || matches!(req.tail_format, TailFormat::Ranged) {
-            out.extend_from_slice(&range.fragment_epoch.to_le_bytes());
-            out.extend_from_slice(&range.base.to_le_bytes());
-            out.extend_from_slice(&range.end.to_le_bytes());
-            out.push(u8::from(range.complete));
-        }
+        out.extend_from_slice(TAIL_PART_MAGIC);
+        out.extend_from_slice(&range.fragment_epoch.to_le_bytes());
+        out.extend_from_slice(&range.base.to_le_bytes());
+        out.extend_from_slice(&range.end.to_le_bytes());
+        out.push(u8::from(range.complete));
         // What the rows decide stands before them.
         let decided = out.len();
-        if part.is_some() {
-            out.extend_from_slice(&[0; 9]);
-        }
+        out.extend_from_slice(&[0; 9]);
         let count = out.len();
         out.extend_from_slice(&[0; 4]);
         let expected: u64 = fragment
@@ -655,10 +628,8 @@ impl FollowerStore {
                 // The next seal reads the disk again and finds the damage.
                 self.fragments.lock().unwrap().remove(leader);
             })?;
-        if part.is_some() {
-            out[decided..decided + 8].copy_from_slice(&taken.through.to_le_bytes());
-            out[decided + 8] = u8::from(taken.more);
-        }
+        out[decided..decided + 8].copy_from_slice(&taken.through.to_le_bytes());
+        out[decided + 8] = u8::from(taken.more);
         out[count..count + 4].copy_from_slice(&taken.count.to_le_bytes());
         // The pieces, and soon the answer.
         crate::memory::large_buffers_freed(2 * out.len());

@@ -2994,7 +2994,7 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
             },
             Err(error) => Err(error.into()),
         },
-        "/peer/log/tail" => match serde_json::from_slice::<celld::node_log::TailWireReq>(&body) {
+        "/peer/log/tail" => match serde_json::from_slice::<celld::node_log::TailReq>(&body) {
             Ok(req) => follower.answer_tail(&req).await,
             Err(error) => Err(error.into()),
         },

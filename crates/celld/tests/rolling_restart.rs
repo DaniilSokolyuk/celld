@@ -644,7 +644,18 @@ struct KilledPair {
 }
 
 impl KilledPair {
+    /// Their disks do not prove that they are complete, as after a restart of the
+    /// machines, so each of them needs the other one.
     async fn new(root: &Path, env: &[(&str, &str)]) -> Self {
+        let pair = Self::with_proof(root, env).await;
+        for name in ["first", "second"] {
+            std::fs::remove_file(root.join(name).join("session.json")).unwrap();
+        }
+        pair
+    }
+
+    /// Only the processes ended.
+    async fn with_proof(root: &Path, env: &[(&str, &str)]) -> Self {
         let store = deploy(root).await;
         let addresses = [free_address(), free_address()];
         let at = |address| [env, &[("CELLD_INTERNAL_ADDR", address)]].concat();
@@ -738,14 +749,13 @@ fn a_pair_that_comes_back_at_new_addresses_one_by_one_loses_nothing() {
 
 /// An outage of 45 seconds, after which the second node starts 35 seconds later
 /// than the first. That is longer than the grace of 30 seconds for a lease of
-/// 10, so the first one gives up on rows that are intact.
+/// 10, but each of them has the rows that it acknowledged on its own disk.
 #[test]
-#[ignore = "the grace is shorter than that; how long to wait is an open decision"]
 fn a_neighbour_that_comes_back_after_the_grace_loses_nothing() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let env = &KEEP_FOLLOWER[..];
-        let pair = KilledPair::new(root.path(), env).await;
+        let pair = KilledPair::with_proof(root.path(), env).await;
         tokio::time::sleep(Duration::from_secs(45)).await;
         pair.comes_back(root.path(), [env, env], Duration::from_secs(35))
             .await;
@@ -803,11 +813,129 @@ fn a_node_at_a_new_address_does_not_wait_for_ever_for_the_other_one() {
         assert!(took > Duration::from_secs(20), "{took:?}");
         assert!(took < Duration::from_secs(90), "{took:?}");
         assert_eq!(pair.store.count("%log/first/%.loss.json"), 1);
-        // The rows of the other one are on the disk of this one.
-        for cell in pair.promised.iter().filter(|cell| **cell >= CELLS) {
+        // The rows of the other one are on the disk of this one, and so are its own,
+        // proven or not.
+        for cell in &pair.promised {
             first.assert_rows(*cell, "a").await;
         }
         assert_eq!(pair.store.count("%log/second/%.loss.json"), 0);
+    });
+}
+
+/// The other node never comes back. Everything that this one has promised is on
+/// its own disk, so it neither waits for the grace nor gives anything up.
+#[test]
+fn a_node_that_was_killed_needs_only_its_own_disk() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = short_lease();
+        let pair = KilledPair::with_proof(root.path(), &env).await;
+        let started = Instant::now();
+        let first = Node::start_with(root.path(), "first", &env).await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        for cell in &pair.promised {
+            first.assert_rows(*cell, "a").await;
+        }
+        assert_eq!(pair.store.count("%.loss.json"), 0);
+    });
+}
+
+/// The same with a disk that is empty: the wait and the record of the loss.
+#[test]
+fn a_node_that_lost_its_disk_waits_and_records_the_loss() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = short_lease();
+        let pair = KilledPair::new(root.path(), &env).await;
+        std::fs::remove_dir_all(root.path().join("first")).unwrap();
+        let started = Instant::now();
+        let _first = Node::start_with(root.path(), "first", &env).await;
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(20), "{took:?}");
+        assert_eq!(pair.store.count("%log/first/%.loss.json"), 1);
+    });
+}
+
+/// Writes that never stop: up to the kill, and again as soon as the first node is
+/// back. The second one comes a minute later.
+#[test]
+fn a_pair_killed_under_writes_keeps_every_one_of_them() {
+    async fn write(node: &Node, kept: &mut [String], until: impl Fn() -> bool) {
+        let mut round = 0;
+        while !until() {
+            for (cell, rows) in kept.iter_mut().enumerate() {
+                let value = format!("v{round}");
+                match node.get(&format!("/{cell}?put={value}")).await {
+                    Ok((200, now)) => *rows = now,
+                    _ => return,
+                }
+            }
+            round += 1;
+        }
+    }
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = &KEEP_FOLLOWER[..];
+        let store = deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        let mut kept = vec![String::new(); 8];
+        let started = Instant::now();
+        write(&first, &mut kept, || {
+            started.elapsed() > Duration::from_secs(4)
+        })
+        .await;
+        // The last ones are only in the log.
+        store.refuse_rows();
+        write(&first, &mut kept, || {
+            started.elapsed() > Duration::from_secs(7)
+        })
+        .await;
+        tokio::join!(first.kill(), second.kill());
+        store.accept_rows();
+        let first = start("first").await;
+        for (cell, rows) in kept.iter_mut().enumerate() {
+            let now = first.rows(cell).await;
+            // A row more can be one whose answer was lost.
+            assert!(
+                now.starts_with(rows.as_str()),
+                "cell {cell}: {rows} became {now}"
+            );
+            *rows = now;
+        }
+        let again = Instant::now();
+        write(&first, &mut kept, || {
+            again.elapsed() > Duration::from_secs(50)
+        })
+        .await;
+        assert!(again.elapsed() > Duration::from_secs(50), "a write failed");
+        let _second = start("second").await;
+        for (cell, rows) in kept.iter().enumerate() {
+            first.assert_rows(cell, rows).await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0);
+    });
+}
+
+/// The follower has taken the cells over and written to them when the node that
+/// was killed starts again on its disk. The old rows there change nothing.
+#[test]
+fn a_node_that_comes_back_leaves_the_cells_of_another_one_alone() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (store, second, promised) = dead_leader(root.path(), &short_lease()).await;
+        for cell in &promised {
+            assert_eq!(second.rows(*cell).await, "a", "cell {cell}");
+            let put = second.get(&format!("/{cell}?put=b")).await.unwrap();
+            assert_eq!(put, (200, "a,b".into()));
+        }
+        let first = Node::start_with(root.path(), "first", &short_lease()).await;
+        for cell in &promised {
+            first.assert_rows(*cell, "a,b").await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0);
     });
 }
 
@@ -839,6 +967,8 @@ fn a_node_that_waited_through_a_second_outage_has_not_waited_for_its_follower() 
         );
         first.kill().await;
         second.kill().await;
+        // The own disk alone does not prove that it is complete.
+        std::fs::remove_file(root.path().join("first/session.json")).unwrap();
         store.accept_rows();
         tokio::time::sleep(Duration::from_secs(27)).await;
 

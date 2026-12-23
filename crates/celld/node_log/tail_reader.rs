@@ -13,18 +13,6 @@ const PART_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 const PART_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 const PART_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// A follower from before the retained range. Its entries prove nothing.
-#[derive(Debug)]
-pub(super) struct LegacyTail;
-
-impl std::fmt::Display for LegacyTail {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the follower returned a legacy tail without range evidence")
-    }
-}
-
-impl std::error::Error for LegacyTail {}
-
 pub(super) struct TailReader {
     node: String,
     addr: String,
@@ -125,33 +113,18 @@ impl TailReader {
     }
 
     async fn ask(&self, manager: &NodeLogManager) -> anyhow::Result<TailPart> {
-        let request = TailReq {
-            leader: self.leader.clone(),
-        };
-        let request = TailWireReq::part(request, self.after, self.range.map(|range| range.end));
+        let end = self.range.map(|range| range.end);
+        let request = TailReq::new(self.leader.clone(), self.after, end);
         let body = serde_json::to_vec(&request)?;
         let answer = manager
             .transport
             .post(&self.node, &self.addr, "/peer/log/tail", body, None)
             .await?;
-        let tail = decode_tail_resp(&answer).context(UndecodableTail);
+        let part = decode_tail_part(&answer).context(UndecodableTail);
         let bytes = answer.len();
         drop(answer);
         crate::memory::large_buffers_freed(bytes);
-        match tail? {
-            TailReply::Part(part) => Ok(part),
-            // A follower that knows no parts returns all that it holds.
-            TailReply::Ranged(TailResp { range, mut entries }) => {
-                entries.sort_by_key(|entry| entry.seq);
-                Ok(TailPart {
-                    range,
-                    through: range.end,
-                    more: false,
-                    entries,
-                })
-            }
-            TailReply::Legacy { .. } => Err(LegacyTail.into()),
-        }
+        part
     }
 
     /// Take a part that continues the ones before it. The parts of a complete

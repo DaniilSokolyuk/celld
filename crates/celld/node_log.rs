@@ -46,11 +46,12 @@ use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 use bundle_reader::Footer;
 use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailSource};
-use tail_reader::{LegacyTail, TailReader};
+use tail_reader::TailReader;
 
 mod bundle_reader;
 mod fragment;
 mod last_copy;
+mod own_disk;
 mod recovery_fold;
 mod recovery_progress;
 mod recovery_spool;
@@ -1041,19 +1042,12 @@ impl LiveLogTransition<'_> {
 //
 //   append body:   "CLA1" u16 leader_len leader u64 epoch u64 truncate_to
 //                  u32 count entry*
-//   legacy tail:   "CLT1" u32 count entry*
-//   ranged tail:   "CLT2" u64 fragment_epoch u64 base u64 end
-//                  u8 complete u32 count entry*
 //   tail part:     "CLT3" u64 fragment_epoch u64 base u64 end
 //                  u8 complete u64 through u8 more u32 count entry*
 //   entry:         "CLE1" u64 seq u16 cell_len cell u64 cell_epoch
 //                  u64 txid u32 len bytes
 
 const APPEND_MAGIC: &[u8; 4] = b"CLA1";
-// Keep distinct layouts and decoded variants: reading an old peer's entries
-// does not prove that its retained range is complete.
-const LEGACY_TAIL_MAGIC: &[u8; 4] = b"CLT1";
-const TAIL_MAGIC: &[u8; 4] = b"CLT2";
 const TAIL_PART_MAGIC: &[u8; 4] = b"CLT3";
 const ENTRY_MAGIC: &[u8; 4] = b"CLE1";
 
@@ -1209,18 +1203,11 @@ fn decode_entries(buf: &mut &[u8], what: &str) -> anyhow::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
+pub fn decode_tail_part(mut body: &[u8]) -> anyhow::Result<TailPart> {
     let buf = &mut body;
-    let part = match take(buf, 4, "tail magic")? {
-        magic if magic == LEGACY_TAIL_MAGIC => {
-            return Ok(TailReply::Legacy {
-                entries: decode_entries(buf, "tail")?,
-            });
-        }
-        magic if magic == TAIL_MAGIC => false,
-        magic if magic == TAIL_PART_MAGIC => true,
-        _ => return Err(anyhow!("log wire: bad tail magic")),
-    };
+    if take(buf, 4, "tail magic")? != TAIL_PART_MAGIC {
+        return Err(anyhow!("log wire: bad tail magic"));
+    }
     let fragment_epoch = take_u64(buf, "tail fragment_epoch")?;
     let base = take_u64(buf, "tail base")?;
     let end = take_u64(buf, "tail end")?;
@@ -1236,21 +1223,14 @@ pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
         end,
         complete,
     };
-    if part {
-        let through = take_u64(buf, "tail part through")?;
-        let more = take(buf, 1, "tail part more")?[0] != 0;
-        return Ok(TailReply::Part(TailPart {
-            range,
-            through,
-            more,
-            entries: decode_entries(buf, "tail part")?,
-        }));
-    }
-    let entries = decode_entries(buf, "tail")?;
-    if range.complete && !tail_covers_sealed_range(range.base, range.end, &entries) {
-        anyhow::bail!("log wire: complete tail does not cover its range");
-    }
-    Ok(TailReply::Ranged(TailResp { range, entries }))
+    let through = take_u64(buf, "tail part through")?;
+    let more = take(buf, 1, "tail part more")?[0] != 0;
+    Ok(TailPart {
+        range,
+        through,
+        more,
+        entries: decode_entries(buf, "tail part")?,
+    })
 }
 
 /// The frames one commit may carry: consecutive stream frames of ONE
@@ -1330,58 +1310,11 @@ pub struct SealResp {
     pub held_fragment_epoch: Option<u64>,
 }
 
+/// Ask for the rows after a sequence, and not more than some bytes of them.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct TailReq {
     #[serde(deserialize_with = "deserialize_log_leader")]
     pub leader: String,
-}
-
-#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-enum TailFormat {
-    #[default]
-    Legacy,
-    Ranged,
-}
-
-impl TryFrom<u8> for TailFormat {
-    type Error = &'static str;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Legacy),
-            2 => Ok(Self::Ranged),
-            _ => Err("unsupported tail_format"),
-        }
-    }
-}
-
-impl From<TailFormat> for u8 {
-    fn from(value: TailFormat) -> Self {
-        match value {
-            TailFormat::Legacy => 1,
-            TailFormat::Ranged => 2,
-        }
-    }
-}
-
-/// The wire envelope keeps response negotiation out of internal disk reads.
-/// Old requests omit `tail_format`, so they must receive the CLT1 layout.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct TailWireReq {
-    #[serde(flatten)]
-    pub request: TailReq,
-    #[serde(default)]
-    tail_format: TailFormat,
-    /// Ask for a part. A follower that knows no parts ignores this and returns
-    /// all that it holds as `CLT2`, so one request serves both.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    part: Option<TailPartReq>,
-}
-
-/// The rows after a sequence, and not more than some bytes of them.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct TailPartReq {
     after: u64,
     /// The end of the range that the first part named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1389,23 +1322,13 @@ pub struct TailPartReq {
     max_bytes: u64,
 }
 
-impl TailWireReq {
-    pub fn ranged(request: TailReq) -> Self {
+impl TailReq {
+    fn new(leader: String, after: u64, end: Option<u64>) -> Self {
         Self {
-            request,
-            tail_format: TailFormat::Ranged,
-            part: None,
-        }
-    }
-
-    fn part(request: TailReq, after: u64, end: Option<u64>) -> Self {
-        Self {
-            part: Some(TailPartReq {
-                after,
-                end,
-                max_bytes: fragment::TAIL_PART_BYTES as u64,
-            }),
-            ..Self::ranged(request)
+            leader,
+            after,
+            end,
+            max_bytes: fragment::TAIL_PART_BYTES as u64,
         }
     }
 }
@@ -1420,11 +1343,6 @@ pub struct TailRange {
     pub complete: bool,
 }
 
-pub struct TailResp {
-    pub range: TailRange,
-    pub entries: Vec<Entry>,
-}
-
 /// Some of the rows of `range`, in order. Each part says again what the follower
 /// holds, so a reader sees when that changed between two of them.
 pub struct TailPart {
@@ -1433,14 +1351,6 @@ pub struct TailPart {
     pub through: u64,
     pub more: bool,
     pub entries: Vec<Entry>,
-}
-
-/// An old response is decodable data, not evidence of either completeness
-/// or loss. Never synthesize a retained range from its returned entries.
-pub enum TailReply {
-    Legacy { entries: Vec<Entry> },
-    Ranged(TailResp),
-    Part(TailPart),
 }
 
 // ── The follower side ───────────────────────────────────────────────────────
@@ -2393,32 +2303,6 @@ fn gather_windows(mut bundles: Vec<(String, u64)>, budget: u64) -> Vec<Vec<Strin
         }
     }
     windows
-}
-
-fn tail_covers_sealed_range(base: u64, end: u64, entries: &[Entry]) -> bool {
-    if base > end {
-        return false;
-    }
-    // `(base, end]` is empty here. `tail` can still expose an entry above
-    // `end` because an entry-file sync precedes the state commit, but that
-    // unacknowledged debris says nothing about this retained range.
-    if base == end {
-        return true;
-    }
-    let mut covered = base;
-    for entry in entries {
-        if entry.seq <= covered {
-            continue;
-        }
-        if covered.checked_add(1) != Some(entry.seq) {
-            return false;
-        }
-        covered = entry.seq;
-        if covered == end {
-            return true;
-        }
-    }
-    covered == end
 }
 
 /// How long a follower may take before the first byte of an answer. After a
@@ -4098,6 +3982,10 @@ pub struct NodeLogManager {
     follower_asks_file: Option<PathBuf>,
     /// See [`Self::with_own_address`].
     own_address: Option<String>,
+    /// `CELLD_FOLLOWER_GRACE_S`, or 0.
+    follower_grace_ms: u64,
+    /// What the disk of this node holds of its last session.
+    own_disk: Mutex<Option<(String, Arc<own_disk::OwnDisk>)>>,
     /// The disk that the recoveries of this node may use.
     scratch: Arc<scratch::Budget>,
     /// All silence that this process has counted. A boot that still counts
@@ -4653,6 +4541,10 @@ impl NodeLogManager {
             boot_address: Mutex::default(),
             follower_asks_file: None,
             own_address: None,
+            // Startup reports a value that is not a number.
+            follower_grace_ms: crate::env_vars::with_default("CELLD_FOLLOWER_GRACE_S", 0_usize)
+                .map_or(0, |seconds| (seconds as u64).saturating_mul(1_000)),
+            own_disk: Mutex::default(),
             scratch: Arc::new(scratch::Budget::from_env()),
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
             epoch_blocked_since: Mutex::default(),
@@ -4789,6 +4681,18 @@ impl NodeLogManager {
         } else if self.bucket.get(&lease_key(&self.node)).await?.is_none() {
             declare_absent_lease(&self.bucket, &self.node, &self.node).await?;
         }
+        // A node that got another name keeps its disk, and that disk can prove what
+        // the session under the old name acknowledged. Only until this process
+        // writes to it.
+        if let Some(last) = self.ltx.session_disk.read() {
+            if split_node(&last.session) != self.node {
+                info!(
+                    session = last.session,
+                    "recovering the last session of this disk"
+                );
+                self.recover_as(&last.session, RecoverMode::Boot).await?;
+            }
+        }
         // The install about to follow erases the record's only pointer to
         // the predecessor generation, and no GC path can rediscover a
         // sealed subtree with no pointer: the boot is
@@ -4798,6 +4702,10 @@ impl NodeLogManager {
         if let Err(error) = self.gc_stale_generation_bundles().await {
             warn!(%error, "stale-generation bundle GC failed; retried at the next restart");
         }
+        *self.own_disk.lock().unwrap() = None;
+        // The rows of the last session are in the bucket, and this one has
+        // opened no cell yet.
+        self.ltx.session_disk.begin(&self.session);
         self.predecessors_clean.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -5620,15 +5528,6 @@ impl NodeLogManager {
                 let first = reader.next(self, Some(&mut beat)).await?;
                 let rows = match first {
                     Ok(rows) => rows.unwrap_or_default(),
-                    // A legacy body has no retained range, even when the seal
-                    // claims an empty or different fragment. Do not turn missing
-                    // evidence into conclusive amnesia through the failed-read
-                    // classifier below.
-                    Err(error) if error.is::<LegacyTail>() => {
-                        inconclusive += 1;
-                        warn!(member, dead, epoch = record.epoch, %error, "recovery cannot use a tail");
-                        continue;
-                    }
                     Err(error) => {
                         // The seal answer and the fragment are TWO requests,
                         // and only the second carries the data. Counting the
@@ -5647,7 +5546,10 @@ impl NodeLogManager {
                             %error,
                             "recovery could not read a sealed member's tail"
                         );
-                        if held_fragment_epoch == record.epoch {
+                        // An answer in another form tells nothing about its
+                        // fragment, whatever epoch the seal has named.
+                        let undecodable = error.is::<UndecodableTail>();
+                        if undecodable || held_fragment_epoch == record.epoch {
                             inconclusive += 1;
                         }
                         continue;
@@ -5737,6 +5639,16 @@ impl NodeLogManager {
                 source.witness = false;
             }
             let copied_bytes: u64 = sources.iter().map(TailSource::copied_bytes).sum();
+            // Without a complete follower this disk decides, when the session ran
+            // on it. Then nobody has to come back.
+            let mut own_disk = None;
+            if may_have_fleet_acks && !record.ensemble.is_empty() && complete_witnesses == 0 {
+                own_disk = self.own_disk(dead, &mut beat).await?;
+                if own_disk.as_ref().is_some_and(|disk| disk.complete) {
+                    complete_witnesses += 1;
+                    unread = None;
+                }
+            }
             let members_ms = mono_ms().saturating_sub(pass_started);
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
             // credit, so this marker without a complete witness means that
@@ -5779,7 +5691,8 @@ impl NodeLogManager {
                     )
                 }
                 log_tier::FoldVerdict::DeclareLoss => {
-                    self.declare_epoch_loss(dead, &record, LossCause::Recovery)
+                    let rows = own_disk.as_ref().map_or(0, |disk| disk.rows());
+                    self.declare_epoch_loss(dead, &record, LossCause::Recovery, rows)
                         .await?;
                 }
             }
@@ -5916,6 +5829,10 @@ impl NodeLogManager {
             let has_witness = complete_witnesses > 0;
             let mut tail_parts = 0_u64;
             let mut witnessed = false;
+            if let Some(disk) = &own_disk {
+                fold.take_own_disk(disk).await?;
+                witnessed = disk.complete;
+            }
             let mut skipped = Vec::new();
             for mut source in sources {
                 if witnessed || has_witness && !source.witness {
@@ -6032,6 +5949,7 @@ impl NodeLogManager {
                     windows = window_count,
                     tail_parts,
                     copied_bytes,
+                    own_disk_rows = own_disk.map_or(0, |disk| disk.rows()),
                     gathered_bytes = fold.gathered_bytes,
                     spooled_bytes = fold.spooled_bytes,
                     bundles_ms,
@@ -7753,7 +7671,10 @@ impl NodeLogManager {
     /// How long a member that does not answer keeps a gather waiting, counted
     /// from the expiry of its lease.
     fn member_grace_ms(&self) -> u64 {
-        (self.ownership.lease_ttl_ms() * 3).max(20_000)
+        // It only ever waits longer: a shorter grace would give up rows for a
+        // follower that just starts again.
+        let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
+        grace_ms.max(self.follower_grace_ms)
     }
 
     /// Declare that `leader`'s log epoch `record.epoch` lost acknowledged
@@ -7767,6 +7688,7 @@ impl NodeLogManager {
         leader: &str,
         record: &log_tier::LogRecord,
         cause: LossCause,
+        own_disk_rows: usize,
     ) -> anyhow::Result<()> {
         let (cause, note) = match cause {
             LossCause::Recovery => (
@@ -7788,6 +7710,9 @@ impl NodeLogManager {
             "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
             "cause": cause,
             "note": note,
+            // Rows that this node took from its own disk. Nothing proves that
+            // they were the last ones.
+            "own_disk_rows": own_disk_rows,
         });
         let key = format!("log/{leader}.e{}.loss.json", record.epoch);
         if !self.create_loss_record(&key, &loss).await? {
@@ -7975,11 +7900,6 @@ impl NodeLogManager {
                 .await?;
             match read {
                 Ok(()) => {}
-                Err(error) if error.is::<LegacyTail>() => {
-                    warn!(cell, member, %error, "live-session fold cannot use a tail");
-                    undecided.push(member);
-                    continue;
-                }
                 Err(error) => {
                     let given_up = given_up && !member_answered(&error);
                     warn!(
@@ -8070,7 +7990,7 @@ impl NodeLogManager {
                     }
                     shipper.retire("a fold declares the loss of the log epoch");
                 }
-                self.declare_epoch_loss(&self.session, &record, LossCause::Fold)
+                self.declare_epoch_loss(&self.session, &record, LossCause::Fold, 0)
                     .await?;
             }
         }

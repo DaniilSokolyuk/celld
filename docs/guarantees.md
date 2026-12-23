@@ -236,11 +236,24 @@ Recovery has these limits:
   Another node, a node of another fleet, or a service that is not celld can
   answer at the address of a replaced follower. celld does not take that for an
   answer of the follower, which then counts as one that it cannot reach.
+- A node that starts again on its own disk needs no follower for the log of its
+  last session when only the process ended. Each write was in a file on that
+  disk before a follower got it, and the file stays until the layout of the
+  cell in the bucket has its rows. `session.json` in the data directory names
+  the session and the boot of the machine; when both are the same, recovery
+  takes the missing rows from the disk and records no loss. After a restart of
+  the machine, with a damaged or missing file, or on a disk that an older
+  release left, nothing proves that the rows are complete: recovery waits for
+  the followers as described below, then takes the rows that the disk has, up
+  to the first gap, and records the loss with their number (`own_disk_rows`).
+  Rows of a cell that another node, or a later epoch, has since are not
+  uploaded, and when the bucket lacks them the disk proves nothing.
 - Recovery gives up on a follower that it cannot reach three lease lifetimes (at
-  least 20 seconds) after the follower's lease expired. If the follower has no
-  lease record, the same time counts from the expiry of the dead node's own
-  lease. The node that recovers must also have asked the follower for as long,
-  every two seconds, and found it silent, because an outage of the store stops
+  least 20 seconds, and longer with `CELLD_FOLLOWER_GRACE_S`) after the
+  follower's lease expired. If the follower has no lease record, the same time
+  counts from the expiry of the dead node's own lease. The node that recovers
+  must also have asked the follower for as long, every two seconds, and found
+  it silent, because an outage of the store stops
   every node of the fleet. Time in which the store failed, in which another
   node recovered the log, or in which this node was down does not count, and a
   longer interval between two asks counts as five seconds. A node keeps this
@@ -253,8 +266,6 @@ Recovery has these limits:
   up.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
-- An older node's entries-only tail (`CLT1`) proves neither completeness nor
-  loss, so recovery or startup can stall during a mixed-version update.
 - A restore applies a cell's rows as one unbroken chain. If no bundle and no
   follower holds a row, recovery cannot restore the rows after it.
   [Rows past a missing one](#rows-past-a-missing-one) describes what happens to
@@ -289,8 +300,7 @@ normally a few seconds of writes, and after an outage of the store everything
 that was written in it. A transaction that is larger is a part of its own.
 Recovery waits at most 60 seconds for the first byte of a part and 10 seconds for
 the next ones. It asks for a part that is lost again for 30 seconds, and keeps
-the parts before it. A node from before the parts gets, or returns, the whole in
-one answer, and then both nodes hold it in memory.
+the parts before it.
 
 Recovery of a large dead node can take minutes. It first copies the tail of a
 follower to its own disk, unless that is the disk it lies on, because the
