@@ -223,9 +223,18 @@ Recovery has these limits:
 - Recovery gives up on a follower that it cannot reach three lease lifetimes (at
   least 20 seconds) after the follower's lease expired. If the follower has no
   lease record, the same time counts from the expiry of the dead node's own
-  lease. If no follower is left that can answer, recovery records a bounded loss
-  (`log/<session>.e<epoch>.loss.json`), and recovers what the bucket holds. A
-  follower whose lease record cannot be read is never given up.
+  lease. The node that recovers must also have asked the follower for as long,
+  every two seconds, and found it silent, because an outage of the store stops
+  every node of the fleet. Time in which the store failed, in which another
+  node recovered the log, or in which this node was down does not count, and a
+  longer interval between two asks counts as five seconds. A node keeps this
+  time for the log of its own predecessor in `follower-asks.json` on its disk,
+  so a restart goes on with it. While the store works, the wait therefore ends
+  about one such time after the first ask, or later if each ask takes more than
+  five seconds to fail. If no follower is left that can answer, recovery
+  records a bounded loss (`log/<session>.e<epoch>.loss.json`), and recovers what
+  the bucket holds. A follower whose lease record cannot be read is never given
+  up.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
 - An older node's entries-only tail (`CLT1`) proves neither completeness nor

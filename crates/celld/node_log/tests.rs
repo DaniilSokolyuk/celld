@@ -124,8 +124,8 @@ impl Fleet {
             self.transport.clone(),
             celld_logic::log_evict::EvictionPolicy::default(),
         );
-        // A process that has run for longer than any grace.
-        manager.started_ms = 0;
+        // A process that has asked every follower for longer than any grace.
+        manager.assumed_silence_ms = u64::MAX;
         manager
     }
 
@@ -250,10 +250,6 @@ impl Fleet {
     }
 }
 
-fn split_node(session: &str) -> &str {
-    session.split_once('/').unwrap().0
-}
-
 /// An LTX file that holds no page, which is enough for its name and header.
 fn row(min: u64, max: u64) -> Vec<u8> {
     celld_ltx::ltx::Header {
@@ -368,7 +364,7 @@ fn a_node_that_boots_gives_its_follower_a_grace_of_its_own() {
         fleet.bundle("n0/g1", "c", &[1, 2]).await;
 
         let mut booted = fleet.manager("n0/g2");
-        booted.started_ms = crate::ownership_store::now_ms();
+        booted.assumed_silence_ms = 0;
         let error = booted.recover_self().await.unwrap_err();
         assert!(
             error.to_string().contains("1 member(s) undecided"),
@@ -377,12 +373,94 @@ fn a_node_that_boots_gives_its_follower_a_grace_of_its_own() {
         assert!(!fleet.sealed("n0").await);
         assert_eq!(fleet.losses().await, [""; 0]);
 
-        // The follower never comes, and this process has waited for it.
-        booted.started_ms -= booted.member_grace_ms() + 1;
+        // The follower never comes, and this process has asked for it.
+        booted.assumed_silence_ms = booted.member_grace_ms();
         booted.recover_self().await.unwrap();
         assert!(fleet.sealed("n0").await);
         assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
         assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// After an outage every node is young, also one that recovers the log of
+/// another. Here `n0` and `n1` start later than `n2`, which sweeps dead
+/// sessions as soon as it runs.
+#[test]
+fn a_node_that_has_just_started_gives_up_on_no_follower_of_another() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        fleet.bundle("n0/g1", "c", &[1, 2]).await;
+
+        let mut sweeper = fleet.manager("n2/g1");
+        sweeper.assumed_silence_ms = 0;
+        let error = sweeper.ensure_recovered(Some("n0")).await.unwrap_err();
+        assert!(
+            error.to_string().contains("1 member(s) undecided"),
+            "{error:#}"
+        );
+        assert_eq!(fleet.losses().await, [""; 0]);
+
+        sweeper.assumed_silence_ms = sweeper.member_grace_ms();
+        sweeper.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
+    });
+}
+
+/// Only an interval between two asks in a row counts, and a long one counts as
+/// a short one. A follower that answers starts again.
+#[test]
+fn silence_counts_only_while_somebody_asks() {
+    let mut asks = FollowerAsks::new("n0/g1");
+    assert_eq!(asks.silent("n1", None, 1_000), 0);
+    assert_eq!(asks.silent("n1", Some(1_000), 3_000), 2_000);
+    assert_eq!(asks.silent("n1", Some(3_000), 90_000), FOLLOWER_ASK_GAP_MS);
+    // The pass before failed.
+    assert_eq!(asks.silent("n1", None, 95_000), 0);
+    assert_eq!(asks.silent_for("n1"), 2_000 + FOLLOWER_ASK_GAP_MS);
+    assert_eq!(asks.silent_for("n2"), 0);
+    asks.heard("n1");
+    assert_eq!(asks.silent_for("n1"), 0);
+}
+
+/// A store that fails between two asks breaks the interval, wherever the pass
+/// first needs it, for the own log and for that of another node.
+#[test]
+fn a_store_that_fails_between_two_asks_stops_the_count() {
+    run(async {
+        for node in ["n0/g2", "n2/g1"] {
+            let fleet = Fleet::new();
+            fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+            fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+            let mut manager = fleet.manager(node);
+            manager.assumed_silence_ms = 0;
+            let ask = || async {
+                let asked = match node {
+                    "n0/g2" => manager.recover_self().await,
+                    _ => manager.ensure_recovered(Some("n0")).await,
+                };
+                asked.unwrap_err();
+                manager.silence_counted_ms()
+            };
+            let pause = || crate::asyncrt::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(ask().await, 0);
+            pause().await;
+            let counted = ask().await;
+            assert!(counted >= 50, "{counted}");
+
+            let (record, _) = fleet.bucket.get(&lease_key("n0")).await.unwrap().unwrap();
+            let broken = b"not json".to_vec();
+            fleet.bucket.put(&lease_key("n0"), broken).await.unwrap();
+            assert_eq!(ask().await, counted);
+            let record = record.to_vec();
+            fleet.bucket.put(&lease_key("n0"), record).await.unwrap();
+            pause().await;
+            assert_eq!(ask().await, counted, "{node}");
+            pause().await;
+            assert!(ask().await > counted, "{node}");
+            assert_eq!(fleet.losses().await, [""; 0]);
+        }
     });
 }
 
