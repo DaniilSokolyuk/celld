@@ -1331,7 +1331,6 @@ impl RuntimeManager {
                 return Err(error);
             }
         };
-        (self.alarm_observer)(cell.clone(), alarm);
         let startup_us = startup_timing.emit("ready", "");
 
         {
@@ -1354,6 +1353,10 @@ impl RuntimeManager {
                     }),
                 },
             );
+            // Under the lock and after the insert, as `alarm_reporter` does it:
+            // the maintenance of the wake entry reads the alarm back from here,
+            // and for a cell that is not here yet it does nothing.
+            (self.alarm_observer)(cell, alarm);
             Ok((placed_in, generation.id))
         }
     }
