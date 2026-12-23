@@ -1,0 +1,397 @@
+//! A cell's alarm against the ways the cell leaves this node: an eviction, and
+//! a move to another node.
+
+use celld_logic::pressure::PressureConfig;
+use celld_logic::wake::AlarmSnapshot;
+use celld_logic::{
+    on_event, AdoptedCell, CasOutcome, Config, Effect, Event, Failure, OwnershipOnEvict, Phase,
+    RestoreOutcome, RestoredAlarm, State, Timer, WakeHintScope,
+};
+use std::collections::VecDeque;
+
+const WALL_MS: u64 = 1_800_000_000_000;
+const HOUR_MS: u64 = 3_600_000;
+const CELL: &str = "cell";
+
+fn config() -> Config {
+    Config {
+        max_resident: 64,
+        max_activations: 64,
+        max_evictions: 4,
+        max_releases: 4,
+        max_outbound_websockets: 1,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        require_node_lease: false,
+        peer_protocol: 1,
+        operation_deadline_ms: Some(15_000),
+        owner_log_recovery_backoff_ms: 1_000,
+        owner_log_recovery_attempts: 1,
+        alarm_resident_ms: 0,
+        idle_evict_ms: None,
+        pressure: PressureConfig::default(),
+    }
+}
+
+/// Apply `event` and answer what it leads to with success, but for the effects
+/// that `hold` names. Returns every effect.
+fn settle(state: &mut State, event: Event, hold: fn(&Effect) -> bool) -> Vec<Effect> {
+    let mut seen = Vec::new();
+    let mut events = VecDeque::from([event]);
+    while let Some(event) = events.pop_front() {
+        let effects = on_event(state, event);
+        state.validate().unwrap();
+        for effect in effects {
+            seen.push(effect.clone());
+            if hold(&effect) {
+                continue;
+            }
+            events.extend(match effect {
+                Effect::ReadOwner { op, .. } => Some(Event::OwnerRead {
+                    op,
+                    now_ms: WALL_MS,
+                    result: Ok(None),
+                }),
+                Effect::CasOwner { op, .. } => Some(Event::OwnerCasCompleted {
+                    op,
+                    result: Ok(CasOutcome::Applied),
+                }),
+                Effect::Restore { op, .. } => Some(Event::RestoreCompleted {
+                    op,
+                    result: Ok(RestoreOutcome {
+                        restored: false,
+                        alarm: None,
+                    }),
+                }),
+                Effect::StartRuntime { op, .. } => Some(Event::RuntimeStarted {
+                    op,
+                    isolate: None,
+                    generation: 0,
+                    result: Ok(()),
+                }),
+                Effect::Publish { op, .. } => Some(Event::Published { op, result: Ok(()) }),
+                Effect::Complete { request, result } => {
+                    result.expect("the request is served");
+                    Some(Event::ActivityFinished { request })
+                }
+                Effect::EnsureDurable { op, .. } => {
+                    Some(Event::DurabilityChecked { op, result: Ok(()) })
+                }
+                Effect::StopRuntime { op, .. } => Some(Event::RuntimeStopped { op }),
+                _ => None,
+            });
+        }
+    }
+    seen
+}
+
+fn nothing(_: &Effect) -> bool {
+    false
+}
+
+/// A node with one resident cell.
+fn node() -> State {
+    let mut state = State::new("node", config());
+    settle(
+        &mut state,
+        Event::RequestAt {
+            request: 1,
+            cell: CELL.into(),
+            now_mono_ms: 1,
+        },
+        nothing,
+    );
+    assert!(matches!(state.phase(CELL), Some(Phase::Resident { .. })));
+    state
+}
+
+fn observed(in_ms: u64, covered: bool) -> Event {
+    Event::AlarmObserved {
+        cell: CELL.into(),
+        alarm: AlarmSnapshot::without_wake(Some((WALL_MS + in_ms) as i64)),
+        covered,
+        now_ms: WALL_MS,
+        now_mono_ms: 10,
+    }
+}
+
+/// The alarm timer that the effects armed last.
+fn alarm_timer(effects: &[Effect]) -> Timer {
+    let timer = effects.iter().rev().find_map(|effect| match effect {
+        Effect::ScheduleTimer {
+            timer: timer @ Timer::CellAlarm { .. },
+            ..
+        } => Some(timer.clone()),
+        _ => None,
+    });
+    timer.expect("the alarm has a timer")
+}
+
+fn due(timer: Timer, in_ms: u64) -> Event {
+    Event::TimerFired {
+        timer,
+        now_ms: WALL_MS + in_ms,
+        now_mono_ms: 10 + in_ms,
+    }
+}
+
+fn starts_activation(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::ReadOwner { .. }))
+}
+
+/// Report an alarm while an eviction proves the cell. Returns whether the
+/// eviction still ends.
+fn evicts_past_a_report(in_ms: u64, covered: bool) -> bool {
+    let mut state = node();
+    settle(&mut state, observed(2 * HOUR_MS, true), nothing);
+    let evict = Event::Evict { cell: CELL.into() };
+    let effects = settle(&mut state, evict, |effect| {
+        matches!(effect, Effect::EnsureDurable { .. })
+    });
+    let proof = effects.iter().find_map(|effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    settle(&mut state, observed(in_ms, covered), nothing);
+    let proved = Event::DurabilityChecked {
+        op: proof.expect("the eviction proves the cell"),
+        result: Ok(()),
+    };
+    settle(&mut state, proved, nothing);
+    matches!(state.phase(CELL), Some(Phase::Dormant { .. }))
+}
+
+#[test]
+fn a_report_that_only_confirms_the_alarm_does_not_cancel_an_eviction() {
+    assert!(evicts_past_a_report(2 * HOUR_MS, true));
+}
+
+#[test]
+fn a_new_alarm_or_a_lost_entry_cancels_an_eviction() {
+    assert!(!evicts_past_a_report(3 * HOUR_MS, true));
+    assert!(!evicts_past_a_report(2 * HOUR_MS, false));
+}
+
+#[test]
+fn a_failed_alarm_does_not_cover_the_one_that_its_handler_set() {
+    let mut state = node();
+    let armed = settle(&mut state, observed(1_000, true), nothing);
+    let fired = settle(&mut state, due(alarm_timer(&armed), 1_000), nothing);
+    let (op, epoch) = fired
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::FireAlarm { op, epoch, .. } => Some((*op, *epoch)),
+            _ => None,
+        })
+        .expect("the alarm fires");
+    // The handler sets another alarm, whose entry is not written yet.
+    settle(&mut state, observed(HOUR_MS, false), nothing);
+    settle(
+        &mut state,
+        Event::AlarmFinished {
+            op,
+            cell: CELL.into(),
+            epoch,
+            now_ms: WALL_MS + 2_000,
+            now_mono_ms: 2_010,
+            result: Err(Failure::Definite),
+        },
+        nothing,
+    );
+    // A node that stops, or sheds under pressure, does not keep a cell because
+    // its alarm is near.
+    settle(&mut state, Event::ReleaseAll, nothing);
+    assert!(
+        matches!(state.phase(CELL), Some(Phase::Resident { .. })),
+        "{:?}",
+        state.phase(CELL)
+    );
+    // It leaves once the entry of the new alarm is there.
+    settle(&mut state, observed(HOUR_MS, true), nothing);
+    assert!(!matches!(state.phase(CELL), Some(Phase::Resident { .. })));
+}
+
+/// The deadline of an operation says nothing about a handler that runs.
+#[test]
+fn an_alarm_that_runs_has_no_operation_deadline() {
+    let mut state = node();
+    let armed = settle(&mut state, observed(1_000, true), nothing);
+    let fired = settle(&mut state, due(alarm_timer(&armed), 1_000), nothing);
+    assert!(fired
+        .iter()
+        .any(|effect| matches!(effect, Effect::FireAlarm { .. })));
+    for effect in fired {
+        if let Effect::ScheduleTimer { timer, at_mono_ms } = effect {
+            let effects = settle(&mut state, due(timer, at_mono_ms), nothing);
+            assert!(effects.is_empty(), "{effects:?}");
+        }
+    }
+}
+
+/// A dormant cell with an alarm, whose record a move is giving to another node.
+/// Returns the alarm's timer and the operation of the release.
+fn moving() -> (State, Timer, u64) {
+    let mut state = node();
+    let armed = settle(&mut state, observed(HOUR_MS, true), nothing);
+    settle(&mut state, Event::Evict { cell: CELL.into() }, nothing);
+    let effects = settle(&mut state, Event::Rebalance { cells: 1 }, nothing);
+    let release = effects.iter().find_map(|effect| match effect {
+        Effect::ReleaseOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    let release = release.expect("the move releases the record");
+    (state, alarm_timer(&armed), release)
+}
+
+fn hint(scope: WakeHintScope) -> Event {
+    Event::WakeHint {
+        cell: CELL.into(),
+        entry_ms: (WALL_MS + HOUR_MS) as i64,
+        scope,
+    }
+}
+
+/// An alarm that comes due inside a move waits for its end, as a request does.
+/// The late reply of the release otherwise lands on the activation.
+#[test]
+fn an_alarm_waits_for_the_move_of_its_cell() {
+    let wakes: [fn(Timer) -> Event; 3] = [
+        |timer| due(timer, HOUR_MS),
+        |_| hint(WakeHintScope::Owned),
+        |_| hint(WakeHintScope::Fleet),
+    ];
+    for wake in wakes {
+        // The record leaves, but no node takes it.
+        let (mut state, timer, op) = moving();
+        let effects = settle(&mut state, wake(timer), nothing);
+        assert!(!starts_activation(&effects), "{effects:?}");
+        let released = Event::OwnerReleased {
+            op,
+            result: Ok(CasOutcome::Applied),
+        };
+        let effects = settle(&mut state, released, nothing);
+        let adopt = effects.iter().find_map(|effect| match effect {
+            Effect::AdoptReleased { op, .. } => Some(*op),
+            _ => None,
+        });
+        let failed = Event::SuccessorAdopted {
+            op: adopt.expect("a peer is asked to take the cell"),
+            result: Err(Failure::Definite),
+        };
+        let effects = settle(&mut state, failed, nothing);
+        assert!(starts_activation(&effects), "{effects:?}");
+
+        // The record does not leave.
+        let (mut state, timer, op) = moving();
+        settle(&mut state, wake(timer), nothing);
+        let failed = Event::OwnerReleased {
+            op,
+            result: Err(Failure::Definite),
+        };
+        let effects = settle(&mut state, failed, nothing);
+        assert!(starts_activation(&effects), "{effects:?}");
+    }
+}
+
+/// The node that gave a cell away has no alarm to fire for it.
+#[test]
+fn a_moved_cell_leaves_no_alarm_behind() {
+    let (mut state, timer, op) = moving();
+    let released = Event::OwnerReleased {
+        op,
+        result: Ok(CasOutcome::Applied),
+    };
+    let effects = settle(&mut state, released, nothing);
+    let adopt = effects.iter().find_map(|effect| match effect {
+        Effect::AdoptReleased { op, .. } => Some(*op),
+        _ => None,
+    });
+    let adopted = Event::SuccessorAdopted {
+        op: adopt.expect("a peer is asked to take the cell"),
+        result: Ok(AdoptedCell {
+            node: "peer".into(),
+            addr: "peer:1".into(),
+            epoch: 2,
+            peer_protocol: 1,
+        }),
+    };
+    settle(&mut state, adopted, nothing);
+    assert!(matches!(state.phase(CELL), Some(Phase::Remote { .. })));
+    let effects = settle(&mut state, due(timer, HOUR_MS), nothing);
+    assert!(effects.is_empty(), "{effects:?}");
+}
+
+/// A runtime can fail to start for good, as when a deployment has dropped the
+/// class. The alarm that is due must not claim the cell again at once.
+#[test]
+fn a_due_alarm_of_a_cell_that_cannot_start_waits_a_minute() {
+    let starts = |effect: &Effect| matches!(effect, Effect::StartRuntime { .. });
+    let mut state = State::new("node", config());
+    let request = Event::RequestAt {
+        request: 1,
+        cell: CELL.into(),
+        now_mono_ms: 1,
+    };
+    let effects = settle(&mut state, request, |effect| {
+        matches!(effect, Effect::Restore { .. })
+    });
+    let op = effects.iter().find_map(|effect| match effect {
+        Effect::Restore { op, .. } => Some(*op),
+        _ => None,
+    });
+    let restored = Event::RestoreCompleted {
+        op: op.expect("the cell is restored"),
+        result: Ok(RestoreOutcome {
+            restored: true,
+            alarm: Some(RestoredAlarm {
+                at_ms: WALL_MS as i64,
+                covered: true,
+            }),
+        }),
+    };
+    let effects = settle(&mut state, restored, starts);
+    let early = alarm_timer(&effects);
+    let op = effects.iter().find_map(|effect| match effect {
+        Effect::StartRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+    let failed = Event::RuntimeStarted {
+        op: op.expect("the cell starts"),
+        isolate: None,
+        generation: 0,
+        result: Err(Failure::Definite),
+    };
+    let mut effects = on_event(&mut state, failed);
+    let stop = effects.iter().find_map(|effect| match effect {
+        Effect::StopRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+    let stopped = Event::RuntimeStopped {
+        op: stop.expect("the failed start is cleaned up"),
+    };
+    effects.extend(on_event(&mut state, stopped));
+    assert!(matches!(state.phase(CELL), Some(Phase::Dormant { .. })));
+
+    assert!(!starts_activation(&settle(
+        &mut state,
+        due(early, 0),
+        starts
+    )));
+    let (timer, at_mono_ms) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ScheduleTimer {
+                timer: timer @ Timer::CellAlarm { .. },
+                at_mono_ms,
+            } => Some((timer.clone(), *at_mono_ms)),
+            _ => None,
+        })
+        .expect("the alarm is not forgotten");
+    assert!(at_mono_ms >= 60_000, "{at_mono_ms}");
+    assert!(starts_activation(&settle(
+        &mut state,
+        due(timer, at_mono_ms),
+        starts
+    )));
+}

@@ -4300,6 +4300,11 @@ impl Actor {
                     );
                 }
             }
+            Effect::AbortAlarm { op, cell } => {
+                if let Some(runtime) = &self.host {
+                    runtime.abort_alarm(&cell, op);
+                }
+            }
             Effect::FireAlarm {
                 op,
                 cell,
