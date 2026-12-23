@@ -1145,6 +1145,7 @@ async fn dead_leader(root: &Path, env: &[(&str, &str)]) -> (Store, Node, Vec<usi
     let start = |name| Node::start_with(root, name, env);
     let (first, second) = tokio::join!(start("first"), start("second"));
     first.wait_for("fleet acks enabled").await;
+    second.wait_for("fleet acks enabled").await;
     let promised = promise_through_the_log(&store, &first).await;
     first.kill().await;
     store.accept_rows();
@@ -1333,9 +1334,10 @@ async fn follower_stopped_during_its_start(
 ) -> (Store, Vec<usize>, String, Duration) {
     let (store, second, promised) = dead_leader(root, &POD).await;
     second.kill().await;
+    // The start waits until this lease is over.
+    store.end_lease("second", 8_000);
     let (child, log) = Node::spawn(root, "second", env);
     logged_within(&log, "host_runtime", 30).await;
-    // It waits until its own lease and that of the leader are over.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!log.lock().unwrap().contains("celld listening on "));
     let (log, took) = stop_starting_pod(root, "second", child, &log).await;
@@ -1433,14 +1435,18 @@ fn a_pod_that_stops_during_its_start_does_not_wait_for_a_leader_that_lives() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        let _store = deploy(root).await;
+        let store = deploy(root).await;
         let start = |name| Node::start_with(root, name, &POD);
         let (first, second) = tokio::join!(start("first"), start("second"));
         first.wait_for("fleet acks enabled").await;
+        // Without an open log of its own, its next start waits for nothing.
+        second.wait_for("fleet acks enabled").await;
         for cell in 0..CELLS {
             assert_eq!(first.get(&format!("/{cell}?put=a")).await.unwrap().0, 200);
         }
         second.kill().await;
+        // The start waits until this lease is over.
+        store.end_lease("second", 8_000);
         let (child, log) = Node::spawn(root, "second", &POD);
         logged_within(&log, "host_runtime", 30).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
