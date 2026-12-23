@@ -232,6 +232,18 @@ where
     }
 }
 
+/// Run a synchronous operation on this thread, while another thread goes on
+/// with the other tasks of this Tokio worker.
+///
+/// The operation can borrow from its caller. A current-thread runtime has no
+/// worker to hand over.
+pub(crate) fn in_place<T>(operation: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::current().runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::CurrentThread => operation(),
+        _ => tokio::task::block_in_place(operation),
+    }
+}
+
 pub fn block_on<F>(future: F) -> F::Output
 where
     F: Future + Send + 'static,

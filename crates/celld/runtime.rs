@@ -3651,7 +3651,11 @@ async fn drive_cell_inner(
         span.parent_remote = parent.map(|_| false);
         crate::telemetry::record(span);
     }
-    slot.turn(|worker| worker.turn_abandon_input_gates(&entry))
+    // In the lane of this cell and not in the one that all cells share. The
+    // request counts against the limit of its cell until this turn has run. When
+    // the answer leaves before it, the client's next request is already here, and
+    // a shared lane would take one closing turn for one new request of each cell.
+    slot.turn_cell(&scope, |worker| worker.turn_abandon_input_gates(&entry))
         .await;
     entry.abandon();
     alarm_write

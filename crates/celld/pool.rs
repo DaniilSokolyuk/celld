@@ -18,6 +18,11 @@
 //! first, so that blocking lock is uncontended by construction. A `lock()`
 //! reached without the permit would park a tokio worker on V8, which is the
 //! one thing this runtime refuses to do.
+//!
+//! **Turns never hold the last worker.** A turn runs JavaScript and SQL
+//! synchronously, and one statement can take minutes. The same workers accept
+//! connections, answer the health check and take the log appends of the other
+//! nodes, so [`RunningTurns`] keeps one of them out of every turn.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -54,6 +59,111 @@ fn next_heap_id() -> HeapId {
         })
         .expect("V8 heap identity space exhausted");
     HeapId::new(value)
+}
+
+/// How many turns run at the same time, on all isolates of the node.
+struct RunningTurns {
+    /// One permit for each worker that a turn can hold. A turn that waits for a
+    /// permit waits as a task and holds no worker.
+    workers: tokio::sync::Semaphore,
+    /// The turns beyond these. Each runs on a thread of its own, so this bounds
+    /// the memory of the threads. Tokio's blocking pool, which supplies them
+    /// and also does the other blocking work, has 512.
+    beyond: tokio::sync::Semaphore,
+    /// When a turn last took or returned one of `workers`.
+    changed_ms: AtomicU64,
+}
+
+static RUNNING_TURNS: std::sync::LazyLock<RunningTurns> = std::sync::LazyLock::new(|| {
+    let workers = tokio::runtime::Handle::current().metrics().num_workers();
+    RunningTurns {
+        workers: tokio::sync::Semaphore::new(running_turns(workers)),
+        beyond: tokio::sync::Semaphore::new(64),
+        changed_ms: AtomicU64::new(0),
+    }
+});
+
+/// The right of one turn to run.
+struct RunningTurn {
+    turns: &'static RunningTurns,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+    beyond: bool,
+}
+
+impl RunningTurns {
+    /// When no permit has changed hands for this long while a turn waits, long
+    /// turns hold all of them. A container whose CPU quota is used up stands
+    /// still for less than 100 ms at a time, so short turns do not look so.
+    const STALL_MS: u64 = 250;
+
+    async fn acquire(&'static self) -> RunningTurn {
+        const OPEN: &str = "the permits of the turns are never closed";
+        let running = |permit, beyond| {
+            let turn = RunningTurn {
+                turns: self,
+                _permit: permit,
+                beyond,
+            };
+            turn.changed();
+            turn
+        };
+        if let Ok(permit) = self.workers.try_acquire() {
+            return running(permit, false);
+        }
+        let mut permit = std::pin::pin!(self.workers.acquire());
+        loop {
+            let changed_ms = self.changed_ms.load(Ordering::Relaxed);
+            let deadline_ms = changed_ms + Self::STALL_MS;
+            match crate::asyncrt::timeout_at(deadline_ms, &mut permit).await {
+                Ok(permit) => return running(permit.expect(OPEN), false),
+                Err(_) if self.changed_ms.load(Ordering::Relaxed) == changed_ms => {
+                    return running(self.beyond.acquire().await.expect(OPEN), true);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+impl RunningTurn {
+    fn changed(&self) {
+        if !self.beyond {
+            let now_ms = crate::asyncrt::mono_ms();
+            self.turns.changed_ms.store(now_ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Taking the last worker would stop the node, so a turn beyond the
+    /// permits hands its worker over. The other turns do not: a change of
+    /// threads costs more than a short turn.
+    fn run<T>(&self, turn: impl FnOnce() -> T) -> T {
+        match self.beyond {
+            true => crate::asyncrt::in_place(turn),
+            false => turn(),
+        }
+    }
+}
+
+impl Drop for RunningTurn {
+    fn drop(&mut self) {
+        self.changed();
+    }
+}
+
+/// The production runtime has the workers of [`host_workers`]. A test can have
+/// a single one.
+fn running_turns(workers: usize) -> usize {
+    workers.saturating_sub(1).max(1)
+}
+
+/// The Tokio workers of a node: those that run turns, and one that never does.
+///
+/// `CELLD_TOKIO_THREADS` sets the first number, which is otherwise the CPU
+/// count, and that is one in a container with less than one CPU. A higher one
+/// would make each request there dearer, because its tasks then change threads
+/// more often, and long turns do not need it.
+pub fn host_workers(configured: Option<usize>, cpus: usize) -> usize {
+    configured.unwrap_or(cpus).saturating_add(1)
 }
 
 /// Bound the producer replies that can wait for one Queue's shared commit and
@@ -290,11 +400,16 @@ impl Slot {
             TurnLane::Stateless => "stateless".to_string(),
             TurnLane::Cell(scope) => scope,
         });
-        let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
-        let result = f(worker);
-        worker.record_heap_use();
-        CURRENT_SLOT.set(previous);
-        result
+        // Taken last, and no await follows, so a permit is held only by a turn
+        // that runs.
+        let running = RUNNING_TURNS.acquire().await;
+        running.run(|| {
+            let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
+            let result = f(worker);
+            worker.record_heap_use();
+            CURRENT_SLOT.set(previous);
+            result
+        })
     }
 
     /// Reserve one event through its complete lifetime, including the reply
@@ -979,6 +1094,21 @@ const _: fn() = || {
     assert_send_sync::<Slot>();
     assert_send_sync::<Affiliation>();
 };
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn a_node_of_any_size_keeps_a_worker_out_of_its_turns() {
+        for turns in [1, 2, 64] {
+            for workers in [host_workers(None, turns), host_workers(Some(turns), 8)] {
+                assert_eq!(running_turns(workers), turns);
+                assert!(workers > turns);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod turn_scheduler_tests {
