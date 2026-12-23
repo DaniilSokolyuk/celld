@@ -35,6 +35,9 @@ const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
 export class Log extends DurableObject {
+  hold(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
   note(line) {
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS log (line TEXT)");
     if (line) this.ctx.storage.sql.exec("INSERT INTO log VALUES (?)", line);
@@ -46,9 +49,11 @@ const log = (env) => env.LOG.get(env.LOG.idFromName("log"));
 
 export default {
   async fetch(request, env) {
+    if (new URL(request.url).pathname === "/hold") await log(env).hold(15_000);
     return new Response((await log(env).note()).join());
   },
   async scheduled(controller, env) {
+    console.log("the schedule runs");
     const lines = await log(env).note("start " + controller.scheduledTime);
     if (lines.filter((line) => line.startsWith("start")).length <= LONG_RUNS) {
       // Work that is never quiet: something ends in each millisecond.
@@ -411,5 +416,39 @@ fn a_renamed_script_runs_a_cron_once() {
         let lines = node.lines(2, 5).await;
         let runs = lines.iter().filter(|line| time(line) == at).count();
         assert_eq!(runs, 2, "{lines:?}");
+    });
+}
+
+/// Nothing else arms a schedule that is new, so a node that cannot reach the
+/// cell at first has to go on.
+#[test]
+fn a_new_schedule_is_armed_however_long_the_node_is_full() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let without = CONFIG.replace(r#""* * * * *""#, "");
+        deploy_with(root.path(), &without, 0, 0).await;
+        let env = [
+            ("CELLD_DEPLOY_POLL_S", "1"),
+            ("CELLD_MAX_RESIDENT_CELLS", "1"),
+            ("CELLD_OPERATION_DEADLINE_MS", "500"),
+        ];
+        let node = Node::start(root.path(), "node", &env).await;
+        let full = async {
+            assert_eq!(node.get("/hold").await.unwrap().0, 200);
+        };
+        let deployed = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            deploy(root.path()).await;
+        };
+        tokio::join!(full, deployed);
+        let started = Instant::now();
+        while !node.log.lock().unwrap().contains("the schedule runs") {
+            assert!(
+                started.elapsed() < Duration::from_secs(100),
+                "{}",
+                node.log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     });
 }
