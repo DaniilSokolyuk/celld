@@ -118,8 +118,14 @@ export class Cell extends DurableObject {
       case "/cell/lazy":
         this.ready ??= io(kind, this.env, upstream, 500);
         return new Response(await this.ready);
+      // The turns until now, and those until the client left.
       case "/cell/forever":
-        for (this.state = 0; ; this.state++) await sleep(1);
+        this.left = "never";
+        request.signal.addEventListener("abort", () => { this.left = this.turns; });
+        for (this.turns = 1; ; this.turns++) {
+          this.state = `${this.turns} ${this.left}`;
+          await sleep(1);
+        }
     }
     return new Response("not found", { status: 404 });
   }
@@ -299,7 +305,7 @@ impl Node {
     /// Wait until no isolate holds a request. One that never ends keeps its
     /// deployment generation loaded.
     fn wait_for_no_requests(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let mut stream = TcpStream::connect(&self.internal).unwrap();
             write!(
@@ -466,19 +472,35 @@ fn an_object_keeps_the_io_of_a_cancelled_request() {
     node.wait_for_no_requests();
 }
 
-/// A cancelled handler that never ends must not outlive the handler budget.
+/// A cancelled handler that never ends must not outlive the handler budget. It
+/// runs on when its client leaves, and the object answers others all the time.
 #[test]
 fn a_cancelled_handler_ends_at_its_budget() {
-    let node = Node::start(&[("CELLD_HANDLER_BUDGET_S", "2")]);
+    let node = Node::start(&[("CELLD_HANDLER_BUDGET_S", "5")]);
+    let state = || {
+        let answer = node.get("/cell/state?cell=one");
+        let numbers = answer.split_once(' ');
+        let numbers = numbers.map(|(turns, left)| (turns.parse::<u64>(), left.parse::<u64>().ok()));
+        match numbers {
+            Some((Ok(turns), left)) => Some((turns, left)),
+            _ if answer == "idle" => None,
+            _ => panic!("the object answered {answer:?}"),
+        }
+    };
+    // A client that leaves before the handler begins has asked for nothing.
     let cancelled = node.send("/cell/forever?cell=one");
-    std::thread::sleep(Duration::from_millis(200));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state().is_none() {
+        assert!(Instant::now() < deadline, "the handler does not begin");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(cancelled);
-    std::thread::sleep(Duration::from_millis(200));
-    let turns = || node.get("/cell/state?cell=one").parse::<u32>().unwrap();
-    let seen = turns();
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(turns() > seen, "the handler stopped at {seen}");
     node.wait_for_no_requests();
+    let (turns, left) = state().expect("the object is not reset");
+    let left = left.expect("the budget ended the handler before its client left");
+    assert!(turns > left, "the handler stopped at {left}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(state().unwrap().0, turns, "the handler still runs");
 }
 
 /// denoland/celld#317: the client that started stateless shared work left.
