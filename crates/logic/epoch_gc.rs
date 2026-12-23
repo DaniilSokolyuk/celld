@@ -61,6 +61,27 @@ pub struct Plan {
     pub delete: Vec<Epoch>,
 }
 
+/// The least grace of an epoch above the base. A fold that started before can still
+/// arrive and name it, and the clock of the node can run ahead of the store's.
+pub const REPLACED_GRACE_MS: u64 = 60 * 60 * 1000;
+
+/// How old an epoch must be that no restore reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grace {
+    pub below_ms: u64,
+    /// The least above the base: [`REPLACED_GRACE_MS`], less in a test.
+    pub replaced_ms: u64,
+}
+
+impl Grace {
+    pub fn new(grace_ms: u64) -> Self {
+        Self {
+            below_ms: grace_ms,
+            replaced_ms: REPLACED_GRACE_MS,
+        }
+    }
+}
+
 /// Plans one stream's epoch GC, or `None` when nothing may be decided yet.
 ///
 /// `chain` holds the restore chain's epochs, oldest first. `recorded` is the
@@ -73,7 +94,7 @@ pub struct Plan {
 /// the new base would remove objects the fill still reads. An epoch is deleted
 /// only when it is not in the chain, is neither the owner's epoch nor the one
 /// before it, and both its newest object and its successor are at least
-/// `grace_ms` old. Its own age says nothing: a cell that was idle for a month
+/// as old as `grace` says. Its own age says nothing: a cell that was idle for a month
 /// can have been superseded a second ago, by a `celld cell restore` that only
 /// this epoch can undo. The previous-epoch rule is a margin against a lagging
 /// listing, not the safety argument.
@@ -84,7 +105,7 @@ pub fn plan(
     recorded: Option<Mark>,
     pinned_reads: bool,
     now_ms: u64,
-    grace_ms: u64,
+    grace: Grace,
 ) -> Option<Plan> {
     if pinned_reads || chain.last() != Some(&own_epoch) {
         return None;
@@ -99,7 +120,13 @@ pub fn plan(
     let delete: Vec<Epoch> = listed
         .iter()
         .filter(|l| !chain.contains(&l.epoch) && l.epoch + 1 < own_epoch)
-        .filter(|l| now_ms.saturating_sub(l.newest_ms.max(l.superseded_ms)) >= grace_ms)
+        .filter(|l| {
+            let grace_ms = match l.epoch > base {
+                true => grace.below_ms.max(grace.replaced_ms),
+                false => grace.below_ms,
+            };
+            now_ms.saturating_sub(l.newest_ms.max(l.superseded_ms)) >= grace_ms
+        })
         .map(|l| l.epoch)
         .collect();
     let above = delete.iter().filter(|epoch| **epoch > base).max();

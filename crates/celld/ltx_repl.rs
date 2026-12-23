@@ -1537,6 +1537,8 @@ pub struct LtxRepl {
     /// turning it on is the operator's decision, not a side effect of an
     /// upgrade.
     epoch_gc_grace_ms: Option<u64>,
+    /// [`celld_logic::epoch_gc::REPLACED_GRACE_MS`], less in a test.
+    replaced_grace_ms: AtomicU64,
     /// The cell's checkpoint threshold: `DEFAULT_TRUNCATE_PAGES` unless
     /// `CELLD_LTX_TRUNCATE_PAGES` overrides it. 0 leaves the threshold of `Db`, 1000
     /// pages, and disables truncation. Queue cells always have that.
@@ -1822,6 +1824,7 @@ impl LtxRepl {
                 config.memory_bytes,
             )),
             whole_image_bytes: AtomicU64::new(chain_end::WHOLE_IMAGE_BYTES),
+            replaced_grace_ms: AtomicU64::new(celld_logic::epoch_gc::REPLACED_GRACE_MS),
             fold_turn: Arc::new(Semaphore::new(1)),
             scratch_budget: Arc::new(crate::node_log::scratch::Budget::from_env()),
             chain_folds: Arc::default(),
@@ -2371,7 +2374,10 @@ impl LtxRepl {
             self.retired_mark(cell).await,
             pinned_reads,
             now_ms,
-            grace_ms,
+            celld_logic::epoch_gc::Grace {
+                below_ms: grace_ms,
+                replaced_ms: self.replaced_grace_ms.load(Ordering::Relaxed),
+            },
         ) else {
             return Ok(None);
         };

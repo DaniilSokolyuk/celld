@@ -62,47 +62,45 @@ impl<C: ReplicaClient> EpochChain<C> {
 
     /// The chain as it was after `last` of the newest epoch. A file that joins `last` to
     /// a later transaction came later, and what it joined is still there.
-    pub async fn build_until(mut epochs: Vec<(u64, C)>, last: TXID) -> Result<Self> {
-        let mut spans: Vec<Span<C>> = Vec::new();
-        // The epoch the last span continued, when its marker names one.
-        let mut source = None;
-        while let Some((epoch, client)) = epochs.pop() {
-            if source.is_some_and(|source| source != epoch) {
-                continue;
-            }
-            let mut levels = list_levels(&client).await?;
-            if spans.is_empty() {
-                for files in &mut levels {
-                    files.retain(|f| f.max_txid <= last);
-                }
-            }
-            if let Some(above) = spans.last() {
-                // Clip to the txids before the continuation's first, then
-                // the link must end at the cut.
-                for files in &mut levels {
-                    files.retain(|f| f.max_txid < above.lo);
-                }
-                let ends = levels.iter().flatten().map(|f| f.max_txid).max();
-                if ends != Some(TXID(above.lo.0 - 1)) {
-                    continue;
-                }
-            }
-            let Some(lo) = levels.iter().flatten().map(|f| f.min_txid).min() else {
-                continue;
-            };
-            source = match lo {
-                TXID(1) => None,
-                _ => source_of(&client, &levels, lo).await?,
-            };
-            spans.push(Span {
+    ///
+    /// Such a file can also arrive late, when the epoch that it names is gone already.
+    /// The files that it joined are the chain then, and it is left out.
+    pub async fn build_until(epochs: Vec<(u64, C)>, last: TXID) -> Result<Self> {
+        let mut listed: Vec<Listed<C>> = epochs
+            .into_iter()
+            .map(|(epoch, client)| Listed {
                 epoch,
                 client,
-                lo,
-                levels,
+                levels: None,
+            })
+            .collect();
+        loop {
+            let spans = walk(&mut listed, last).await?;
+            let whole = spans.last().is_some_and(|span| span.lo == TXID(1));
+            // The lowest file that names an epoch which does not lead to the base.
+            let astray = spans
+                .iter()
+                .rev()
+                .find_map(|span| Some((span.at, span.joined?)));
+            let Some((at, (level, first))) = astray.filter(|_| !whole) else {
+                return Self::of(spans, listed);
+            };
+            let levels = listed[at].levels.as_mut().expect("the walk has listed it");
+            levels[level].retain(|file| file.min_txid != first);
+        }
+    }
+
+    fn of(walked: Vec<Walked>, mut listed: Vec<Listed<C>>) -> Result<Self> {
+        let mut spans = Vec::with_capacity(walked.len());
+        // Each step of the walk went further down.
+        for span in walked {
+            let epoch = listed.drain(span.at..).next().expect("a listed epoch");
+            spans.push(Span {
+                epoch: epoch.epoch,
+                client: epoch.client,
+                lo: span.lo,
+                levels: span.levels,
             });
-            if lo == TXID(1) {
-                break;
-            }
         }
         if spans.is_empty() {
             return Err(Error::TxNotAvailable);
@@ -134,6 +132,82 @@ impl<C: ReplicaClient> EpochChain<C> {
             .find(|s| s.lo <= txid)
             .unwrap_or(&self.spans[0])
     }
+}
+
+/// An epoch, and its files once the walk has needed them.
+struct Listed<C> {
+    epoch: u64,
+    client: C,
+    levels: Option<Vec<Vec<FileInfo>>>,
+}
+
+/// One step of a walk: the epoch at `at` of the list.
+struct Walked {
+    at: usize,
+    lo: TXID,
+    levels: Vec<Vec<FileInfo>>,
+    /// The level and the first transaction of the file that joined the epochs below.
+    joined: Option<(usize, TXID)>,
+}
+
+/// One walk from the newest epoch down, as [`EpochChain::build`] describes it.
+async fn walk<C: ReplicaClient>(epochs: &mut [Listed<C>], last: TXID) -> Result<Vec<Walked>> {
+    let mut spans: Vec<Walked> = Vec::new();
+    // The epoch that the last span continued, when its first file names one.
+    let mut source = None;
+    for at in (0..epochs.len()).rev() {
+        let epoch = &mut epochs[at];
+        if source.is_some_and(|source| source != epoch.epoch) {
+            continue;
+        }
+        if epoch.levels.is_none() {
+            epoch.levels = Some(list_levels(&epoch.client).await?);
+        }
+        let mut levels = epoch.levels.clone().expect("listed above");
+        match spans.last() {
+            None => {
+                for files in &mut levels {
+                    files.retain(|f| f.max_txid <= last);
+                }
+            }
+            Some(above) => {
+                // Clip to the txids before the continuation's first, then
+                // the link must end at the cut.
+                for files in &mut levels {
+                    files.retain(|f| f.max_txid < above.lo);
+                }
+                let ends = levels.iter().flatten().map(|f| f.max_txid).max();
+                if ends != Some(TXID(above.lo.0 - 1)) {
+                    continue;
+                }
+            }
+        }
+        let Some(lo) = levels.iter().flatten().map(|f| f.min_txid).min() else {
+            continue;
+        };
+        let mut joined = None;
+        source = None;
+        if lo != TXID(1) {
+            let marker = levels[0]
+                .iter()
+                .any(|f| (f.min_txid, f.max_txid) == (lo, lo));
+            source = source_of(&epoch.client, &levels, lo).await?;
+            if !marker && source.is_some() {
+                let first = |files: &Vec<FileInfo>| files.iter().any(|f| f.min_txid == lo);
+                joined = levels.iter().rposition(first).map(|level| (level, lo));
+            }
+        }
+        spans.push(Walked {
+            at,
+            lo,
+            levels,
+            joined,
+        });
+        if lo == TXID(1) {
+            break;
+        }
+    }
+    Ok(spans)
 }
 
 /// The epoch that the first file of a continuation names, `None` when it names none.

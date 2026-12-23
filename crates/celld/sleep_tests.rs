@@ -717,6 +717,60 @@ fn a_facet_makes_its_chain_shorter_only_while_it_opens() {
     });
 }
 
+/// Two owners fold at the same time. The base of the first one arrives, epoch GC deletes
+/// what lies below it, and then the fold of the second one arrives, which goes on from
+/// the old base.
+#[test]
+fn a_late_fold_of_a_base_that_is_gone_is_left_out() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        let turn = node.ltx.fold_turn.clone().acquire_owned().await.unwrap();
+        let mut ends = Vec::new();
+        for value in 4..12 {
+            node.write(value..=value);
+            node.sleep().await;
+            ends.push((node.epoch, TXID(node.chain_end().await)));
+            assert!(node.wake().await);
+        }
+        node.write(12..=12);
+        let image = node.image();
+        node.sleep().await;
+        ends.push((node.epoch, TXID(node.chain_end().await)));
+        let (client, room) = (node.ltx.clients_of(CELL), node.ltx.fold_room());
+        let fold = async |at, base| {
+            let store = node.store.as_ref();
+            let listed = chain_end::Listed::read(store, "", CELL, at, &client).await;
+            let rule = chain_end::Rule {
+                database: 1 << 30,
+                small: if base { 1 << 30 } else { 0 },
+                base,
+            };
+            let fold = listed.unwrap().fold(rule, &client, &room).await;
+            fold.unwrap().expect("the chain is long")
+        };
+        let [.., first, second] = ends[..] else {
+            unreachable!()
+        };
+        let base = fold(first, true).await;
+        let late = fold(second, false).await;
+        base.publish(client(first.0)).await.unwrap();
+        for epoch in 1..first.0 {
+            client(epoch).delete_all().await.unwrap();
+        }
+        late.publish(client(second.0)).await.unwrap();
+
+        assert_eq!(node.chain().await.0, [first.0, second.0]);
+        assert_eq!(node.restored().await, image);
+        for paged in [false, true] {
+            let mut other = node.elsewhere(paged);
+            other.epoch += usize::from(paged) as u64;
+            other.wake_as(true).await;
+            assert_eq!(other.image(), image);
+        }
+        drop(turn);
+    });
+}
+
 /// A stream that is deleted has no use for a fold.
 #[test]
 fn a_deletion_begins_no_fold() {
@@ -898,7 +952,10 @@ fn epoch_gc_deletes_what_a_fold_has_joined() {
             let pass = node.ltx.gc_superseded_epochs(CELL, 61, grace, owner);
             pass.await.unwrap().unwrap()
         };
-        assert!(collect(60_000).await.deleted.is_empty());
+        // A fold that was under way can still arrive, so an hour at least.
+        assert!(collect(0).await.deleted.is_empty());
+        let least = &node.ltx.replaced_grace_ms;
+        least.store(0, Ordering::Relaxed);
         let outcome = collect(0).await;
         assert!(outcome.settled && outcome.retired_below == 1, "{outcome:?}");
         let (chain, _) = node.chain().await;
