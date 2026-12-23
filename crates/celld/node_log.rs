@@ -2049,7 +2049,11 @@ impl FollowerStore {
             // Reclaim committed ranges only after the new base is durable.
             // The deletion is best-effort and needs no second directory sync:
             // a crash can retain covered files, which `tail` already hides.
-            let _ = self.remove_entries_below(&leader, new_state.base);
+            // While the bucket takes nothing the base stays, and the directory
+            // grows: reading it for each append would cost ever more.
+            if new_state.base > state.base {
+                let _ = self.remove_entries_below(&leader, new_state.base);
+            }
             Ok(FollowerPersistTiming::default())
         } else if new_state != state {
             // A duplicate append can still advance only the bucket watermark.

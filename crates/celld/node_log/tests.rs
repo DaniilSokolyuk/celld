@@ -1852,3 +1852,122 @@ fn a_tail_that_stalls_ends_the_pass_without_a_loss() {
         assert_eq!(fleet.restorable("c").await, Ok(2));
     });
 }
+
+/// A disk that counts what is read from it.
+#[derive(Default)]
+struct CountingDisk {
+    listings: std::sync::atomic::AtomicUsize,
+    bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct CountingFile(celld_ltx::HostFile, Arc<std::sync::atomic::AtomicUsize>);
+
+impl celld_ltx::HostFileIo for CountingFile {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.write_all(bytes)
+    }
+    fn read_exact_at(&mut self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        self.1.fetch_add(len, Ordering::SeqCst);
+        self.0.read_exact_at(offset, len)
+    }
+    fn sync_all(&mut self) -> std::io::Result<()> {
+        self.0.sync_all()
+    }
+    fn file_len(&mut self) -> std::io::Result<u64> {
+        self.0.file_len()
+    }
+}
+
+impl celld_ltx::FileSystem for CountingDisk {
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let bytes = celld_ltx::DirectFileSystem.read(path)?;
+        self.bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+        Ok(bytes)
+    }
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<celld_ltx::HostDirEntry>> {
+        self.listings.fetch_add(1, Ordering::SeqCst);
+        celld_ltx::DirectFileSystem.read_dir(path)
+    }
+    fn metadata(&self, path: &Path) -> std::io::Result<celld_ltx::HostMetadata> {
+        celld_ltx::DirectFileSystem.metadata(path)
+    }
+    fn create(&self, path: &Path) -> std::io::Result<celld_ltx::HostFile> {
+        celld_ltx::DirectFileSystem.create(path)
+    }
+    fn open(&self, path: &Path) -> std::io::Result<celld_ltx::HostFile> {
+        let file = celld_ltx::DirectFileSystem.open(path)?;
+        let file = CountingFile(file, self.bytes.clone());
+        Ok(celld_ltx::HostFile::from_io(file))
+    }
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        celld_ltx::DirectFileSystem.write(path, bytes)
+    }
+    fn sync_all(&self, path: &Path) -> std::io::Result<()> {
+        celld_ltx::DirectFileSystem.sync_all(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        celld_ltx::DirectFileSystem.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        celld_ltx::DirectFileSystem.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        celld_ltx::DirectFileSystem.remove_dir_all(path)
+    }
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        celld_ltx::DirectFileSystem.create_dir_all(path)
+    }
+}
+
+/// A process of `f1` on its disk, which counts.
+fn counted(fleet: &Fleet) -> (FollowerStore, Arc<CountingDisk>) {
+    let disk = Arc::<CountingDisk>::default();
+    let bucket = Some(fleet.bucket.clone());
+    let mut follower = FollowerStore::new(&fleet.disk("f1"), bucket, "f1");
+    follower.filesystem = disk.clone();
+    (follower, disk)
+}
+
+/// Append one row of `bytes` bytes under its sequence.
+async fn append(follower: &FollowerStore, seq: u64, truncate_to: u64, bytes: usize) {
+    let answer = follower
+        .append(AppendReq {
+            leader: "n0/g1".into(),
+            epoch: 1,
+            truncate_to,
+            entries: vec![Entry {
+                seq,
+                cell: "c".into(),
+                cell_epoch: 1,
+                txid: seq,
+                bytes: vec![seq as u8; bytes],
+            }],
+        })
+        .await;
+    assert!(answer.ok);
+}
+
+/// While the bucket takes nothing, the directory holds the whole outage. An
+/// append that reads it costs ever more.
+#[test]
+fn an_append_reads_the_directory_only_when_the_bucket_took_rows() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let (follower, disk) = counted(&fleet);
+        append(&follower, 1, 0, 10).await;
+        let before = disk.listings.load(Ordering::SeqCst);
+        for seq in 2..=9 {
+            append(&follower, seq, 0, 10).await;
+        }
+        assert_eq!(disk.listings.load(Ordering::SeqCst), before);
+        let batches = || {
+            let files = walkdir(&fleet.disk("f1"));
+            let batch = |path: &&PathBuf| path.extension().is_some_and(|ext| ext == "batch");
+            files.iter().filter(batch).count()
+        };
+        assert_eq!(batches(), 9);
+        append(&follower, 10, 7, 10).await;
+        assert_eq!(batches(), 3);
+    });
+}
