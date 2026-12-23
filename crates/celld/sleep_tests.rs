@@ -560,6 +560,25 @@ fn many_sleeps_leave_a_restore_of_a_few_requests() {
     });
 }
 
+/// The numbers of an epoch that goes on do not begin at one. The rows of the epochs
+/// before are folded, or never will be, so they do not make a fold due.
+#[test]
+fn a_cell_that_wakes_does_not_fold_the_rows_of_the_epochs_before() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        let end = node.write(4..=40);
+        node.sleep().await;
+        assert!(node.wake().await);
+        let row = node.write(41..=41);
+        assert_eq!(row, end + 2, "the marker and one row");
+        let handle = node.handle();
+        let compaction = handle.compaction.as_ref().unwrap();
+        assert_eq!(waiting_txids(compaction, row), 2);
+        compaction.compacted_txid.store(row, Ordering::SeqCst);
+        assert_eq!(waiting_txids(compaction, row + 3), 3);
+    });
+}
+
 /// A thousand sleeps would make a chain of a thousand epochs, and a paged cell did.
 #[test]
 fn the_chain_of_a_cell_that_sleeps_often_stays_short() {

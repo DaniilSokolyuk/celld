@@ -4922,13 +4922,17 @@ async fn retain_local_l0(handle: &CellHandle, folded: u64) {
     }
 }
 
+/// The durable transactions of this epoch that no fold has covered.
+fn waiting_txids(compaction: &CellCompaction, durable_txid: u64) -> u64 {
+    let folded = compaction.compacted_txid.load(Ordering::SeqCst);
+    durable_txid.saturating_sub(folded.max(compaction.base_txid - 1))
+}
+
 fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
     let Some(compaction) = &handle.compaction else {
         return;
     };
-    let due_by_txids = durable_txid
-        .saturating_sub(compaction.compacted_txid.load(Ordering::SeqCst))
-        >= compaction.min_txids;
+    let due_by_txids = waiting_txids(compaction, durable_txid) >= compaction.min_txids;
     let due_by_bytes = compaction.pending_bytes.load(Ordering::SeqCst) >= compaction.min_bytes;
     if due_by_txids || due_by_bytes {
         enqueue_compaction(handle, "threshold");
