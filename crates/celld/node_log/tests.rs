@@ -1038,6 +1038,30 @@ fn a_leader_that_was_restarted_does_not_answer_for_its_old_session() {
     });
 }
 
+/// A record that a new pod cannot read can be the one of a dead log, so the pod
+/// is not ready on it.
+#[test]
+fn a_record_that_cannot_be_read_keeps_a_new_pod_unready() {
+    run(async {
+        let fleet = Fleet::new();
+        let pod = fleet.manager("n9/g1");
+        let live = std::collections::BTreeSet::from(["f1".to_string()]);
+        assert_eq!(pod.log_on_a_live_follower(&live).await, None);
+
+        let unreadable = b"not json".to_vec();
+        fleet
+            .bucket
+            .put(&lease_key("n0"), unreadable)
+            .await
+            .unwrap();
+        let open = pod.log_on_a_live_follower(&live).await;
+        assert!(open.is_some_and(|open| open.contains("n0")));
+
+        fleet.dead_lease("n0/g1", "n0:1", &[]).await;
+        assert_eq!(pod.log_on_a_live_follower(&live).await, None);
+    });
+}
+
 /// The only follower of a live leader was replaced by a pod with another name
 /// and an empty disk. No write tells the shipper, and the leader keeps its
 /// lease, so no recovery ever decides: the fold must.
