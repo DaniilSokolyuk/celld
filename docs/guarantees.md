@@ -390,8 +390,9 @@ does not end exactly at that cut is not part of the chain. A legacy
 
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
-filled cell reads only its local file. A chain smaller than
-`CELLD_LTX_PAGED_MIN_MB` is downloaded whole.
+filled cell reads only its local file. A chain is
+downloaded whole when it and its database are smaller than
+`CELLD_LTX_PAGED_MIN_MB`.
 
 ### Epoch GC
 
