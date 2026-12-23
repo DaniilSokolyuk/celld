@@ -6340,14 +6340,30 @@ impl NodeLogManager {
         if self.healthy() && self.ensemble_width() >= RECRUIT_FOLLOWERS {
             return Ok(());
         }
-        // Self-suspicion parks recruitment: opening epochs into our own
-        // partition churns records and proves nothing. Any successful
-        // peer response lifts it.
-        if self.suspect_self.load(Ordering::SeqCst) {
-            return Ok(());
-        }
         let peers = self.ownership.read_capacity_peers().await?;
         let now = crate::ownership_store::now_ms();
+        // Self-suspicion parks recruitment: opening epochs into our own
+        // partition churns records and proves nothing. Any successful
+        // peer response lifts it, and so do the leases when every suspect
+        // is gone for good.
+        if self.suspect_self.load(Ordering::SeqCst) {
+            let suspects: Vec<String> = (self.inner.lock().unwrap().as_ref())
+                .map(|shipper| shipper.record.ensemble.iter().cloned().collect())
+                .unwrap_or_default();
+            let live: Vec<String> = peers
+                .iter()
+                .filter(|peer| peer.node != self.node && peer.expires_ms > now)
+                .map(|peer| peer.node.clone())
+                .collect();
+            if celld_logic::log_evict::FollowerHealth::suspicion_stands(&suspects, &live) {
+                return Ok(());
+            }
+            info!(
+                ?suspects,
+                "every stalled follower is gone; recruiting again"
+            );
+            self.suspect_self.store(false, Ordering::SeqCst);
+        }
         let mono = mono_ms();
         // Kept before the filters consume the vector: a fleet with no peer at
         // all is a different message from a fleet whose peers are all

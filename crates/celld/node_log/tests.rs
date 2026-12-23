@@ -872,6 +872,42 @@ async fn acknowledge(follower: &FollowerStore, txids: &[u64]) {
     assert!(answer.ok);
 }
 
+/// Both followers stalled at once, so the leader suspected its own network and
+/// stopped recruiting. They were replaced and never answer again: once their
+/// leases have ended, it recruits their successor.
+#[test]
+fn a_leader_whose_followers_were_all_replaced_recruits_again() {
+    run(async {
+        let leader = Leader::new(&["f1", "f2"]).await;
+        for follower in ["f1/g1", "f2/g1", "f3/g1"] {
+            leader.fleet.dead_lease(follower, "gone:1", &[]).await;
+        }
+        let suspects = || leader.manager.suspect_self.load(Ordering::SeqCst);
+        let maintain = || async {
+            // No renewal carries the new record here, so a pass that recruits
+            // waits for one.
+            let pass = leader.manager.maintain();
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), pass).await;
+        };
+        // What `evict_gray_followers` does on a correlated stall.
+        leader.shipper.degrade("both followers stalled");
+        leader.manager.suspect_self.store(true, Ordering::SeqCst);
+
+        // Nobody renews a lease, or one of the stalled followers does: the
+        // fault can still be here.
+        maintain().await;
+        assert!(suspects());
+        leader.fleet.expire("f3", u64::MAX / 2).await;
+        leader.fleet.expire("f1", u64::MAX / 2).await;
+        maintain().await;
+        assert!(suspects());
+
+        leader.fleet.expire("f1", 1).await;
+        maintain().await;
+        assert!(!suspects());
+    });
+}
+
 /// The only follower of a live leader was replaced by a pod with another name
 /// and an empty disk. No write tells the shipper, and the leader keeps its
 /// lease, so no recovery ever decides: the fold must.
