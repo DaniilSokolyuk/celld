@@ -544,32 +544,85 @@ enum LossCause {
     Fold,
 }
 
-/// The file in the data directory that holds the [`FollowerWait`].
-const FOLLOWER_WAIT_FILE: &str = "follower-wait.json";
+/// The file in the data directory that holds the [`FollowerAsks`] of the boot.
+const FOLLOWER_ASKS_FILE: &str = "follower-asks.json";
 
-/// How long earlier starts of this node ran while the log of its predecessor
-/// `session` waited for a follower. A supervisor or a probe can kill each of
-/// them before the grace is over. Without this the grace would start again
-/// every time, and a node whose follower is gone for good would never run.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct FollowerWait {
+/// The node of `<node>/<generation>`.
+fn split_node(session: &str) -> &str {
+    session.split('/').next().unwrap_or(session)
+}
+
+/// The pause of a node that asks the followers of a dead session again.
+pub const FOLLOWER_ASK_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The most that one interval between two asks counts, in milliseconds.
+const FOLLOWER_ASK_GAP_MS: u64 = 5_000;
+
+/// How long each follower of a dead session was silent while this node asked.
+///
+/// Only a node that runs, and only while the store answers, can expect a
+/// follower: without the store no node starts. So the time does not count
+/// from an expiry or from a start. It is the sum of the intervals between two
+/// asks in a row that both found the follower silent. An interval in which a
+/// pass failed before the ask counts nothing, and a long one counts as
+/// [`FOLLOWER_ASK_GAP_MS`], because nobody looked in the middle of it.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct FollowerAsks {
     session: String,
-    waited_ms: u64,
+    silent_ms: BTreeMap<String, u64>,
+    /// When each member was last asked, on this process's clock. A pass takes
+    /// these out and puts them back only if it got to the end of the asking.
+    #[serde(skip)]
+    last: BTreeMap<String, u64>,
+    /// The last pass left a silent member, so the maintenance loop asks again.
+    #[serde(skip)]
+    pending: bool,
+}
+
+impl FollowerAsks {
+    fn new(session: &str) -> Self {
+        Self {
+            session: session.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// `member` did not answer at `now`, and was asked at `before` last.
+    /// Returns what this adds to its silence.
+    fn silent(&mut self, member: &str, before: Option<u64>, now: u64) -> u64 {
+        let gap = before.map_or(0, |before| {
+            now.saturating_sub(before).min(FOLLOWER_ASK_GAP_MS)
+        });
+        *self.silent_ms.entry(member.to_string()).or_default() += gap;
+        self.last.insert(member.to_string(), now);
+        gap
+    }
+
+    fn node(&self) -> &str {
+        split_node(&self.session)
+    }
+
+    /// `member` lives, so its silence before proves nothing.
+    fn heard(&mut self, member: &str) {
+        self.silent_ms.remove(member);
+    }
+
+    fn silent_for(&self, member: &str) -> u64 {
+        self.silent_ms.get(member).copied().unwrap_or(0)
+    }
 }
 
 /// Has a member's lease record been expired, or absent, for the whole grace?
-/// The grace counts from the expiry, but not from before `from_ms`: nobody
-/// could see the member then. The caller knows since when an absent record is
-/// absent. A failed read is not an absent record: it says nothing.
+/// The caller knows since when an absent record is absent. A failed read is
+/// not an absent record: it says nothing.
 fn lease_past_grace(
     lease: &anyhow::Result<Option<celld_logic::NodeLeaseRecord>>,
     now_ms: u64,
     grace_ms: u64,
-    from_ms: u64,
     absent_is_gone: bool,
 ) -> bool {
     match lease {
-        Ok(Some(lease)) => lease.expires_ms.max(from_ms).saturating_add(grace_ms) < now_ms,
+        Ok(Some(lease)) => lease.expires_ms.saturating_add(grace_ms) < now_ms,
         Ok(None) => absent_is_gone,
         Err(_) => false,
     }
@@ -4137,13 +4190,16 @@ pub struct NodeLogManager {
     /// generation from the node lease record. Every self record, bundle,
     /// fragment, and loss key hangs off it.
     session: String,
-    /// When this process began, in wall-clock milliseconds. Before it, this
-    /// node was down and could not see whether a follower was up.
-    started_ms: u64,
-    /// Where the wait for the followers of the predecessor is kept.
-    follower_wait_file: Option<PathBuf>,
-    /// The wait of the earlier starts, once the predecessor is known.
-    follower_wait: std::sync::OnceLock<FollowerWait>,
+    /// What the recoveries of dead sessions learned about silent followers.
+    follower_asks: Mutex<BTreeMap<String, FollowerAsks>>,
+    /// Where the boot keeps those of its predecessor.
+    follower_asks_file: Option<PathBuf>,
+    /// All silence that this process has counted. A boot that still counts
+    /// comes to a decision.
+    silence_counted_ms: std::sync::atomic::AtomicU64,
+    /// Silence that a test counts for every follower from the start.
+    #[cfg(test)]
+    assumed_silence_ms: u64,
     bucket: Arc<Bucket>,
     ownership: Arc<crate::ownership_store::BucketOwnership>,
     ltx: Arc<crate::ltx_repl::LtxRepl>,
@@ -4684,9 +4740,11 @@ impl NodeLogManager {
         Self {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
-            started_ms: crate::ownership_store::now_ms(),
-            follower_wait_file: None,
-            follower_wait: std::sync::OnceLock::new(),
+            follower_asks: Mutex::default(),
+            follower_asks_file: None,
+            silence_counted_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            assumed_silence_ms: 0,
             live_log,
             bucket,
             ownership,
@@ -4741,14 +4799,18 @@ impl NodeLogManager {
         if self.predecessors_clean.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if let Some(folded) = read_record(&self.bucket, &self.node).await? {
+        let folded = read_record(&self.bucket, &self.node).await;
+        if folded.is_err() {
+            self.break_follower_asks(&self.node);
+        }
+        if let Some(folded) = folded? {
             let session = format!("{}/{}", self.node, folded.wire.generation);
             if session != self.session
                 && log_tier::takeover_gate(Some(&folded.record))
                     == log_tier::TakeoverGate::RecoverFirst
             {
                 info!(session, "recovering a predecessor session's node log");
-                self.load_follower_wait(&session).await;
+                self.load_follower_asks(&session).await;
                 self.recover_as(&session, RecoverMode::Boot).await?;
             }
         } else if self.bucket.get(&lease_key(&self.node)).await?.is_none() {
@@ -5313,8 +5375,11 @@ impl NodeLogManager {
 
     async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
         let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
+        // Only a pass that gets to the end of the asking puts these back.
+        let mut asked_before = self.break_follower_asks(split_node(dead));
         for _attempt in 0..5 {
             let Some(folded) = read_record(&self.bucket, dead).await? else {
+                self.follower_asks.lock().unwrap().remove(dead);
                 return Ok(());
             };
             let FoldedRead {
@@ -5341,7 +5406,10 @@ impl NodeLogManager {
             // recovery step is a CAS or an idempotent upload — a lost CAS
             // re-reads and converges on the rival's outcome.
             match record.state {
-                LogState::Sealed => return Ok(()),
+                LogState::Sealed => {
+                    self.follower_asks.lock().unwrap().remove(dead);
+                    return Ok(());
+                }
                 LogState::Open => {
                     let Some(recovering) = log_tier::start_recovery(&record, &self.node, now)
                     else {
@@ -5370,6 +5438,8 @@ impl NodeLogManager {
                     // leaves it alone. A boot cannot go on without the seal,
                     // so it waits; the wait ends when the log seals or the
                     // heartbeat goes stale, and the next pass takes over.
+                    // Nobody here asks the followers meanwhile.
+                    asked_before.clear();
                     let claimant = record.claimant.clone().unwrap_or_default();
                     if mode == RecoverMode::Sweep {
                         info!(dead, claimant, "another node is recovering this log");
@@ -5467,40 +5537,49 @@ impl NodeLogManager {
             // every node fences itself, and the grace of each of them is over
             // before the store is back: the first one up would declare the
             // loss of rows that are intact on the disk of the next. So the
-            // grace counts from the start of this process at the earliest,
-            // for the log of its predecessor and for that of another node. A
-            // process that is older than the grace saw the member absent for
-            // all of it. The boot tries again for longer than the grace, and
-            // meanwhile answers for its own fragments.
-            let from_ms = self.started_ms.saturating_sub(self.earlier_wait_ms(dead));
+            // expiry alone proves nothing. This node must also have asked the
+            // member, and found it silent, for the whole grace (see
+            // `FollowerAsks`), for its own log and for that of another node.
+            // Whoever waits for this asks again: the boot, a cold route, and
+            // the maintenance loop.
+            //
             // A member without a lease record has no expiry to count from:
             // the dead-node sweep deletes the record of a node that never
             // opened a log, and a replaced pod never writes it again. Its
             // grace counts from the expiry of the dead session itself. That
             // instant is in the bucket and no recovery write moves it, so a
-            // takeover of the claim by another node does not start the grace
-            // again. A restart does, as for every member.
-            let absent_is_gone = dead_wire.expires_ms.max(from_ms).saturating_add(grace_ms) < now;
+            // takeover of the claim by another node does not move it.
+            let absent_is_gone = dead_wire.expires_ms.saturating_add(grace_ms) < now;
+            let mut asks = self.follower_asks_of(dead);
             for member in &record.ensemble {
                 self.beat_claim(dead, &mut beat).await?;
                 let lease = self.ownership.read_node_lease(member).await;
                 let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
-                let lease_long_dead =
-                    lease_past_grace(&lease, now, grace_ms, from_ms, absent_is_gone);
-                if matches!(&lease, Ok(None)) && absent_is_gone {
-                    warn!(
-                        member,
-                        dead,
-                        epoch = record.epoch,
-                        "follower has no lease record past the grace; treating it as gone"
-                    );
+                let expired_long_ago = lease_past_grace(&lease, now, grace_ms, absent_is_gone);
+                let before = asked_before.get(member).copied();
+                // Silence: the store answered, and the member did not.
+                let silent = |asks: &mut FollowerAsks| {
+                    let counted = asks.silent(member, before, mono_ms());
+                    self.silence_counted_ms.fetch_add(counted, Ordering::SeqCst);
+                    expired_long_ago && self.silence_of(asks, member) >= grace_ms
+                };
+                if lease_live {
+                    asks.heard(member);
                 }
+                let absent = matches!(&lease, Ok(None));
                 let addr = match lease {
                     Ok(Some(lease)) => Some(lease.addr),
                     _ => None,
                 };
                 let Some(addr) = addr else {
-                    if lease_live || !lease_long_dead {
+                    if absent && silent(&mut asks) {
+                        warn!(
+                            member,
+                            dead,
+                            epoch = record.epoch,
+                            "follower has no lease record past the grace; treating it as gone"
+                        );
+                    } else {
                         inconclusive += 1;
                     }
                     continue;
@@ -5513,13 +5592,20 @@ impl NodeLogManager {
                     .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
                     .await
                 {
-                    Ok(sealed) => sealed,
+                    Ok(sealed) => {
+                        asks.heard(member);
+                        sealed
+                    }
                     Err(error) => {
                         // Startup serves follower requests before it renews
                         // the lease. An HTTP error proves a response, not a
                         // missing fragment: a transient scan failure on an
                         // expired member must not seal away its intact rows.
-                        let undecided = member_answered(&error) || lease_live || !lease_long_dead;
+                        let answered = member_answered(&error);
+                        if answered {
+                            asks.heard(member);
+                        }
+                        let undecided = answered || lease_live || !silent(&mut asks);
                         warn!(
                             member,
                             dead,
@@ -5644,6 +5730,7 @@ impl NodeLogManager {
                     gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
                 }
             }
+            self.keep_follower_asks(asks).await;
             let members_ms = mono_ms().saturating_sub(pass_started);
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
             // credit, so this marker without a complete witness means that
@@ -5910,7 +5997,11 @@ impl NodeLogManager {
         // lease record holds at most one session's state — recovery-
         // before-install is what keeps a predecessor's Open state from
         // being replaced unrecovered — so a single GET decides.
-        let folded = read_record(&self.bucket, prior).await?;
+        let folded = read_record(&self.bucket, prior).await;
+        if folded.is_err() {
+            self.break_follower_asks(prior);
+        }
+        let folded = folded?;
         if folded.is_none() {
             declare_absent_lease(&self.bucket, prior, &self.node).await?;
         }
@@ -6038,76 +6129,109 @@ impl NodeLogManager {
         self.ensure_predecessors_recovered().await
     }
 
-    /// Keep the wait for the followers of a predecessor in `data_dir`.
-    pub fn with_follower_wait_in(mut self, data_dir: &std::path::Path) -> Self {
-        self.follower_wait_file = Some(data_dir.join(FOLLOWER_WAIT_FILE));
+    /// Keep the silence of the followers of a predecessor in `data_dir`, so a
+    /// boot that a supervisor or a probe kills goes on with it at the next
+    /// start. Otherwise a node whose follower is gone for good would never run.
+    pub fn with_follower_asks_in(mut self, data_dir: &std::path::Path) -> Self {
+        self.follower_asks_file = Some(data_dir.join(FOLLOWER_ASKS_FILE));
         self
     }
 
-    /// Run the recovery of the boot, its retries and the pauses between them,
-    /// and write down every second how long it has waited.
-    pub async fn remember_follower_wait<T>(&self, boot: impl std::future::Future<Output = T>) -> T {
-        tokio::pin!(boot);
-        loop {
-            crate::asyncrt::select_biased! {
-                "a boot that ends with the tick needs no later note of its wait";
-                output = &mut boot => return output,
-                _ = crate::asyncrt::sleep(std::time::Duration::from_secs(1)) => {}
-            }
-            self.save_follower_wait().await;
+    /// All silence of followers that this process has counted.
+    pub fn silence_counted_ms(&self) -> u64 {
+        self.silence_counted_ms.load(Ordering::SeqCst)
+    }
+
+    fn silence_of(&self, asks: &FollowerAsks, member: &str) -> u64 {
+        #[cfg(test)]
+        let assumed = self.assumed_silence_ms;
+        #[cfg(not(test))]
+        let assumed = 0;
+        asks.silent_for(member).saturating_add(assumed)
+    }
+
+    /// End every interval between two asks for the sessions of `node`: the
+    /// store failed, or a pass begins. Returns when each member was asked last.
+    fn break_follower_asks(&self, node: &str) -> BTreeMap<String, u64> {
+        let mut asks = self.follower_asks.lock().unwrap();
+        asks.values_mut()
+            .filter(|asks| asks.node() == node)
+            .flat_map(|asks| std::mem::take(&mut asks.last))
+            .collect()
+    }
+
+    fn follower_asks_of(&self, dead: &str) -> FollowerAsks {
+        let asks = self.follower_asks.lock().unwrap().get(dead).cloned();
+        asks.unwrap_or_else(|| FollowerAsks::new(dead))
+    }
+
+    async fn keep_follower_asks(&self, mut asks: FollowerAsks) {
+        asks.pending = !asks.last.is_empty();
+        let own = asks.node() == self.node;
+        self.follower_asks
+            .lock()
+            .unwrap()
+            .insert(asks.session.clone(), asks.clone());
+        if own {
+            self.save_follower_asks(asks).await;
         }
     }
 
-    /// How long earlier starts of this node waited for the followers of `dead`.
-    fn earlier_wait_ms(&self, dead: &str) -> u64 {
-        self.follower_wait
-            .get()
-            .filter(|wait| wait.session == dead)
-            .map_or(0, |wait| wait.waited_ms)
+    /// The sessions of other nodes that wait for a silent follower.
+    fn sessions_to_ask_again(&self) -> Vec<String> {
+        let asks = self.follower_asks.lock().unwrap();
+        asks.values()
+            .filter(|asks| asks.pending && asks.node() != self.node)
+            .map(|asks| asks.session.clone())
+            .collect()
+    }
+
+    /// Ask the silent followers of dead sessions again. The sweep comes every
+    /// 30 seconds, and an interval that long hardly counts.
+    async fn ask_silent_followers(&self) {
+        for session in self.sessions_to_ask_again() {
+            if let Err(error) = self.recover(&session).await {
+                tracing::debug!(session, %error, "a dead session still waits for a follower");
+            }
+        }
     }
 
     /// A file that is absent, damaged or about another session counts as no
-    /// wait, which only makes this one longer.
+    /// silence, which only makes the wait longer.
     #[allow(clippy::disallowed_methods)] // The data directory of a real node.
-    async fn load_follower_wait(&self, session: &str) {
-        let Some(path) = self.follower_wait_file.clone() else {
+    async fn load_follower_asks(&self, session: &str) {
+        let Some(path) = self.follower_asks_file.clone() else {
             return;
         };
-        if self.follower_wait.get().is_some() {
+        if self.follower_asks.lock().unwrap().contains_key(session) {
             return;
         }
         let bytes = crate::asyncrt::blocking(move || std::fs::read(path)).await;
-        let wait = bytes
+        let asks = bytes
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<FollowerWait>(&bytes.ok()?).ok())
-            .filter(|wait| wait.session == session)
-            .unwrap_or(FollowerWait {
-                session: session.to_string(),
-                waited_ms: 0,
-            });
-        let _ = self.follower_wait.set(wait);
+            .and_then(|bytes| serde_json::from_slice::<FollowerAsks>(&bytes.ok()?).ok())
+            .filter(|asks| asks.session == session);
+        if let Some(asks) = asks {
+            self.follower_asks
+                .lock()
+                .unwrap()
+                .insert(session.to_string(), asks);
+        }
     }
 
     #[allow(clippy::disallowed_methods)] // The data directory of a real node.
-    async fn save_follower_wait(&self) {
-        let (Some(path), Some(earlier)) = (&self.follower_wait_file, self.follower_wait.get())
-        else {
+    async fn save_follower_asks(&self, asks: FollowerAsks) {
+        let Some(path) = self.follower_asks_file.clone() else {
             return;
         };
-        let here_ms = crate::ownership_store::now_ms().saturating_sub(self.started_ms);
-        let wait = FollowerWait {
-            waited_ms: earlier.waited_ms.saturating_add(here_ms),
-            ..earlier.clone()
-        };
-        let path = path.clone();
         let written = crate::asyncrt::blocking(move || {
             let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_vec(&wait)?)?;
+            std::fs::write(&tmp, serde_json::to_vec(&asks)?)?;
             std::fs::rename(&tmp, &path)
         })
         .await;
         if let Ok(Err(error)) = written {
-            warn!(%error, "cannot write down the wait for a follower; a restart starts it again");
+            warn!(%error, "cannot write down the silence of a follower; a restart starts it again");
         }
     }
 
@@ -7068,7 +7192,9 @@ fn spawn_maintenance(
 ) {
     let maintenance_manager = Arc::downgrade(&manager);
     let watcher = Arc::downgrade(&manager);
+    let asker = Arc::downgrade(&manager);
     let maintenance_stop = stop.clone();
+    let asker_stop = stop.clone();
     roots.spawn_owned("node_log_maintenance", async move {
         let mut tick =
             crate::asyncrt::interval(std::time::Duration::from_millis(LOG_MAINTENANCE_TICK_MS));
@@ -7126,6 +7252,19 @@ fn spawn_maintenance(
     if !fleet {
         return;
     }
+    roots.spawn_owned("node_log_follower_asks", async move {
+        loop {
+            crate::asyncrt::select_biased! {
+                "a stop signal that ties the pause prevents another recovery pass";
+                _ = asker_stop.stopped() => break,
+                _ = crate::asyncrt::sleep(FOLLOWER_ASK_PAUSE) => {},
+            }
+            let Some(manager) = asker.upgrade() else {
+                break;
+            };
+            manager.ask_silent_followers().await;
+        }
+    });
     roots.spawn_owned("node_log_posture_watch", async move {
         let mut tick = crate::asyncrt::interval(std::time::Duration::from_millis(250));
         tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
@@ -7507,7 +7646,7 @@ impl NodeLogManager {
             }
         };
         let now = crate::ownership_store::now_ms();
-        lease_past_grace(lease, now, grace_ms, 0, absent_is_gone)
+        lease_past_grace(lease, now, grace_ms, absent_is_gone)
     }
 
     /// Wait out a bundle flush between its PUT and its index entry, so the

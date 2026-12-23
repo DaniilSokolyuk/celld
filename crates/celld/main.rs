@@ -4271,7 +4271,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 app.peer_auth.clone(),
                 celld::node_log::eviction_policy_from_env()?,
             );
-            let manager = Arc::new(manager.with_follower_wait_in(&data_dir));
+            let manager = Arc::new(manager.with_follower_asks_in(&data_dir));
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             // Recovery-before-install is fatal for every posture: the
             // predecessor's folded state lives in the lease record this
@@ -4284,18 +4284,23 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // throughout the ladder, including retry backoffs, so a fleet
             // restart can recover without waiting for another node's lease.
             let recovery = async {
-                // The four attempts take six of these. That has to outlast the
-                // grace that recovery gives a follower from the start of this
-                // process: three lease lifetimes, at least 20 seconds.
-                let ttl_backoff =
-                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(4_000));
-                let mut recovered = Ok(());
+                // The boot gives up when nothing has moved for six lease
+                // lifetimes. The silence of a follower that this node asks is
+                // a move, so the ladder outlasts the grace of a follower that
+                // is gone, however slow the asking is. It does end while the
+                // store fails; the next start goes on with the silence so far.
+                let patience =
+                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(4_000) * 6);
+                let mut moved = (tokio::time::Instant::now(), 0, manager.silence_counted_ms());
+                let mut reported = String::new();
                 // A boot waits behind a peer's live recovery claim and takes
                 // it over only once its heartbeat is stale, so one attempt
                 // can legitimately last as long as the peer's gather. The
                 // bound is a backstop against a wedge, not a pace.
-                for attempt in 1..=4u32 {
-                    recovered = match tokio::time::timeout(
+                let mut attempt = 0;
+                let recovered = loop {
+                    attempt += 1;
+                    let recovered = match tokio::time::timeout(
                         std::time::Duration::from_secs(15 * 60),
                         manager.recover_self(),
                     )
@@ -4304,17 +4309,23 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         Ok(result) => result,
                         Err(_) => Err(anyhow::anyhow!("predecessor recovery timed out")),
                     };
-                    if recovered.is_ok() || attempt == 4 {
-                        break;
+                    let Err(error) = recovered.as_ref() else {
+                        break recovered;
+                    };
+                    let error = format!("{error:#}");
+                    if error != reported {
+                        eprintln!("celld predecessor recovery attempt {attempt} failed: {error}");
+                        reported = error;
                     }
-                    if let Err(error) = recovered.as_ref() {
-                        eprintln!("celld predecessor recovery attempt {attempt} failed: {error:#}");
+                    let silence = manager.silence_counted_ms();
+                    if silence > moved.2 {
+                        moved = (tokio::time::Instant::now(), attempt, silence);
                     }
-                    // At least one full TTL between attempts, so a
-                    // refused-because-live predecessor lease has expired
-                    // by the retry.
-                    tokio::time::sleep(ttl_backoff.saturating_mul(attempt)).await;
-                }
+                    if moved.0.elapsed() >= patience && attempt >= moved.1 + 4 {
+                        break recovered;
+                    }
+                    tokio::time::sleep(celld::node_log::FOLLOWER_ASK_PAUSE).await;
+                };
                 recovered.map_err(|error| {
                     anyhow::anyhow!(
                         "refusing to install a lease over an unrecovered \
@@ -4322,12 +4333,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     )
                 })
             };
-            recover_with_follower_listener(
-                &internal_listener,
-                app.clone(),
-                manager.remember_follower_wait(recovery),
-            )
-            .await?;
+            recover_with_follower_listener(&internal_listener, app.clone(), recovery).await?;
             let mut owner = celld::node_log::DurabilityOwner::new(manager, durability == "fleet");
             owner.start_background(follower.clone());
             durability_owner.install_runtime(owner);
