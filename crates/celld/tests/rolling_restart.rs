@@ -1138,7 +1138,6 @@ fn a_caller_hears_that_the_fate_of_its_write_is_not_known() {
             owner.stop().await
         });
         let (status, said) = reply.unwrap();
-        println!("{status} {said}");
         assert_eq!(status, 500, "{said}");
         assert!(said.contains("durability unproven"), "{said}");
         assert!(said.contains("is not known"), "{said}");
