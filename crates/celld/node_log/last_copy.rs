@@ -162,7 +162,12 @@ impl NodeLogManager {
         });
         let mut open = std::pin::pin!(futures_util::stream::iter(nodes)
             .map(|node| async move {
-                let folded = read_record(&self.bucket, &node).await.ok()??;
+                // A record that cannot be read can be the one of a dead log. The
+                // caller asks again, and its deadline bounds that.
+                let folded = match read_record(&self.bucket, &node).await {
+                    Ok(folded) => folded?,
+                    Err(error) => return Some(format!("{node} (unreadable: {error})")),
+                };
                 let followed = |member: &String| *member != self.node && live.contains(member);
                 if !needs_followers(&folded) || !folded.record.ensemble.iter().any(followed) {
                     return None;
