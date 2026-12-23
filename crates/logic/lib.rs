@@ -3678,12 +3678,17 @@ impl State {
         }
         if self.node_authoritative() {
             self.request_authorized(request, id, effects);
-            return;
+        } else {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeUnavailable),
+            });
         }
-        effects.push(Effect::Complete {
-            request,
-            result: Err(RequestError::NodeUnavailable),
-        });
+        // The shell cancels no request that has its answer, so a mark that
+        // stays after an answer given at once stays until the process ends.
+        if !self.request_cells.contains_key(&request) {
+            self.capacity_requests.remove(&request);
+        }
     }
 
     /// Route one event from an already-registered WebSocket. A regular or
