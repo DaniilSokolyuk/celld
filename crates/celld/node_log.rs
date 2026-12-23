@@ -4196,7 +4196,7 @@ pub struct NodeLogManager {
     /// generation from the node lease record. Every self record, bundle,
     /// fragment, and loss key hangs off it.
     session: String,
-    leases_seen: last_copy::Leases,
+    unanswered: last_copy::Unanswered,
     /// What the recoveries of dead sessions learned about silent followers.
     follower_asks: Mutex<BTreeMap<String, FollowerAsks>>,
     /// Where the boot keeps those of its predecessor.
@@ -4747,7 +4747,7 @@ impl NodeLogManager {
         Self {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
-            leases_seen: Default::default(),
+            unanswered: Default::default(),
             follower_asks: Mutex::default(),
             follower_asks_file: None,
             silence_counted_ms: std::sync::atomic::AtomicU64::new(0),

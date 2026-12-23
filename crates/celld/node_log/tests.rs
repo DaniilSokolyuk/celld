@@ -913,6 +913,35 @@ fn a_leader_whose_followers_were_all_replaced_recruits_again() {
     });
 }
 
+/// A leader that this follower cannot reach renews its lease, so it lives at
+/// that moment. When it does not renew again, it can have been killed, and its
+/// log needs this disk, although its lease is live for a while.
+#[test]
+fn a_renewal_proves_for_one_look_that_a_leader_lives() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await;
+        let fleet = &leader.fleet;
+        let store = fleet.listen("f1", "f1", "f1:1");
+        acknowledge(&store, &[1]).await;
+        let follower = fleet.manager("f1/g1");
+        let needed = || follower.last_copies(&store);
+        let hour = |hours: u64| crate::ownership_store::now_ms() + hours * 3_600_000;
+
+        // Nobody answers at the address of the leader.
+        fleet.expire("n0", hour(1)).await;
+        assert_eq!(needed().await, ["n0/g1"]);
+        fleet.expire("n0", hour(2)).await;
+        assert_eq!(needed().await, [""; 0]);
+        assert_eq!(needed().await, ["n0/g1"]);
+        assert_eq!(needed().await, ["n0/g1"]);
+
+        // It answers and sends, so it needs no renewal.
+        fleet.listen("n0", "n0", "n0:1");
+        assert_eq!(needed().await, [""; 0]);
+        assert_eq!(needed().await, [""; 0]);
+    });
+}
+
 /// The only follower of a live leader was replaced by a pod with another name
 /// and an empty disk. No write tells the shipper, and the leader keeps its
 /// lease, so no recovery ever decides: the fold must.

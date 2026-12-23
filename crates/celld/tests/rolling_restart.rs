@@ -1028,3 +1028,37 @@ fn a_pod_that_stops_does_not_wait_for_a_leader_that_lives() {
         }
     });
 }
+
+/// A log that nobody can recover for now holds the readiness of a new pod only
+/// until the deadline of the gate, and the log of the pod names the session.
+#[test]
+fn a_new_pod_does_not_wait_for_ever_for_a_dead_log() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let first = Node::start_with(root.path(), "first", &POD).await;
+        // The first node has no rows of the dead one, and the other follower
+        // can still come back, for longer than the gate.
+        let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
+        let record = serde_json::json!({
+            "node": "dead", "addr": "127.0.0.1:1", "expires_ms": 1,
+            "ownership_index_generation": "g1",
+            "log": { "state": "open", "epoch": 1, "ensemble": ["first", "gone"],
+                     "tiered": 0, "active": true },
+        });
+        let record = serde_json::to_vec(&record).unwrap();
+        bucket.put("nodes/dead.json", record).await.unwrap();
+
+        let env = [&POD[..], &[("CELLD_READY_FLEET_GATE_MS", "4000")]].concat();
+        let started = Instant::now();
+        let second = Node::start_with(root.path(), "second", &env).await;
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(4), "{took:?}");
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        second.wait_for("ready_with_an_open_log").await;
+        let log = second.log.lock().unwrap().clone();
+        let line = (log.lines()).find(|line| line.contains("ready_with_an_open_log"));
+        assert!(line.unwrap().contains("dead/g1"), "{log}");
+        first.kill().await;
+    });
+}

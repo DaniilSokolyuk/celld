@@ -66,17 +66,11 @@ impl Heard {
     }
 }
 
-/// The first expiry that this node saw of each session's lease. A leader that
-/// renews it lives, even when this node cannot reach it.
+/// The expiry of each session's lease after the last question that its leader
+/// did not answer. A later expiry proves that the leader lived after that
+/// question, so it is only this node that cannot reach it.
 #[derive(Default)]
-pub(super) struct Leases(Mutex<BTreeMap<String, u64>>);
-
-impl Leases {
-    fn renewed(&self, session: &str, expires_ms: u64) -> bool {
-        let mut first = self.0.lock().unwrap();
-        *first.entry(session.to_string()).or_insert(expires_ms) < expires_ms
-    }
-}
+pub(super) struct Unanswered(Mutex<BTreeMap<String, u64>>);
 
 /// Whether followers can hold acknowledged writes that the bucket lacks.
 fn needs_followers(folded: &FoldedRead) -> bool {
@@ -87,8 +81,8 @@ impl NodeLogManager {
     /// Until the caller drops the returned future, keep `open` up to date and
     /// recover each of these logs as soon as the lease of its node is over.
     pub async fn keep_last_copies(self: Arc<Self>, store: Arc<FollowerStore>, open: LastCopies) {
-        // What an earlier look saw says nothing about a leader now.
-        self.leases_seen.0.lock().unwrap().clear();
+        // The questions of the readiness gate were long ago.
+        self.unanswered.0.lock().unwrap().clear();
         loop {
             let sessions = self.last_copies(&store).await;
             *open.lock().unwrap() = Some(sessions);
@@ -122,10 +116,8 @@ impl NodeLogManager {
         }
         // A process that was restarted answers for its node, but it is another
         // session, and its boot needs this disk.
-        if store.heard.lately(session) && self.leader_answers(session, &folded).await {
-            return false;
-        }
-        if self.leases_seen.renewed(session, folded.wire.expires_ms) {
+        let sends = store.heard.lately(session);
+        if self.leader_lives(session, &folded, sends).await {
             return false;
         }
         !self.recovered(session, &folded).await
@@ -151,11 +143,7 @@ impl NodeLogManager {
                     return None;
                 }
                 let session = format!("{node}/{}", folded.wire.generation);
-                let expires_ms = folded.wire.expires_ms;
-                if expires_ms > crate::ownership_store::now_ms()
-                    && (self.leases_seen.renewed(&session, expires_ms)
-                        || self.leader_answers(&session, &folded).await)
-                {
+                if self.leader_lives(&session, &folded, true).await {
                     return None;
                 }
                 (!self.recovered(&session, &folded).await).then_some(session)
@@ -163,6 +151,31 @@ impl NodeLogManager {
             .buffer_unordered(READ_CONCURRENCY)
             .filter_map(|session| async move { session }));
         open.next().await
+    }
+
+    /// Whether the leader of `session` lives now. `sends`: it can be this
+    /// session that answers, and not a later process of the same node.
+    ///
+    /// Each look decides anew. A renewal that this node saw once says nothing
+    /// about a leader that was killed since, and its lease stays live for long.
+    async fn leader_lives(&self, session: &str, folded: &FoldedRead, sends: bool) -> bool {
+        let expires_ms = folded.wire.expires_ms;
+        // A leader without a lease acknowledges nothing and fences itself.
+        if expires_ms <= crate::ownership_store::now_ms() {
+            return false;
+        }
+        if self.leader_answers(session, folded).await && sends {
+            self.unanswered.0.lock().unwrap().remove(session);
+            return true;
+        }
+        // Read again: the leader can have renewed before the question.
+        let after = match read_record(&self.bucket, session).await {
+            Ok(Some(after)) => after.wire.expires_ms,
+            _ => expires_ms,
+        };
+        let mut unanswered = self.unanswered.0.lock().unwrap();
+        let before = unanswered.insert(session.to_string(), after);
+        before.is_some_and(|before| before < expires_ms)
     }
 
     async fn leader_answers(&self, session: &str, folded: &FoldedRead) -> bool {
