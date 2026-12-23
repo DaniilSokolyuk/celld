@@ -52,6 +52,15 @@ export class Cell extends DurableObject {
       return;
     }
     if (mode === "fail") throw new Error("fail");
+    if (mode === "report") {
+      clearInterval(beat);
+      if (!first) return;
+      this.ctx.waitUntil((async () => {
+        await new Promise((resolve) => setTimeout(resolve, 8000));
+        await storage.put(key, { ...copy, last: Date.now(), end: Date.now() });
+      })());
+      throw new Error("report");
+    }
     await new Promise((resolve) => setTimeout(resolve, 8000));
     clearInterval(beat);
     await storage.put(key, { ...copy, last: Date.now(), end: Date.now() });
@@ -154,6 +163,19 @@ async fn an_alarm_that_fails_runs_again() {
         copies.len() >= 2
     })
     .await;
+}
+
+/// What the alarm gave to `waitUntil` before it threw runs to its end, and the
+/// retry comes at its own time.
+#[tokio::test]
+async fn a_retry_does_not_wait_for_what_the_failed_alarm_left() {
+    let dev = Dev::start(CONFIG, WORKER, &[]).await;
+    let copies = copies(&dev, "report", Duration::from_secs(30), |copies| {
+        copies.len() > 1 && copies[0]["end"].is_i64()
+    })
+    .await;
+    let at = |copy: usize, key: &str| copies[copy][key].as_i64().unwrap();
+    assert!(at(1, "start") < at(0, "end"), "{copies:?}\n{}", dev.log());
 }
 
 /// The handler answered, but the entry of the alarm it set does not reach the

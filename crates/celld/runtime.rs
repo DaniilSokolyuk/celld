@@ -1708,11 +1708,13 @@ impl RuntimeManager {
             .expect("alarm registry poisoned")
             .begin(cell.clone(), op, request_id);
         let (reply, receive) = tokio::sync::oneshot::channel();
+        let (settled, wait_until_settled) = tokio::sync::oneshot::channel();
         let job = CellJob::Alarm {
             request_id: Some(request_id),
             scope: cell.clone(),
             scheduled_ms,
             claim: js::AlarmDispatch::Due,
+            settled: Some(settled),
             reply,
         };
         let guard = AlarmRequestGuard {
@@ -1759,18 +1761,32 @@ impl RuntimeManager {
                 // write, can leave a timer that never ends, and no operation
                 // deadline watches a firing alarm. Past the handler budget the
                 // leftover work is retired as a shutdown retires it.
+                //
+                // An event whose claim is closed owes no such turn. What it
+                // gave to `waitUntil` before it threw goes on, as after a
+                // success, and the retry does not wait for it.
                 let mut drive = drive;
                 let budget = js::handler_budget();
-                let joined = match crate::asyncrt::timeout(budget, &mut drive).await {
-                    Ok(joined) => joined,
+                let ended = crate::asyncrt::timeout(budget, async {
+                    match wait_until_settled.await {
+                        Ok(()) => None,
+                        Err(_) => Some((&mut drive).await),
+                    }
+                })
+                .await;
+                let joined = match ended {
+                    Ok(None) => {
+                        watch_detached_alarm_drive(drive, &cell, op);
+                        Ok(Ok(None))
+                    }
+                    Ok(Some(joined)) => joined,
                     Err(_) => {
                         js::abort_request_for_shutdown(request_id);
                         drive.await
                     }
                 };
                 let final_write = joined.expect("cell alarm drive task panicked")?;
-                // The drive completed its final isolate turn before this
-                // branch. Its alarm cache is therefore authoritative even
+                // No turn that settles the alarm is left. Its alarm cache is therefore authoritative even
                 // when the handler failed: `Some` is the automatic retry or
                 // an explicit re-arm, and `None` is an explicit change which
                 // wins over retry. Returning the old firing as an error would
@@ -3419,6 +3435,10 @@ async fn drive_cell_inner(
     // `cell_gate_wait` checks and enqueues under the gate's own lock, so the
     // ticket cannot be missed by a release landing between the two. Only the
     // waiting happens out here, because a turn may not await.
+    let mut alarm_settled = match &mut job {
+        CellJob::Alarm { settled, .. } => settled.take(),
+        _ => None,
+    };
     let mut pending = Some(job);
     let started_event = match pending.as_mut() {
         Some(CellJob::WsMessage { started, .. }) => started.take(),
@@ -3496,6 +3516,12 @@ async fn drive_cell_inner(
     }
 
     loop {
+        // The turn before reported the alarm to the host already.
+        if entry.answered() && !entry.owes_alarm() {
+            if let Some(settled) = alarm_settled.take() {
+                let _ = settled.send(());
+            }
+        }
         match entry.cell_progress() {
             CellProgress::Finished => break,
             CellProgress::Adopt(handed) => {
