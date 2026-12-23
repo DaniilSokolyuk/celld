@@ -1267,3 +1267,56 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod bucket_wait_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    /// A bucket whose store gives every request this answer.
+    fn answering(status: &'static str) -> Bucket {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let head = "Content-Length: 0\r\nConnection: close";
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{head}\r\n\r\n");
+            }
+        });
+        let credentials = crate::bucket::StaticCredentials {
+            access_key_id: "id".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        Bucket::open("b", Some(&endpoint), "us-east-1", Some(credentials), None).unwrap()
+    }
+
+    /// The store client reports each failed listing as the same variant.
+    #[test]
+    fn a_node_waits_for_silence_and_not_for_a_refusal() {
+        crate::asyncrt::unit_test_runtime().block_on(async {
+            for (status, waits) in [
+                ("301 Moved Permanently", false),
+                ("400 Bad Request", false),
+                ("401 Unauthorized", false),
+                ("403 Forbidden", false),
+                ("404 Not Found", false),
+                ("408 Request Timeout", true),
+                ("429 Too Many Requests", true),
+                ("500 Internal Server Error", true),
+                ("503 Service Unavailable", true),
+            ] {
+                let error = validate_bucket(&answering(status)).await.unwrap_err();
+                assert_eq!(crate::bucket::is_no_answer(&error), waits, "{error:#}");
+            }
+            let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", nobody.local_addr().unwrap());
+            drop(nobody);
+            let bucket = Bucket::open("b", Some(&endpoint), "us-east-1", None, None).unwrap();
+            let error = validate_bucket(&bucket).await.unwrap_err();
+            assert!(crate::bucket::is_no_answer(&error), "{error:#}");
+        });
+    }
+}

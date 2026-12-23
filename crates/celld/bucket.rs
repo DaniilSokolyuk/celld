@@ -330,11 +330,27 @@ pub fn cas_write_did_not_commit(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Whether the store gave no answer that a later try cannot change: a failed
-/// connection, a timeout or a 5xx. A rejected credential, a missing bucket and
-/// a wrong setting have variants of their own.
+/// Whether a failed listing says nothing about the bucket: a failed
+/// connection, a timeout, a 5xx or a request to slow down. A redirect or any
+/// other 4xx is an answer, which a later try does not change: a rejected
+/// credential, a missing bucket, a wrong region.
+///
+/// `object_store` reports every failed listing as `Generic`, whatever the
+/// status, and keeps its HTTP error type private. The status is only in the
+/// text of the innermost error. A text that this does not know counts as no
+/// answer, so a node waits once more and never exits by mistake.
 pub(crate) fn is_no_answer(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref::<Error>(), Some(Error::Generic { .. }))
+    if !matches!(error.downcast_ref::<Error>(), Some(Error::Generic { .. })) {
+        return false;
+    }
+    let text = error.root_cause().to_string();
+    if text.starts_with("Received redirect without LOCATION") {
+        return false;
+    }
+    let status = text
+        .strip_prefix("Server returned non-2xx status code: ")
+        .and_then(|rest| rest.split(' ').next()?.parse::<u16>().ok());
+    !status.is_some_and(|status| (300..500).contains(&status) && !matches!(status, 408 | 429))
 }
 
 /// Split a `[s3://|gs://|az://]NAME[/PREFIX]` bucket spec into the
