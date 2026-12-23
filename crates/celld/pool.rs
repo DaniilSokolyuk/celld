@@ -225,6 +225,9 @@ pub struct Slot {
     retiring: AtomicBool,
     /// Retired by [`Slot::condemn`], so its cells have to move.
     condemned: AtomicBool,
+    /// The heap of the isolate, which placement reads without entering it.
+    /// `None` for a slot outside a pool.
+    heap: Option<Arc<js::HeapLimitState>>,
     #[cfg(celld_internal_tests)]
     turn_observations: Mutex<Vec<String>>,
 }
@@ -247,6 +250,7 @@ impl Slot {
             requests: self.requests.load(Ordering::Relaxed),
             cells: self.cells.load(Ordering::Relaxed),
             retiring: self.retiring.load(Ordering::Relaxed),
+            heap_crowded: self.heap.as_ref().is_some_and(|heap| heap.crowded()),
         }
     }
 
@@ -288,6 +292,7 @@ impl Slot {
         });
         let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
         let result = f(worker);
+        worker.record_heap_use();
         CURRENT_SLOT.set(previous);
         result
     }
@@ -359,6 +364,7 @@ impl Slot {
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
+            heap: None,
             #[cfg(celld_internal_tests)]
             turn_observations: Mutex::new(Vec::new()),
         })
@@ -392,6 +398,7 @@ impl Slot {
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
+            heap: None,
             turn_observations: Mutex::new(Vec::new()),
         })
     }
@@ -635,6 +642,7 @@ impl Pool {
     /// concurrency, and the configured limit was met only when serialised.
     fn grow(&self, cap: Option<usize>) -> Result<Arc<Slot>> {
         let worker = (self.build)()?;
+        let heap = worker.heap_gauge();
         let mut slots = self.slots.write().expect("pool poisoned");
         let live = slots.iter().filter(|slot| !slot.is_retiring()).count();
         if cap.is_some_and(|cap| live >= cap) {
@@ -664,6 +672,7 @@ impl Pool {
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
             condemned: AtomicBool::new(false),
+            heap,
             #[cfg(celld_internal_tests)]
             turn_observations: Mutex::new(Vec::new()),
         });

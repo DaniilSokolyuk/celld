@@ -107,3 +107,15 @@ async fn the_objects_of_a_full_isolate_answer_again_from_another_one() {
     let answer = ask(&dev, "/r0?mb=8").await.unwrap();
     assert_eq!(answer["held"], 8);
 }
+
+#[tokio::test]
+async fn a_new_object_does_not_join_an_isolate_that_is_filling_up() {
+    let dev = start().await;
+    let first = ask(&dev, "/r0?mb=44").await.unwrap();
+    let second = ask(&dev, "/r1").await.unwrap();
+    assert_ne!(first["isolate"], second["isolate"]);
+    // The one that was there stays where it is.
+    let again = ask(&dev, "/r0").await.unwrap();
+    assert_eq!(again["isolate"], first["isolate"]);
+    assert_eq!(again["held"], 44);
+}
