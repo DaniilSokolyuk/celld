@@ -28,6 +28,10 @@ export default {
 "#;
 
 async fn node(root: &Path, name: &str) -> (Child, String) {
+    node_with(root, name, &[]).await
+}
+
+async fn node_with(root: &Path, name: &str, env: &[(&str, &str)]) -> (Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
         .current_dir(root)
         .args([
@@ -42,6 +46,7 @@ async fn node(root: &Path, name: &str) -> (Child, String) {
         .env("CELLD_WATCH", root.join(name))
         .env("CELLD_NODE", name)
         .env("RUST_LOG", "warn")
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -284,6 +289,89 @@ async fn object_on_another_node_gets_every_header() {
     );
     drop(second);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A proxy can tell the answer for a Worker that failed from an answer that the
+/// Worker wrote, also when there is no body to read.
+#[test]
+fn a_failed_worker_is_marked() {
+    run(failed_worker_is_marked());
+}
+
+async fn failed_worker_is_marked() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let config =
+        r#"{"name":"failed","main":"index.js","no_bundle":true,"compatibility_date":"2026-01-01"}"#;
+    let worker = r#"export default {
+      async fetch(request) {
+        if (new URL(request.url).pathname === "/throw") throw new Error("no");
+        if (new URL(request.url).pathname === "/socket") {
+          const [client, server] = Object.values(new WebSocketPair());
+          server.accept();
+          return new Response(null, { status: 101, webSocket: client });
+        }
+        return new Response("Worker failed: my own", { status: 500 });
+      },
+    };"#;
+    deploy(root, config, worker).await;
+    let (_node, address) = node(root, "node").await;
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for (request, marked) in [
+        ("GET /throw HTTP/1.1\r\nHost: h\r\n".to_owned(), true),
+        ("HEAD /throw HTTP/1.1\r\nHost: h\r\n".to_owned(), true),
+        (format!("GET /throw HTTP/1.1\r\nHost: h\r\n{upgrade}"), true),
+        ("GET /socket HTTP/1.1\r\nHost: h\r\n".to_owned(), true),
+        ("GET /own HTTP/1.1\r\nHost: h\r\n".to_owned(), false),
+    ] {
+        let reply = head(&address, format!("{request}\r\n").as_bytes()).await;
+        assert!(reply.starts_with("HTTP/1.1 500"), "{request}: {reply}");
+        let seen = reply.contains("x-celld-error: worker\r\n");
+        assert_eq!(seen, marked, "{request}: {reply}");
+    }
+}
+
+/// The mark is celld's word. A Worker that sends it, or passes on an answer
+/// that has it, does not get it out. A full node refuses an upgrade as it
+/// refuses any other request: the Worker did not fail, and never ran.
+#[test]
+fn only_a_failed_worker_is_marked() {
+    run(only_failed_worker_is_marked());
+}
+
+async fn only_failed_worker_is_marked() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let config =
+        r#"{"name":"marks","main":"index.js","no_bundle":true,"compatibility_date":"2026-01-01"}"#;
+    let worker = r#"export default {
+      async fetch(request) {
+        if (new URL(request.url).pathname === "/slow") await new Promise(() => setInterval(() => {}, 9));
+        return new Response("mine", { status: 500, headers: { "X-Celld-Error": "worker" } });
+      },
+    };"#;
+    deploy(root, config, worker).await;
+    let (_node, address) = node_with(root, "node", &[("CELLD_MAX_REQUESTS", "1")]).await;
+    let own = head(&address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n").await;
+
+    let mut slow = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let request = b"GET /slow HTTP/1.1\r\nHost: h\r\n\r\n";
+    slow.write_all(request).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let mut replies = vec![("the Worker's own", "500", own)];
+    for (kind, headers) in [("a request", ""), ("an upgrade", upgrade)] {
+        let request = format!("GET / HTTP/1.1\r\nHost: h\r\n{headers}\r\n");
+        replies.push((kind, "503", head(&address, request.as_bytes()).await));
+    }
+    let wrong: Vec<_> = (replies.iter())
+        .filter(|(_, status, reply)| {
+            !reply.starts_with(&format!("HTTP/1.1 {status}")) || reply.contains("x-celld-error")
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The values of `_headers`, straight to a client and through the binding.

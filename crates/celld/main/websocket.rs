@@ -320,10 +320,7 @@ pub(super) async fn refuse_websocket_without_upgrade(
     if let Ok(PendingWebSocket::Cell(target)) = PendingWebSocket::new(websocket) {
         reject_accepted_websocket(app, &target, &error).await;
     }
-    response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("Worker failed: {error}"),
-    )
+    failed_worker_response(error)
 }
 
 /// One accepted WebSocket response after it returns from JavaScript.
@@ -1145,6 +1142,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     {
         Ok(response) => response,
         Err(error) => {
+            let failed = failed_fetch_response(error);
             emit_websocket_connection_timing(
                 runtime,
                 request_id,
@@ -1155,13 +1153,10 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
                     outcome: "worker_error",
                     route: "",
                     scope: "",
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    status: failed.status().as_u16(),
                 },
             );
-            return response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Worker failed: {error:#}"),
-            );
+            return failed;
         }
     };
     let worker_dispatch_us = worker_started.elapsed().as_micros() as u64;

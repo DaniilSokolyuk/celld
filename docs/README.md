@@ -743,6 +743,11 @@ error contains `cell overload: admission refused`. A load generator must
 count these responses as rejected work. celld logs `cell_overload_refused`
 with the cell scope, node, region, in-flight count, and limit.
 
+An answer that celld gives because the Worker threw or could not start has
+status `500` and `X-Celld-Error: worker`. The handler may have run, so a proxy
+must not repeat a write for it. celld removes this header from an answer that
+the Worker itself wrote.
+
 ## Environment variables
 
 For the full list, including advanced tuning switches, run `celld -h`. An
