@@ -365,7 +365,8 @@ fn is_peer_mark(name: &str) -> bool {
 /// stale framing it must not repeat — except on a HEAD response, where the
 /// body the host measures is empty and the Worker's value is the only
 /// representation length the client can get. RFC 9110 forbids the header on a
-/// 1xx or 204 status, so those never carry one even on a HEAD path.
+/// 1xx or 204 status, so those never carry one even on a HEAD path. Only celld
+/// marks an answer as the one for a failed Worker.
 fn forwards_worker_header(
     name: &str,
     preserve_representation_length: bool,
@@ -374,7 +375,7 @@ fn forwards_worker_header(
     !is_peer_mark(name)
         && !matches!(
             name.to_ascii_lowercase().as_str(),
-            "connection" | "transfer-encoding"
+            "connection" | "transfer-encoding" | FAILED_WORKER_HEADER
         )
         && (!name.eq_ignore_ascii_case("content-length")
             || (preserve_representation_length
@@ -1676,6 +1677,8 @@ fn cell_overload_error(error: &anyhow::Error) -> bool {
     })
 }
 
+const FAILED_WORKER_HEADER: &str = "x-celld-error";
+
 /// The answer for a Worker that failed. The application did not write it, and
 /// the header says so to a proxy, also in the answer to a HEAD request.
 fn failed_worker_response(error: impl std::fmt::Display) -> HttpReply {
@@ -1684,10 +1687,31 @@ fn failed_worker_response(error: impl std::fmt::Display) -> HttpReply {
         format!("Worker failed: {error:#}"),
     );
     failed.headers_mut().insert(
-        hyper::header::HeaderName::from_static("x-celld-error"),
+        hyper::header::HeaderName::from_static(FAILED_WORKER_HEADER),
         hyper::header::HeaderValue::from_static("worker"),
     );
     failed
+}
+
+/// The answer for a public request that got none from the Worker.
+fn failed_fetch_response(error: anyhow::Error) -> HttpReply {
+    if request_body_limit_error(&error) {
+        return response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
+    if cell_overload_error(&error) {
+        return cell_overload_response();
+    }
+    match error.downcast_ref::<celld::pool::AdmitError>() {
+        // Saturation is not a failure of the request. Answering it now
+        // lets the caller retry or shed; holding the connection until its
+        // own deadline is what a node with no capacity used to do.
+        Some(refused @ celld::pool::AdmitError::Refused(_)) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Worker refused: {refused}"),
+        ),
+        // A build failure is a fault, not saturation.
+        Some(celld::pool::AdmitError::Build(_)) | None => failed_worker_response(error),
+    }
 }
 
 fn cell_overload_response() -> HttpReply {
@@ -2413,21 +2437,7 @@ async fn handle_ingress(
         Ok(worker_response) => {
             reply_without_upgrade(&app, worker_response, preserve_representation_length).await
         }
-        Err(error) if request_body_limit_error(&error) => {
-            response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
-        }
-        Err(error) if cell_overload_error(&error) => cell_overload_response(),
-        Err(error) => match error.downcast_ref::<celld::pool::AdmitError>() {
-            // Saturation is not a failure of the request. Answering it now
-            // lets the caller retry or shed; holding the connection until its
-            // own deadline is what a node with no capacity used to do.
-            Some(refused @ celld::pool::AdmitError::Refused(_)) => response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("Worker refused: {refused}"),
-            ),
-            // A build failure is a fault, not saturation.
-            Some(celld::pool::AdmitError::Build(_)) | None => failed_worker_response(error),
-        },
+        Err(error) => failed_fetch_response(error),
     }
 }
 
