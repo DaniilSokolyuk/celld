@@ -951,7 +951,6 @@ fn a_node_that_does_not_answer_is_no_follower() {
             slowest = slowest.max(wrote.elapsed());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        println!("the slowest write {slowest:?}");
         assert!(slowest < Duration::from_millis(1500), "{slowest:?}");
 
         // It answers again, and the pair works as before.
