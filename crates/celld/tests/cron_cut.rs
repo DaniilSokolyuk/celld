@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use celld::deploy;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 /// The deploy library runs in this process and takes one host runtime.
@@ -67,6 +67,11 @@ export class Job extends DurableObject {
     await this.ctx.storage.put("time", time);
     await this.ctx.storage.setAlarm(time);
   }
+  fetch() {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    return new Response(null, { status: 101, webSocket: client });
+  }
   // Each deployment here has another duration, so it names the version.
   version() {
     return LONG_MS;
@@ -79,6 +84,7 @@ export class Job extends DurableObject {
 export default {
   async fetch(request, env) {
     if (new URL(request.url).pathname === "/hold") await log(env).hold(15_000);
+    if (new URL(request.url).pathname === "/socket") return env.JOB.getByName("job").fetch(request);
     if (new URL(request.url).pathname === "/version")
       return new Response(String(await env.JOB.getByName("job").version()));
     if (new URL(request.url).pathname === "/arm") {
@@ -520,6 +526,53 @@ fn a_stop_does_not_wait_for_a_successor_that_never_answers() {
         let lines = second.lines(2, 60).await;
         let at = time(&lines[0]);
         assert_eq!(runs(&lines, at), ["start", "end"], "{lines:?}");
+    });
+}
+
+/// A deployment waits for the WebSocket of an object, and a request waits for
+/// the deployment. The node that stops then must wait for neither.
+#[test]
+fn a_stop_during_a_deployment_does_not_wait_for_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CONFIG.replace(r#""* * * * *""#, "");
+        deploy_with(root.path(), &config, 0, 1).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let first = Node::start(root.path(), "first", &env).await;
+        let second = Node::start(root.path(), "second", &env).await;
+        assert_eq!(first.get("/version").await.unwrap(), (200, "1".into()));
+        let mut socket = tokio::net::TcpStream::connect(&first.address)
+            .await
+            .unwrap();
+        let upgrade = "GET /socket HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n\
+             upgrade: websocket\r\nsec-websocket-version: 13\r\n\
+             sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        socket.write_all(upgrade.as_bytes()).await.unwrap();
+        let mut reply = [0; 12];
+        socket.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 101");
+
+        deploy_with(root.path(), &config, 0, 2).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let log = first.log.clone();
+        let url = format!("http://{}/version", first.address);
+        let waiting = tokio::spawn(first.client.get(url).send());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished(), "the object did not wait");
+
+        let stopped = Instant::now();
+        first.stop().await;
+        let took = stopped.elapsed();
+        let log = log.lock().unwrap().clone();
+        assert!(!log.contains("shutdown_handoff"), "{took:?}\n{log}");
+        assert!(took < Duration::from_secs(8), "{took:?}\n{log}");
+        let answer = waiting.await.unwrap().unwrap();
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.text().await.unwrap(), "1");
+        // The successor need not wait for the lease of the node.
+        let asked = Instant::now();
+        assert_eq!(second.get("/version").await.unwrap(), (200, "2".into()));
+        assert!(asked.elapsed() < Duration::from_secs(4));
     });
 }
 
