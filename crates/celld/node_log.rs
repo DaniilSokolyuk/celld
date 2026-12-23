@@ -531,6 +531,42 @@ fn lease_key(node: &str) -> String {
     format!("nodes/{node}.json")
 }
 
+/// Which path declared a log epoch's bounded loss (`declare_epoch_loss`).
+#[derive(Clone, Copy)]
+enum LossCause {
+    /// A successor recovered a dead leader's log.
+    Recovery,
+    /// A live leader folded a cell's tail of its own log.
+    Fold,
+}
+
+/// Has a member's lease record been expired, or absent, for the whole grace?
+/// The caller knows since when an absent record is absent. A failed read is
+/// not an absent record: it says nothing.
+fn lease_past_grace(
+    lease: &anyhow::Result<Option<celld_logic::NodeLeaseRecord>>,
+    now_ms: u64,
+    grace_ms: u64,
+    absent_is_gone: bool,
+) -> bool {
+    match lease {
+        Ok(Some(lease)) => lease.expires_ms.saturating_add(grace_ms) < now_ms,
+        Ok(None) => absent_is_gone,
+        Err(_) => false,
+    }
+}
+
+/// A peer answered a tail request with bytes that are no tail: an answer,
+/// unlike transport silence.
+#[derive(Debug)]
+struct UndecodableTail;
+
+impl std::fmt::Display for UndecodableTail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer answered an undecodable tail")
+    }
+}
+
 pub(crate) struct FoldedRead {
     pub(crate) record: log_tier::LogRecord,
     /// Persisted acknowledgement history for `record.epoch`, not liveness.
@@ -4021,6 +4057,12 @@ pub struct NodeLogManager {
     /// record is the durable one; this only keeps one process from
     /// rewriting the same declaration on every scan.
     declared_bundle_losses: Mutex<BTreeSet<String>>,
+    /// When a fold may give up on a follower without a lease record, in
+    /// monotonic milliseconds, by log epoch and member. The first fold that
+    /// finds the record absent sets it, and a retry only reads it. Process
+    /// memory is enough: a fold reads this session's own log, and a restart
+    /// ends the session and leaves its log to node-log recovery.
+    absent_followers: Mutex<BTreeMap<(u64, String), u64>>,
     /// One-slot cache for the compactor's fetches: bundles are read many
     /// rows at a time, and re-GETting per row would refund the savings.
     bundle_cache: tokio::sync::Mutex<Option<(String, Arc<Vec<u8>>)>>,
@@ -4550,6 +4592,7 @@ impl NodeLogManager {
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
+            absent_followers: Mutex::new(BTreeMap::new()),
             task_stop,
             child_tasks,
         }
@@ -4818,7 +4861,7 @@ impl NodeLogManager {
                 None,
             )
             .await?;
-        decode_tail_resp(&bytes)
+        decode_tail_resp(&bytes).context(UndecodableTail)
     }
 
     /// Node-log recovery, the model's StartRecovery/SealFollower/
@@ -5195,7 +5238,7 @@ impl NodeLogManager {
             // 3x-TTL grace applies to MEMBER fate here, unrelated to the
             // sweep (which, under the fold, judges the record's own
             // published expiry with no grace).
-            let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
+            let grace_ms = self.member_grace_ms();
             // A member without a lease record has no expiry to count from:
             // the dead-node sweep deletes the record of a node that never
             // opened a log, and a replaced pod never writes it again. Its
@@ -5208,12 +5251,7 @@ impl NodeLogManager {
                 self.beat_claim(dead, &mut beat).await?;
                 let lease = self.ownership.read_node_lease(member).await;
                 let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
-                // A failed read is not an absent record: it says nothing.
-                let lease_long_dead = match &lease {
-                    Ok(Some(lease)) => lease.expires_ms.saturating_add(grace_ms) < now,
-                    Ok(None) => absent_is_gone,
-                    Err(_) => false,
-                };
+                let lease_long_dead = lease_past_grace(&lease, now, grace_ms, absent_is_gone);
                 if matches!(&lease, Ok(None)) && absent_is_gone {
                     warn!(
                         member,
@@ -5376,35 +5414,23 @@ impl NodeLogManager {
             // verdict rests on the members alone, so it is reached before
             // the bundle drain: a pass that must refuse to seal refuses
             // before it reads the session, not after.
-            if complete_witnesses == 0 && may_have_fleet_acks && !record.ensemble.is_empty() {
-                anyhow::ensure!(
-                    inconclusive == 0,
+            match log_tier::fold_verdict(
+                may_have_fleet_acks && !record.ensemble.is_empty(),
+                complete_witnesses > 0,
+                inconclusive > 0,
+                false,
+            ) {
+                log_tier::FoldVerdict::Fold => {}
+                log_tier::FoldVerdict::Refuse => anyhow::bail!(
                     "node-log recovery for {dead}: no complete true witness among {:?} and \
                      {inconclusive} member(s) undecided; refusing to seal while \
                      member state remains unverified",
                     record.ensemble
-                );
-                let loss = serde_json::json!({
-                    "leader": dead,
-                    "epoch": record.epoch,
-                    "declared_at_ms": now,
-                    "declared_by": self.node,
-                    "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
-                    "note": "no complete true witness survived; acked writes within the \
-                             final flush window may be unrecovered",
-                });
-                self.bucket
-                    .put(
-                        &format!("log/{dead}.e{}.loss.json", record.epoch),
-                        serde_json::to_vec(&loss)?,
-                    )
-                    .await?;
-                warn!(
-                    dead,
-                    epoch = record.epoch,
-                    "declared bounded loss: no complete true witness for an active log; \
-                     recovery record written"
-                );
+                ),
+                log_tier::FoldVerdict::DeclareLoss => {
+                    self.declare_epoch_loss(dead, &record, LossCause::Recovery)
+                        .await?;
+                }
             }
             // The dead leader's un-drained bundles are bucket-durable
             // coverage that recovery folds into the per-cell prefixes —
@@ -7029,6 +7055,114 @@ impl NodeLogManager {
         Ok(bytes)
     }
 
+    /// How long a member that does not answer keeps a gather waiting, counted
+    /// from the expiry of its lease.
+    fn member_grace_ms(&self) -> u64 {
+        (self.ownership.lease_ttl_ms() * 3).max(20_000)
+    }
+
+    /// Declare that `leader`'s log epoch `record.epoch` lost acknowledged
+    /// writes no member holds whole: a permanent record beside the log
+    /// record, "loss is a record, never a prompt". Recovery declares it for
+    /// a dead leader, and a live leader's fold for its own session. Created
+    /// once: a later declaration of the same epoch, by a retry or by the
+    /// other path, finds it and keeps the first one's time and cause.
+    async fn declare_epoch_loss(
+        &self,
+        leader: &str,
+        record: &log_tier::LogRecord,
+        cause: LossCause,
+    ) -> anyhow::Result<()> {
+        let (cause, note) = match cause {
+            LossCause::Recovery => (
+                "recovery",
+                "no complete true witness survived; acked writes within the \
+                 final flush window may be unrecovered",
+            ),
+            LossCause::Fold => (
+                "fold",
+                "no follower holds the whole fragment of a log epoch that this \
+                 leader no longer ships; acked writes it held may be unrecovered",
+            ),
+        };
+        let loss = serde_json::json!({
+            "leader": leader,
+            "epoch": record.epoch,
+            "declared_at_ms": crate::ownership_store::now_ms(),
+            "declared_by": self.node,
+            "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
+            "cause": cause,
+            "note": note,
+        });
+        let key = format!("log/{leader}.e{}.loss.json", record.epoch);
+        if self
+            .bucket
+            .put_cas(&key, serde_json::to_vec(&loss)?, None)
+            .await?
+            .is_none()
+        {
+            // A refused create can also be a transient conflict.
+            anyhow::ensure!(
+                self.bucket.get(&key).await?.is_some(),
+                "loss record {key} was refused but reads absent; retrying"
+            );
+            return Ok(());
+        }
+        warn!(
+            leader,
+            epoch = record.epoch,
+            cause,
+            "declared bounded loss: no complete true witness for an active log; \
+             loss record written"
+        );
+        Ok(())
+    }
+
+    /// May a fold stop waiting for `member`, which did not answer? As in
+    /// recovery, only after the grace: from the expiry in its lease record,
+    /// or, without a record, from the first fold of this log epoch that
+    /// found it absent.
+    fn fold_gives_up_on(
+        &self,
+        epoch: u64,
+        member: &str,
+        lease: &anyhow::Result<Option<celld_logic::NodeLeaseRecord>>,
+    ) -> bool {
+        let grace_ms = self.member_grace_ms();
+        let absent_is_gone = {
+            let mut absent = self.absent_followers.lock().unwrap();
+            absent.retain(|(seen, _), _| *seen == epoch);
+            let key = (epoch, member.to_string());
+            match lease {
+                Ok(None) => {
+                    let now = mono_ms();
+                    now >= *absent
+                        .entry(key)
+                        .or_insert_with(|| now.saturating_add(grace_ms))
+                }
+                Ok(Some(_)) => {
+                    absent.remove(&key);
+                    false
+                }
+                Err(_) => false,
+            }
+        };
+        let now = crate::ownership_store::now_ms();
+        lease_past_grace(lease, now, grace_ms, absent_is_gone)
+    }
+
+    /// Wait out a bundle flush between its PUT and its index entry, so the
+    /// gather that follows reads its rows.
+    async fn settle_bundle_flush(&self) -> anyhow::Result<()> {
+        for _ in 0..100 {
+            if !self.flush_in_flight.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("a bundle flush is still in flight")
+    }
+
     /// Recovery's gather for one cell, run by the successor of a quiet
     /// ending before its restore. The tail can live in two places: this
     /// node's own retained bundles, and the live members' fragments — a
@@ -7038,26 +7172,66 @@ impl NodeLogManager {
     /// are immutable. An epoch with possible fleet acknowledgements needs a
     /// ranged tail proving that a current member returned every retained
     /// sequence. Without that proof, activation fails rather than exposing a
-    /// database that is missing acknowledged data.
+    /// database that is missing acknowledged data, while any member's answer
+    /// may still change. A member that does not answer is given up after the
+    /// same grace as in recovery (`fold_gives_up_on`): a replaced pod never
+    /// returns, and this leader keeps its lease, so no recovery would ever
+    /// declare the loss. Once no member is undecided and this process no
+    /// longer ships at the record's epoch, the fold declares the bounded
+    /// loss and folds what is left.
     /// `upload_gathered` skips rows the per-cell watermark covers and
     /// merges the contiguous tail into one object, so a re-run after a
     /// partial failure repeats no upload.
     pub(crate) async fn fold_cell(&self, cell: &str) -> anyhow::Result<()> {
+        if !self.fold_cell_once(cell).await? {
+            // The first pass only stopped the shipper. The followers are read
+            // again, because a round that was out can have reached them.
+            anyhow::ensure!(
+                self.fold_cell_once(cell).await?,
+                "fold session {} has no complete follower tail for {cell}: \
+                 its log epoch is still being shipped",
+                self.session
+            );
+        }
+        Ok(())
+    }
+
+    /// One pass of `fold_cell`. False when the only thing in the way was
+    /// this process's own shipper, or a log epoch that moved meanwhile.
+    async fn fold_cell_once(&self, cell: &str) -> anyhow::Result<bool> {
         let mut gathered = BTreeMap::new();
+        // Sampled before the followers are read: a degraded shipper never
+        // ships again, so with no round out their answers are final.
+        let shipper = self.inner.lock().unwrap().clone();
+        let shipping = shipper.as_ref().is_some_and(|shipper| {
+            shipper.is_active() || shipper.outstanding.load(Ordering::SeqCst) > 0
+        });
         let folded = read_record(&self.bucket, &self.session)
             .await?
             .ok_or_else(|| anyhow!("fold session {} has no log record", self.session))?;
         let record = folded.record;
         let mut complete_witnesses = 0_usize;
+        // Members whose fragment this pass did not read and that can still
+        // hold rows.
+        let mut undecided = Vec::new();
         for member in &record.ensemble {
-            let addr = match self.ownership.read_node_lease(member).await {
+            let lease = self.ownership.read_node_lease(member).await;
+            let given_up = self.fold_gives_up_on(record.epoch, member, &lease);
+            let addr = match lease {
                 Ok(Some(lease)) => lease.addr,
                 Ok(None) => {
-                    warn!(cell, member, "live-session fold member has no lease");
+                    warn!(
+                        cell,
+                        member, given_up, "live-session fold member has no lease"
+                    );
+                    if !given_up {
+                        undecided.push(member);
+                    }
                     continue;
                 }
                 Err(error) => {
                     warn!(cell, member, %error, "live-session fold could not read a member lease");
+                    undecided.push(member);
                     continue;
                 }
             };
@@ -7077,10 +7251,28 @@ impl NodeLogManager {
                         cell,
                         member, "live-session fold received a legacy tail without range evidence"
                     );
+                    undecided.push(member);
                     continue;
                 }
                 Err(error) => {
-                    warn!(cell, member, %error, "live-session fold could not read a follower tail");
+                    // An answer proves a live member, whose rows can become
+                    // readable. The one exception names another node: a new
+                    // pod can take over the address of a replaced one.
+                    let answered = error.downcast_ref::<UndecodableTail>().is_some()
+                        || error
+                            .downcast_ref::<PeerHttpError>()
+                            .is_some_and(|http| http.status != reqwest::StatusCode::CONFLICT);
+                    let given_up = given_up && !answered;
+                    warn!(
+                        cell,
+                        member,
+                        given_up,
+                        %error,
+                        "live-session fold could not read a follower tail"
+                    );
+                    if !given_up {
+                        undecided.push(member);
+                    }
                     continue;
                 }
             };
@@ -7121,11 +7313,50 @@ impl NodeLogManager {
         // epoch without fleet acknowledgements can credit a bundle PUT without
         // appending to any follower, so requiring a follower would strand a
         // bucket-only tail. Possible fleet acknowledgements need the proof.
-        anyhow::ensure!(
-            !folded.may_have_fleet_acks || complete_witnesses > 0,
-            "fold session {} has no complete follower tail for {cell}",
-            self.session
-        );
+        match log_tier::fold_verdict(
+            folded.may_have_fleet_acks,
+            complete_witnesses > 0,
+            !undecided.is_empty(),
+            shipping,
+        ) {
+            log_tier::FoldVerdict::Fold => {}
+            log_tier::FoldVerdict::Refuse => {
+                anyhow::ensure!(
+                    undecided.is_empty(),
+                    "fold session {} has no complete follower tail for {cell}, \
+                     and no final answer from {undecided:?}",
+                    self.session
+                );
+                // Without a write, nothing tells an idle shipper that its
+                // followers are gone. Stopping it is always safe: acks fall
+                // to the bucket, and maintenance opens the next epoch.
+                if let Some(shipper) = &shipper {
+                    shipper.degrade("a fold found no follower that holds the log epoch");
+                }
+                return Ok(false);
+            }
+            log_tier::FoldVerdict::DeclareLoss => {
+                self.settle_bundle_flush().await?;
+                // Under the transition guard no epoch can open or close. An
+                // epoch that closed since the read above had every row in the
+                // bucket, and its followers drop their fragments.
+                let transition = self.live_log.lock().await;
+                let current = transition
+                    .current()
+                    .as_ref()
+                    .map(log_from_wire)
+                    .transpose()?;
+                if record.state != LogState::Open
+                    || current.is_none_or(|current| {
+                        current.epoch != record.epoch || current.state != LogState::Open
+                    })
+                {
+                    return Ok(false);
+                }
+                self.declare_epoch_loss(&self.session, &record, LossCause::Fold)
+                    .await?;
+            }
+        }
         // Read the bundle index after the epoch and follower observations.
         // Publishing a bundle can permit epoch replacement or truncation of
         // the old fragments. An earlier snapshot could miss that bundle and
@@ -7133,14 +7364,14 @@ impl NodeLogManager {
         // empty, losing the acknowledged rows that enabled the transition.
         gathered.extend(self.uncovered_bundle_rows_for(Some(cell)).await?);
         if gathered.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let uploaded = self.upload_gathered(gathered, None).await?;
         info!(
             cell,
             uploaded, "folded a quietly stranded tail before reactivation"
         );
-        Ok(())
+        Ok(true)
     }
 }
 
