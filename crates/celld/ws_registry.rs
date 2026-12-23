@@ -444,8 +444,13 @@ pub fn ws_pull_unregister(id: u64) {
 /// The frame channel that a top-level Worker transfers with its 101 response.
 ///
 /// The channel and the socket id move together. Dropping the response before
-/// the HTTP upgrade, or ending the upgrade task, therefore removes every host
+/// the HTTP upgrade, or ending the upgrade task, therefore removes the output
 /// registration instead of leaving a socket that no isolate can reach.
+///
+/// The input queue stays: the frames that the peer sent before its close, and
+/// the close itself, can still wait in it. It ends with this sender, so the
+/// pump reads the rest and then one close, and the event whose pump that is
+/// removes the queue when it goes.
 pub struct WorkerWebSocket {
     pub(crate) id: u64,
     pub(crate) inbound: WsPullSender,
@@ -463,7 +468,6 @@ impl WorkerWebSocket {
 
 impl Drop for WorkerWebSocket {
     fn drop(&mut self) {
-        ws_pull_unregister(self.id);
         ws_unregister(self.id);
     }
 }

@@ -10803,10 +10803,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
   }
   close(code = 1000, reason = "") {
-    // WHATWG: an application may send 1000 or 3000-4999. Everything else is
-    // reserved for the protocol itself.
+    // As workerd: 1000-4999, but for the codes that no close frame may carry.
+    // This is wider than WHATWG (1000 or 3000-4999), because a server says
+    // 1001, 1011 or 1012 to its client.
     const wanted = Number(code);
-    if (wanted !== 1000 && !(wanted >= 3000 && wanted <= 4999)) {
+    if (!(wanted >= 1000 && wanted <= 4999) || [1004, 1005, 1006, 1015].includes(wanted)) {
       throw new DOMException(
         `WebSocket close code ${code} is not permitted`,
         "InvalidAccessError");

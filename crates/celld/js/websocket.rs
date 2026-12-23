@@ -31,13 +31,17 @@ fn prepare_worker_websocket_handoff(id: u64) {
 
 pub(super) fn transfer_worker_websocket_handoff(id: u64) -> Option<WorkerWebSocket> {
     let inbound = ws_registry().lock().unwrap().worker_handoffs.remove(&id)?;
-    // The response now owns cleanup. Transfer the frame channel and request
-    // ownership together so request retirement cannot close a returned socket.
-    current_context()
+    // The response now owns the connection. Transfer the frame channel and
+    // request ownership together so request retirement cannot close a returned
+    // socket. The queue stays with the event: its pump still reads what the
+    // peer sent before the connection ended.
+    let context = current_context();
+    context
         .sockets
         .lock()
         .unwrap()
         .retain(|opened| *opened != id);
+    context.socket_queues.lock().unwrap().push(id);
     Some(WorkerWebSocket { id, inbound })
 }
 
