@@ -294,11 +294,11 @@ impl Ownership {
         }
     }
 
-    /// The shared fleet sample and the instant it was taken, for placement.
+    /// The fleet and the instant at which it was seen, for placement.
     async fn read_capacity_view(&self) -> Result<(u64, Vec<celld_logic::CapacityPeer>), Failure> {
         match self {
             Self::Memory(_) => Ok((now_ms(), Vec::new())),
-            Self::Bucket(bucket) => bucket.read_shared_capacity_view().await.map_err(|error| {
+            Self::Bucket(bucket) => bucket.read_placement_view().await.map_err(|error| {
                 eprintln!("celld capacity view read failed: {error:#}");
                 Failure::Definite
             }),
