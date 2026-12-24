@@ -321,10 +321,14 @@ pub enum Mutation {
     /// core does not know its own record when the write lands late. Caught by
     /// `fenced-by-itself`.
     ForgetLogStamp,
+    /// The bundle loop goes on while a stop seals the log, so a write that a
+    /// bundle proves lies under the seal, where no recovery reads it. Caught by
+    /// `sealed-over-bundle`.
+    FlushWhileClosing,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 44] = [
+    pub const ALL: [Mutation; 45] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -369,6 +373,7 @@ impl Mutation {
         Mutation::LostRelease,
         Mutation::LeaveLastCopy,
         Mutation::ForgetLogStamp,
+        Mutation::FlushWhileClosing,
     ];
 }
 

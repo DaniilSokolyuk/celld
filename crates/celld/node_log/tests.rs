@@ -3943,3 +3943,54 @@ fn a_repeated_seal_takes_the_proof_that_runs() {
         assert!(read(&disk) >= whole);
     });
 }
+
+/// The bundle loop looks whether it may flush, reads the rows from the disk, and
+/// uploads them. A stop can begin between the first and the last. The bundle then
+/// lands after the look at the bucket that allows the seal, and before the lease
+/// write that carries it, so its rows are acknowledged and nobody reads them.
+#[test]
+fn a_stop_does_not_seal_the_log_over_a_flush_that_has_begun() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await;
+        leader.shipper.degrade("no follower answers");
+        let manager = &leader.manager;
+        let flush = manager.begin_flush().unwrap();
+
+        let (stopped, credited) = tokio::join!(
+            crate::asyncrt::timeout(
+                std::time::Duration::from_secs(6),
+                manager.close_gracefully()
+            ),
+            async {
+                // The renewal that carries the seal is slower than the upload.
+                for _ in 0..40 {
+                    if manager.ownership.own_log().unwrap().state == "sealed" {
+                        break;
+                    }
+                    crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                manager
+                    .put_bundle(vec![celld_ltx::bundle::BundleEntry {
+                        cell: "c".into(),
+                        cell_epoch: 1,
+                        txid: 1,
+                        bytes: row(1, 1),
+                    }])
+                    .await
+            }
+        );
+        drop((stopped, flush));
+        let bucket = &leader.fleet.bucket;
+        let (bytes, _) = bucket.get(&lease_key("n0")).await.unwrap().unwrap();
+        let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+        (lease.log, lease.expires_ms) = (manager.ownership.own_log(), 1);
+        let body = serde_json::to_vec(&lease).unwrap();
+        bucket.put(&lease_key("n0"), body).await.unwrap();
+
+        assert!(credited, "the row is acknowledged");
+        let successor = leader.fleet.manager("n2/g1");
+        successor.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(leader.fleet.restorable("c").await, Ok(1));
+        assert!(manager.begin_flush().is_none(), "the log closes");
+    });
+}

@@ -431,6 +431,11 @@ impl World {
     /// what the bucket covers, unless the last flush is still in flight.
     fn flush(&mut self, node: usize) {
         self.work(node, FLUSH_MS, Work::Log(LogWork::Flush));
+        // A log that closes begins no flush (`begin_flush`).
+        let flushes_on = self.config.mutation == Some(Mutation::FlushWhileClosing);
+        if self.closing(node) && !flushes_on {
+            return;
+        }
         let rows = self.flush_rows(node);
         let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
             return;
@@ -537,14 +542,31 @@ impl World {
     /// Whether the replicator uploads now. In the bucket posture every
     /// write goes up at once. A process that leads a log flushes on the
     /// bundle loop's tick instead; only an eviction's proof kicks the
-    /// flush (`handoff_wait`), and a stop's final upload runs to the end.
+    /// flush (`handoff_wait`), and a stop's final upload runs to the end. Once
+    /// the log closes, there are no bundles, and every write goes up at once.
     pub(super) fn upload_due(&self, node: usize, why: Upload) -> bool {
         self.machines[node].proc().log.is_none()
+            || (self.closing(node) && self.config.mutation != Some(Mutation::FlushWhileClosing))
             || match why {
                 Upload::Commit => false,
                 Upload::Wait { evict } => evict,
                 Upload::Landed { stopping } => stopping,
             }
+    }
+
+    /// The process stops and closes its log.
+    fn closing(&self, node: usize) -> bool {
+        (self.machines[node].proc().log.as_ref()).is_some_and(|log| log.closing.is_some())
+    }
+
+    /// The process on `node` sealed its own log with a lease write.
+    pub(super) fn judge_sealed(&mut self, node: usize, session: &str) {
+        let who = self.who(node);
+        for ((cell, epoch), rows) in self.store.bundle_rows(session, None) {
+            if self.store.percell_len(&cell, epoch) < rows.len() {
+                self.checker.sealed_over_bundle(self.t, &who, &cell, epoch);
+            }
+        }
     }
 
     /// The session of the log this process leads, if it leads one.
@@ -914,14 +936,22 @@ impl World {
             return true;
         };
         log.open = false;
+        let begins = log.closing.is_none();
         let closing = *log.closing.get_or_insert(Closing {
             until,
             sealing: false,
         });
+        let bundling = log.bundling;
         if log.closed || now >= closing.until {
             return true;
         }
-        if closing.sealing {
+        if begins && self.upload_due(node, Upload::Commit) {
+            for (cell, epoch) in self.open_epochs(node) {
+                self.upload(node, &cell, epoch);
+            }
+        }
+        // A bundle that is still out can land under the seal.
+        if closing.sealing || bundling {
             return false;
         }
         let p = self.machines[node].proc();

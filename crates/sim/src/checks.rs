@@ -556,6 +556,16 @@ impl Checker {
         }
     }
 
+    /// **A stop seals no row away.** `who` sealed its own log, so nobody reads
+    /// its bundles again: the per-cell layout must hold every row of them.
+    pub fn sealed_over_bundle(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch) {
+        self.violation(
+            t,
+            "sealed-over-bundle",
+            format!("{who} sealed its log, and only a bundle holds rows of {cell} epoch {epoch}"),
+        );
+    }
+
     /// Watched: **a degraded log reopens.** In a quiet fleet, once the
     /// bucket holds everything it shipped and a peer could follow it, a
     /// degraded log reopens at the next log epoch within a few maintain

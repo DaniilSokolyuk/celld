@@ -410,6 +410,9 @@ impl World {
                 let applied = matches!(result, LeaseCasOutcome::Applied { .. });
                 let logged = applied && record.log_state.is_some();
                 let opened = applied && record.log_state == Some(LogState::Open);
+                if applied && record.log_state == Some(LogState::Sealed) {
+                    self.judge_sealed(node, &record.generation);
+                }
                 let acks = acks.filter(|_| opened);
                 if let Some(log_epoch) = acks {
                     self.apply_activation(&record.generation, log_epoch);

@@ -4168,6 +4168,9 @@ pub struct NodeLogManager {
     /// A bundle flush between its PUT and its credit; the graceful seal
     /// waits this out after latching `closing`.
     flush_in_flight: std::sync::atomic::AtomicBool,
+    /// The bundle loop reads the rows of a flush, uploads them or credits them
+    /// ([`Self::begin_flush`]).
+    flush_begun: std::sync::atomic::AtomicBool,
     #[cfg(all(test, celld_internal_tests))]
     close_transition_pause: Mutex<Option<Arc<NodeLogTransitionPause>>>,
     #[cfg(all(test, celld_internal_tests))]
@@ -4663,6 +4666,7 @@ impl NodeLogManager {
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             closing: std::sync::atomic::AtomicBool::new(false),
             flush_in_flight: std::sync::atomic::AtomicBool::new(false),
+            flush_begun: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, celld_internal_tests))]
             close_transition_pause: Mutex::new(None),
             #[cfg(all(test, celld_internal_tests))]
@@ -6194,10 +6198,17 @@ impl NodeLogManager {
             crate::asyncrt::sleep(std::time::Duration::from_millis(200)).await;
         }
         for _ in 0..30 {
-            if !self.flush_in_flight.load(Ordering::SeqCst) {
+            if !self.flush_begun.load(Ordering::SeqCst) {
                 break;
             }
             crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // Its bundle can land after the scan below and still be credited, because
+        // the bucket says Open until the lease write with the seal is there. No
+        // flush begins any more, so one look is enough.
+        if self.flush_begun.load(Ordering::SeqCst) {
+            eprintln!("node-log close: a bundle flush is still out; record left open");
+            return;
         }
         #[cfg(all(test, celld_internal_tests))]
         {
@@ -7618,6 +7629,16 @@ fn spawn_fragment_gc(
     });
 }
 
+/// A flush of the bundle loop, from before it reads its rows until they are
+/// credited.
+pub(crate) struct BegunFlush<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for BegunFlush<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl NodeLogManager {
     /// One object per node-flush: `log/<node>/bundle/e<epoch>-<seq>.ltxb`,
     /// verbatim L0 segments plus the footer (`crate::bundle`). Keys are
@@ -7706,6 +7727,16 @@ impl NodeLogManager {
                 false
             }
         }
+    }
+
+    /// Begin a flush of the bundle loop, unless the log closes. The rows are read
+    /// and credited under what this returns. It registers first and looks at
+    /// `closing` after that, and the close does the reverse, so the close sees
+    /// each flush that it did not stop.
+    pub(crate) fn begin_flush(&self) -> Option<BegunFlush<'_>> {
+        self.flush_begun.store(true, Ordering::SeqCst);
+        let flush = BegunFlush(&self.flush_begun);
+        self.bundle_active().then_some(flush)
     }
 
     pub(crate) fn bundle_active(&self) -> bool {
