@@ -22,7 +22,8 @@
 //! **Turns never hold the last worker.** A turn runs JavaScript and SQL
 //! synchronously, and one statement can take minutes. The same workers accept
 //! connections, answer the health check and take the log appends of the other
-//! nodes, so [`RunningTurns`] keeps one of them out of every turn.
+//! nodes, so [`RunningTurns`] keeps one of them out of every turn. That one is
+//! asleep while the others answer, see [`crate::spare_worker`].
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -163,13 +164,23 @@ impl Drop for RunningTurn {
     }
 }
 
+/// Whether turns hold every worker they can have, and each has run for longer
+/// than a short one does.
+pub(crate) fn long_turns_hold_the_workers() -> bool {
+    const LONG_MS: u64 = 50;
+    let changed_ms = RUNNING_TURNS.changed_ms.load(Ordering::Relaxed);
+    RUNNING_TURNS.workers.available_permits() == 0
+        && crate::asyncrt::mono_ms() > changed_ms + LONG_MS
+}
+
 /// The production runtime has the workers of [`host_workers`]. A test can have
 /// a single one.
 fn running_turns(workers: usize) -> usize {
     workers.saturating_sub(1).max(1)
 }
 
-/// The Tokio workers of a node: those that run turns, and one that never does.
+/// The Tokio workers of a node: those that run turns, and one that never does,
+/// which [`crate::spare_worker`] lets in when it is needed.
 ///
 /// `CELLD_TOKIO_THREADS` sets the first number, which is otherwise the CPU
 /// count, and that is one in a container with less than one CPU. A higher one

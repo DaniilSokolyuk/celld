@@ -3949,7 +3949,10 @@ fn main() -> anyhow::Result<()> {
         celld::env_vars::positive("CELLD_TOKIO_THREADS")?,
         std::thread::available_parallelism().map_or(1, |cpus| cpus.get()),
     ));
-    builder.build()?.block_on(async_main(telemetry_config))
+    let runtime = builder.build()?;
+    // Dropped before the runtime, which waits for its workers.
+    let _spare = celld::spare_worker::SpareWorker::start(runtime.handle())?;
+    runtime.block_on(async_main(telemetry_config))
 }
 
 async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyhow::Result<()> {
