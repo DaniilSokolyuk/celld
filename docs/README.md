@@ -547,9 +547,10 @@ give a handler more time, raise the total to at least 8/5 of the time that the
 handler needs, and the stop grace above the total. A cron of two minutes needs
 `CELLD_SHUTDOWN_TOTAL_MS=200000` and `terminationGracePeriodSeconds: 210`. A
 stop takes that long only while a handler runs. A handler ends at
-`CELLD_HANDLER_BUDGET_S` in any case. The node does not wait for the alarm of a
-class with a container, because `@cloudflare/containers` sleeps in it for as
-long as the container runs.
+`CELLD_HANDLER_BUDGET_S` in any case, but for the steps of a Workflow, which
+end at their own `timeout`. The node does not wait for the alarm of a class
+with a container, because `@cloudflare/containers` sleeps in it for as long as
+the container runs.
 
 Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot
