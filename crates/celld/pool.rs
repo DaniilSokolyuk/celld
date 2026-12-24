@@ -333,7 +333,8 @@ pub struct Slot {
     /// `None` once the isolate has been retired and freed. Retirement only
     /// frees a slot that is drained — no turns, no affiliations — and a
     /// retiring slot is filtered out of every placement decision, so nothing
-    /// can arrive afterwards. Entering one would be a bug in this module.
+    /// that holds a cell or an affiliation can arrive afterwards. Anything else
+    /// enters through [`Slot::turn_unless_freed`].
     worker: tokio::sync::Mutex<Option<js::Worker>>,
     turn_scheduler: TurnScheduler,
     queue_producers: Mutex<std::collections::HashMap<String, usize>>,
@@ -394,6 +395,21 @@ impl Slot {
     /// isolate across an await is unwritable rather than a rule a comment
     /// asks callers to remember.
     pub async fn turn<T>(&self, f: impl FnOnce(&mut js::Worker) -> T) -> T {
+        self.turn_in(TurnLane::Stateless, f)
+            .await
+            .unwrap_or_else(|| self.entered_freed())
+    }
+
+    /// Enter the isolate for one turn, or return `None` if it was freed.
+    ///
+    /// For a caller that holds neither a cell of this isolate nor an
+    /// affiliation: the last cell can leave before the turn, and maintenance
+    /// then frees the isolate. The lock of the turn decides, so a look at the
+    /// counters beforehand is not needed and would not be enough.
+    pub(crate) async fn turn_unless_freed<T>(
+        &self,
+        f: impl FnOnce(&mut js::Worker) -> T,
+    ) -> Option<T> {
         self.turn_in(TurnLane::Stateless, f).await
     }
 
@@ -401,10 +417,17 @@ impl Slot {
     /// cell can retain its next place, but it cannot take the next place from
     /// another cell that already waits on the same isolate.
     pub async fn turn_cell<T>(&self, scope: &str, f: impl FnOnce(&mut js::Worker) -> T) -> T {
-        self.turn_in(TurnLane::Cell(scope.to_string()), f).await
+        self.turn_in(TurnLane::Cell(scope.to_string()), f)
+            .await
+            .unwrap_or_else(|| self.entered_freed())
     }
 
-    async fn turn_in<T>(&self, lane: TurnLane, f: impl FnOnce(&mut js::Worker) -> T) -> T {
+    fn entered_freed(&self) -> ! {
+        panic!("entered isolate {} after it was freed", self.id)
+    }
+
+    /// `None` if the isolate was freed. `f` has not run then.
+    async fn turn_in<T>(&self, lane: TurnLane, f: impl FnOnce(&mut js::Worker) -> T) -> Option<T> {
         struct Counted<'a>(&'a Slot);
         impl Drop for Counted<'_> {
             fn drop(&mut self) {
@@ -415,10 +438,7 @@ impl Slot {
         let _turn = Counted(self);
         let _scheduled = self.turn_scheduler.acquire(lane.clone()).await;
         let mut worker = self.worker.lock().await;
-        let worker = match worker.as_mut() {
-            Some(worker) => worker,
-            None => panic!("entered isolate {} after it was freed", self.id),
-        };
+        let worker = worker.as_mut()?;
         #[cfg(celld_internal_tests)]
         self.turn_observations.lock().unwrap().push(match lane {
             TurnLane::Stateless => "stateless".to_string(),
@@ -427,13 +447,13 @@ impl Slot {
         // Taken last, and no await follows, so a permit is held only by a turn
         // that runs.
         let running = RUNNING_TURNS.acquire().await;
-        running.run(|| {
+        Some(running.run(|| {
             let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
             let result = f(worker);
             worker.record_heap_use();
             CURRENT_SLOT.set(previous);
             result
-        })
+        }))
     }
 
     /// Reserve one event through its complete lifetime, including the reply
@@ -1253,6 +1273,38 @@ mod reap_tests {
             }
             pool.reap(true);
             assert_eq!(pool.live(), 0);
+        });
+    }
+
+    #[test]
+    fn a_turn_without_a_cell_passes_over_an_isolate_that_was_freed() {
+        let runtime = crate::asyncrt::unit_test_runtime();
+        crate::runtime::init_engine();
+        runtime.block_on(async {
+            let limits = PoolLimits {
+                grow_at: 2,
+                shrink_under: 1,
+                max_stateless: 4,
+                max_requests: None,
+                max_cells: 32,
+            };
+            let pool = Pool::new(
+                limits,
+                std::time::Duration::from_millis(10),
+                Box::new(worker),
+            );
+            let home = pool.place_cell().unwrap();
+            let slots = pool.housing();
+            let look = slots[0].turn_unless_freed(|worker| worker.page_caches());
+            assert!(look.await.is_some());
+            pool.reap_empty();
+            let look = slots[0].turn_unless_freed(|worker| worker.page_caches());
+            assert!(look.await.is_some(), "the cell keeps its isolate");
+            drop(home);
+            pool.reap_empty();
+            assert!(pool.is_drained());
+            let release = slots[0].turn_unless_freed(|worker| worker.release_idle_page_caches(1));
+            assert!(release.await.is_none());
         });
     }
 }

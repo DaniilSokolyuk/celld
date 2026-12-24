@@ -859,7 +859,8 @@ impl RuntimeManager {
 
     /// Give back `excess` bytes of the page caches of the cells, the ones that were
     /// idle the longest first. Returns whether any could go. An isolate that is busy
-    /// for longer than a moment is left out.
+    /// for longer than a moment is left out, and so is one that is freed meanwhile,
+    /// since nothing here keeps its cells.
     pub async fn release_page_caches(&self, excess: u64) -> bool {
         const WAIT: Duration = Duration::from_millis(200);
         let slots: Vec<_> = {
@@ -870,18 +871,19 @@ impl RuntimeManager {
                 .collect()
         };
         let looks = slots.iter().map(|slot| {
-            let look = slot.turn(|worker| worker.page_caches());
+            let look = slot.turn_unless_freed(|worker| worker.page_caches());
             crate::asyncrt::timeout(WAIT, look)
         });
         let looks = futures_util::future::join_all(looks).await;
-        let mut caches: Vec<_> = looks.into_iter().flatten().flatten().collect();
+        let mut caches: Vec<_> = looks.into_iter().flatten().flatten().flatten().collect();
         let now_ms = crate::asyncrt::mono_ms();
         let before_ms = celld_logic::page_cache::release_before(&mut caches, excess, now_ms);
         let Some(before_ms) = before_ms else {
             return false;
         };
         let releases = slots.iter().map(|slot| {
-            let release = slot.turn(|worker| worker.release_idle_page_caches(before_ms));
+            let release =
+                slot.turn_unless_freed(|worker| worker.release_idle_page_caches(before_ms));
             crate::asyncrt::timeout(WAIT, release)
         });
         futures_util::future::join_all(releases).await;
@@ -1245,15 +1247,21 @@ impl RuntimeManager {
             // Taking the isolate for this turn is the barrier: an event of
             // this cell either finished its turn before it or has not
             // started one, so closing its SQLite cannot land mid-handler.
-            slot.turn(|worker| {
+            let release = slot.turn_unless_freed(|worker| {
                 #[cfg(debug_assertions)]
                 if let Some(error) = crate::engine_api::injected_swap_release_failure() {
                     return Err(error);
                 }
                 worker.own_cell(cell, None)
-            })
-            .await
-            .with_context(|| format!("release {cell} from its isolate for a generation swap"))?;
+            });
+            // An eviction that ran meanwhile closed the cell and its facets, and
+            // the isolate can be gone with it.
+            let Some(released) = release.await else {
+                continue;
+            };
+            released.with_context(|| {
+                format!("release {cell} from its isolate for a generation swap")
+            })?;
             crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
             tracing::info!(
                 event = "generation_swap_out",
