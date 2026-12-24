@@ -16,8 +16,10 @@
 // It serves the runtime below the execution boundary.
 #![allow(clippy::disallowed_methods)]
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use tokio::runtime::Handle;
@@ -48,12 +50,18 @@ impl Sleep {
         let sleep = Arc::new(Self::default());
         let held = sleep.clone();
         runtime.spawn(async move {
-            // The worker can have taken this task from outside while the one that it
-            // runs next lies in its LIFO slot. No other worker can take that one, and
-            // it would sleep as well. After a yield this task comes from the worker's
-            // own queue, which gives a task only when the slot is empty.
-            tokio::task::yield_now().await;
-            held.hold();
+            // Tasks that only this worker can wake or run must not sleep with it. One
+            // lies in its LIFO slot when it took this task from outside, and those
+            // that have yielded wait in a list of its thread. Tokio moves them all to
+            // the queue, from which another worker can take them, before it blocks in
+            // place.
+            loop {
+                tokio::task::block_in_place(|| ());
+                if holds_a_worker() {
+                    break held.hold();
+                }
+                tokio::task::yield_now().await;
+            }
         });
         sleep
     }
@@ -71,6 +79,24 @@ impl Sleep {
         *self.over.lock().expect("spare worker poisoned") = true;
         self.wake.notify_all();
     }
+}
+
+/// Whether the thread of this task still is a worker. After it has blocked in place
+/// another thread can have become the worker instead, and to hold this one would
+/// be of no use. A worker keeps the waker of a task that yields for later, and any
+/// other thread wakes it at once.
+fn holds_a_worker() -> bool {
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(woken.clone());
+    let yielded = std::pin::pin!(tokio::task::yield_now());
+    let _ = yielded.poll(&mut Context::from_waker(&waker));
+    !woken.0.load(Ordering::Relaxed)
 }
 
 /// Lets the spare worker of a runtime sleep until it is needed. The drop wakes it
@@ -215,6 +241,7 @@ mod tests {
                     tokio::spawn(async move {
                         let mut byte = [0];
                         while server.read_exact(&mut byte).await.is_ok() {
+                            tokio::task::yield_now().await;
                             server.write_all(&byte).await.unwrap();
                         }
                     });
