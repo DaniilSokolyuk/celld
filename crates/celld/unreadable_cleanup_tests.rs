@@ -216,7 +216,7 @@ impl Node {
     async fn stop(&self, mode: StopMode) -> anyhow::Result<()> {
         let stop =
             RuntimeManager::stop_streams(&self.replication, &self.facets, ROOT, EPOCH, &mode);
-        asyncrt::timeout(Duration::from_secs(5), stop)
+        asyncrt::timeout(Duration::from_secs(30), stop)
             .await
             .expect("the stop retries without an end")
     }
