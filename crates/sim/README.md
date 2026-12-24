@@ -23,10 +23,14 @@ THREADS=4 MINUTES=30 crates/sim/sweep.sh night
 cargo build --profile sim -p celld-sim
 target/sim/celld-sim --swarm --seeds 0..1000
 target/sim/celld-sim --swarm --seed 42 --trace
+target/sim/celld-sim --short-sleep --seeds 0..100
 target/sim/celld-sim --rollout --killed 0.5 --pod-start 500..3000 --seeds 0..100
 ```
 
 `--swarm` draws the fleet, its settings and its faults from the seed.
+`--short-sleep` is a fleet whose cells sleep after 1 to 10 seconds, and in which waking
+can take longer than that; a sweep of it prints how many slept and woke, and what came
+meanwhile (`src/world/sleep.rs`).
 `--rollout` is our production: a small fleet of pods without a disk, replaced
 one at a time, each once the readiness gate of the last one has opened. With
 `--memory ROOM --page-cache` the first database is larger than the memory. The profile `sim` checks `State::validate` after each event;
@@ -44,6 +48,10 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
 - `lost-write` after an in-place restart (`POST /shutdown?handoff=preserve`)
   with fleet durability: the replacement claims nothing, and a peer can already
   own the cell.
+
+- `slept-early` after an alarm: the core counts the idle time from the last request, so
+  a cell that an alarm wakes leaves memory with the next load sample
+  (`crates/logic/tests/idle_after_alarm.rs`).
 
 ## What it cannot see
 

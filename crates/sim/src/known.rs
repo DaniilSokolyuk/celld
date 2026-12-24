@@ -22,6 +22,8 @@ pub fn excused(config: &SimConfig, outcome: &Outcome) -> Result<(), String> {
             "stale-read" => clocks || resumed,
             // A resume claims nothing, so a peer can have taken the cell.
             "lost-write" | "late-ack" => config.fleet && resumed,
+            // The core does not count the run of an alarm as a use of the cell.
+            "slept-early" => violation.detail.contains(" after an alarm,"),
             _ => false,
         };
         if !known {

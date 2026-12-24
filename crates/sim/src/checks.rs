@@ -948,6 +948,79 @@ impl Checker {
         );
     }
 
+    /// **A cell that somebody waits for does not leave.** An eviction stops only a
+    /// cell without work and without demand (`begin_eviction`, `cancel_eviction`).
+    pub fn evicted_while_waiting(&mut self, t: u64, who: &str, cell: &str, what: &str) {
+        let detail = format!("{who} stopped {cell} for an eviction while {what}");
+        self.violation(t, "evicted-while-waiting", detail);
+    }
+
+    /// **Every request ends.** A client that waits hears something, if only an error.
+    pub fn request_lost(&mut self, t: u64, op: u64, cell: &str, waited: u64, bound: u64) {
+        self.fail_once(t, "request-lost", format!("{op}"), || {
+            format!("request {op} for {cell} has no answer after {waited} ms, and {bound} suffice")
+        });
+    }
+
+    /// **An alarm is on time**, also when its cell sleeps.
+    pub fn alarm_late(&mut self, t: u64, cell: &str, at_ms: i64, late: u64, bound: u64) {
+        self.fail_once(t, "alarm-late", format!("{cell} {at_ms}"), || {
+            format!("{cell}'s durable alarm at {at_ms} is {late} ms late, and {bound} suffice")
+        });
+    }
+
+    /// **A cell does not come and go for nothing.** Each round costs a claim, a
+    /// restore and an upload.
+    pub fn wake_loop(&mut self, t: u64, who: &str, cell: &str, rounds: u32) {
+        let detail =
+            format!("{cell} woke and slept {rounds} times without any work, last on {who}");
+        self.violation(t, "wake-loop", detail);
+    }
+
+    /// **The idle time counts from the last use**, whether that was a request, a
+    /// message or an alarm, and not from before the cell came to memory.
+    pub fn slept_early(
+        &mut self,
+        t: u64,
+        who: &str,
+        cell: &str,
+        what: &str,
+        quiet: u64,
+        idle: u64,
+    ) {
+        self.fail_once(t, "slept-early", format!("{who} {cell} {what}"), || {
+            format!("{who} evicted {cell} {quiet} ms after {what}, with an idle time of {idle}")
+        });
+    }
+
+    /// **A stop lets the handlers end that ran at the signal**, while there is time.
+    pub fn cut_in_window(&mut self, t: u64, who: &str, cell: &str, request: u64, left: u64) {
+        let detail = format!(
+            "{who} stops, and cut request {request} on {cell} with {left} ms left for the handlers"
+        );
+        self.violation(t, "cut-in-window", detail);
+    }
+
+    /// **A sleeping cell keeps its hibernatable sockets.**
+    pub fn socket_forgotten(&mut self, t: u64, who: &str, cell: &str, held: usize, known: usize) {
+        let detail =
+            format!("{cell} sleeps on {who} with {held} open sockets, and the core knows {known}");
+        self.violation(t, "socket-forgotten", detail);
+    }
+
+    /// A violation that a judge sees at every look, reported once per `subject`.
+    fn fail_once(
+        &mut self,
+        at_ms: u64,
+        kind: &'static str,
+        subject: String,
+        detail: impl FnOnce() -> String,
+    ) {
+        if self.watched_keys.insert((kind, subject)) {
+            self.violation(at_ms, kind, detail());
+        }
+    }
+
     /// **A node does not end over its own record.** `who` took its lease record
     /// for that of another writer, and no one else had written it. The store
     /// applies a write late when it is slow, and that is no reason to lose a

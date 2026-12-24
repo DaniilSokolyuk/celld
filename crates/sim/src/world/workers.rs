@@ -48,6 +48,7 @@ impl World {
         let name = self.machines[node].name.clone();
         self.checker.routed_local(self.t, &name, &cell, published);
         self.stats.workers_resident += 1;
+        self.worked(node, &cell);
         let (lo, hi) = WORKER_RUN_MS;
         let run = self.work_rng.range(lo, hi);
         self.work(node, run, Work::ActivityDone { request, cell });

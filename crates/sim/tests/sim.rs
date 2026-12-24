@@ -226,9 +226,7 @@ fn a_rolling_update_of_pods_without_a_disk_loses_nothing() {
         let mut config = SimConfig::rollout(seed);
         config.operator.killed = 0.0;
         let outcome = run(seed, &config);
-        let kinds: Vec<_> = outcome.violations.iter().map(|v| v.kind).collect();
-        assert_eq!(kinds, [""; 0], "seed {seed}: {:?}", outcome.violations);
-        assert_eq!(outcome.panic, None, "seed {seed}");
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
         replaced += outcome.stats.replaced;
         acked += outcome.stats.acked_writes;
         proofs += outcome.stats.fleet_proofs;
@@ -250,7 +248,7 @@ fn a_slow_store_ends_no_pod() {
         };
         let outcome = run(seed, &config);
         assert_eq!(outcome.halts, [""; 0], "seed {seed}");
-        assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
         late += outcome.stats.late_renewals;
     }
     assert!(late > 20, "only {late} renewals landed late");
@@ -273,9 +271,7 @@ fn update(nodes: usize, memory: Memory) -> (u64, u64) {
             ..rollout
         };
         let outcome = run(seed, &config);
-        let broken = &outcome.violations;
-        assert!(broken.is_empty(), "seed {seed}: {broken:?}");
-        assert_eq!(outcome.panic, None, "seed {seed}");
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
         assert_eq!(outcome.stats.fleet_losses, 0, "seed {seed}");
         replaced += outcome.stats.replaced;
         longest = longest.max(outcome.stats.longest_gate_ms);
@@ -505,6 +501,12 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::LeaveLastCopy => &["loss-after-kill"],
         Mutation::ForgetLogStamp => &["fenced-by-itself"],
         Mutation::FlushWhileClosing => &["sealed-over-bundle"],
+        Mutation::RequestLostInEviction => &["evicted-while-waiting", "request-lost"],
+        Mutation::KeepWakeEntries => &["wake-loop"],
+        Mutation::SleepingAlarmLost => &["alarm-late"],
+        Mutation::IdleClockAhead => &["slept-early"],
+        Mutation::SleepClosesSockets => &["socket-forgotten"],
+        Mutation::DrainWindowOver => &["cut-in-window"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -737,6 +739,31 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             },
             ..SimConfig::calm()
         },
+        // Each of these needs a cell that sleeps.
+        Mutation::RequestLostInEviction
+        | Mutation::KeepWakeEntries
+        | Mutation::SleepClosesSockets => sleeping(),
+        // Only work that lasts is still there when the handoff begins.
+        Mutation::DrainWindowOver => SimConfig {
+            long_tasks: 0.5,
+            max_task_ms: 10_000,
+            operator: Operator {
+                drains: 4.0,
+                ..Operator::default()
+            },
+            ..sleeping()
+        },
+        // Without the known failure, which is about alarms.
+        Mutation::IdleClockAhead => SimConfig {
+            alarm_probability: 0.0,
+            ..sleeping()
+        },
+        // The next request would bring the alarm back.
+        Mutation::SleepingAlarmLost => SimConfig {
+            request_gap_ms: (2, 20_000),
+            websocket_probability: 0.0,
+            ..sleeping()
+        },
         _ => crashing_and_pausing(),
     };
     let config = SimConfig {
@@ -851,4 +878,108 @@ fn a_node_that_sheds_opens_again() {
     assert!(shed.into_inner() > 0, "no node was over its ceiling");
     let stuck = stuck.into_inner().unwrap();
     assert!(stuck.is_empty(), "{stuck:#?}");
+}
+
+/// A quiet fleet with a place for each object, which sleep after two seconds, also
+/// with an alarm a few seconds ahead.
+fn sleeping() -> SimConfig {
+    SimConfig {
+        duration_ms: 100_000,
+        cells: 6,
+        max_resident: 16,
+        request_gap_ms: (2, 1_000),
+        websocket_probability: 0.1,
+        socket_life_ms: (1_000, 60_000),
+        message_gap_ms: (1_000, 20_000),
+        alarm_probability: 0.2,
+        alarm_ahead_ms: (1_000, 20_000),
+        idle_evict_ms: Some(2_000),
+        operator: Operator::default(),
+        ..SimConfig::calm()
+    }
+}
+
+/// Runs `seeds` of `config_of` on [`THREADS`] threads. Returns every failure that no
+/// documented bug explains, and what the runs saw of sleeping objects.
+fn sleep_runs(
+    seeds: std::ops::Range<u64>,
+    config_of: impl Fn(u64) -> SimConfig + Sync,
+) -> (Vec<String>, celld_sim::Stats) {
+    let next = std::sync::atomic::AtomicU64::new(seeds.start);
+    let all = std::sync::Mutex::new((Vec::new(), celld_sim::Stats::default()));
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seed >= seeds.end {
+                    return;
+                }
+                let config = config_of(seed);
+                let outcome = run(seed, &config);
+                let mut all = all.lock().unwrap();
+                if let Err(new) = excused(&config, &outcome) {
+                    all.0.push(format!("seed {seed}: {new}"));
+                }
+                // An object that never sleeps costs memory, and loses nothing.
+                let awake = (outcome.watched.iter()).find(|hit| hit.kind == "idle-not-evicted");
+                all.0
+                    .extend(awake.map(|hit| format!("seed {seed}: {}", hit.detail)));
+                all.1.sleep.add(&outcome.stats.sleep);
+                all.1.long_tasks += outcome.stats.long_tasks;
+                all.1.alarms_fired += outcome.stats.alarms_fired;
+                all.1.answered += outcome.stats.answered;
+            });
+        }
+    });
+    all.into_inner().unwrap()
+}
+
+/// `CELLD_IDLE_EVICT_S` of 1 to 10 seconds, with alarms that keep an object in memory
+/// for anything from a millisecond to an hour, and with activations that need longer
+/// than the idle time and than the tick of the waker.
+#[test]
+fn objects_that_sleep_after_seconds_lose_nothing() {
+    let (new, stats) = sleep_runs(0..160, SimConfig::short_sleep);
+    assert!(new.is_empty(), "{new:#?}");
+    // The runs prove nothing about what they did not meet.
+    let sleep = stats.sleep;
+    assert!(sleep.idle_sleeps > 4_000, "{sleep:?}");
+    assert!(sleep.wakes_past_idle > 1_500, "{sleep:?}");
+    assert!(sleep.wakes_past_tick > 2_000, "{sleep:?}");
+    let (out, back) = (sleep.on_the_way_out, sleep.on_the_way_in);
+    assert!(out.requests > 200 && back.requests > 2_000, "{sleep:?}");
+    assert!(out.alarms > 100 && back.alarms > 1_000, "{sleep:?}");
+    assert!(out.sockets > 10 && back.sockets > 100, "{sleep:?}");
+    assert!(back.handoffs > 50 && back.drains > 100, "{sleep:?}");
+    assert!(back.deaths > 50, "{sleep:?}");
+    assert!(stats.long_tasks > 3_000, "{}", stats.long_tasks);
+    assert!(stats.alarms_fired > 2_000, "{}", stats.alarms_fired);
+}
+
+/// Ten seconds and every other setting as it is by default, with an alarm that keeps
+/// its object in memory for up to an hour, and with one that does not.
+#[test]
+fn objects_that_sleep_after_ten_seconds_lose_nothing() {
+    for alarm_resident_ms in [3_600_000, 1_000] {
+        let (new, stats) = sleep_runs(0..20, |_| SimConfig {
+            duration_ms: 200_000,
+            fleet: true,
+            ttl_ms: 10_000,
+            idle_evict_ms: Some(10_000),
+            alarm_ahead_ms: (5_000, 60_000),
+            alarm_resident_ms,
+            request_gap_ms: (2, 6_000),
+            faults: Faults {
+                slow_wakes: 0.5,
+                max_slow_wake_ms: 12_000,
+                ..Faults::default()
+            },
+            ..sleeping()
+        });
+        assert!(new.is_empty(), "{alarm_resident_ms}: {new:#?}");
+        let sleep = stats.sleep;
+        assert!(sleep.idle_sleeps > 100, "{alarm_resident_ms}: {sleep:?}");
+        assert!(sleep.wakes_past_idle > 20, "{alarm_resident_ms}: {sleep:?}");
+        assert!(stats.alarms_fired > 100, "{alarm_resident_ms}: {stats:?}");
+    }
 }
