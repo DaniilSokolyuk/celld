@@ -241,7 +241,10 @@ Recovery has these limits:
   disk before a follower got it, and the file stays until the layout of the
   cell in the bucket has its rows. `session.json` in the data directory names
   the session and the boot of the machine; when both are the same, recovery
-  takes the missing rows from the disk and records no loss. After a restart of
+  takes the missing rows from the disk and records no loss. This holds for a
+  disk that stayed attached. A volume that was detached by force, or went back
+  to a snapshot, during the same boot can lack the last files, and recovery
+  does not see it when no follower answers. After a restart of
   the machine, with a damaged or missing file, or on a disk that an older
   release left, nothing proves that the rows are complete: recovery waits for
   the followers as described below, then takes the rows that the disk has, up
