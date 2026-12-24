@@ -1547,7 +1547,8 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             observed_position: None,
                         });
                     }
-                    if response.headers().contains_key(HANDLER_FAILURE_HEADER) {
+                    if let Some(how) = response.headers().get(HANDLER_FAILURE_HEADER) {
+                        let cut = how == STOPPED;
                         // The owner ran the handler, so the attempt is
                         // complete: the owner needs no abort, and the error
                         // must not reach the redispatch policy below.
@@ -1559,6 +1560,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .unwrap_or_default();
                         let body = String::from_utf8_lossy(&body);
                         let message = body.strip_prefix(HANDLER_FAILURE_PREFIX).unwrap_or(&body);
+                        if cut {
+                            return Err(celld::js::CutByStop(message.to_string()).into());
+                        }
                         return Err(anyhow::Error::new(RemoteHandlerFailure(
                             message.to_string(),
                         )));
@@ -1604,7 +1608,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     }
                     break Ok(response);
                 }
-                Err(error) if error.downcast_ref::<RemoteHandlerFailure>().is_some() => {
+                Err(error)
+                    if error.is::<RemoteHandlerFailure>() || celld::js::cut_by_stop(&error) =>
+                {
                     if let Some(timing) = websocket_timing.as_ref() {
                         timing.emit(&app, scope, request_id, "error", "remote", &node);
                     }
@@ -1793,12 +1799,18 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     return Err(anyhow::Error::new(celld::js::CellOverloaded));
                 }
                 let status = response.status();
+                let cut = (response.headers().get(HANDLER_FAILURE_HEADER))
+                    .is_some_and(|how| how == STOPPED);
                 let body = response.into_body().collect().await;
                 if !status.is_success() {
                     // The owner says why, and that is the only word the caller
                     // gets on whether its call ran.
                     let said = body.map(|body| body.to_bytes()).unwrap_or_default();
-                    anyhow::bail!("remote RPC failed with {status}{}", refusal_text(&said));
+                    let failure = format!("remote RPC failed with {status}{}", refusal_text(&said));
+                    return Err(match cut {
+                        true => celld::js::CutByStop(failure).into(),
+                        false => anyhow::anyhow!(failure),
+                    });
                 }
                 let body = body
                     .map_err(|error| anyhow::anyhow!("remote RPC body: {error}"))?
@@ -1930,17 +1942,22 @@ fn cell_overload_error(error: &anyhow::Error) -> bool {
 }
 
 const FAILED_WORKER_HEADER: &str = "x-celld-error";
+/// The Worker or an object that it called threw, or gave no valid answer.
+const FAILED: &str = "worker";
+/// The stop of a node cut the call, which can have run. A proxy can send a request
+/// that only reads once more, and must not do so after a failure of the application.
+const STOPPED: &str = "stopped";
 
 /// The answer for a Worker that failed. The application did not write it, and
 /// the header says so to a proxy, also in the answer to a HEAD request.
-fn failed_worker_response(error: impl std::fmt::Display) -> HttpReply {
+fn failed_worker_response(error: impl std::fmt::Display, how: &'static str) -> HttpReply {
     let mut failed = response(
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("Worker failed: {error:#}"),
     );
     failed.headers_mut().insert(
         hyper::header::HeaderName::from_static(FAILED_WORKER_HEADER),
-        hyper::header::HeaderValue::from_static("worker"),
+        hyper::header::HeaderValue::from_static(how),
     );
     failed
 }
@@ -1962,7 +1979,10 @@ fn failed_fetch_response(error: anyhow::Error) -> HttpReply {
             format!("Worker refused: {refused}"),
         ),
         // A build failure is a fault, not saturation.
-        Some(celld::pool::AdmitError::Build(_)) | None => failed_worker_response(error),
+        Some(celld::pool::AdmitError::Build(_)) | None => {
+            let cut = celld::js::cut_by_stop(&error);
+            failed_worker_response(error, if cut { STOPPED } else { FAILED })
+        }
     }
 }
 
@@ -1997,7 +2017,10 @@ fn internal_do_worker_error(error: anyhow::Error) -> HttpReply {
     );
     failed.headers_mut().insert(
         hyper::header::HeaderName::from_static(HANDLER_FAILURE_HEADER),
-        hyper::header::HeaderValue::from_static("1"),
+        hyper::header::HeaderValue::from_static(match celld::js::cut_by_stop(&error) {
+            true => STOPPED,
+            false => "1",
+        }),
     );
     failed
 }
@@ -2625,10 +2648,19 @@ pub(crate) async fn dispatch_forwarded_rpc(
                 .expect("RPC clone response"),
         ),
         Err(error) if cell_overload_error(&error) => peer_response(cell_overload_response()),
-        Err(error) => peer_response(response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("RPC failed: {error:#}"),
-        )),
+        Err(error) => {
+            let mut failed = response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("RPC failed: {error:#}"),
+            );
+            if celld::js::cut_by_stop(&error) {
+                failed.headers_mut().insert(
+                    hyper::header::HeaderName::from_static(HANDLER_FAILURE_HEADER),
+                    hyper::header::HeaderValue::from_static(STOPPED),
+                );
+            }
+            peer_response(failed)
+        }
     }
 }
 
@@ -3213,6 +3245,10 @@ fn cut_response() -> HttpReply {
     let mut cut = response(
         StatusCode::INTERNAL_SERVER_ERROR,
         "the node stops before the call has ended; whether it ran is not known",
+    );
+    cut.headers_mut().insert(
+        hyper::header::HeaderName::from_static(FAILED_WORKER_HEADER),
+        hyper::header::HeaderValue::from_static(STOPPED),
     );
     cut.headers_mut().insert(
         hyper::header::CONNECTION,

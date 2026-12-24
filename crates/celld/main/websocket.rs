@@ -320,7 +320,7 @@ pub(super) async fn refuse_websocket_without_upgrade(
     if let Ok(PendingWebSocket::Cell(target)) = PendingWebSocket::new(websocket) {
         reject_accepted_websocket(app, &target, &error).await;
     }
-    failed_worker_response(error)
+    failed_worker_response(error, FAILED)
 }
 
 /// One accepted WebSocket response after it returns from JavaScript.
