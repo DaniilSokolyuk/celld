@@ -1769,10 +1769,16 @@ impl FollowerStore {
     /// The state to answer a recovery with, or `None` when the disk has failed to
     /// give it for the whole grace. This follower then has nothing to say, and
     /// its files stay as they are.
+    ///
+    /// A process that has no descriptor or memory left says nothing about its disk,
+    /// however long that lasts, and the recovery asks again.
     fn load_to_answer(&self, leader: &str) -> anyhow::Result<Option<FollowerState>> {
         match self.load(leader) {
             Err(error)
                 if error.is::<StateUnreadable>()
+                    && !error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(fragment::is_short_of_resources)
                     && self.gives_up_on_disk(leader, fragment::Part::State, &error) =>
             {
                 Ok(None)

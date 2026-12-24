@@ -3154,8 +3154,12 @@ fn a_log_that_cannot_be_opened_for_a_moment_is_not_damaged() {
                 leader: "n0/g1".into(),
                 epoch: 1,
             };
+            // However long that lasts, it is no failure of the disk.
+            follower.disk_grace_ms.store(0, Ordering::SeqCst);
             disk.descriptors.store(free, Ordering::SeqCst);
-            assert!(follower.seal(&seal).await.is_err(), "{free}");
+            for _ in 0..2 {
+                assert!(follower.seal(&seal).await.is_err(), "{free}");
+            }
             disk.descriptors.store(0, Ordering::SeqCst);
             let sealed = follower.seal(&seal).await.unwrap();
             assert_eq!((sealed.fragment_epoch, sealed.end), (1, 4), "{free}");
