@@ -161,6 +161,8 @@ The `tail` and `email` handlers are unavailable.
 - A tunneled connection forwards the owner's Close without an additional Close.
   If the owner connection fails between frames before a Close, the ingress sends
   code 1012. If a frame is incomplete, the ingress closes the transport instead.
+  If the ingress itself stops, it ends the frame on its way and sends code 1012,
+  `service restart`. The object gets that close when the client answers it.
 - An outbound WebSocket uses the proxy from the environment, as `fetch()` does.
   `wss:` follows `HTTPS_PROXY` and `ws:` follows `HTTP_PROXY`. Both go through a
   `CONNECT` tunnel, so the proxy must permit `CONNECT` to the destination port.

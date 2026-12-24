@@ -133,6 +133,18 @@ impl WebSocketCloseScanner {
         }
     }
 
+    /// Observe bytes up to the first end of a frame, and return how many. `None`
+    /// when no frame ends in them.
+    pub fn observe_frame_end(&mut self, bytes: &[u8]) -> Option<usize> {
+        for (index, byte) in bytes.iter().enumerate() {
+            self.observe(std::slice::from_ref(byte));
+            if self.can_append_close() {
+                return Some(index + 1);
+            }
+        }
+        None
+    }
+
     /// Whether the stream can accept a synthetic Close at its current end.
     pub fn can_append_close(&self) -> bool {
         matches!(self.state, WebSocketScanState::Opcode)

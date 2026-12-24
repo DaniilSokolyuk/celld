@@ -74,6 +74,12 @@ export default {
   fetch(request, env) {
     const { pathname } = new URL(request.url);
     if (pathname === "/worker") return run(request);
+    if (pathname === "/keep") {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.addEventListener("message", (event) => server.send(event.data));
+      return new Response(null, { status: 101, webSocket: client });
+    }
     return env.ROOM.get(env.ROOM.idFromName("one")).fetch(request);
   },
 };
@@ -83,8 +89,10 @@ export class Room {
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/object") return run(request);
+    if (pathname === "/closed") return new Response(await this.state.storage.get("closed"));
     if (pathname === "/accept") {
-      await open(new URL(request.url).searchParams.get("at"));
+      const at = new URL(request.url).searchParams.get("at");
+      if (at) await open(at);
       const [client, server] = Object.values(new WebSocketPair());
       this.state.acceptWebSocket(server);
       return new Response(null, { status: 101, webSocket: client });
@@ -92,7 +100,13 @@ export class Room {
     if (pathname === "/put") await this.state.storage.put("value", "kept");
     return new Response(await this.state.storage.get("value"));
   }
-  webSocketMessage(ws, message) { ws.send(message); }
+  webSocketMessage(ws, message) {
+    if (message !== "flood") return ws.send(message);
+    for (let i = 0; i < 40; i++) ws.send(new Uint8Array(300_000).fill(i));
+  }
+  webSocketClose(ws, code, reason, wasClean) {
+    return this.state.storage.put("closed", [code, reason, wasClean].join());
+  }
 }
 "#;
 
@@ -407,5 +421,58 @@ fn accepted_socket_of_an_object_that_leaves_is_closed_cleanly() {
         let frame = frame.unwrap_or_else(|error| panic!("{error}\n{log}"));
         assert_eq!(frame.opcode, OpCode::Close);
         assert_eq!(frame.payload[..2], 1012_u16.to_be_bytes());
+    });
+}
+
+/// The node that has the connection of a client stops. The object of the socket lives on
+/// another node, or a Worker keeps the socket. The client hears that the service restarts
+/// after its last whole message, and the object hears it from the client.
+#[test]
+fn a_socket_of_another_node_is_closed_cleanly() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (owner, ingress) = nodes(root.path()).await;
+        let open = async |path: &str, say: &str| {
+            let url = format!("ws://{}{path}", ingress.address);
+            let connected = ws_client::connect(&url, Default::default()).await;
+            let mut socket = connected
+                .unwrap_or_else(|error| panic!("{path}: {error}"))
+                .socket;
+            let say = Frame::text(say.as_bytes().to_vec().into());
+            socket.write_frame(say).await.unwrap();
+            socket
+        };
+        let mut quiet = open("/accept", "ping").await;
+        let mut kept = open("/keep", "ping").await;
+        for socket in [&mut quiet, &mut kept] {
+            assert_eq!(&*socket.read_frame().await.unwrap().payload, b"ping");
+        }
+        // This client reads only during the stop, so it is in the middle of a message.
+        let mut busy = open("/accept", "flood").await;
+        ingress.terminate().await;
+        for (name, socket) in [
+            ("quiet", &mut quiet),
+            ("kept", &mut kept),
+            ("busy", &mut busy),
+        ] {
+            let mut messages = 0;
+            let close = loop {
+                let frame = socket.read_frame().await;
+                let frame = frame.unwrap_or_else(|error| panic!("{name}, {messages}: {error}"));
+                if frame.opcode == OpCode::Close {
+                    break frame.payload.to_vec();
+                }
+                assert_eq!(frame.payload.len(), 300_000, "{name}");
+                assert!(frame.payload.iter().all(|byte| *byte == messages), "{name}");
+                messages += 1;
+            };
+            assert_eq!(close[..2], 1012_u16.to_be_bytes(), "{name}");
+            assert_eq!(&close[2..], b"service restart", "{name}");
+        }
+        ingress.exit().await;
+        assert_eq!(
+            owner.get("/closed").await.unwrap(),
+            (200, "1012,service restart,true".into())
+        );
     });
 }

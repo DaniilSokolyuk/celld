@@ -964,33 +964,65 @@ where
     let inner = TokioIo::new(inner);
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut inner_read, mut inner_write) = tokio::io::split(inner);
-    celld::asyncrt::select! {
-        _ = tokio::io::copy(&mut client_read, &mut inner_write) => {
+    let to_owner = tokio::io::copy(&mut client_read, &mut inner_write);
+    tokio::pin!(to_owner);
+    let ended = celld::asyncrt::select! {
+        _ = &mut to_owner => {
             // The client went away; the owner sees EOF through the tunnel
             // and runs its own close dispatch.
+            return Ok(());
         }
-        can_append_close = copy_owner_to_client(&mut inner_read, &mut client_write) => {
-            // A second Close fails browser channels. An incomplete frame
-            // would consume a synthetic Close as payload, so only append at
-            // a frame boundary before the owner starts closing.
-            if can_append_close {
-                let client = client_read.unsplit(client_write);
-                let mut ws = fastwebsockets::WebSocket::after_handshake(
-                    client,
-                    fastwebsockets::Role::Server,
-                );
-                let _ = ws
-                    .write_frame(fastwebsockets::Frame::close(1012, b"owner unavailable"))
-                    .await;
-            }
-        }
+        ended = copy_owner_to_client(&mut inner_read, &mut client_write) => ended,
+    };
+    // A second Close fails browser channels. An incomplete frame
+    // would consume a synthetic Close as payload, so only append at
+    // a frame boundary before the owner starts closing.
+    let (code, reason) = match ended {
+        OwnerEnd::Closed => return Ok(()),
+        OwnerEnd::Lost => (1012, "owner unavailable"),
+        OwnerEnd::Stop => (1012, super::websocket::SERVICE_RESTART),
+    };
+    // One unmasked frame, whose body is short (RFC 6455, 5.2).
+    let mut close = vec![0x88, 2 + reason.len() as u8];
+    close.extend(u16::to_be_bytes(code));
+    close.extend(reason.as_bytes());
+    let written = async {
+        use tokio::io::AsyncWriteExt;
+        client_write.write_all(&close).await?;
+        client_write.flush().await
+    };
+    if written.await.is_err() || matches!(ended, OwnerEnd::Lost) {
+        return Ok(());
     }
+    // The client answers the close, and the object hears it from that answer. What the
+    // object still says comes too late.
+    let mut late = tokio::io::sink();
+    let answered = async {
+        celld::asyncrt::select! {
+            _ = to_owner => {}
+            _ = tokio::io::copy(&mut inner_read, &mut late) => {}
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_ANSWER_GRACE, answered).await;
     Ok(())
 }
 
-/// Return whether owner EOF or a read error leaves room for a failure Close.
-/// A client write failure ends the splice without any further writes.
-async fn copy_owner_to_client<R, W>(owner: &mut R, client: &mut W) -> bool
+/// How long the node waits at its end for the answer of a client to a close. It is less
+/// than what a stop gives its connections.
+const CLOSE_ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How the bytes of the owner ended.
+enum OwnerEnd {
+    /// No close can follow: the owner sent one, or a frame is not whole, or the client
+    /// takes no more.
+    Closed,
+    /// At the end of a frame, without a close.
+    Lost,
+    /// This node stops, and the client has whole frames.
+    Stop,
+}
+
+async fn copy_owner_to_client<R, W>(owner: &mut R, client: &mut W) -> OwnerEnd
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -999,19 +1031,38 @@ where
 
     let mut scanner = celld_logic::schedule::WebSocketCloseScanner::default();
     let mut buffer = [0u8; 8192];
+    let stop = super::websocket::connections_end();
+    tokio::pin!(stop);
+    let mut stops = false;
     loop {
-        let read = match owner.read(&mut buffer).await {
-            Ok(0) | Err(_) => return scanner.can_append_close(),
+        if stops && scanner.can_append_close() {
+            return OwnerEnd::Stop;
+        }
+        let read = celld::asyncrt::select! {
+            read = owner.read(&mut buffer) => read,
+            () = &mut stop, if !stops => {
+                stops = true;
+                continue;
+            }
+        };
+        let mut read = match read {
+            Ok(0) | Err(_) if scanner.can_append_close() => return OwnerEnd::Lost,
+            Ok(0) | Err(_) => return OwnerEnd::Closed,
             Ok(read) => read,
         };
-        if client.write_all(&buffer[..read]).await.is_err() {
-            return false;
+        if stops {
+            // Only the rest of the frame on its way.
+            read = scanner.observe_frame_end(&buffer[..read]).unwrap_or(read);
+        } else {
+            scanner.observe(&buffer[..read]);
         }
-        scanner.observe(&buffer[..read]);
+        if client.write_all(&buffer[..read]).await.is_err() {
+            return OwnerEnd::Closed;
+        }
         // Flush before waiting for more owner bytes, including a peer's
         // closing-handshake response. Buffered writers must make progress.
         if client.flush().await.is_err() {
-            return false;
+            return OwnerEnd::Closed;
         }
     }
 }
