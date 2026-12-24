@@ -583,9 +583,12 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
     {
         celld_logic::routing::Attempt::NotOwner
     } else if error.is::<peer_tunnel::NothingSent>()
-        && (error.is::<reqwest::Error>() || error.is::<hyper::Error>())
+        && (error.is::<reqwest::Error>()
+            || error.is::<hyper::Error>()
+            || error.is::<peer_tunnel::PeerStarts>())
     {
-        // A peer that answers and refuses the tunnel would refuse the next one too.
+        // A peer that answers and refuses the tunnel would refuse the next one too,
+        // unless it says that it only starts.
         celld_logic::routing::Attempt::NeverConnected
     } else {
         celld_logic::routing::Attempt::Ambiguous
@@ -3724,6 +3727,7 @@ fn serve_http_connection(
                                 "/peer/log/seal" | "/peer/log/tail" => {
                                     internal_log(request, app, path).await
                                 }
+                                "/peer/tunnel" => peer_tunnel::refuse_while_starting(),
                                 _ => response(
                                     StatusCode::SERVICE_UNAVAILABLE,
                                     "predecessor recovery in progress",

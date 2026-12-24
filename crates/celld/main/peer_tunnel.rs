@@ -396,6 +396,36 @@ impl std::fmt::Display for StaleTunnelRoute {
 
 impl std::error::Error for StaleTunnelRoute {}
 
+/// The value of [`STALE_ROUTE_HEADER`] by which a node says that it still recovers its
+/// own log. It takes no tunnel until then, so no call has reached it.
+const STARTING_VALUE: &str = "starting";
+
+/// Node B: the answer to a tunnel while the node starts.
+pub(crate) fn refuse_while_starting() -> HttpReply {
+    let mut refused = response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "predecessor recovery in progress",
+    );
+    refused.headers_mut().insert(
+        hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+        hyper::header::HeaderValue::from_static(STARTING_VALUE),
+    );
+    peer_response(refused)
+}
+
+/// The peer said so itself. An answer without its mark can come from anybody at that
+/// address.
+#[derive(Debug)]
+pub(crate) struct PeerStarts;
+
+impl std::fmt::Display for PeerStarts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the peer still starts")
+    }
+}
+
+impl std::error::Error for PeerStarts {}
+
 /// Who node A dials and how it proves itself. One borrow carries the
 /// client, the fleet key, and the routed peer's address and name through
 /// an attempt.
@@ -480,12 +510,10 @@ async fn establish_once(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<T
         .send()
         .await?;
     peer_auth::validate_response(response.headers())?;
-    if response
-        .headers()
-        .get(STALE_ROUTE_HEADER)
-        .is_some_and(|value| value == STALE_ROUTE_VALUE)
-    {
-        return Err(StaleTunnelRoute.into());
+    match response.headers().get(STALE_ROUTE_HEADER) {
+        Some(value) if value == STALE_ROUTE_VALUE => return Err(StaleTunnelRoute.into()),
+        Some(value) if value == STARTING_VALUE => return Err(PeerStarts.into()),
+        _ => {}
     }
     if response.status() == StatusCode::UNAUTHORIZED {
         return Err(Unauthorized.into());

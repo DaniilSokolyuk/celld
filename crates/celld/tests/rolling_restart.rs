@@ -3140,3 +3140,70 @@ fn a_call_after_a_refused_body_gets_its_answer() {
         assert!(!headers.contains("connection"), "{headers}");
     });
 }
+
+/// Both nodes were killed and start again at their old addresses, one later than the
+/// other. The first one still sends to the second, whose lease lives, and which only
+/// recovers its log. That one says that it starts, so nothing has run, and every kind of
+/// call waits for it.
+#[test]
+fn calls_wait_for_a_node_that_starts_at_its_old_address() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let addresses = [free_address(), free_address()];
+        let env = |node: usize| {
+            let own = [
+                ("CELLD_INTERNAL_ADDR", addresses[node].as_str()),
+                ("CELLD_TTL_MS", "60000"),
+            ];
+            [&own[..], &KEEP_FOLLOWER].concat()
+        };
+        let (early, late) = (env(0), env(1));
+        let (first, second) = tokio::join!(
+            Node::start_with(root.path(), "early", &early),
+            Node::start_with(root.path(), "late", &late)
+        );
+        second.wait_for("fleet acks enabled").await;
+        for cell in 0..4 {
+            assert_eq!(second.get(&format!("/{cell}?put=a")).await.unwrap().0, 200);
+        }
+        tokio::join!(first.kill(), second.kill());
+        store.end_lease("early", 0);
+        let first = Node::start_with(root.path(), "early", &early).await;
+        let (child, log) = Node::spawn(root.path(), "late", &late);
+        logged_within(&log, "predecessor recovery attempt 1 failed", 30).await;
+
+        let streamed = async {
+            let url = format!("http://{}/2?put=b", first.address);
+            let sent = first.client.post(url).body(vec![7; 2 << 20]).send();
+            let reply = sent.await.unwrap();
+            (reply.status().as_u16(), reply.text().await.unwrap())
+        };
+        let socket = async {
+            let url = format!("ws://{}/3?socket", first.address);
+            let connected = ws_client::connect(&url, Default::default()).await;
+            let mut client = connected.unwrap_or_else(|error| panic!("{error}"));
+            let row = Frame::text(b"b".to_vec().into());
+            client.socket.write_frame(row).await.unwrap();
+            assert_eq!(&*client.socket.read_frame().await.unwrap().payload, b"kept");
+        };
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            store.end_lease("late", 0);
+        };
+        let (fetched, called, streamed, (), (), second) = tokio::join!(
+            first.get("/0?put=b"),
+            first.get("/1?rpc=b"),
+            streamed,
+            socket,
+            ends,
+            Node::ready(child, log)
+        );
+        for reply in [fetched.unwrap(), called.unwrap(), streamed] {
+            assert_eq!(reply, (200, "a,b".into()));
+        }
+        for cell in 0..4 {
+            second.assert_rows(cell, "a,b").await;
+        }
+    });
+}
