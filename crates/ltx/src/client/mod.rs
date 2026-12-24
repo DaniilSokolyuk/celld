@@ -28,7 +28,8 @@ pub type Levels = Vec<Vec<FileInfo>>;
 /// Listings of one epoch in flight, for a client that lists each level.
 const LIST_CONCURRENCY: usize = 4;
 
-/// One bounded read from a scratch file, dispatched through its host.
+/// One bounded read from a scratch file, dispatched through its host. It never returns
+/// nothing: a caller that reads on to the size it knows would not come to an end.
 pub(crate) async fn read_upload_chunk(
     mut file: crate::host::HostFile,
     host: &crate::LtxHost,
@@ -38,6 +39,13 @@ pub(crate) async fn read_upload_chunk(
     host.run_blocking(move || {
         let size = file.file_len()?;
         let len = size.saturating_sub(offset).min(limit as u64) as usize;
+        if len == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the file became shorter during its upload",
+            )
+            .into());
+        }
         let bytes = file.read_exact_at(offset, len)?;
         Ok((file, bytes, size))
     })
