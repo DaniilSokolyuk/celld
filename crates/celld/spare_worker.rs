@@ -47,7 +47,14 @@ impl Sleep {
     fn begin(runtime: &Handle) -> Arc<Self> {
         let sleep = Arc::new(Self::default());
         let held = sleep.clone();
-        runtime.spawn(async move { held.hold() });
+        runtime.spawn(async move {
+            // The worker can have taken this task from outside while the one that it
+            // runs next lies in its LIFO slot. No other worker can take that one, and
+            // it would sleep as well. After a yield this task comes from the worker's
+            // own queue, which gives a task only when the slot is empty.
+            tokio::task::yield_now().await;
+            held.hold();
+        });
         sleep
     }
 
@@ -144,6 +151,7 @@ fn watch(runtime: &Handle, stop: &Sleep) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
     use std::time::Instant;
 
     async fn thread() -> std::thread::ThreadId {
@@ -182,5 +190,71 @@ mod tests {
         drop(spare);
         // It would hang here if the worker still slept.
         drop(runtime);
+    }
+
+    /// Connections that are always busy, and a worker that falls asleep among them
+    /// again and again. None of them may sleep with it.
+    #[test]
+    fn no_task_sleeps_with_the_worker() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const CONNECTIONS: usize = 16;
+
+        let sleeps = || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let rounds: Arc<[AtomicU64; CONNECTIONS]> = Arc::default();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                for connection in 0..CONNECTIONS {
+                    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let (mut server, _) = listener.accept().await.unwrap();
+                    tokio::spawn(async move {
+                        let mut byte = [0];
+                        while server.read_exact(&mut byte).await.is_ok() {
+                            server.write_all(&byte).await.unwrap();
+                        }
+                    });
+                    let rounds = rounds.clone();
+                    tokio::spawn(async move {
+                        let mut byte = [1];
+                        loop {
+                            client.write_all(&byte).await.unwrap();
+                            client.read_exact(&mut byte).await.unwrap();
+                            rounds[connection].fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            for _ in 0..200 {
+                let sleep = Sleep::begin(runtime.handle());
+                std::thread::sleep(Duration::from_millis(5));
+                let before = rounds.each_ref().map(|count| count.load(Ordering::Relaxed));
+                let started = Instant::now();
+                for (count, before) in rounds.iter().zip(before) {
+                    while count.load(Ordering::Relaxed) == before {
+                        if started.elapsed() > Duration::from_secs(5) {
+                            // The runtime could not end otherwise.
+                            sleep.end();
+                            panic!("a connection sleeps with the worker");
+                        }
+                        // The look of the thread, which also wakes a worker.
+                        runtime.spawn(async {});
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                sleep.end();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            runtime.shutdown_background();
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(sleeps);
+            }
+        });
     }
 }
