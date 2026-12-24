@@ -2710,3 +2710,38 @@ fn a_node_that_starts_again_is_reached_at_once() {
             .await;
     });
 }
+
+/// The owner of a cell dies without a word, or leaves its cells behind. A request to
+/// such a cell gets no connection, so it has not run. It waits for the next owner.
+#[test]
+fn a_request_without_a_connection_waits_for_the_next_owner() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [("CELLD_DURABILITY", "bucket"), ("CELLD_TTL_MS", "300000")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        for cell in 0..3 {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+            // This leaves an open tunnel between the nodes.
+            let reply = caller.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+        owner.kill().await;
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            store.end_lease("owner", 0);
+        };
+        let posted = async {
+            let url = format!("http://{}/2?put=b", caller.address);
+            let body = "x".repeat(100_000);
+            let reply = caller.client.post(url).body(body).send().await.unwrap();
+            (reply.status().as_u16(), reply.text().await.unwrap())
+        };
+        let (_, fetched, called, posted) =
+            tokio::join!(ends, caller.get("/0?put=b"), caller.get("/1?rpc=b"), posted,);
+        for reply in [fetched.unwrap(), called.unwrap(), posted] {
+            assert_eq!(reply, (200, "a,b".into()));
+        }
+    });
+}

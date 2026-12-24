@@ -77,7 +77,12 @@ An unsupported feature that does not cause an error is a defect.
 - A remote Durable Object call cannot retry after request-body transmission
   starts because celld keeps no replay copy.
 - A remote Durable Object call waits for a rejected owner generation to change
-  for at most `CELLD_OPERATION_DEADLINE_MS`.
+  for at most `CELLD_OPERATION_DEADLINE_MS`. It waits as long when the owner
+  takes no connection, because it has left or died. A node keeps at most 512
+  such calls with 16 MiB of bodies, and further ones fail at once.
+- A `DurableObjectRoutingError` has `retryable` set to `true`, also when the
+  connection to the owner broke before the answer. That call may have run, and
+  the message says so. Retry only what can run twice.
 
 ### [Bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/)
 

@@ -153,11 +153,12 @@ impl RouteRetry {
                 self.blocked = true;
                 self.wait(now)
             }
-            // Nobody listened, so nothing ran: one retry, at once.
-            (Bounce::Unreachable, _) => self
-                .dispatcher
-                .redispatch(Attempt::NeverConnected)
-                .then_some(0),
+            // Nobody listened, so nothing ran: one retry at once, and then the
+            // request waits for the next owner.
+            (Bounce::Unreachable, _) => match self.dispatcher.redispatch(Attempt::NeverConnected) {
+                true => Some(0),
+                false => self.wait(now),
+            },
         }
     }
 

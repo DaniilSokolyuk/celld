@@ -528,6 +528,15 @@ async fn send_inner(
     body: celld::js::RequestBody,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
     let key = format!("{}#{kind}", peer.addr);
+    // The first tunnel comes before the body, which can be read only once.
+    let (mut sender, mut fresh) = match checkout(&key) {
+        Some(sender) => (sender, false),
+        None => {
+            let established = establish(peer, kind).await;
+            let sender = established.map_err(|error| error.context(NothingSent { whole: true }))?;
+            (sender, true)
+        }
+    };
     let body = match body {
         celld::js::RequestBody::Bytes(bytes) => full_body(bytes),
         celld::js::RequestBody::Stream(stream_id) => {
@@ -537,23 +546,43 @@ async fn send_inner(
         }
     };
     let mut request = build(body)?;
-    while let Some(sender) = checkout(&key) {
+    loop {
         match send_on_tunnel(&key, sender, request).await {
             Ok(response) => return Ok(response),
             Err(mut error) => match error.take_message() {
+                Some(_) if fresh => {
+                    let error = anyhow::Error::new(error.into_error());
+                    return Err(error.context(NothingSent { whole: false }));
+                }
                 Some(unsent) => request = unsent,
                 None => return Err(answer_lost(error)),
             },
         }
+        (sender, fresh) = match checkout(&key) {
+            Some(sender) => (sender, false),
+            None => {
+                let established = establish(peer, kind).await;
+                let lost = NothingSent { whole: false };
+                (established.map_err(|error| error.context(lost))?, true)
+            }
+        };
     }
-    let sender = establish(peer, kind).await?;
-    send_on_tunnel(&key, sender, request)
-        .await
-        .map_err(|error| match error.message() {
-            Some(_) => error.into_error().into(),
-            None => answer_lost(error),
-        })
 }
+
+/// No byte of the request went to the owner. The body is still there to be sent
+/// again when it is `whole`; a stream that went into a request is lost with it.
+#[derive(Debug)]
+pub(crate) struct NothingSent {
+    pub(crate) whole: bool,
+}
+
+impl std::fmt::Display for NothingSent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("no tunnel to the owner; the call did not run")
+    }
+}
+
+impl std::error::Error for NothingSent {}
 
 type SendError = hyper::client::conn::TrySendError<Request<TunnelBody>>;
 

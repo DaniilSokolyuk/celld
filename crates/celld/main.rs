@@ -582,10 +582,10 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
             .is_some()
     {
         celld_logic::routing::Attempt::NotOwner
-    } else if error
-        .downcast_ref::<reqwest::Error>()
-        .is_some_and(reqwest::Error::is_connect)
+    } else if error.is::<peer_tunnel::NothingSent>()
+        && (error.is::<reqwest::Error>() || error.is::<hyper::Error>())
     {
+        // A peer that answers and refuses the tunnel would refuse the next one too.
         celld_logic::routing::Attempt::NeverConnected
     } else {
         celld_logic::routing::Attempt::Ambiguous
@@ -606,6 +606,25 @@ enum RemoteRetryOutcome {
     Cancelled,
 }
 
+static WAITING_ROOM: std::sync::Mutex<celld_logic::routing::WaitingRoom> =
+    std::sync::Mutex::new(celld_logic::routing::WaitingRoom::new());
+
+/// A place in the [`celld_logic::routing::WaitingRoom`], for a body of so many bytes.
+struct WaitingPlace(usize);
+
+impl WaitingPlace {
+    fn take(bytes: usize) -> Option<Self> {
+        let entered = WAITING_ROOM.lock().unwrap().enter(bytes);
+        entered.then_some(Self(bytes))
+    }
+}
+
+impl Drop for WaitingPlace {
+    fn drop(&mut self) {
+        WAITING_ROOM.lock().unwrap().leave(self.0);
+    }
+}
+
 /// Keep the one-retry transport policy, but do not spend that retry on an
 /// ownership generation which a reachable peer already rejected.
 ///
@@ -613,20 +632,29 @@ enum RemoteRetryOutcome {
 /// is still live. The new process then gives a definitive `NotOwner` answer
 /// for the old `(node, epoch)`. An immediate redispatch resolves that same
 /// generation and fails a safe application retry before ownership can move.
+///
+/// An owner that takes no connection has run nothing of the request either. It has
+/// left, and its cells are still being handed off, or it died and its lease has to
+/// end. The request waits for the successor in both cases.
 struct RemoteRouteRetry {
     dispatcher: celld_logic::routing::Dispatcher,
     generation: Option<(String, u64)>,
     blocked: bool,
     deadline_ms: u64,
     next_wait_ms: u64,
+    body_bytes: usize,
+    /// While the request waits for the successor of an owner it cannot reach.
+    place: Option<WaitingPlace>,
 }
 
 impl RemoteRouteRetry {
     const INITIAL_WAIT_MS: u64 = 10;
     const MAX_WAIT_MS: u64 = 250;
 
-    fn new(operation_deadline_ms: u64) -> Self {
+    fn new(operation_deadline_ms: u64, body_bytes: usize) -> Self {
         Self {
+            body_bytes,
+            place: None,
             dispatcher: celld_logic::routing::Dispatcher::default(),
             generation: None,
             blocked: false,
@@ -646,6 +674,7 @@ impl RemoteRouteRetry {
         if changed {
             self.generation = Some((node.to_string(), epoch));
             self.blocked = false;
+            self.place = None;
             self.dispatcher = celld_logic::routing::Dispatcher::default();
             self.next_wait_ms = Self::INITIAL_WAIT_MS;
         }
@@ -667,7 +696,15 @@ impl RemoteRouteRetry {
             {
                 RemoteRetryAction::Redispatch
             }
-            celld_logic::routing::Attempt::NeverConnected => RemoteRetryAction::Stop,
+            celld_logic::routing::Attempt::NeverConnected => {
+                if self.place.is_none() {
+                    self.place = WaitingPlace::take(self.body_bytes);
+                }
+                match self.place {
+                    Some(_) => RemoteRetryAction::WaitForOwner,
+                    None => RemoteRetryAction::Stop,
+                }
+            }
         }
     }
 
@@ -1248,7 +1285,8 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             attempts: 0,
         });
     let operation = async {
-        let mut dispatcher = RemoteRouteRetry::new(app.operation_deadline_ms);
+        let body_bytes = payload.body.bytes().len();
+        let mut dispatcher = RemoteRouteRetry::new(app.operation_deadline_ms, body_bytes);
         loop {
             if let Some(timing) = websocket_timing.as_mut() {
                 timing.attempts = timing.attempts.saturating_add(1);
@@ -1518,8 +1556,10 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // A streamed upload is not replayable after the HTTP
                     // client starts pulling it. Retrying would send only the
                     // unread suffix as a new request, so fail this attempt
-                    // instead of manufacturing a truncated body.
-                    if streamed_attempt {
+                    // instead of manufacturing a truncated body. Without a
+                    // tunnel nothing has pulled it.
+                    let sent = error.downcast_ref::<peer_tunnel::NothingSent>();
+                    if streamed_attempt && !sent.is_some_and(|nothing| nothing.whole) {
                         break Err(error);
                     }
                     // Epoch zero is a candidate, not an owner. A peer refusal
@@ -1581,7 +1621,11 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
             celld_logic::cell::valid_cell_scope(&scope),
             "cell scope is malformed or exceeds the fleet storage limit"
         );
-        let mut dispatcher = RemoteRouteRetry::new(app.operation_deadline_ms);
+        let body_bytes = match &args {
+            celld::js::RpcData::Json(json) => json.len(),
+            celld::js::RpcData::V8(bytes) => bytes.len(),
+        };
+        let mut dispatcher = RemoteRouteRetry::new(app.operation_deadline_ms, body_bytes);
         loop {
             let Routed { request, route } = app
                 .request(scope.clone())
