@@ -264,7 +264,18 @@ unsafe fn x_read_inner(
                 // reads. The page is in the local file by then; read it there
                 // instead of failing the query.
                 Err(_) if !state.hydrated.lock().unwrap().lacks(pgno) => continue,
-                Err(_) => return ffi::SQLITE_IOERR_READ,
+                Err(error) => {
+                    // SQLite tells the request no more than "disk I/O error".
+                    let app = &*((*state.vfs).pAppData as *mut VfsAppData);
+                    tracing::warn!(
+                        event = "paged_read_failed",
+                        database = %app.path.to_string_lossy(),
+                        pgno,
+                        %error,
+                        "a page of a paged database could not be read from the bucket"
+                    );
+                    return ffi::SQLITE_IOERR_READ;
+                }
             };
             let mut hydrated = state.hydrated.lock().unwrap();
             if !hydrated.lacks(pgno) {
