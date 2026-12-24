@@ -754,6 +754,8 @@ impl ObjectStoreClient {
             .timeout_global(Some(FAULT_TIMEOUT))
             .http_status_as_error(false)
             .tls_config(tls)
+            .max_idle_connections(IDLE_CONNECTIONS)
+            .max_idle_connections_per_host(IDLE_CONNECTIONS)
             .build()
             .new_agent();
         Ok(Box::new(S3RangeReader {
@@ -1316,6 +1318,10 @@ const KEY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHA
 /// How long a fault goes on trying while the bucket fails. The object and its
 /// neighbours in the Worker wait for it.
 const FAULT_RETRIES: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The connections that the readers of one cell use at once: the threads that read
+/// ahead of a scan. The client keeps three by default and opens the others anew.
+const IDLE_CONNECTIONS: usize = crate::paged::PREFETCH_WORKERS;
 
 /// One ranged read's budget on the fault path (see the agent below).
 const FAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

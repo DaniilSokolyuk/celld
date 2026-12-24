@@ -51,6 +51,15 @@ pub trait PageReader: Send + Sync {
     /// came along in the same read (first entry is `pgno`); empty if the cut
     /// has no such page.
     fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>>;
+    /// [`Self::read_run`], for a reader that fetches more than the run ahead. `lacks`
+    /// says which pages the local file does not have.
+    fn read_ahead(
+        &self,
+        pgno: u32,
+        _lacks: &dyn Fn(u32) -> bool,
+    ) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
+        self.read_run(pgno)
+    }
     /// The pages of the cut in the order in which the background fill reads them.
     fn by_object(&self) -> Vec<u32> {
         (1..=self.commit()).collect()
@@ -81,7 +90,14 @@ impl PageReader for PageSource {
         PageSource::commit(self)
     }
     fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
-        self.read_run_blocking(pgno)
+        self.read_run_blocking(pgno, &|_| true)
+    }
+    fn read_ahead(
+        &self,
+        pgno: u32,
+        lacks: &dyn Fn(u32) -> bool,
+    ) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
+        self.read_run_blocking(pgno, lacks)
     }
     fn by_object(&self) -> Vec<u32> {
         PageSource::by_object(self)
@@ -240,7 +256,8 @@ unsafe fn x_read_inner(
             // never stalls another's read of a hydrated page, and a
             // background hydration step never stalls a foreground fault.
             // Two faults of one run both fetch; the loser writes nothing.
-            let run = match reader.read_run(pgno) {
+            let lacks = |pgno| state.hydrated.lock().unwrap().lacks(pgno);
+            let run = match reader.read_ahead(pgno, &lacks) {
                 Ok(run) => run,
                 // The fill can complete while this fetch is in flight, and
                 // then the owner's epoch GC may delete the objects the fetch
