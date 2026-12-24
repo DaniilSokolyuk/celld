@@ -143,6 +143,22 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
     /// Returns the proved destination bound even when no source is available.
     /// An empty listing does not prove coverage of a concurrently durable tail.
     pub async fn compact_with_progress(&self, destination_level: i32) -> Result<CompactionResult> {
+        match self.compact_once(destination_level, true).await {
+            // The folds let a node delete its local files, so a disk that is full
+            // must not stop them.
+            Err(Error::Io(error)) if no_room(&error) => {
+                self.compact_once(destination_level, false).await
+            }
+            result => result,
+        }
+    }
+
+    /// `on_disk` lets large sources and a large merge be files.
+    async fn compact_once(
+        &self,
+        destination_level: i32,
+        on_disk: bool,
+    ) -> Result<CompactionResult> {
         if !(1..SNAPSHOT_LEVEL).contains(&destination_level) {
             return Err(invalid("the destination compaction level is invalid"));
         }
@@ -246,35 +262,41 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
         let mut readers = Vec::with_capacity(source.len());
         let mut local_input_files = 0usize;
         for file in &source {
-            let bytes = match &self.local_path {
-                Some(path) => {
-                    let filename = ltx_file_path(
-                        &path.to_string_lossy(),
-                        file.level as u32,
-                        file.min_txid,
-                        file.max_txid,
-                    );
-                    match self.host.read_file(filename).await {
-                        Ok(bytes) => {
-                            local_input_files += 1;
-                            bytes
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            self.client
-                                .open_ltx_file(file.level, file.min_txid, file.max_txid)
-                                .await?
-                        }
-                        Err(error) => return Err(Error::Io(error)),
-                    }
+            if on_disk && file.size as u64 >= FROM_THE_DISK_BYTES {
+                let (input, local) = self.source_file(file).await?;
+                local_input_files += usize::from(local);
+                let reader = ScratchReader::new(input)?;
+                if reader.len != file.size as u64 {
+                    return Err(invalid("a compaction source size changed"));
                 }
+                readers.push(Source::File(BufReader::new(reader)));
+                continue;
+            }
+            let bytes = match self.local_source(file) {
+                Some(filename) => match self.host.read_file(filename).await {
+                    Ok(bytes) => {
+                        local_input_files += 1;
+                        bytes
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        self.client
+                            .open_ltx_file(file.level, file.min_txid, file.max_txid)
+                            .await?
+                    }
+                    Err(error) => return Err(Error::Io(error)),
+                },
                 None => {
                     self.client
                         .open_ltx_file(file.level, file.min_txid, file.max_txid)
                         .await?
                 }
             };
-            readers.push(Cursor::new(bytes));
+            readers.push(Source::Memory(Cursor::new(bytes)));
         }
+        let output = match on_disk && input_bytes >= LARGE_MERGE_BYTES {
+            true => Some(self.scratch_file().await?),
+            false => None,
+        };
 
         // The merge is pure CPU over as much as 64 MiB and must not hold a
         // runtime worker: a restart drain runs rounds back-to-back, and on a
@@ -283,10 +305,27 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
         let (header, output) = self
             .host
             .run_blocking(move || {
-                let mut compactor = Compactor::new(Vec::new(), readers);
-                compactor.header_flags = HEADER_FLAG_NO_CHECKSUM;
-                compactor.compact_from(min_txid, &ranges)?;
-                Ok::<_, Error>((compactor.header(), compactor.into_writer()))
+                fn merge<W: Write>(
+                    writer: W,
+                    readers: Vec<Source>,
+                    min_txid: TXID,
+                    ranges: &[(TXID, TXID)],
+                ) -> Result<(crate::ltx::Header, W)> {
+                    let mut compactor = Compactor::new(writer, readers);
+                    compactor.header_flags = HEADER_FLAG_NO_CHECKSUM;
+                    compactor.compact_from(min_txid, ranges)?;
+                    Ok((compactor.header(), compactor.into_writer()))
+                }
+                let Some(output) = output else {
+                    let (header, bytes) = merge(Vec::new(), readers, min_txid, &ranges)?;
+                    return Ok((header, Merged::Memory(bytes)));
+                };
+                let writer = BufWriter::new(ScratchWriter(output));
+                let (header, writer) = merge(writer, readers, min_txid, &ranges)?;
+                let output = writer
+                    .into_inner()
+                    .map_err(|error| Error::Io(error.into_error()))?;
+                Ok::<_, Error>((header, Merged::File(output.0)))
             })
             .await
             .map_err(|_| invalid("the compaction merge task panicked"))??;
@@ -295,10 +334,19 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                 "a compaction source key does not match its LTX header",
             ));
         }
-        let info = self
-            .client
-            .write_ltx_file(destination_level, min_txid, max_txid, &output)
-            .await?;
+        let info = match output {
+            Merged::Memory(output) => {
+                self.client
+                    .write_ltx_file(destination_level, min_txid, max_txid, &output)
+                    .await?
+            }
+            Merged::File(output) => {
+                let host = self.host.clone();
+                self.client
+                    .write_ltx_file_from_file(destination_level, min_txid, max_txid, output, host)
+                    .await?
+            }
+        };
 
         if self.verify {
             self.verified_files(destination_level, verify_from).await?;
@@ -326,52 +374,8 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
         source: FileInfo,
         verify_from: Option<DestinationTail>,
     ) -> Result<CompactionOutput> {
-        let host = self.host.clone();
-        let local = self.local_path.as_ref().map(|path| {
-            PathBuf::from(ltx_file_path(
-                &path.to_string_lossy(),
-                source.level as u32,
-                source.min_txid,
-                source.max_txid,
-            ))
-        });
-        let (mut input, local_input_files) = self
-            .host
-            .run_blocking(move || match local {
-                Some(path) => match host.open(&path) {
-                    Ok(file) => Ok((Some(file), 1)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((None, 0)),
-                    Err(error) => Err(error),
-                },
-                None => Ok((None, 0)),
-            })
-            .await
-            .map_err(|_| invalid("the compaction file task panicked"))??;
-        if input.is_none() {
-            let mut scratch = self.scratch_file().await?;
-            let mut offset = 0;
-            while offset < source.size as u64 {
-                let len = (source.size as u64 - offset).min(1 << 20);
-                let bytes = self
-                    .client
-                    .read_range(source.level, source.min_txid, source.max_txid, offset, len)
-                    .await?;
-                if bytes.len() as u64 != len {
-                    return Err(invalid("a compaction source range is short"));
-                }
-                scratch = self
-                    .host
-                    .run_blocking(move || {
-                        scratch.write_all(&bytes)?;
-                        Ok::<_, Error>(scratch)
-                    })
-                    .await
-                    .map_err(|_| invalid("the compaction file task panicked"))??;
-                offset += len;
-            }
-            input = Some(scratch);
-        }
-        let input = input.ok_or_else(|| invalid("the compaction source is empty"))?;
+        let (input, local) = self.source_file(&source).await?;
+        let local_input_files = usize::from(local);
         let output = self.scratch_file().await?;
         let expected = (source.min_txid, source.max_txid);
         let output = self
@@ -415,6 +419,57 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             input_bytes: source.size as u64,
             local_input_files,
         })
+    }
+
+    /// Where this node keeps a source, if it does.
+    fn local_source(&self, source: &FileInfo) -> Option<String> {
+        let path = self.local_path.as_ref()?;
+        Some(ltx_file_path(
+            &path.to_string_lossy(),
+            source.level as u32,
+            source.min_txid,
+            source.max_txid,
+        ))
+    }
+
+    /// A source as an open file, and whether this node had it. One that only the
+    /// bucket has comes into a scratch file, part by part.
+    async fn source_file(&self, source: &FileInfo) -> Result<(crate::host::HostFile, bool)> {
+        if let Some(path) = self.local_source(source) {
+            let host = self.host.clone();
+            let opened = self
+                .host
+                .run_blocking(move || host.open(Path::new(&path)))
+                .await
+                .map_err(|_| invalid("the compaction file task panicked"))?;
+            match opened {
+                Ok(file) => return Ok((file, true)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        let mut scratch = self.scratch_file().await?;
+        let mut offset = 0;
+        while offset < source.size as u64 {
+            let len = (source.size as u64 - offset).min(1 << 20);
+            let bytes = self
+                .client
+                .read_range(source.level, source.min_txid, source.max_txid, offset, len)
+                .await?;
+            if bytes.len() as u64 != len {
+                return Err(invalid("a compaction source range is short"));
+            }
+            scratch = self
+                .host
+                .run_blocking(move || {
+                    scratch.write_all(&bytes)?;
+                    Ok::<_, Error>(scratch)
+                })
+                .await
+                .map_err(|_| invalid("the compaction file task panicked"))??;
+            offset += len;
+        }
+        Ok((scratch, false))
     }
 
     async fn scratch_file(&self) -> Result<crate::host::HostFile> {
@@ -469,6 +524,44 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
 
 fn invalid(message: &'static str) -> Error {
     Error::Other(message.into())
+}
+
+/// Whether a scratch file cannot be had here, as opposed to an error of the store or
+/// of a source: those would only fail once more.
+fn no_room(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::Unsupported
+    )
+}
+
+/// A source of this size is read from its file during the merge. Smaller ones are
+/// many, and each open file costs a descriptor: at most 256 fit in the budget.
+const FROM_THE_DISK_BYTES: u64 = 256 * 1024;
+
+/// The merge of so many source bytes goes to a scratch file and from there to the
+/// bucket. The sources and the merge of one round were up to 128 MiB in memory, and
+/// two rounds run at once.
+const LARGE_MERGE_BYTES: u64 = 4 << 20;
+
+enum Source {
+    Memory(Cursor<Vec<u8>>),
+    File(BufReader<ScratchReader>),
+}
+
+impl Read for Source {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Memory(source) => source.read(bytes),
+            Self::File(source) => source.read(bytes),
+        }
+    }
+}
+
+enum Merged {
+    Memory(Vec<u8>),
+    File(crate::host::HostFile),
 }
 
 pub(crate) struct ScratchReader {
