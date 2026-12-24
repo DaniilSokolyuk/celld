@@ -95,6 +95,14 @@ struct OpenCell {
     /// read-only answer reports what it observed only above it, and a reader
     /// on a cell no handler has written asks for no proof.
     published_position: Option<u64>,
+    /// When the database was last used, on the monotonic clock.
+    used_ms: std::cell::Cell<u64>,
+}
+
+impl OpenCell {
+    fn used(&self) {
+        self.used_ms.set(crate::asyncrt::mono_ms());
+    }
 }
 
 enum StorageBacking {
@@ -639,6 +647,65 @@ mod device_failure_tests {
 }
 
 #[cfg(test)]
+mod page_cache_tests {
+    use super::*;
+
+    /// The bytes in the page cache of one database.
+    fn cached(scope: &str) -> u64 {
+        let used_ms = dbs(|databases| databases.borrow()[scope].used_ms.replace(u64::MAX));
+        let caches = page_caches();
+        dbs(|databases| databases.borrow()[scope].used_ms.set(used_ms));
+        let cache = caches.iter().find(|(used_ms, _)| *used_ms == u64::MAX);
+        cache.unwrap().1
+    }
+
+    fn sum(scope: &str) -> i64 {
+        let sum = "SELECT coalesce(sum(length(value)), 0) FROM t";
+        with(scope, |c| c.query_row(sum, [], |row| row.get(0)).unwrap()).unwrap()
+    }
+
+    const FILL: &str = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c \
+                        WHERE n < 3000) INSERT INTO t SELECT randomblob(1000) FROM c";
+
+    #[test]
+    fn an_idle_database_gives_its_pages_back_and_loses_nothing() {
+        crate::asyncrt::unit_test_runtime();
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let directory = tempfile::tempdir().unwrap();
+        for scope in ["idle", "used", "writing"] {
+            let path = directory.path().join(scope);
+            open(scope, path.to_str().unwrap()).unwrap();
+            sql_exec(scope, "CREATE TABLE t (value BLOB)", &[]).unwrap();
+            sql_exec(scope, FILL, &[]).unwrap();
+            assert_eq!(sum(scope), 3_000_000);
+            assert!(cached(scope) > 1_000_000, "{}", cached(scope));
+        }
+        // Three megabytes of a transaction, more than the cache can hold.
+        transaction_control("writing", "start", false, "").unwrap();
+        sql_exec("writing", FILL, &[]).unwrap();
+        let before = page_cache_bytes();
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let now_ms = crate::asyncrt::mono_ms();
+        assert_eq!(sum("used"), 3_000_000);
+        release_idle_page_caches(now_ms);
+
+        assert!(cached("idle") < 100_000, "{}", cached("idle"));
+        assert!(cached("used") > 1_000_000, "{}", cached("used"));
+        assert!(page_cache_bytes() + 1_000_000 < before);
+        assert_eq!(sum("idle"), 3_000_000);
+        // The open transaction keeps what it has not written yet, and commits.
+        assert_eq!(sum("writing"), 6_000_000);
+        transaction_control("writing", "commit", false, "").unwrap();
+        assert_eq!(sum("writing"), 6_000_000);
+        for scope in ["idle", "used", "writing"] {
+            close(scope);
+        }
+    }
+}
+
+#[cfg(test)]
 mod pragma_tests {
     use super::*;
 
@@ -1142,10 +1209,71 @@ fn finish_open(
                 replicated_wake,
                 backing,
                 published_position: None,
+                used_ms: std::cell::Cell::new(crate::asyncrt::mono_ms()),
             },
         )
     });
     Ok(())
+}
+
+/// The last use of each database of this isolate and the bytes in its page cache.
+pub(crate) fn page_caches() -> Vec<(u64, u64)> {
+    dbs(|databases| {
+        let databases = databases.borrow();
+        let caches = databases.values().map(|cell| {
+            let (mut bytes, mut highest) = (0, 0);
+            // SAFETY: the handle belongs to this live connection, and SQLite
+            // keeps no pointer.
+            unsafe {
+                rusqlite::ffi::sqlite3_db_status(
+                    cell.connection.handle(),
+                    rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+                    &mut bytes,
+                    &mut highest,
+                    0,
+                )
+            };
+            (cell.used_ms.get(), bytes.try_into().unwrap_or(0))
+        });
+        caches.collect()
+    })
+}
+
+/// Give back the page caches of the databases of this isolate that nobody has
+/// used since `before_ms`. SQLite keeps the pages that are in use or still have
+/// to be written, and reads the others again from the file.
+///
+/// A common limit in SQLite (`sqlite3_soft_heap_limit64`) does not do this: each
+/// connection takes pages from itself alone, so the idle ones keep theirs and the
+/// one that works gets none.
+pub(crate) fn release_idle_page_caches(before_ms: u64) {
+    dbs(|databases| {
+        for cell in databases.borrow().values() {
+            if cell.used_ms.get() < before_ms {
+                // SAFETY: the handle belongs to this live connection.
+                unsafe { rusqlite::ffi::sqlite3_db_release_memory(cell.connection.handle()) };
+            }
+        }
+    })
+}
+
+/// What the page caches of all connections of the process hold, those of the
+/// replication as well.
+pub(crate) fn page_cache_bytes() -> u64 {
+    let (mut bytes, mut highest) = (0, 0);
+    // SAFETY: SQLite writes the two numbers and keeps no pointer.
+    let result = unsafe {
+        rusqlite::ffi::sqlite3_status64(
+            rusqlite::ffi::SQLITE_STATUS_PAGECACHE_OVERFLOW,
+            &mut bytes,
+            &mut highest,
+            0,
+        )
+    };
+    match result {
+        rusqlite::ffi::SQLITE_OK => bytes.try_into().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// The facets of `root` this isolate holds: a facet of the root's own
@@ -1183,14 +1311,20 @@ pub fn close(scope: &str) {
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
-    dbs(|d| d.borrow().get(scope).map(|cell| f(&cell.connection)))
+    dbs(|d| {
+        d.borrow().get(scope).map(|cell| {
+            cell.used();
+            f(&cell.connection)
+        })
+    })
 }
 
 fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
     dbs(|d| {
-        d.borrow_mut()
-            .get_mut(scope)
-            .map(|cell| f(&mut cell.connection))
+        d.borrow_mut().get_mut(scope).map(|cell| {
+            cell.used();
+            f(&mut cell.connection)
+        })
     })
 }
 

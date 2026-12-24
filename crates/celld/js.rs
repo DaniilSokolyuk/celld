@@ -6342,6 +6342,22 @@ impl Worker {
     ///
     /// Dispatch does not depend on this: every cell call goes out through the
     /// host whichever isolate hosts the target.
+    /// The last use and the page cache of each cell.
+    pub(crate) fn page_caches(&self) -> Vec<(u64, u64)> {
+        self.inner.as_ref().map_or_else(Vec::new, |inner| {
+            let _entered = inner.lock();
+            storage::page_caches()
+        })
+    }
+
+    /// Give back the page caches of the cells that were idle since `before_ms`.
+    pub(crate) fn release_idle_page_caches(&self, before_ms: u64) {
+        if let Some(inner) = &self.inner {
+            let _entered = inner.lock();
+            storage::release_idle_page_caches(before_ms);
+        }
+    }
+
     pub fn own_cell(
         &mut self,
         cell: &str,

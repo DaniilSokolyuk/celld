@@ -4793,6 +4793,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // Everything downstream of the numbers -- the latch, the target, which cell
     // goes -- is in the core, so a sample sequence replays.
     {
+        let mut page_caches =
+            celld::machine::page_cache_from_environment()?.map(celld::memory::PageCaches::new);
+        let cache_runtime = app.runtime.clone();
         celld::asyncrt::spawn(async move {
             let mut before = initial_sample;
             let mut tick = celld::asyncrt::interval(MEMORY_CHECK_PERIOD);
@@ -4823,12 +4826,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 // ahead of the sample, on a blocking thread because a trim
                 // walks every free chunk.
                 let _ = tokio::task::spawn_blocking(celld::memory::trim_c_heap_if_retained).await;
-                let services = celld::asyncrt::services();
-                let sample = match tokio::task::spawn_blocking(move || {
-                    services.sample_to_decide(pressure, Some(before))
-                })
-                .await
+                let measure = move || {
+                    let services = celld::asyncrt::services();
+                    tokio::task::spawn_blocking(move || {
+                        services.sample_to_decide(pressure, Some(before))
+                    })
+                };
+                let mut sample = measure().await;
+                // The pages of idle databases go before any cell does.
+                if let (Ok(now), Some(caches), Some(runtime)) =
+                    (&sample, &mut page_caches, &cache_runtime)
                 {
+                    if caches.keep(now.used_bytes(), runtime).await {
+                        sample = measure().await;
+                    }
+                }
+                let sample = match sample {
                     Ok(sample) => sample,
                     Err(error) => {
                         tracing::warn!(

@@ -260,6 +260,15 @@ pub fn pressure_config_from_environment() -> anyhow::Result<celld_logic::pressur
     Ok(config)
 }
 
+/// The common limit of SQLite's page caches, or `None` without one.
+pub fn page_cache_from_environment() -> anyhow::Result<Option<celld_logic::page_cache::PageCache>> {
+    Ok(celld_logic::page_cache::PageCache::new(
+        total_memory_bytes(),
+        shed_bytes(),
+        crate::env_vars::optional::<u64>("CELLD_SQLITE_CACHE_MAX_MB")?,
+    ))
+}
+
 /// What the WebSockets of this node may hold together: a quarter of the memory
 /// at which the node begins to shed cells. The rest is for the isolates and
 /// SQLite, which an idle node of 256 MiB needs already.

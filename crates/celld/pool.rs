@@ -985,6 +985,13 @@ impl Pool {
         self.free_retired();
     }
 
+    /// The isolates that house a cell.
+    pub(crate) fn housing(&self) -> Vec<Arc<Slot>> {
+        let slots = self.slots.read().expect("pool poisoned");
+        let housing = slots.iter().filter(|slot| slot.observe().cells > 0);
+        housing.cloned().collect()
+    }
+
     /// Whether every isolate this pool ever built has been freed. True for a
     /// pool that never grew, so a generation whose scripts took no traffic
     /// drains at once.

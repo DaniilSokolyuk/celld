@@ -23,6 +23,11 @@ pub struct HostMetricsSample {
 }
 
 impl HostMetricsSample {
+    /// The memory of the node that the kernel cannot take back at once.
+    pub fn used_bytes(&self) -> u64 {
+        self.load(0).used_bytes()
+    }
+
     /// What the pressure rules read of this sample.
     pub(crate) fn load(&self, resident_cells: usize) -> celld_logic::pressure::Load {
         celld_logic::pressure::Load {

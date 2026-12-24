@@ -350,6 +350,43 @@ pub fn trim_c_heap_if_retained() -> Option<u64> {
     Some(free_bytes)
 }
 
+/// Keeps the page caches of SQLite below their common limit.
+pub struct PageCaches(celld_logic::page_cache::PageCache);
+
+impl PageCaches {
+    pub fn new(limit: celld_logic::page_cache::PageCache) -> Self {
+        Self(limit)
+    }
+
+    /// Compare the caches with their limit, once for each full sample, and bring
+    /// them down to it. True if memory went back: the sample is then old, and the
+    /// node must not shed cells for it.
+    pub async fn keep(
+        &mut self,
+        used_bytes: u64,
+        runtime: &crate::runtime::RuntimeManager,
+    ) -> bool {
+        let cached = crate::storage::page_cache_bytes();
+        let target = (self.0).target(crate::asyncrt::mono_ms(), used_bytes, cached);
+        if cached <= target {
+            return false;
+        }
+        if !runtime.release_page_caches(cached - target).await {
+            return false;
+        }
+        let _ = crate::asyncrt::blocking(trim_c_heap).await;
+        let released = cached.saturating_sub(crate::storage::page_cache_bytes());
+        tracing::debug!(
+            event = "page_caches_released",
+            cached,
+            target,
+            released,
+            "the page caches of the databases that were idle the longest went back"
+        );
+        released > 0
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn trim_c_heap() {
     // SAFETY: `malloc_trim` takes a pad size and touches only the
