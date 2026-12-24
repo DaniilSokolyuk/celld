@@ -26,7 +26,8 @@ fn run(test: impl Future<Output = ()>) {
 struct Disk {
     direct: DirectFileSystem,
     fault: Mutex<Option<(PathBuf, i32)>>,
-    /// Reads of a transaction file fail with this error, and not its open.
+    /// The reads of an upload from a transaction file fail with this error, and not the
+    /// open of the file with the look at its end.
     reads: Arc<AtomicI32>,
 }
 
@@ -38,8 +39,8 @@ impl HostFileIo for TransactionFile {
     }
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         match self.1.load(Ordering::SeqCst) {
-            0 => self.0.read_exact_at(offset, len),
-            code => Err(io::Error::from_raw_os_error(code)),
+            code if code != 0 && len > 1 << 20 => Err(io::Error::from_raw_os_error(code)),
+            _ => self.0.read_exact_at(offset, len),
         }
     }
     fn sync_all(&mut self) -> io::Result<()> {

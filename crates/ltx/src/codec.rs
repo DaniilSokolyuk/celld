@@ -323,6 +323,39 @@ fn verify_page_index(bytes: &[u8]) -> Result<()> {
     index.finish(|_, _, _| {})
 }
 
+/// Whether a file of `length` bytes has its end: the index in front of the trailer
+/// covers all that is in front of the index. It takes no read of the pages, so it finds
+/// a file that lost its end, and not one with other bytes in it.
+pub fn check_end(
+    length: u64,
+    mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
+) -> Result<()> {
+    const PART: u64 = 256 * 1024;
+    let field = length.checked_sub(8 + TRAILER_SIZE as u64);
+    let field = field.ok_or(Error::LTXCorrupted)?;
+    let size = read(field, 8)?
+        .try_into()
+        .map_err(|_| Error::LTXCorrupted)?;
+    let start = field.checked_sub(u64::from_be_bytes(size));
+    let start = start.ok_or(Error::LTXCorrupted)?;
+
+    let mut end = HEADER_SIZE as u64;
+    let mut page = |_, offset: u64, size: u32| end = end.max(offset.saturating_add(size.into()));
+    let mut index = PageIndexDecoder::default();
+    let mut at = start;
+    while at < field {
+        let part = read(at, PART.min(field - at) as usize)?;
+        at += part.len() as u64;
+        index.feed(&part, &mut page)?;
+    }
+    index.finish(&mut page)?;
+    // An empty page header ends the pages.
+    if end.checked_add(PAGE_HEADER_SIZE as u64) != Some(start) {
+        return Err(Error::LTXCorrupted);
+    }
+    Ok(())
+}
+
 /// Decodes a page index that arrives in parts, so that nobody holds the index of
 /// a large database as a whole. The index is varint triples terminated by a
 /// `pgno == 0` marker; each entry locates one page's whole frame (header plus

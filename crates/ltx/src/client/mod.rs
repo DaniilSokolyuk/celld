@@ -28,29 +28,29 @@ pub type Levels = Vec<Vec<FileInfo>>;
 /// Listings of one epoch in flight, for a client that lists each level.
 const LIST_CONCURRENCY: usize = 4;
 
-/// One bounded read from a scratch file, dispatched through its host. It never returns
-/// nothing: a caller that reads on to the size it knows would not come to an end.
+/// One bounded read from a file that goes up, dispatched through its host. Each read
+/// looks at the length first, so what an upload has read is the whole of the file.
 ///
 /// An error of the file is an [`Error::Ltx`](crate::Error::Ltx) with the name of the
 /// object, and none of the store is: only this one tells about the disk of the node.
 pub(crate) async fn read_upload_chunk(
     (level, min_txid, max_txid): (i32, TXID, TXID),
-    mut file: crate::host::HostFile,
+    mut upload: crate::UploadFile,
     host: &crate::LtxHost,
     offset: u64,
     limit: usize,
-) -> Result<(crate::host::HostFile, Vec<u8>, u64)> {
+) -> Result<(crate::UploadFile, Vec<u8>)> {
     host.run_blocking(move || -> std::io::Result<_> {
-        let size = file.file_len()?;
-        let len = size.saturating_sub(offset).min(limit as u64) as usize;
-        if len == 0 {
+        let (length, found) = (upload.length, upload.file.file_len()?);
+        if found != length {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "the file became shorter during its upload",
+                format!("the file has {found} bytes, and {length} were written"),
             ));
         }
-        let bytes = file.read_exact_at(offset, len)?;
-        Ok((file, bytes, size))
+        let len = length.saturating_sub(offset).min(limit as u64) as usize;
+        let bytes = upload.file.read_exact_at(offset, len)?;
+        Ok((upload, bytes))
     })
     .await
     .map_err(|error| crate::error::Error::Other(error.to_string().into()))?
@@ -141,7 +141,7 @@ pub trait ReplicaClient: Send + Sync {
         _level: i32,
         _min_txid: TXID,
         _max_txid: TXID,
-        _file: crate::host::HostFile,
+        _file: crate::UploadFile,
         _host: crate::LtxHost,
     ) -> Result<FileInfo> {
         Err(crate::error::Error::Io(std::io::Error::new(

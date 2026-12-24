@@ -11,9 +11,9 @@ use crate::error::{Error, Result};
 use crate::host::HostFile;
 use crate::ltx::{FileInfo, HEADER_FLAG_NO_CHECKSUM};
 use crate::paged::RangeReader;
-use crate::{LtxHost, TXID};
+use crate::{LtxHost, UploadFile, TXID};
 use futures_util::{stream, StreamExt, TryStreamExt};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read};
 use std::sync::{Arc, Mutex};
 
 /// One read from the store, and how many are under way together.
@@ -31,7 +31,7 @@ pub async fn snapshot_at<C: ReplicaClient>(
     max: TXID,
     timestamp: i64,
     host: &LtxHost,
-) -> Result<HostFile> {
+) -> Result<UploadFile> {
     let first = plan.first().ok_or(Error::TxNotAvailable)?;
     if first.min_txid != TXID(1) || plan.iter().any(|file| file.max_txid > max) {
         return Err(Error::TxNotAvailable);
@@ -81,14 +81,17 @@ pub async fn snapshot_at<C: ReplicaClient>(
                 BufReader::with_capacity(INPUT_BUFFER, Slice { file, offset, end })
             })
             .collect();
-        let mut merge = Compactor::new(BufWriter::with_capacity(1 << 20, Sink(output)), readers);
+        let mut merge = Compactor::new(
+            BufWriter::with_capacity(1 << 20, UploadFile::empty(output)),
+            readers,
+        );
         merge.header_flags = HEADER_FLAG_NO_CHECKSUM;
         merge.compact_as(max, timestamp)?;
         let output = merge
             .into_writer()
             .into_inner()
             .map_err(|error| Error::Io(error.into_error()))?;
-        Ok(output.0)
+        Ok(output)
     })
     .await
 }
@@ -107,7 +110,7 @@ pub fn join(
     timestamp: i64,
     source: u64,
     output: HostFile,
-) -> Result<HostFile> {
+) -> Result<UploadFile> {
     let last = files.last().ok_or(Error::TxNotAvailable)?.max_txid;
     let buffer = (JOIN_BUFFERS / files.len()).clamp(32 << 10, 1 << 20);
     let mut inputs = Vec::with_capacity(files.len());
@@ -121,7 +124,10 @@ pub fn join(
         };
         inputs.push(BufReader::with_capacity(buffer, object));
     }
-    let mut merge = Compactor::new(BufWriter::with_capacity(256 << 10, Sink(output)), inputs);
+    let mut merge = Compactor::new(
+        BufWriter::with_capacity(256 << 10, UploadFile::empty(output)),
+        inputs,
+    );
     merge.header_flags = HEADER_FLAG_NO_CHECKSUM;
     merge.source = source;
     merge.compact_as(last, timestamp)?;
@@ -129,7 +135,7 @@ pub fn join(
         .into_writer()
         .into_inner()
         .map_err(|error| Error::Io(error.into_error()))?;
-    Ok(output.0)
+    Ok(output)
 }
 
 /// One object of the store, read in order.
@@ -188,18 +194,5 @@ impl Read for Slice {
         bytes[..len].copy_from_slice(&file.read_exact_at(self.offset, len)?);
         self.offset += len as u64;
         Ok(len)
-    }
-}
-
-struct Sink(HostFile);
-
-impl Write for Sink {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.write_all(bytes)?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
