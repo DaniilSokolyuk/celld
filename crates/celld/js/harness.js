@@ -211,8 +211,21 @@ class CelldBodyStream extends ReadableStream {
     return super._cancel(reason);
   }
 }
+// How many bytes a stream still gives, when that is known. A stream that
+// somebody has read from has fewer than its length says.
+const __remainingLength = (stream) =>
+  stream._disturbed === true ? undefined : stream._expectedLength;
 class CelldHttpBodyStream extends ReadableStream {
-  constructor(streamId) {
+  #id;
+  // The host stream behind `body`, if there is one. The ids are numbers in a
+  // row for the whole process, and the host gives the stream to whoever names
+  // it. So a body is taken by this field, which the application cannot set,
+  // and never by the property below, which it can.
+  static idOf(body) {
+    return body !== null && typeof body === "object" && #id in body
+      ? body.#id : undefined;
+  }
+  constructor(streamId, length = undefined) {
     const id = Number(streamId);
     super({
       async pull(controller) {
@@ -224,18 +237,21 @@ class CelldHttpBodyStream extends ReadableStream {
       },
       cancel() { __http_stream_cancel(id); },
     }, { highWaterMark: 0 });
+    this.#id = id;
     this.__celldStreamId = id;
+    if (length !== undefined) this._expectedLength = length;
   }
   tee() {
     if (this.locked) throw new TypeError("ReadableStream is locked");
+    const length = __remainingLength(this);
     this._locked = true;
     this._disturbed = true;
     const [left, right] = JSON.parse(
-      __http_stream_tee(this.__celldStreamId),
+      __http_stream_tee(this.#id),
     );
     return [
-      new CelldHttpBodyStream(left),
-      new CelldHttpBodyStream(right),
+      new CelldHttpBodyStream(left, length),
+      new CelldHttpBodyStream(right, length),
     ];
   }
 }
@@ -587,6 +603,82 @@ globalThis.console = {
 };
 
 // async-op shims: outbound fetch + timers, driven by the host event loop.
+// Send a JavaScript stream as the body of one `fetch()`, chunk by chunk. A
+// write waits until the peer has room, so the source never runs ahead.
+// `length` is what the request promises in Content-Length, if anything.
+const __uploadBody = (body, length) => {
+  // First, because it throws for a locked stream.
+  const reader = body.getReader();
+  const streamId = __fetch_stream_create();
+  let ended = false;
+  const upload = {
+    streamId,
+    // Why the source failed. `fetch()` rejects with it, as in workerd.
+    failure: null,
+    // Nobody reads any more. The `cancel()` of the application can take for
+    // ever, so nothing waits for it.
+    cancel(reason) {
+      if (ended) return;
+      ended = true;
+      __http_stream_cancel(streamId);
+      reader.cancel(reason).catch(() => {});
+    },
+  };
+  // One watch for the whole upload. A race in each turn of the loop would keep
+  // every chunk until the upload ends.
+  __response_stream_closed(streamId).then((status) => {
+    if (status === "cancelled")
+      upload.cancel(new Error("The receiver of the body has gone"));
+  }).catch(() => {});
+  const fail = (reason) => {
+    if (ended) return;
+    upload.failure = { reason };
+    ended = true;
+    reader.cancel(reason).catch(() => {});
+  };
+  const pump = async () => {
+    let sent = 0;
+    for (;;) {
+      let bytes;
+      try {
+        const { done, value } = await reader.read();
+        if (ended) return;
+        if (!done && !(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value))
+          throw new TypeError("This ReadableStream did not return bytes.");
+        if (!done) bytes = __chunkBytes(value);
+        sent += done ? 0 : bytes.byteLength;
+        if (length !== undefined && (done ? sent < length : sent > length))
+          throw new TypeError(
+            `The request body has not the ${length} bytes that its stream promised.`);
+      } catch (error) {
+        return fail(error);
+      }
+      if (bytes === undefined) {
+        ended = true;
+        return;
+      }
+      for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+        try {
+          await __fetch_stream_write(
+            streamId, bytes.subarray(offset, offset + 64 * 1024));
+        } catch (error) {
+          // The watch above cancels the source when the receiver has gone.
+          if (!String(error).includes("response stream consumer canceled"))
+            fail(error);
+          return;
+        }
+        if (ended) return;
+      }
+    }
+  };
+  // An upload can go on after the answer has begun. An error must reach the
+  // peer as a broken request: a clean end would make a part look complete.
+  __registerWaitUntil(pump()
+    .then(() => __response_stream_close(
+      streamId, upload.failure ? "the stream of the request body failed" : ""))
+    .catch(() => {}));
+  return upload;
+};
 // Move one request body through a host subrequest seam. A body that already
 // names a host stream keeps that stream incremental. An ordinary JavaScript
 // stream has no host owner, so it uses the existing byte fallback.
@@ -594,7 +686,7 @@ const __subrequestBody = async (req, absent = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
-  const streamId = req.body?.__celldStreamId;
+  const streamId = CelldHttpBodyStream.idOf(req.body);
   if (streamId === undefined) {
     req.bodyUsed = true;
     return { body: await req._consume(), streamId: undefined };
@@ -671,8 +763,26 @@ const __outboundFetch = async (input, init, keepHost) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId } = await __subrequestBody(
-    req, ["GET", "HEAD"].includes(req.method));
+  // A JavaScript stream goes out as it is read. One over bytes that are in
+  // memory anyway goes as those bytes.
+  const absent = ["GET", "HEAD"].includes(req.method);
+  const streams = !absent && req._bodyBytes === null &&
+    req.body.__celldBodyBytes === undefined;
+  let upload, body, streamId;
+  // As workerd does: a known length is a Content-Length, any other body is
+  // chunked.
+  const length = streams ? __remainingLength(req.body) : undefined;
+  if (length !== undefined && !req.headers.has("content-length") &&
+      !req.headers.has("transfer-encoding"))
+    req.headers.set("content-length", String(length));
+  if (streams && CelldHttpBodyStream.idOf(req.body) === undefined) {
+    upload = __uploadBody(req.body, length);
+    req.bodyUsed = true;
+    body = new Uint8Array();
+    streamId = upload.streamId;
+  } else {
+    ({ body, streamId } = await __subrequestBody(req, absent));
+  }
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
   // for two appends and put celld's casing on the wire in place of the
@@ -697,9 +807,13 @@ const __outboundFetch = async (input, init, keepHost) => {
     }
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
   } catch (error) {
+    // The host may have refused the request before it took the body.
+    if (upload) upload.cancel(error);
+    else if (streamId !== undefined) __http_stream_cancel(streamId);
     // An abort is the caller's reason, not a network error, so it skips
     // every translation below.
     if (signal?.aborted && error === signal.reason) throw error;
+    if (upload?.failure) throw upload.failure.reason;
     // The Fetch API represents a redirect refusal as a network error, which
     // rejects with TypeError. Keep the host message for diagnostics.
     if (req.redirect === "error") {
@@ -712,12 +826,24 @@ const __outboundFetch = async (input, init, keepHost) => {
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
   const responseBody = r.streamId !== undefined
-    ? new CelldHttpBodyStream(r.streamId)
+    ? new CelldHttpBodyStream(r.streamId, r.length ?? undefined)
     : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
   const response = new Response(
     responseBody,
     { status: r.status, headers: r.headers },
   );
+  // The host follows a redirect that drops the body. One that needs it again
+  // comes back here, because a stream cannot be read twice. The words are
+  // workerd's.
+  if (streamId !== undefined && req.redirect === "follow" &&
+      (r.status === 307 || r.status === 308) && response.headers.has("location")) {
+    response.body.cancel().catch(() => {});
+    throw new TypeError(
+      "A request with a one-time-use body (it was initialized from a stream, " +
+      "not a buffer) encountered a redirect requiring the body to be " +
+      "retransmitted. To avoid this error in the future, construct this " +
+      "request from a buffer-like body initializer.");
+  }
   response.url = req.url;
   return response;
 };
@@ -1736,7 +1862,14 @@ class DurableObjectStorage {
     if (!this._flushPendingPuts()) return;
     __alarm_delete(this._scope);
   }
+  // The host has rolled back what a cut event left open. Code of that event that
+  // something else resumes must not end a transaction of the next instance.
+  _assertTransactionNotCut() {
+    if (this._state?._transactionCut)
+      throw new Error("the Durable Object was reset during the transaction");
+  }
   _transactionStart() {
+    this._assertTransactionNotCut();
     const root = this._transactionRoot;
     const savepoint = "cells_tx_" + (++root._transactionSerial);
     __storage_transaction_control(
@@ -1745,11 +1878,13 @@ class DurableObjectStorage {
     return savepoint;
   }
   _transactionCommit(savepoint) {
+    this._assertTransactionNotCut();
     __storage_transaction_control(
       this._scope, "commit", this._transactionDepth > 0, savepoint,
     );
   }
   _transactionRollback(savepoint, explicit = false) {
+    if (this._state?._transactionCut) return;
     __storage_transaction_control(
       this._scope,
       explicit ? "rollback_explicit" : "rollback",
@@ -2982,6 +3117,8 @@ class DurableObjectState {
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
     __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
+    ws._keepsAttachment = true;
+    ws._storeAttachment();
     __sockets.set(ws._id, ws);
   }
   _socket(id) {
@@ -3142,6 +3279,7 @@ __celld.__retireInputGateContext = (context) => {
     );
     const instance = __cell.instances[scope];
     if (instance !== undefined) instance.__celldState._aborted = true;
+    holderRecord.storage._state._transactionCut = true;
     holderRecord.storage._wakeQueuedTransactions();
     __storage_cancel_pending_puts(scope);
     if (instance !== undefined && __cell.instances[scope] === instance)
@@ -3157,6 +3295,14 @@ __celld.__retireInputGateContext = (context) => {
     if (__cellBlocks.get(scope) === block) __cellBlocks.delete(scope);
   }
   __endActorEventsForContext(context);
+};
+__celld.__transactionCut = (scope) => {
+  const instance = __cell.instances[scope];
+  if (instance === undefined) return;
+  instance.__celldState._aborted = true;
+  instance.__celldState._transactionCut = true;
+  __storage_cancel_pending_puts(scope);
+  delete __cell.instances[scope];
 };
 // Race a pending dispatch against the caller's abort signal: on abort,
 // run `abandon` (which reaches the target's side) and reject with the
@@ -5377,10 +5523,9 @@ class DurableObjectNamespace {
         // rather than the whole body (#156). The host keeps it a stream for a
         // local cell and collects it only to sign a cross-node frame. A held
         // body -- or a stream with no host id -- crosses as its bytes.
-        const bodyStreamId =
-          req._bodyBytes === null && req.body && req.body.__celldStreamId !== undefined
-            ? req.body.__celldStreamId
-            : undefined;
+        const bodyStreamId = req._bodyBytes === null
+          ? CelldHttpBodyStream.idOf(req.body)
+          : undefined;
         const body_ = bodyStreamId !== undefined
           ? new Uint8Array()
           : req._bodyBytes === null
@@ -10633,7 +10778,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     this._bound = false;
     this._pendingClose = null;
     this._id = outbound ? __ws_alloc() : Number(id);
-    this._attachment = undefined;
+    // The serialized bytes, or null. As in workerd, each end of a pair has its
+    // own, and only `acceptWebSocket()` gives them to the host.
+    this._attachment = null;
+    this._keepsAttachment = false;
     this._target = null;
     this._accepted = false;
     this._hibernatable = false;
@@ -10934,11 +11082,20 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   serializeAttachment(value) {
     // Structured clone, not JSON: Cloudflare accepts anything cloneable
-    // here, so a Date must come back a Date and a Map a Map.
-    this._attachment = value;
-    __ws_attachment_set(this._id, __sc_encode(value));
+    // here, so a Date must come back a Date and a Map a Map. The bytes are a
+    // copy: what the caller does to the value later is not in them.
+    this._attachment = __sc_encode(value);
+    this._storeAttachment();
   }
-  deserializeAttachment() { return this._attachment; }
+  deserializeAttachment() {
+    return this._attachment === null ? null : __sc_decode(this._attachment);
+  }
+  // Both ends of a pair share the host's id, so the end that the object did
+  // not accept must not write here. Before the accept the host has no entry.
+  _storeAttachment() {
+    if (this._keepsAttachment && this._attachment !== null)
+      __ws_attachment_set(this._id, this._attachment);
+  }
   _dispatchMessage(data) {
     const early = this._beforeAccept;
     if (early) {
@@ -11001,13 +11158,8 @@ const __socketFromRow = __celld.__socketFromRow = (row) => {
   }
   ws._tags = row.tags || [];
   ws._hibernatable = true;
-  if (row.attachment != null) {
-    try {
-      ws._attachment = __sc_decode(new Uint8Array(row.attachment));
-    } catch {
-      ws._attachment = undefined;
-    }
-  }
+  ws._keepsAttachment = true;
+  if (row.attachment != null) ws._attachment = new Uint8Array(row.attachment);
   return ws;
 };
 // Workerd's api::WebSocketRequestResponsePair (websocket.h): an immutable
@@ -11762,9 +11914,9 @@ __celld.__readResponse = (r) => {
     }
   }
   const bodyStreamId = r._bodyBytes === null
-    ? typeof r.body?.__celldStreamId === "number" &&
+    ? CelldHttpBodyStream.idOf(r.body) !== undefined &&
         !r.__celldRequestControllers
-      ? r.body.__celldStreamId
+      ? CelldHttpBodyStream.idOf(r.body)
       : __bridgeResponseStream(
         r.body,
         r.__celldRequestControllers,

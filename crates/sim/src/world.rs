@@ -21,6 +21,7 @@
 //! - `replace`: pods replaced by new ones with an empty disk.
 //! - `shutdown`: graceful shutdowns, which drain or preserve a node.
 //! - `handoff`: draining and rebalancing, which hand cells to peers.
+//! - `sleep`: cells that leave memory and come back, and their judges.
 //! - `sockets`: WebSockets the workload opens, and the messages on them.
 //! - `workers`: top-level Worker requests, which can borrow a resident.
 //! - `alarms`: alarms in each database, their wake entries and the scan.
@@ -52,6 +53,7 @@ mod replace;
 mod replicator;
 mod shell;
 mod shutdown;
+pub mod sleep;
 mod sockets;
 mod stop;
 mod waker;
@@ -62,8 +64,8 @@ use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use celld_logic::{
-    on_event, pressure, Config, Epoch, Event, OpId, OwnershipOnEvict, RequestId, State, Timer,
-    WebSocketId,
+    on_event, pressure, Config, Effect, Epoch, Event, OpId, OwnershipOnEvict, RequestId, State,
+    Timer, WebSocketId,
 };
 
 use self::judges::Watch;
@@ -190,6 +192,12 @@ enum Work {
         request: RequestId,
         cell: String,
     },
+    /// The work that a request left behind ends.
+    TaskDone {
+        request: RequestId,
+    },
+    /// A slow step of an activation begins now (`Faults::slow_wakes`).
+    SlowStep(Box<Effect>),
     /// A top-level Worker request reaches the node.
     WorkerRequest,
     /// Nothing: a failure nobody waits for.
@@ -329,6 +337,11 @@ struct Process {
     waker: ProcWaker,
     /// The heaps its cells' realms live in.
     isolates: isolates::Pool,
+    /// Requests that were answered and whose work goes on: the cell of each, and when
+    /// the request was routed.
+    tasks: BTreeMap<RequestId, (String, Time)>,
+    /// Where each cell is on its way into memory or out of it.
+    sleep: BTreeMap<String, sleep::Spell>,
     /// What the judges remember of this process.
     watch: Watch,
     /// The log this process leads, in the fleet posture.
@@ -365,6 +378,8 @@ impl Process {
             alarms: ProcAlarms::default(),
             waker: ProcWaker::default(),
             isolates: isolates::Pool::default(),
+            tasks: BTreeMap::new(),
+            sleep: BTreeMap::new(),
             watch: Watch::default(),
             log: None,
             memory: 0,
@@ -514,6 +529,14 @@ pub struct World {
     long_rng: Rng,
     /// Which evictions release the record.
     release_rng: Rng,
+    /// Which steps of an activation are slow, and how slow.
+    slow_rng: Rng,
+    /// Which requests leave work behind, and how long it runs.
+    task_rng: Rng,
+    /// How often each cell slept in a row without having done anything.
+    naps: BTreeMap<String, u32>,
+    /// When the judges of forgotten requests and alarms look next.
+    next_look: Time,
     checker: Checker,
     stats: Stats,
     /// A pod was ready once.
@@ -600,6 +623,11 @@ impl World {
             resumed: BTreeSet::new(),
             long_rng,
             release_rng,
+            // Streams that `master` does not know, so that the others stay.
+            slow_rng: Rng::new(seed ^ 0x534c_4f57_5741_4b45),
+            task_rng: Rng::new(seed ^ 0x5441_534b_0000_0000),
+            naps: BTreeMap::new(),
+            next_look: 0,
             checker: Checker::default(),
             stats: Stats::default(),
             was_ready: false,
@@ -776,6 +804,8 @@ impl World {
             Work::Timer { slot, ordinal } => self.timer(node, slot, ordinal),
             Work::LoadSample => self.sample_load(node),
             Work::ActivityDone { request, cell } => self.activity_done(node, request, &cell),
+            Work::TaskDone { request } => self.task_done(node, request),
+            Work::SlowStep(effect) => self.slow_step(node, *effect),
             Work::WorkerRequest => self.worker_request(node),
             Work::Nothing => {}
             Work::Replica(work) => self.replica_work(node, work),
@@ -818,20 +848,31 @@ impl World {
                     *now_ms += 1_000;
                 }
             }
+            if self.config.mutation == Some(Mutation::IdleClockAhead) {
+                if let Event::LoadSampled { now_mono_ms, .. } = &mut event {
+                    *now_mono_ms += self.config.idle_evict_ms.unwrap_or(0) / 2;
+                }
+            }
             self.record(node, "<-", &event);
             self.alarm_event_taken(node, &event);
             self.stats.events += 1;
             let before = self.phases(node);
             let who = self.who(node);
             let asked = self.checker.core_asked(&who, &event);
+            let told = sleep::Told::of(&event);
             let state = &mut self.machines[node].proc_mut().state;
             let effects = on_event(state, event);
             (self.checker).core_answered(self.t, &who, asked, &effects, &state.ledger());
-            for (cell, from) in self.cell_names.iter().zip(before) {
+            let mut moved = false;
+            for (cell, &from) in self.cell_names.iter().zip(&before) {
                 let to = coverage::name(self.machines[node].proc().state.phase(cell));
                 if from != to {
+                    moved = true;
                     *self.coverage.entry((from, to)).or_default() += 1;
                 }
+            }
+            if moved || told.arrives() {
+                self.follow_sleep(node, told, &before);
             }
             for effect in effects {
                 self.record(node, "->", &effect);
@@ -934,8 +975,9 @@ fn core_config(config: &SimConfig) -> Config {
         owner_log_recovery_attempts: config.log_recovery_attempts,
         // Production keeps a cell resident for an alarm due within the hour
         // (`CELLD_ALARM_RESIDENT_MS`). One second lets most alarms here be
-        // evicted behind a wake entry, so a scan must find them.
-        alarm_resident_ms: 1_000,
+        // evicted behind a wake entry, so a scan must find them. `short_sleep`
+        // draws up to that hour.
+        alarm_resident_ms: config.alarm_resident_ms,
         idle_evict_ms: config.idle_evict_ms,
         pressure: pressure::PressureConfig::from_limits(config.memory.map(|m| m.total), None),
     }

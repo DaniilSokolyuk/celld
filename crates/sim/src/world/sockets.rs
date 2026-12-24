@@ -17,10 +17,6 @@ use celld_logic::{Event, WebSocketId, WebSocketKind};
 use super::{Work, World};
 use crate::Mutation;
 
-/// How long a client keeps a socket open, and how often it sends on it.
-const SOCKET_LIFETIME_MS: (u64, u64) = (200, 5_000);
-const MESSAGE_GAP_MS: (u64, u64) = (20, 500);
-
 /// One open socket, on the node whose process holds it.
 pub(super) struct Socket {
     pub(super) cell: String,
@@ -71,7 +67,7 @@ impl World {
             kind,
         };
         self.drive(node, event);
-        let (lo, hi) = SOCKET_LIFETIME_MS;
+        let (lo, hi) = self.config.socket_life_ms;
         let lifetime = self.work_rng.range(lo, hi);
         self.work(
             node,
@@ -82,7 +78,7 @@ impl World {
     }
 
     fn next_message(&mut self, node: usize, websocket: WebSocketId) {
-        let (lo, hi) = MESSAGE_GAP_MS;
+        let (lo, hi) = self.config.message_gap_ms;
         let gap = self.work_rng.range(lo, hi);
         self.work(node, gap, Work::Socket(SocketWork::Message { websocket }));
     }
@@ -103,6 +99,8 @@ impl World {
     /// The client closes its socket.
     pub(super) fn socket_closed(&mut self, node: usize, websocket: WebSocketId) {
         if let Some(socket) = self.machines[node].proc_mut().sockets.remove(&websocket) {
+            // Until now it could pin its cell.
+            self.touch(node, &socket.cell);
             let event = Event::WebSocketClosed {
                 cell: socket.cell,
                 websocket,

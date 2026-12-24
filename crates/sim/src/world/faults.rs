@@ -9,6 +9,9 @@
 //! in `World::new`.
 //! Slow follower disks and memory surges have streams of their own.
 
+use celld_logic::Effect;
+
+use super::bucket::StoreReq;
 use super::{mono_ms, Item, World};
 use crate::{Faults, Rng};
 
@@ -82,6 +85,28 @@ pub(super) enum Partition {
 }
 
 impl World {
+    /// How much longer the next step of an activation takes (`Faults::slow_wakes`).
+    /// Not after the workload: the probe measures a fleet without faults.
+    pub(super) fn slow_wake_ms(&mut self) -> Option<u64> {
+        let (rate, max) = {
+            let f = &self.config.faults;
+            (f.slow_wakes, f.max_slow_wake_ms)
+        };
+        let on = rate > 0.0 && self.t < self.config.duration_ms;
+        (on && self.slow_rng.chance(rate)).then(|| self.slow_rng.range(1, max))
+    }
+
+    /// The slow step of an activation reaches the store or the disk.
+    pub(super) fn slow_step(&mut self, node: usize, effect: Effect) {
+        match effect {
+            Effect::ReadOwner { op, cell } => {
+                self.store_call(node, StoreReq::ReadOwner { op, cell })
+            }
+            Effect::Restore { op, cell, spec } => self.restore(node, op, cell, spec),
+            other => unreachable!("no step of an activation: {other:?}"),
+        }
+    }
+
     /// Whether faults still strike: only until `chaos_ms`.
     pub(super) fn in_chaos(&self) -> bool {
         self.t < self.config.chaos_ms

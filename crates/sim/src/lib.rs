@@ -23,6 +23,7 @@ mod world;
 
 pub use checks::Violation;
 pub use rng::Rng;
+pub use world::sleep::{Middle, SleepStats};
 
 /// One committed write. Every write in a run gets its own id, so whether a
 /// write survived is a question of membership.
@@ -51,6 +52,9 @@ pub struct SimConfig {
     pub cancel_probability: f64,
     /// Share of requests whose handler upgrades them to a WebSocket.
     pub websocket_probability: f64,
+    /// How long a client keeps a WebSocket open, and how often it sends on it.
+    pub socket_life_ms: (u64, u64),
+    pub message_gap_ms: (u64, u64),
     /// Share of handlers that call out to a third party mid-request.
     pub effect_probability: f64,
     /// Share of handlers that throw inside their turn, after any write they
@@ -73,6 +77,16 @@ pub struct SimConfig {
     pub sticky_eviction: bool,
     /// Give back a cell nobody has used for this long.
     pub idle_evict_ms: Option<u64>,
+    /// A cell whose alarm is nearer than this stays in memory
+    /// (`CELLD_ALARM_RESIDENT_MS`, an hour by default).
+    pub alarm_resident_ms: u64,
+    /// How far ahead a handler sets an alarm.
+    pub alarm_ahead_ms: (u64, u64),
+    /// Chance that a request leaves work behind that its activity waits for
+    /// (`waitUntil`, a timer, a subrequest) up to `max_task_ms` after the answer, and
+    /// that writes once at its end.
+    pub long_tasks: f64,
+    pub max_task_ms: u64,
     /// Failed log recoveries in a row after which a cell's activation gives
     /// up (`CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`, 240 by default: four minutes
     /// at one second apart, longer than a run).
@@ -325,10 +339,29 @@ pub enum Mutation {
     /// bundle proves lies under the seal, where no recovery reads it. Caught by
     /// `sealed-over-bundle`.
     FlushWhileClosing,
+    /// The shell does not tell the core of a request that comes while the core
+    /// evicts its cell. Caught by `evicted-while-waiting` and `request-lost`.
+    RequestLostInEviction,
+    /// The bucket keeps every wake entry that it is told to delete, so each scan
+    /// wakes a cell without an alarm. Caught by `wake-loop`.
+    KeepWakeEntries,
+    /// The timers and the wake hints of a cell that sleeps here do not reach the
+    /// core. Caught by `alarm-late`.
+    SleepingAlarmLost,
+    /// The shell stamps its load samples half an idle time ahead. Caught by
+    /// `slept-early`.
+    IdleClockAhead,
+    /// The core hears that the hibernatable sockets of a cell closed when the cell
+    /// leaves memory. Caught by `socket-forgotten`.
+    SleepClosesSockets,
+    /// A stop gives the core the end of the time for its handlers on another clock,
+    /// so that it is over at once, as this simulator did until now. Caught by
+    /// `cut-in-window`.
+    DrainWindowOver,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 45] = [
+    pub const ALL: [Mutation; 51] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -374,6 +407,12 @@ impl Mutation {
         Mutation::LeaveLastCopy,
         Mutation::ForgetLogStamp,
         Mutation::FlushWhileClosing,
+        Mutation::RequestLostInEviction,
+        Mutation::KeepWakeEntries,
+        Mutation::SleepingAlarmLost,
+        Mutation::IdleClockAhead,
+        Mutation::SleepClosesSockets,
+        Mutation::DrainWindowOver,
     ];
 }
 
@@ -476,6 +515,13 @@ pub struct Faults {
     /// runs: the shell cannot cancel it. Only in the chaos window.
     pub slow_starts: f64,
     pub max_slow_start_ms: u64,
+    /// Chance that a step of an activation is slow: the read of the owner, the
+    /// restore, or the start of the runtime takes up to `max_slow_wake_ms` more, as
+    /// with a long chain, a fold in front of it, a slow store or much code. Unlike
+    /// the other faults it lasts for the whole workload, so that a cell can still
+    /// need longer than its idle time to wake in a quiet fleet.
+    pub slow_wakes: f64,
+    pub max_slow_wake_ms: u64,
     /// Chance that publishing a started runtime fails, and publishes
     /// nothing. Production's publish fails when its registry holds no
     /// started runtime of that epoch (`publish_cell`); nothing simulated
@@ -507,6 +553,8 @@ impl SimConfig {
             write_probability: 0.6,
             cancel_probability: 0.0,
             websocket_probability: 0.02,
+            socket_life_ms: (200, 5_000),
+            message_gap_ms: (20, 500),
             effect_probability: 0.1,
             error_probability: 0.0,
             worker_probability: 0.1,
@@ -527,6 +575,10 @@ impl SimConfig {
             max_activations: 4,
             sticky_eviction: false,
             idle_evict_ms: None,
+            alarm_resident_ms: 1_000,
+            alarm_ahead_ms: (50, 3_000),
+            long_tasks: 0.0,
+            max_task_ms: 0,
             log_recovery_attempts: 240,
             background_alarms: 0.0,
             long_alarms: 0.0,
@@ -624,6 +676,76 @@ impl SimConfig {
                 surge: r.chance(0.5),
                 pod_start_ms: *r.pick(&[(500, 3_000), (10_000, 20_000)]).unwrap(),
                 gated: true,
+                ..Operator::default()
+            },
+            ..Self::calm()
+        }
+    }
+
+    /// Objects that sleep after 1 to 10 seconds, with traffic that lets them: each
+    /// cell gets a request every few seconds, and its alarms are both nearer and
+    /// farther than the idle time and than the window that keeps a cell for a near
+    /// alarm. Waking can take longer than the idle time. Half the faults of the swarm
+    /// are on for the first half of the run; then the fleet is quiet for long enough
+    /// to see what was forgotten.
+    pub fn short_sleep(seed: u64) -> Self {
+        let mut rng = Rng::new(seed ^ 0x534c_4545_5000_0000);
+        let r = &mut rng;
+        let ttl_ms = *r.pick(&[3_000, 10_000]).unwrap();
+        let mut faults = match r.chance(0.7) {
+            true => Faults::draw(r, ttl_ms),
+            false => Faults::default(),
+        };
+        // Clocks that are wrong excuse a stale read. The swarm has them.
+        (faults.max_skew_ms, faults.clock_steps) = (0, 0.0);
+        faults.suspend_probability = 0.0;
+        if r.chance(0.7) {
+            faults.slow_wakes = *r.pick(&[0.2, 1.0]).unwrap();
+            faults.max_slow_wake_ms = *r.pick(&[1_500, 4_000, 12_000]).unwrap();
+        }
+        let cells = r.range(3, 10) as usize;
+        let gap = *r.pick(&[1_000, 4_000, 12_000]).unwrap() / cells as u64;
+        let fleet = r.chance(0.5);
+        // A place for each cell, or a queue for the places. A socket that pins its cell
+        // for a minute then keeps the others out, and that is no defect.
+        let max_resident = *r.pick(&[2, 4, 16, 16]).unwrap();
+        let socket_life_ms = match max_resident >= cells {
+            true => (1_000, 60_000),
+            false => (200, 5_000),
+        };
+        Self {
+            nodes: r.range(2, 4) as usize,
+            cells,
+            ttl_ms,
+            duration_ms: 150_000,
+            chaos_ms: 40_000,
+            faults,
+            store_latency_ms: (1, *r.pick(&[10, 40, 120]).unwrap()),
+            request_gap_ms: (2, 2 * gap),
+            write_probability: *r.pick(&[0.2, 0.6]).unwrap(),
+            websocket_probability: *r.pick(&[0.0, 0.1, 0.3]).unwrap(),
+            alarm_probability: *r.pick(&[0.0, 0.1, 0.4]).unwrap(),
+            alarm_ahead_ms: *r.pick(&[(50, 3_000), (1_000, 30_000)]).unwrap(),
+            alarm_resident_ms: *r.pick(&[1, 1_000, 10_000, 3_600_000]).unwrap(),
+            idle_evict_ms: Some(*r.pick(&[1_000, 2_000, 5_000, 10_000]).unwrap()),
+            // Sockets that are silent for longer than the idle time.
+            socket_life_ms,
+            message_gap_ms: *r.pick(&[(20, 500), (1_000, 30_000)]).unwrap(),
+            long_tasks: *r.pick(&[0.0, 0.1, 0.3]).unwrap(),
+            max_task_ms: *r.pick(&[3_000, 15_000]).unwrap(),
+            background_alarms: *r.pick(&[0.0, 0.05]).unwrap(),
+            max_resident,
+            max_activations: *r.pick(&[1, 4]).unwrap(),
+            sticky_eviction: r.chance(0.5),
+            fleet,
+            paged: *r.pick(&[0.0, 0.5]).unwrap(),
+            epoch_gc_grace_ms: r.chance(0.5).then_some(2_000),
+            operator: Operator {
+                evictions: 0.0,
+                nudges: 0.0,
+                drains: *r.pick(&[0.0, 2.0]).unwrap(),
+                rebalances: *r.pick(&[0.0, 6.0]).unwrap(),
+                deploys: *r.pick(&[0.0, 1.0]).unwrap(),
                 ..Operator::default()
             },
             ..Self::calm()
@@ -783,6 +905,8 @@ impl Faults {
             cold_start_failures: 0.0,
             slow_starts: 0.0,
             max_slow_start_ms: 0,
+            slow_wakes: 0.0,
+            max_slow_wake_ms: 0,
             publish_failures: 0.0,
             reuse_failures: 0.0,
             unreadable_cleanups: 0.0,
@@ -936,6 +1060,10 @@ pub struct Stats {
     pub errors: u64,
     /// Load samples after which a node was shedding on memory pressure.
     pub shedding_samples: u64,
+    /// Cells that slept and woke, with `SimConfig::idle_evict_ms`.
+    pub sleep: SleepStats,
+    /// Requests that left long work behind.
+    pub long_tasks: u64,
 }
 
 /// What a run produced.

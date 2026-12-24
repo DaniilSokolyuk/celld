@@ -80,6 +80,7 @@ impl World {
     pub(super) fn sample_load(&mut self, node: usize) {
         self.judge_idle(node);
         self.judge_dormant(node);
+        self.judge_forgotten();
         self.fold_load_sample(node);
         self.work(node, LOAD_SAMPLE_MS, Work::LoadSample);
     }
@@ -159,6 +160,7 @@ impl World {
             return;
         }
         self.judge_death(node);
+        self.died_on_the_way(node);
         let dead = self.machines[node].proc.take().expect("up");
         self.note(|| format!("crash {who}{}", if wipe { " (disk wiped)" } else { "" }));
         self.close_replicas(node, dead.replicas);
