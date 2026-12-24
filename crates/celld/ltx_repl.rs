@@ -1153,8 +1153,14 @@ const DEFAULT_PAGED_MIN_MB: u64 = 256;
 /// on a hydration step, which fetches outside the hydration lock.
 const DEFAULT_HYDRATE_MBPS: u64 = 16;
 
-/// Pages one hydration step faults before it yields to the pacer: one run.
-const HYDRATE_STEP_PAGES: u32 = 256;
+/// Pages one hydration step brings before it yields to the pacer, and to the fill of
+/// another cell.
+const HYDRATE_STEP_PAGES: u32 = 1024;
+
+/// How long a fill waits after a step that failed. It goes on for as long as the cell
+/// is open: without it each page that is missing costs a request its own read.
+const HYDRATE_RETRY_FIRST: Duration = Duration::from_secs(1);
+const HYDRATE_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The background fill of a paged cell: cancelled when the cell closes.
 struct CellHydration {
@@ -3215,10 +3221,10 @@ impl LtxRepl {
     /// The paged VFS name of a resident activation, when its restore paged.
     /// The runtime opens the actor's connection through it; a plain open of a
     /// paged cell's sparse database file reads holes as data.
-    /// Fills a paged cell's file in the background, a run per step at
-    /// `CELLD_LTX_HYDRATE_MBPS`, one cell at a time per node, until the cut
-    /// is complete or the cell closes. Steps fault through the VFS's own
-    /// read path, so hydration is foreground faulting at a pace.
+    /// Fills a paged cell's file in the background until the cut is complete or
+    /// the cell closes. All fills of the node share `CELLD_LTX_HYDRATE_MBPS`, and
+    /// they take turns step by step, so a small one does not wait for the end of a
+    /// large one.
     fn spawn_hydration(
         &self,
         cell: &str,
@@ -3229,12 +3235,8 @@ impl LtxRepl {
     ) {
         let cell = cell.to_string();
         let permits = self.hydrations.clone();
-        let step_ms =
-            (u64::from(HYDRATE_STEP_PAGES) * 4096 * 1_000 / self.hydrate_bytes_per_s).max(1);
+        let bytes_per_s = self.hydrate_bytes_per_s;
         self.tasks.spawn_owned("ltx-hydration", async move {
-            let Ok(_permit) = permits.acquire().await else {
-                return;
-            };
             let started_mono_ms = asyncrt::mono_ms();
             let mut hydrator = match asyncrt::blocking({
                 let name = name.clone();
@@ -3250,7 +3252,13 @@ impl LtxRepl {
                 Err(_) => return,
             };
             let mut steps = 0u64;
+            let mut retry = HYDRATE_RETRY_FIRST;
             loop {
+                // The turn lasts as long as its bytes take at the rate.
+                let Ok(turn) = permits.acquire().await else {
+                    return;
+                };
+                let (began_ms, had) = (asyncrt::mono_ms(), hydrator.landed());
                 if hydration.cancelled.load(Ordering::SeqCst) {
                     return;
                 }
@@ -3264,13 +3272,18 @@ impl LtxRepl {
                         hydrator = hydrator_;
                         progress
                     }
-                    Ok((_, Err(error))) => {
-                        warn!(cell, epoch, %error, "paged hydration stopped");
-                        return;
+                    Ok((hydrator_, Err(error))) => {
+                        hydrator = hydrator_;
+                        drop(turn);
+                        warn!(cell, epoch, %error, "paged hydration failed; it goes on later");
+                        asyncrt::sleep(retry).await;
+                        retry = (retry * 2).min(HYDRATE_RETRY_MAX);
+                        continue;
                     }
                     Err(_) => return,
                 };
                 steps += 1;
+                retry = HYDRATE_RETRY_FIRST;
                 if progress.complete() {
                     hydration.complete.store(true, Ordering::SeqCst);
                     info!(
@@ -3285,7 +3298,12 @@ impl LtxRepl {
                     );
                     return;
                 }
-                asyncrt::sleep(Duration::from_millis(step_ms)).await;
+                let turn_ms = (hydrator.landed() - had) * 1_000 / bytes_per_s;
+                let took_ms = asyncrt::mono_ms().saturating_sub(began_ms);
+                asyncrt::sleep(Duration::from_millis(
+                    turn_ms.saturating_sub(took_ms).max(1),
+                ))
+                .await;
             }
         });
     }

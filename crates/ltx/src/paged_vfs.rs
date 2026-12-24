@@ -51,6 +51,22 @@ pub trait PageReader: Send + Sync {
     /// came along in the same read (first entry is `pgno`); empty if the cut
     /// has no such page.
     fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>>;
+    /// The pages of the cut in the order in which the background fill reads them.
+    fn by_object(&self) -> Vec<u32> {
+        (1..=self.commit()).collect()
+    }
+    /// How many of `pages`, in that order, [`Self::read_part`] takes at once.
+    fn part(&self, pages: &[u32]) -> usize {
+        pages.len().min(1)
+    }
+    /// The cut's bytes for the pages of one part.
+    fn read_part(&self, pages: &[u32]) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
+        let mut part = Vec::with_capacity(pages.len());
+        for pgno in pages {
+            part.extend(self.read_run(*pgno)?.into_iter().take(1));
+        }
+        Ok(part)
+    }
     /// Faults served so far, for the hydration count.
     fn faults(&self) -> u64 {
         0
@@ -66,6 +82,15 @@ impl PageReader for PageSource {
     }
     fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
         self.read_run_blocking(pgno)
+    }
+    fn by_object(&self) -> Vec<u32> {
+        PageSource::by_object(self)
+    }
+    fn part(&self, pages: &[u32]) -> usize {
+        PageSource::part(self, pages)
+    }
+    fn read_part(&self, pages: &[u32]) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
+        self.read_part_blocking(pages)
     }
     fn faults(&self) -> u64 {
         PageSource::faults(self)
@@ -235,30 +260,38 @@ unsafe fn x_read_inner(
             if run.is_empty() {
                 return ffi::SQLITE_IOERR_READ;
             }
-            // Hydrate the whole run, except a page that already holds newer
-            // bytes (a checkpoint, or an earlier run) — the cut is older — and
-            // one that the database has cut off since.
-            for (pgno_, page) in run {
-                if !hydrated.lacks(pgno_) {
-                    continue;
-                }
-                let base = (*paged).base;
-                let write = (*base_methods(file)).xWrite.unwrap();
-                let rc = write(
-                    base,
-                    page.as_ptr() as *const c_void,
-                    page.len() as c_int,
-                    (pgno_ as i64 - 1) * ps,
-                );
-                if rc != ffi::SQLITE_OK {
-                    return rc;
-                }
-                hydrated.insert(pgno_);
+            let rc = land(file, &mut hydrated, run);
+            if rc != ffi::SQLITE_OK {
+                return rc;
             }
         }
     }
     let read = (*base_methods(file)).xRead.unwrap();
     read((*paged).base, buf, amt, ofst)
+}
+
+/// Writes pages of the cut into the local file, except a page that already holds
+/// newer bytes (a checkpoint, or an earlier run) — the cut is older — and one that
+/// the database has cut off since.
+unsafe fn land(
+    file: *mut ffi::sqlite3_file,
+    hydrated: &mut Hydrated,
+    pages: Vec<(u32, Vec<u8>)>,
+) -> c_int {
+    let paged = file as *mut PagedFile;
+    let write = (*base_methods(file)).xWrite.unwrap();
+    for (pgno, page) in pages {
+        if !hydrated.lacks(pgno) {
+            continue;
+        }
+        let at = (i64::from(pgno) - 1) * page.len() as i64;
+        let rc = write((*paged).base, page.as_ptr().cast(), page.len() as c_int, at);
+        if rc != ffi::SQLITE_OK {
+            return rc;
+        }
+        hydrated.insert(pgno);
+    }
+    ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn x_write(
@@ -664,17 +697,27 @@ impl VfsAppData {
     }
 }
 
-/// Faults the rest of the cut in, a run at a time, through the VFS's own
-/// read path: a connection on the cell's file whose reads are issued below
-/// the pager, so every page arrives the way a foreground fault brings it and
-/// nothing else changes. The caller paces the steps and stops them; a
-/// hydrated cell reads only its local file, and its faults are inert.
+/// Brings the rest of the cut into the file, object by object, on a connection of its
+/// own. A fault follows the tree that a request walks, one page or a run at a time;
+/// here nobody waits for a page, so a read takes what lies together in an object,
+/// and several run at once. The pages land in the file as those of a fault do. The
+/// caller paces the steps and stops them.
 pub struct Hydrator {
     conn: rusqlite::Connection,
     /// The cell can be evicted while a step waits for the bucket.
     registration: Registration,
-    cursor: u32,
+    /// The pages in the order of the objects, from the first step on.
+    order: Option<Vec<u32>>,
+    cursor: usize,
+    landed: u64,
 }
+
+/// Reads of the fill that run at once. With the size of a part this bounds what it
+/// holds in memory.
+const FILL_PARTS: usize = 4;
+
+/// So many pages that the file lacks are looked at for the next part.
+const FILL_WINDOW: usize = 1024;
 
 impl Hydrator {
     pub fn open(name: &str, path: &Path) -> crate::error::Result<Self> {
@@ -689,16 +732,22 @@ impl Hydrator {
         Ok(Self {
             conn,
             registration,
-            cursor: 1,
+            order: None,
+            cursor: 0,
+            landed: 0,
         })
     }
 
-    /// Faults in the next hole and the holes after it until at least `pages`
-    /// pages arrived (a fault brings a run, so one read can bring many) or
-    /// the cut is complete; returns the count afterwards.
+    /// The bytes that this fill has brought into the file so far.
+    pub fn landed(&self) -> u64 {
+        self.landed
+    }
+
+    /// Brings at least `pages` pages that the file lacks, or all that are left;
+    /// returns the count afterwards. After an error the next step goes on with what
+    /// is still missing.
     pub fn step(&mut self, pages: u32) -> crate::error::Result<Hydration> {
         let app = self.registration.app();
-        let page_size = app.reader.page_size();
         let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
         // SAFETY: `conn` is open, and FILE_POINTER hands out its main file.
         let rc = unsafe {
@@ -712,44 +761,84 @@ impl Hydrator {
         if rc != ffi::SQLITE_OK || file.is_null() {
             return Err(crate::error::Error::Other("hydrator: no main file".into()));
         }
-        let mut page = vec![0u8; page_size as usize];
+        let order = self.order.get_or_insert_with(|| app.reader.by_object());
         let start = app.hydration().hydrated;
         loop {
-            let pgno = self.cursor;
-            {
-                // The end is read for each page: the database can shrink
-                // between two of them.
-                let hydrated = app.hydrated.lock().unwrap();
-                if pgno > hydrated.end {
+            let mut parts: Vec<Vec<u32>> = Vec::with_capacity(FILL_PARTS);
+            let mut next = self.cursor;
+            while parts.len() < FILL_PARTS {
+                let (mut lacking, mut places) = (Vec::new(), Vec::new());
+                {
+                    let hydrated = app.hydrated.lock().unwrap();
+                    while next < order.len() && lacking.len() < FILL_WINDOW {
+                        if hydrated.lacks(order[next]) {
+                            lacking.push(order[next]);
+                            places.push(next);
+                        }
+                        next += 1;
+                    }
+                }
+                let taken = app.reader.part(&lacking);
+                if taken == 0 {
                     break;
                 }
-                self.cursor += 1;
-                if !hydrated.lacks(pgno) {
-                    continue;
-                }
+                lacking.truncate(taken);
+                next = places[taken - 1] + 1;
+                parts.push(lacking);
             }
-            // SAFETY: `file` is the live main file and `page` holds a page.
-            let rc = unsafe {
-                let read = (*(*file).pMethods).xRead.expect("xRead");
-                read(
-                    file,
-                    page.as_mut_ptr().cast(),
-                    page_size as c_int,
-                    (i64::from(pgno) - 1) * i64::from(page_size),
-                )
-            };
-            // The database shrank during the read, which is then short.
-            let gone = pgno > app.hydrated.lock().unwrap().end;
-            if rc != ffi::SQLITE_OK && !gone {
+            if parts.is_empty() {
+                let progress = app.hydration();
+                if progress.complete() {
+                    return Ok(progress);
+                }
+                // The walk leaves nothing behind that the file lacks.
+                let missing = progress.total - progress.hydrated;
                 return Err(crate::error::Error::Other(
-                    format!("hydrate page {pgno}: sqlite rc {rc}").into(),
+                    format!("hydrate: no object has {missing} pages of the cut").into(),
                 ));
             }
-            if app.hydration().hydrated.saturating_sub(start) >= pages {
-                break;
+            let reader = &*app.reader;
+            let reads: Vec<_> = std::thread::scope(|scope| {
+                let others: Vec<_> = parts[1..]
+                    .iter()
+                    .map(|part| scope.spawn(move || reader.read_part(part)))
+                    .collect();
+                let first = reader.read_part(&parts[0]);
+                let others = others.into_iter().map(|other| {
+                    let panicked = || crate::error::Error::Other("hydrate: a read panicked".into());
+                    other.join().unwrap_or_else(|_| Err(panicked()))
+                });
+                std::iter::once(first).chain(others).collect()
+            });
+            let mut failed = None;
+            for read in reads {
+                let landed = read.and_then(|part| {
+                    let mut hydrated = app.hydrated.lock().unwrap();
+                    let had = hydrated.count;
+                    // SAFETY: `file` is the live main file of this connection.
+                    let rc = unsafe { land(file, &mut hydrated, part) };
+                    self.landed +=
+                        u64::from(hydrated.count - had) * u64::from(app.reader.page_size());
+                    match rc {
+                        ffi::SQLITE_OK => Ok(()),
+                        rc => Err(crate::error::Error::Other(
+                            format!("hydrate: sqlite rc {rc}").into(),
+                        )),
+                    }
+                });
+                failed = failed.or(landed.err());
+            }
+            if let Some(error) = failed {
+                // What a part of this step brought stays; the rest is looked for
+                // again from the same place.
+                return Err(error);
+            }
+            self.cursor = next;
+            let progress = app.hydration();
+            if progress.complete() || progress.hydrated.saturating_sub(start) >= pages {
+                return Ok(progress);
             }
         }
-        Ok(app.hydration())
     }
 }
 
