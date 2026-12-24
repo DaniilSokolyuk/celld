@@ -5897,7 +5897,10 @@ async fn bundle_loop(
         }
         let behind = full_at.take();
         let installed = registered_durability(&registration).map(|targets| targets.manager.clone());
-        let Some(active) = installed.filter(|sink| sink.bundle_active()) else {
+        let Some(active) = installed else {
+            continue;
+        };
+        let Some(_flush) = active.begin_flush() else {
             continue;
         };
         let mut work: Vec<((String, u64), CellHandle)> = {
