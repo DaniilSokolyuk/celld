@@ -23,7 +23,9 @@
 //! synchronously, and one statement can take minutes. The same workers accept
 //! connections, answer the health check and take the log appends of the other
 //! nodes, so [`RunningTurns`] keeps one of them out of every turn. That one is
-//! asleep while the others answer, see [`crate::spare_worker`].
+//! asleep while the others answer, see [`crate::spare_worker`]. It cannot take
+//! every task of a worker that a turn holds, so a turn that becomes long gives its
+//! worker back, see [`crate::long_turn`].
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -148,13 +150,15 @@ impl RunningTurn {
     }
 
     /// Taking the last worker would stop the node, so a turn beyond the
-    /// permits hands its worker over. The other turns do not: a change of
-    /// threads costs more than a short turn.
-    fn run<T>(&self, turn: impl FnOnce() -> T) -> T {
-        match self.beyond {
-            true => crate::asyncrt::in_place(turn),
-            false => turn(),
+    /// permits hands its worker over. The other turns do so only when they
+    /// become long, see [`crate::long_turn`]: a change of threads costs more
+    /// than a short turn.
+    fn run<T>(&self, isolate: Option<v8::IsolateHandle>, turn: impl FnOnce() -> T) -> T {
+        if self.beyond {
+            return crate::asyncrt::in_place(turn);
         }
+        let _held = crate::long_turn::begin(isolate);
+        turn()
     }
 }
 
@@ -447,7 +451,7 @@ impl Slot {
         // Taken last, and no await follows, so a permit is held only by a turn
         // that runs.
         let running = RUNNING_TURNS.acquire().await;
-        Some(running.run(|| {
+        Some(running.run(worker.interrupt_handle(), || {
             let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
             let result = f(worker);
             worker.record_heap_use();

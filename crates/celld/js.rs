@@ -4302,6 +4302,11 @@ impl Worker {
         Some(self.inner.as_ref()?.heap.clone())
     }
 
+    /// To interrupt the JavaScript of a turn from another thread.
+    pub(crate) fn interrupt_handle(&self) -> Option<v8::IsolateHandle> {
+        Some(self.inner.as_ref()?.isolate.thread_safe_handle())
+    }
+
     /// Note the heap use for placement. The caller holds the permit of this
     /// worker, as for a turn, so the lock is free.
     pub(crate) fn record_heap_use(&self) {

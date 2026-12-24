@@ -16,10 +16,8 @@
 // It serves the runtime below the execution boundary.
 #![allow(clippy::disallowed_methods)]
 
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use tokio::runtime::Handle;
@@ -57,7 +55,7 @@ impl Sleep {
             // place.
             loop {
                 tokio::task::block_in_place(|| ());
-                if holds_a_worker() {
+                if crate::asyncrt::holds_a_worker() {
                     break held.hold();
                 }
                 tokio::task::yield_now().await;
@@ -79,24 +77,6 @@ impl Sleep {
         *self.over.lock().expect("spare worker poisoned") = true;
         self.wake.notify_all();
     }
-}
-
-/// Whether the thread of this task still is a worker. After it has blocked in place
-/// another thread can have become the worker instead, and to hold this one would
-/// be of no use. A worker keeps the waker of a task that yields for later, and any
-/// other thread wakes it at once.
-fn holds_a_worker() -> bool {
-    struct Woken(AtomicBool);
-    impl Wake for Woken {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-    let woken = Arc::new(Woken(AtomicBool::new(false)));
-    let waker = Waker::from(woken.clone());
-    let yielded = std::pin::pin!(tokio::task::yield_now());
-    let _ = yielded.poll(&mut Context::from_waker(&waker));
-    !woken.0.load(Ordering::Relaxed)
 }
 
 /// Lets the spare worker of a runtime sleep until it is needed. The drop wakes it
@@ -145,6 +125,7 @@ fn watch(runtime: &Handle, stop: &Sleep) {
         if *over {
             break;
         }
+        crate::long_turn::ask();
         if let Some(asleep) = &sleep {
             if answered.swap(false, Ordering::Relaxed) {
                 unanswered_looks = 0;

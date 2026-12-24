@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use celld::deploy;
+use celld::{deploy, ws_client};
+use fastwebsockets::{Frame, Payload};
 use futures_util::future::join_all;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -85,6 +86,17 @@ export class Room extends DurableObject {
   async fetch(request) {
     const params = new URL(request.url).searchParams;
     const count = params.get("count");
+    if (request.headers.get("upgrade") === "websocket") {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.addEventListener("message", ({ data }) => {
+        server.send("begun");
+        if (data > 0) for (let left = Number(data); left > 0; left--);
+        else this.count(-data);
+        server.send("ended");
+      });
+      return new Response(null, { status: 101, webSocket: client });
+    }
     if (count) {
       this.sql.exec("INSERT INTO kept VALUES ('before')");
       const rows = this.count(count);
@@ -390,5 +402,31 @@ fn an_answer_leaves_before_the_long_turn_after_it() {
         let started = Instant::now();
         assert_eq!(node.get("/worker").await, (200, "answered".into()));
         assert!(started.elapsed() < LIMIT, "{:?}", started.elapsed());
+    });
+}
+
+/// Tokio keeps the task that writes to the socket for the worker of the turn that
+/// sent the message. The turn goes on, in a statement or in JavaScript.
+#[test]
+fn a_message_leaves_during_the_long_turn_that_sent_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let node = Node::start(root.path(), "node", 1).await;
+        let rows = node.rows_of_a_long_statement().await;
+        let url = format!("ws://{}/1", node.address);
+        let connected = ws_client::connect(&url, Default::default()).await;
+        let mut socket = connected.unwrap_or_else(|error| panic!("{error}")).socket;
+        for work in [format!("-{rows}"), "6000000000".into()] {
+            let started = Instant::now();
+            let message = Frame::text(Payload::Borrowed(work.as_bytes()));
+            socket.write_frame(message).await.unwrap();
+            assert_eq!(*socket.read_frame().await.unwrap().payload, *b"begun");
+            let begun = started.elapsed();
+            assert_eq!(*socket.read_frame().await.unwrap().payload, *b"ended");
+            let ended = started.elapsed();
+            assert!(ended > 2 * LIMIT, "the turn was short: {ended:?}");
+            assert!(begun < LIMIT, "{work}: {begun:?} of {ended:?}");
+        }
     });
 }
