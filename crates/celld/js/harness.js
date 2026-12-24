@@ -3310,6 +3310,8 @@ __celld.__transactionCut = (scope) => {
   instance.__celldState._transactionCut = true;
   __storage_cancel_pending_puts(scope);
   delete __cell.instances[scope];
+  __instance_end(scope, instance.__celldState._serial,
+    "the Durable Object was reset during the transaction");
 };
 // Race a pending dispatch against the caller's abort signal: on abort,
 // run `abandon` (which reaches the target's side) and reject with the

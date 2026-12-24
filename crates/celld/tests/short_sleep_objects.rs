@@ -798,7 +798,6 @@ fn a_transaction_that_a_sleep_cuts_leaves_no_part() {
 /// `ctx.abort()` ends the callback of a transaction. What the next instance
 /// acknowledges is still there after a sleep.
 #[test]
-#[ignore = "defect: ctx.abort() leaves the SQL transaction open"]
 fn writes_after_an_abort_in_a_transaction_outlast_a_sleep() {
     run(async {
         let node = Node::start(&[]).await;
