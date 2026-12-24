@@ -2278,6 +2278,9 @@ pub struct CellStorage<'a> {
     /// The activation's paged VFS, when its restore paged. The file at `path`
     /// is then sparse; opening it without this VFS reads holes as data.
     pub vfs: Option<&'a str>,
+    /// A runtime before this one left a commit in the database that no proof
+    /// covers.
+    pub unproven: bool,
 }
 
 pub struct Worker {
@@ -6423,6 +6426,12 @@ impl Worker {
         // The source identity belongs to this installed SQLite turn. Reading
         // it from the pool after this guard drops reaches no cell connection.
         Ok(observe_alarm(cell, alarm))
+    }
+
+    /// See [`storage::is_untouched`].
+    pub(crate) fn is_untouched(&mut self, cell: &str) -> bool {
+        let (_locker, _cells) = self.lock();
+        storage::is_untouched(cell)
     }
 
     /// Collect objects left by cell adoption after an isolate becomes full.

@@ -1268,16 +1268,20 @@ impl RuntimeManager {
                 if let Some(error) = crate::engine_api::injected_swap_release_failure() {
                     return Err(error);
                 }
-                worker.own_cell(cell, None)
+                let untouched = worker.is_untouched(cell);
+                worker.own_cell(cell, None).map(|_| untouched)
             });
             // An eviction that ran meanwhile closed the cell and its facets, and
             // the isolate can be gone with it.
             let Some(released) = release.await else {
                 continue;
             };
-            released.with_context(|| {
+            let untouched = released.with_context(|| {
                 format!("release {cell} from its isolate for a generation swap")
             })?;
+            if let Some(replication) = self.replication.as_ref().filter(|_| untouched) {
+                replication.ltx().closed_untouched(cell, epoch);
+            }
             crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
             tracing::info!(
                 event = "generation_swap_out",
@@ -1383,6 +1387,10 @@ impl RuntimeManager {
             },
             None => None,
         };
+        let unproven = match self.replication.as_ref() {
+            Some(replication) => replication.ltx().reopens_unproven(&cell, epoch).await,
+            None => false,
+        };
         let adopted = residency
             .adopt(
                 &cell,
@@ -1391,6 +1399,7 @@ impl RuntimeManager {
                     epoch,
                     replicated_wake: self.wake.is_some(),
                     vfs: paged_vfs.as_deref(),
+                    unproven,
                 },
             )
             .await;

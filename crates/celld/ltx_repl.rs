@@ -955,6 +955,8 @@ struct Cell {
     /// what a successor restore will actually see, which is what
     /// `note_undrained_tail` compares against (#473).
     percell_txid: AtomicU64,
+    /// A runtime has opened the database of this activation.
+    opened: AtomicBool,
     /// Set while a sync for this cell is in flight, so the loop never runs two
     /// at once for one cell (they would serialize on the mutex and waste work).
     syncing: AtomicBool,
@@ -3151,6 +3153,7 @@ impl LtxRepl {
             // The restore read the per-cell prefix, so the seed IS the
             // per-cell coverage at open.
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
+            opened: AtomicBool::new(false),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
             #[cfg(all(test, celld_internal_tests))]
@@ -3419,6 +3422,42 @@ impl LtxRepl {
             .get(&(cell.to_string(), epoch))
             .ok_or_else(|| anyhow!("{cell} epoch {epoch} is not resident"))?;
         Ok(handle.paged_vfs.clone())
+    }
+
+    /// A runtime is about to open the database of this activation. Did one before
+    /// it, on another generation or before it broke, leave a commit there that
+    /// neither the bucket nor the followers have?
+    ///
+    /// Work after an answer commits without a proof, and the positions of the new
+    /// connection start over, so nothing else tells its readers. This captures
+    /// to the local disk only. The first runtime finds what the restore proved, and so
+    /// does each one after a runtime that [closed untouched](Self::closed_untouched).
+    pub(crate) async fn reopens_unproven(&self, cell: &str, epoch: u64) -> bool {
+        let key = (cell.to_string(), epoch);
+        let handle = self.cells.lock().unwrap().get(&key).cloned();
+        let Some(handle) = handle.filter(|handle| handle.opened.swap(true, Ordering::SeqCst))
+        else {
+            return false;
+        };
+        let proven = asyncrt::blocking(move || {
+            let mut replica = handle.replica.lock().unwrap();
+            let db = managed_db_mut(&mut replica)?;
+            db.sync().ok()?;
+            let position = db.pos().ok()?.txid.0;
+            let proven = (handle.durable_txid.load(Ordering::SeqCst))
+                .max(handle.shipped_txid.load(Ordering::SeqCst));
+            Some(position <= proven)
+        });
+        proven.await.ok().flatten() != Some(true)
+    }
+
+    /// The runtime that closes has committed nothing, so the next one finds what
+    /// this one found.
+    pub(crate) fn closed_untouched(&self, cell: &str, epoch: u64) {
+        let key = (cell.to_string(), epoch);
+        if let Some(handle) = self.cells.lock().unwrap().get(&key) {
+            handle.opened.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn paged_vfs_name(&self, cell: &str, epoch: u64) -> Option<String> {
