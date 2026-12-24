@@ -103,7 +103,10 @@ export class Room extends DurableObject {
   }
   async fetch(request) {
     const params = new URL(request.url).searchParams;
-    if (request.body && !params.has("unread")) await request.arrayBuffer();
+    if (request.body && !params.has("unread")) {
+      const { byteLength } = await request.arrayBuffer();
+      if (params.has("size")) return new Response([byteLength, request.headers.get("expect")]);
+    }
     if (params.has("alarm")) {
       await this.ctx.storage.setAlarm(Date.now());
       await new Promise((done) => { this.rang = done; });
@@ -2882,6 +2885,88 @@ fn a_request_without_an_end_does_not_hold_back_the_other_cells() {
         caller.assert_rows_within(0, "a").await;
         let row = caller.get("/endless").await.unwrap();
         assert_eq!(row, (200, "a".into()));
+    });
+}
+
+/// The owner stops and has given its cells away, but for the one of a request without an
+/// end. The other node has the old routes, and sends uploads that it does not hold in
+/// memory, those from 1 MiB and those without a length. They did not run at the old
+/// owner, so they go to the next one, whole.
+#[test]
+fn an_upload_with_an_old_route_reaches_the_next_owner() {
+    run(async {
+        const CELLS: usize = 8;
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "24000"),
+            ("CELLD_TTL_MS", "300000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        // The cells go to one of the others, and the other one has the old route.
+        let (owner, second, third) = tokio::join!(start("owner"), start("second"), start("third"));
+        let callers = [&second, &third];
+        let upload = |caller: &Node, cell: usize, more: &str, expect: Option<&str>| {
+            let url = format!("http://{}/{cell}?{more}", caller.address);
+            let mut call = caller.client.post(url);
+            if let Some(expect) = expect {
+                call = call.header("expect", expect);
+            }
+            let call = if cell.is_multiple_of(2) {
+                call.body(vec![7; 2 << 20])
+            } else {
+                let chunks = (0..32).map(|_| Ok::<_, std::io::Error>(vec![7; 64 << 10]));
+                let chunks = futures_util::stream::iter(chunks);
+                call.body(reqwest::Body::wrap_stream(chunks))
+            };
+            async move {
+                let reply = call.send().await.unwrap();
+                (reply.status().as_u16(), reply.text().await.unwrap())
+            }
+        };
+        for cell in 0..CELLS {
+            assert_eq!(owner.get(&format!("/{cell}?put=a")).await.unwrap().0, 200);
+            for caller in callers {
+                // The object sees no header of the nodes. An application can have its own.
+                let none = upload(caller, cell, "size", None).await;
+                assert_eq!(none, (200, "2097152,".into()));
+                let own = upload(caller, cell, "size", Some("100-continue")).await;
+                assert_eq!(own, (200, "2097152,100-continue".into()));
+            }
+        }
+        // An object that answers without a look at the body does not wait for it. The
+        // client can lose that answer, because the node closes on what it still sends.
+        let unread = second
+            .client
+            .post(format!("http://{}/0?unread", second.address));
+        let unread = unread.body(vec![7; 2 << 20]).send();
+        let _ = tokio::time::timeout(Duration::from_secs(10), unread)
+            .await
+            .unwrap();
+        let endless = tokio::spawn({
+            let url = format!("http://{}/endless?stay", owner.address);
+            owner.client.get(url).send()
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let uploads = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut replies = Vec::new();
+            for cell in 0..CELLS {
+                for caller in callers {
+                    replies.push(upload(caller, cell, "size", None).await);
+                }
+            }
+            replies
+        };
+        let (log, replies) = tokio::join!(owner.stop(), uploads);
+        for reply in replies {
+            assert_eq!(reply, (200, "2097152,".into()), "{log}");
+        }
+        for cell in 0..CELLS {
+            second.assert_rows(cell, "a").await;
+        }
+        drop(endless);
     });
 }
 

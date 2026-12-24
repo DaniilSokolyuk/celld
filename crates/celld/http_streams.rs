@@ -1705,6 +1705,14 @@ pub(crate) struct HttpStreamClaim {
 }
 
 impl HttpStreamClaim {
+    fn is_whole(&self) -> bool {
+        let state = self.service.state.lock().unwrap();
+        state.sources.get(&self.stream_id).is_some_and(|entry| {
+            entry.generation == self.generation
+                && matches!(entry.source, HttpStreamSourceSlot::Available(_))
+        })
+    }
+
     fn take_source(mut self) -> Result<HttpChunkStream, String> {
         let source = self
             .service
@@ -1794,6 +1802,11 @@ impl RequestBodyGuard {
 
     pub fn disarm(&mut self) {
         drop(self.0.take());
+    }
+
+    /// Whether nobody has begun to read the body.
+    pub fn is_whole(&self) -> bool {
+        self.0.as_ref().is_some_and(HttpStreamClaim::is_whole)
     }
 
     pub(crate) fn take_stream(&mut self, stream_id: u64) -> Result<HttpChunkStream, String> {
