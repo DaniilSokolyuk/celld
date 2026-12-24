@@ -35,6 +35,7 @@ use anyhow::anyhow;
 use anyhow::Context;
 use celld_logic::log_tier;
 use celld_logic::log_tier::LogState;
+use tracing::error;
 use tracing::info;
 use tracing::warn;
 
@@ -51,6 +52,7 @@ use tail_reader::TailReader;
 mod bundle_reader;
 mod fragment;
 mod last_copy;
+mod lost_rows;
 mod own_disk;
 mod recovery_fold;
 mod recovery_progress;
@@ -1518,6 +1520,9 @@ pub struct FollowerStore {
     disk_grace_ms: std::sync::atomic::AtomicU64,
     /// The session that this process runs, `<node>/<generation>`.
     session: std::sync::OnceLock<String>,
+    /// The sessions that a later one replaced and whose files this process has
+    /// judged, so that each costs one read of the bucket at most.
+    replaced: Mutex<BTreeSet<String>>,
     #[cfg(celld_internal_tests)]
     directory_sync_for_test: Arc<DirectorySyncForTest>,
 }
@@ -1544,6 +1549,7 @@ impl FollowerStore {
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             heard: Default::default(),
+            replaced: Default::default(),
             unreadable: Default::default(),
             disk_grace_ms: std::sync::atomic::AtomicU64::new(member_grace_ms(0)),
             session: Default::default(),
@@ -1882,7 +1888,7 @@ impl FollowerStore {
         // A damaged old batch has no readable epoch. If cleanup fails, its
         // range can poison the new fragment's completeness evidence. Refuse
         // adoption until cleanup succeeds; persist also syncs these deletions.
-        if let Err(error) = self.remove_entries_below(leader, u64::MAX) {
+        if let Err(error) = self.retire_rows(bucket, leader, state).await {
             warn!(leader, epoch, %error, "fragment adoption could not remove the old files");
             return false;
         }
@@ -2293,7 +2299,8 @@ impl FollowerStore {
     /// it (reconfiguration or a reopened incarnation force-tiered or
     /// recovered it away), or the record at its epoch is Sealed (recovery
     /// certified and uploaded the tail, so this copy is redundant by
-    /// write-all). The deletion runs under the per-leader guard, keeps the
+    /// write-all). After a recorded loss the files are set aside instead
+    /// (`retire_rows`). The deletion runs under the per-leader guard, keeps the
     /// state file, and extends the seal mark over the closed epoch, so a
     /// straggling append at it is refused rather than resurrected.
     pub async fn gc_fragments(&self) {
@@ -2306,10 +2313,16 @@ impl FollowerStore {
             }
         };
         for leader in leaders {
-            let Ok(Some(folded)) = read_record(bucket, &leader).await else {
-                continue;
+            let record = match read_record(bucket, &leader).await {
+                Ok(Some(folded)) => folded.record,
+                Ok(None) => {
+                    if let Err(error) = self.retire_replaced(bucket, &leader).await {
+                        warn!(leader, %error, "cannot judge the rows of a replaced session");
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
-            let record = folded.record;
             let guard = self.guard(&leader);
             let _held = guard.lock().await;
             let Ok(state) = self.load(&leader) else {
@@ -2339,7 +2352,10 @@ impl FollowerStore {
                 );
                 continue;
             }
-            let _ = self.remove_entries_below(&leader, u64::MAX);
+            if let Err(error) = self.retire_rows(bucket, &leader, state).await {
+                warn!(leader, %error, "fragment GC could not remove the files; trying again");
+                continue;
+            }
             if self
                 .persist(
                     &leader,
@@ -7622,7 +7638,8 @@ fn spawn_fragment_gc(
     tasks: &crate::ltx_repl::TaskGroup,
 ) {
     tasks.spawn_owned("follower_fragment_gc", async move {
-        let mut tick = crate::asyncrt::interval(std::time::Duration::from_secs(600));
+        let mut tick = crate::asyncrt::interval(std::time::Duration::from_secs(60));
+        let mut ticks = 0_u64;
         tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
         loop {
             crate::asyncrt::select_biased! {
@@ -7630,7 +7647,21 @@ fn spawn_fragment_gc(
                 _ = stop.stopped() => break,
                 _ = tick.tick() => {},
             }
-            store.gc_fragments().await;
+            if ticks.is_multiple_of(10) {
+                store.gc_fragments().await;
+            }
+            ticks += 1;
+            // Without such rows this asks only the disk. A stop does not wait for
+            // the copy, which goes on when a process has the disk again.
+            crate::asyncrt::select_biased! {
+                "a stop signal that ties the end of a copy is not delayed by it";
+                _ = stop.stopped() => break,
+                copied = store.copy_lost_rows() => {
+                    if let Err(error) = copied {
+                        warn!(error = format!("{error:#}"), "lost rows are not in the bucket yet; trying again");
+                    }
+                }
+            }
         }
     });
 }
@@ -7894,6 +7925,8 @@ impl NodeLogManager {
             "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
             "cause": cause,
             "note": note,
+            // A follower that comes back later puts its rows there.
+            "late_rows": lost_rows::late_rows_prefix(leader, record.epoch),
         });
         // Nothing proves that these rows were the last ones.
         if let Some(disk) = own_disk {
