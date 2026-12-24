@@ -546,11 +546,13 @@ def lease():
 # ---- a network, S3 and the deployment
 resource.setrlimit(resource.RLIMIT_NOFILE, (65536, 65536))
 NET = f"10.{90 + sum(RUN.encode()) % 100}.{sum(b * (i + 7) for i, b in enumerate(RUN.encode())) % 250}"
+# The run "alpha" must not take the containers of a run "alpha-x" with it.
+OURS = re.compile(re.escape(P) + r"-(n\d+(-data)?|s3|deploy)")
 def cleanup():
     for n in docker("ps", "-a", "--format", "{{.Names}}").split():
-        if n.startswith(P + "-"): docker("rm", "-f", "-v", n, check=False)
+        if OURS.fullmatch(n): docker("rm", "-f", "-v", n, check=False)
     for v in docker("volume", "ls", "-q").split():
-        if v.startswith(P + "-"): docker("volume", "rm", v, check=False)
+        if OURS.fullmatch(v): docker("volume", "rm", v, check=False)
     docker("network", "rm", P, check=False)
 EXTERNAL = os.environ.get("PODS_S3")
 cleanup()
