@@ -148,7 +148,7 @@ CONFIG = {"name": "speed", "main": "index.js", "no_bundle": True, "compatibility
 # ---- S3: a process of its own, with a latency, one line of so many MB in a second, and counters
 class Store(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    keys = {}; parts = {}; lock = threading.RLock(); counts = {}; ms = 0.0; rate = 0.0; line = [0.0]; dir = None
+    keys = {}; parts = {}; lock = threading.RLock(); counts = {}; ms = 0.0; rate = 0.0; line = [0.0]; dir = None; reads = None
     def log_message(self, *a): pass
     def pace(self, size):   # the one line of the pod to S3
         if not Store.rate: return
@@ -176,7 +176,7 @@ class Store(http.server.BaseHTTPRequestHandler):
         if what == "load":     # objects of a history are only read, new ones go to `dir`
             with Store.lock:
                 Store.dir = q["dir"]; os.makedirs(Store.dir, exist_ok=True); Store.counts.clear(); Store.line[0] = 0
-                Store.keys.clear(); Store.parts.clear()
+                Store.keys.clear(); Store.parts.clear(); Store.reads = open(q["reads"], "w", 1) if q.get("reads") else None
                 if q.get("history"): Store.keys.update({k: tuple(v) for k, v in json.load(open(q["history"])).items()})
         if what == "save":
             with Store.lock: json.dump(Store.keys, open(q["to"], "w"))
@@ -190,9 +190,13 @@ class Store(http.server.BaseHTTPRequestHandler):
         data = self.body(); url = urllib.parse.urlsplit(self.path); bucket, _, key = urllib.parse.unquote(url.path).lstrip("/").partition("/")
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
         if bucket == "_": return self.control(key, q)
+        came = time.time()
         if Store.ms: time.sleep(Store.ms)
         if data: self.pace(len(data))
-        if self.command in ("GET", "HEAD"): return self.listing(bucket, q) if not key else self.read(key)
+        if self.command in ("GET", "HEAD"):
+            self.sent = 0; self.listing(bucket, q) if not key else self.read(key)
+            if Store.reads: Store.reads.write(f"{came:.3f} {time.time():.3f} {self.command} {self.sent} {self.headers.get('Range') or '-'} {key or 'list ' + q.get('prefix', '')}\n")
+            return
         kind = "rows" if "/ltx/" in key else "other"
         if self.command == "DELETE":
             self.count("delete", 0)
@@ -242,7 +246,7 @@ class Store(http.server.BaseHTTPRequestHandler):
         if self.command == "HEAD": return
         with open(path, "rb") as f:
             f.seek(a)
-            while n > 0: part = f.read(min(n, 1 << 18)); n -= len(part); self.pace(len(part)); self.wfile.write(part)
+            while n > 0: part = f.read(min(n, 1 << 18)); n -= len(part); self.pace(len(part)); self.wfile.write(part); self.sent += len(part)
     def listing(self, bucket, q):
         self.count("list", 0); prefix, delimiter, most = q.get("prefix", ""), q.get("delimiter", ""), int(q.get("max-keys", 1000))
         after = max(q.get("start-after", ""), q.get("continuation-token", "")); items, folders, last, cut = [], [], "", False
@@ -402,7 +406,7 @@ def run(label, binary, cell, times):
     meta = seed(BINS[0][1], cell.kind, cell.mb, cell.history); index = f"{DIR}/seeds/{cell.kind}-{cell.mb}-{cell.history}/index.json"
     time.sleep(max(0, os.path.getmtime(index) + 20 - time.time()))   # the lease of the node that made it is over
     tmp = f"{DIR}/tmp"; shutil.rmtree(tmp, ignore_errors=True)
-    s3("slow", ms=0, mbs=0); s3("load", dir=tmp, history=index); deploy(binary, "one")
+    s3("slow", ms=0, mbs=0); s3("load", dir=tmp, history=index, reads=f"{DIR}/logs/{cell.name}.{label}.{times}.reads" if READS else ""); deploy(binary, "one")
     s3("slow", ms=cell.ms, mbs=50); cpu, mem = PODS[cell.pod]; env = SETTINGS[cell.settings]; req = Requests(cell.kind, meta["top"])
     r = dict(cell=cell.name, version=label, at=time.time(), load=os.getloadavg()[0], moments={}); nodes = []; users = []; late = Lateness()
     try:
@@ -410,7 +414,7 @@ def run(label, binary, cell, times):
         if len(nodes) > 1:
             end = time.time() + 60
             while time.time() < end and not all("fleet acks enabled" in x.log() for x in nodes): time.sleep(0.3)
-        start = time.time(); s3("count")
+        start = r["started"] = time.time(); s3("count")
         users = [User(n.ip, lambda: ("GET", "/.well-known/celld/health", None, None), 10), User(n.ip, lambda: ("GET", f"/other/key?id={random.randint(1, 100)}", None, None), 5)]; health, other = users
         def moment(name, a, **more):
             b = time.time(); c = s3("count"); g = lambda k: c.get(k, [0, 0])
@@ -564,8 +568,8 @@ if __name__ == "__main__":
         Server(("0.0.0.0", PORT), Store).serve_forever()
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--bin", action="append", default=[], metavar="NAME=PATH"); a.add_argument("--cells", default="*", help="patterns with commas between them"); a.add_argument("--repeat", type=int)
-    a.add_argument("--quick", action="store_true"); a.add_argument("--new-only", action="store_true", help="also the long cells end after the first minute"); a.add_argument("--make", action="store_true", help="only make the databases"); a.add_argument("--list", action="store_true"); a.add_argument("--report", action="store_true"); a.add_argument("--results")
-    a = a.parse_args(); QUICK, NEW_ONLY = a.quick, a.new_only; BINS = [(n, os.path.abspath(os.path.expanduser(p))) for n, p in (b.split("=", 1) for b in a.bin)]
+    a.add_argument("--quick", action="store_true"); a.add_argument("--new-only", action="store_true", help="also the long cells end after the first minute"); a.add_argument("--make", action="store_true", help="only make the databases"); a.add_argument("--list", action="store_true"); a.add_argument("--report", action="store_true"); a.add_argument("--results"); a.add_argument("--reads", action="store_true", help="write each read of S3 to logs/*.reads: came, answered, method, bytes, range, key")
+    a = a.parse_args(); QUICK, NEW_ONLY, READS = a.quick, a.new_only, a.reads; BINS = [(n, os.path.abspath(os.path.expanduser(p))) for n, p in (b.split("=", 1) for b in a.bin)]
     os.makedirs(DIR, exist_ok=True); RESULTS = a.results or f"{DIR}/{'quick' if QUICK else 'results'}.jsonl"
     chosen = [c for c in cells() if any(fnmatch.fnmatch(c.name, p) for p in a.cells.split(",")) and (c.quick or not QUICK or a.cells != "*")]
     if a.list: print("\n".join(c.name + (" long" if c.long else "") + (" quick" if c.quick else "") for c in chosen)); sys.exit()
