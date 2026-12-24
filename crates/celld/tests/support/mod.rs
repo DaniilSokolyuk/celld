@@ -83,6 +83,7 @@ impl Dev {
     }
 
     /// The status and the body, or status 0 and the error of the request.
+    #[allow(dead_code)] // Not every test that takes this module asks for it.
     pub async fn get(&self, path: &str) -> (u16, String) {
         let response = match self.client.get(format!("{}{path}", self.url)).send().await {
             Ok(response) => response,
