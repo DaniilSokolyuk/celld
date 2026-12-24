@@ -4,7 +4,7 @@
 //! A stream given to a Durable Object, a facet, a service binding or a loaded
 //! Worker goes there as it is read, and is never whole in memory.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod support;
 use support::Dev;
@@ -128,6 +128,19 @@ export default {
 };
 "#;
 
+/// Ask until the answer is right, for ten seconds.
+async fn until(dev: &Dev, path: &str, right: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let answer = dev.get(path).await.1;
+        if right(&answer) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{path}: {answer}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 const TARGETS: [&str; 4] = ["cell", "facet", "service", "loaded"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -169,17 +182,17 @@ async fn a_call_sends_its_body_as_it_is_read() {
         // Nobody reads: the source stops.
         let path = format!("/{to}/stream?how=ignore&count=4000");
         check(path.clone(), dev.get(&path).await, "ignored");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let state = dev.get("/state").await.1;
-        assert!(!state.contains(r#""cancelled":"no""#), "{path}: {state}");
+        until(&dev, "/state", |state| {
+            !state.contains(r#""cancelled":"no""#)
+        })
+        .await;
 
         // The target reads after its answer, when the caller has long sent all
         // of it: a body that is closed stays whole.
         let path = format!("/{to}/stream?how=later&count=1");
         check(path.clone(), dev.get(&path).await, "answered");
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        let path = format!("/{to}/none?how=last");
-        check(path.clone(), dev.get(&path).await, "whole 65536");
+        let last = format!("/{to}/none?how=last");
+        until(&dev, &last, |last| last == "whole 65536").await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}\n{}", dev.log());
 }
