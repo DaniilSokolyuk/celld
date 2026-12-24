@@ -3264,9 +3264,11 @@ impl LtxRepl {
     ) {
         let cell = cell.to_string();
         let permits = self.hydrations.clone();
+        let host = self.ltx_host.clone();
         let bytes_per_s = self.hydrate_bytes_per_s;
         self.tasks.spawn_owned("ltx-hydration", async move {
             let started_mono_ms = asyncrt::mono_ms();
+            let synced = (host, path.clone());
             let mut hydrator = match asyncrt::blocking({
                 let name = name.clone();
                 move || celld_ltx::paged_vfs::Hydrator::open(&name, &path)
@@ -3314,6 +3316,11 @@ impl LtxRepl {
                 steps += 1;
                 retry = HYDRATE_RETRY_FIRST;
                 if progress.complete() {
+                    // The end of the activation syncs the file again, and has little
+                    // to do then. It does not wait for this one.
+                    drop(hydrator);
+                    let (host, path) = synced;
+                    let _ = asyncrt::blocking(move || host.sync_all(&path)).await;
                     hydration.complete.store(true, Ordering::SeqCst);
                     info!(
                         event = "paged_hydrated",
@@ -4139,12 +4146,7 @@ impl LtxRepl {
         if let Some(handle) = &removed {
             self.note_covered(cell, epoch, percell_coverage(handle));
         }
-        // A paged activation's file is a sparse cache of the cut, never a
-        // certified reactivation baseline, and its VFS registration ends with
-        // the activation. The io methods hold their own Arcs, so open files
-        // outliving the unregistration stay safe.
         let paged_vfs = removed.as_ref().and_then(|handle| handle.paged_vfs.clone());
-        let preserve_local = preserve_local && paged_vfs.is_none();
         if let Some(hydration) = removed
             .as_ref()
             .and_then(|handle| handle.hydration.as_ref())
@@ -4157,8 +4159,18 @@ impl LtxRepl {
         };
         let chain = removed.as_ref().and_then(|handle| closed.chain(handle));
         let chain = chain.map(|(through, size)| (through, BucketChain::new(size)));
+        let mut preserve_local = preserve_local;
         if let Some(name) = paged_vfs {
-            let _ = celld_ltx::paged_vfs::unregister_paged_vfs(&name);
+            // The file of a paged activation is a part of the database until the
+            // last page of the cut has come, by the fill or by a request. Then it is
+            // the database, and as good a baseline as the file of a clone. The pages
+            // of the cut went past SQLite, which has synced only what it wrote.
+            // The registration ends with the activation. Files that are still open
+            // keep it alive, and then this file is not kept.
+            let whole = celld_ltx::paged_vfs::unregister_paged_vfs(&name);
+            preserve_local = preserve_local
+                && whole.unwrap_or(false)
+                && self.ltx_host.sync_all(&self.db_path(cell, epoch)).is_ok();
         }
         // The handler of a facet writes through a connection of its own, which can
         // outlive this stop, so its file is never taken for the end of the chain.

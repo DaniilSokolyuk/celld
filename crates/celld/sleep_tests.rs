@@ -250,6 +250,11 @@ fn sleeps_and_wakes(cell: &'static str, seed: u64) {
                 }
             }
             let image = node.image();
+            // A paged cell leaves a copy when its file has all pages.
+            let filled = node.vfs.is_none() || dice.roll(2) == 0;
+            if filled {
+                node.filled().await;
+            }
             node.sleep().await;
             assert_eq!(node.restored().await, image, "seed {seed}, cycle {cycle}");
             if dice.roll(4) > 0 {
@@ -260,8 +265,6 @@ fn sleeps_and_wakes(cell: &'static str, seed: u64) {
                 assert_eq!(node.restored().await, image, "seed {seed}, cycle {cycle}");
             }
             let same = !matches!(dice.roll(10), 0..=2);
-            // A paged cell leaves no copy.
-            let copy = node.vfs.is_none();
             if !same {
                 node = match dice.roll(3) {
                     0 => node.restarted(),
@@ -272,9 +275,9 @@ fn sleeps_and_wakes(cell: &'static str, seed: u64) {
             // The objects that a new base reads are not those of the wake.
             let file = node.evicted_file();
             let from_the_copy = node.ltx.preserved.lock().unwrap().end(&file).is_some();
-            assert_eq!(
-                from_the_copy,
-                same && copy,
+            assert!(same || !from_the_copy, "seed {seed}, cycle {cycle}");
+            assert!(
+                from_the_copy || !(same && filled),
                 "seed {seed}, cycle {cycle}: {last}"
             );
             node.wake().await;
@@ -1049,10 +1052,11 @@ fn the_chain_of_a_cell_that_sleeps_often_stays_short() {
             let mut longest = 0;
             for value in 4..34 {
                 node.write(value..=value);
+                node.filled().await;
                 node.sleep().await;
                 node.folded().await;
                 longest = longest.max(node.chain().await.0.len());
-                assert_eq!(node.wake().await, !paged);
+                assert!(node.wake().await);
             }
             assert!((2..=8).contains(&longest), "paged {paged}: {longest}");
             assert_eq!(node.image().values, values(33));
@@ -1294,5 +1298,86 @@ fn a_chain_is_whole_when_another_node_writes_between_its_listings() {
             }
             drop(turn);
         }
+    });
+}
+
+impl Node {
+    fn hydration(&self) -> celld_ltx::paged_vfs::Hydration {
+        celld_ltx::paged_vfs::hydration(self.vfs.as_deref().unwrap()).unwrap()
+    }
+
+    /// Wait for the end of the background fill, if the cell is paged.
+    async fn filled(&self) {
+        let handle = self.handle();
+        let Some(fill) = &handle.hydration else {
+            return;
+        };
+        while !fill.complete.load(Ordering::SeqCst) {
+            asyncrt::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+/// A pod that starts again pages the cell in. Once the fill has completed the file is
+/// the whole database, and the wakes after that need the bucket no more.
+#[test]
+fn a_paged_database_that_is_filled_is_kept_at_a_sleep() {
+    run(async {
+        let first = Node::start_for_sleep().await;
+        first.evict().await;
+        let mut node = first.elsewhere(true);
+        node.wake_as(true).await;
+        assert!(node.vfs.is_some());
+        let mut next = 10;
+        for writes in [0, 3, 0, 2] {
+            node.filled().await;
+            for _ in 0..writes {
+                node.write(next..=next);
+                node.sql(&format!(
+                    "UPDATE base SET fill = randomblob(5000) WHERE id = {next};"
+                ));
+                next += 1;
+            }
+            let image = node.image();
+            node.sleep().await;
+            assert_eq!(node.restored().await, image);
+            assert!(node.wake().await, "after {writes} writes the file is used");
+            assert!(node.vfs.is_none(), "the file has all pages");
+            assert_eq!(node.image(), image);
+        }
+        // The epochs go on from each other, as another node sees them.
+        let image = node.image();
+        node.sleep().await;
+        let mut other = node.elsewhere(true);
+        other.wake_as(true).await;
+        assert_eq!(other.image(), image);
+    });
+}
+
+/// Without all pages the file is a part of the database, and holes read as zeros.
+#[test]
+fn a_paged_database_with_holes_is_not_kept() {
+    run(async {
+        let first = Node::start_for_sleep().await;
+        // More than one read ahead brings.
+        first.sql(
+            "WITH RECURSIVE n(id) AS (SELECT 1000 UNION ALL SELECT id + 1 FROM n WHERE id < 2500)
+             INSERT INTO base SELECT id, 0, randomblob(3000) FROM n;",
+        );
+        first.capture();
+        let image = first.image();
+        first.evict().await;
+        let directory = tempfile::tempdir().unwrap();
+        let ltx = start_paged(&directory.path().join("node"), first.store.clone(), "0");
+        let mut node = first.of(directory, ltx);
+        node.wake_as(true).await;
+        node.write(10..=10);
+        assert!(!node.hydration().complete());
+        node.sleep().await;
+        assert!(!node.evicted_file().exists());
+        assert!(!node.wake().await);
+        let mut wanted = image;
+        wanted.values.push(10);
+        assert_eq!(node.image(), wanted);
     });
 }
