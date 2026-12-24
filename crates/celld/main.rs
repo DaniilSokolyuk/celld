@@ -1127,10 +1127,10 @@ async fn adopt_deployment(
 /// It polls on a slow interval and adopts what the pointer names through
 /// `adopt_deployment`; a `POST /reload` or a managed notification only makes
 /// it look now. The pointer is the authority, so a missed nudge degrades to
-/// "adopts one interval later". A generation that failed to build is
-/// remembered by its full pointer identity and not retried until the
-/// pointer names something else or a reload is forced: a broken bundle
-/// must not recompile every interval on every node.
+/// "adopts one interval later". A generation that failed is
+/// remembered by its full pointer identity and tried again after a pause that
+/// doubles, or when a reload is forced: a broken bundle must not recompile
+/// every interval on every node.
 fn start_pointer_watcher(
     app: AppHandle,
     bucket: Bucket,
@@ -1142,7 +1142,7 @@ fn start_pointer_watcher(
         let period = celld::generation::poll_interval();
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut failed: Option<(celld::generation::ServingIdentity, ReloadOutcome)> = None;
+        let mut failed: Option<celld::generation::FailedAdoption> = None;
         loop {
             let request = celld::asyncrt::select! {
                 _ = tick.tick() => ReloadRequest { force: false, reply: None },
@@ -1165,18 +1165,23 @@ fn start_pointer_watcher(
                 }
                 Ok(pointer) => {
                     let identity = celld::generation::ServingIdentity::of_pointer(&pointer);
-                    let outcome = match &failed {
-                        Some((failed_for, outcome))
-                            if !request.force && failed_for == &identity =>
-                        {
-                            outcome.clone()
+                    let known = failed.as_mut().filter(|_| !request.force);
+                    match known.and_then(|failed| failed.look(&identity)) {
+                        // Not tried, so there is nothing new to remember.
+                        Some(outcome) => (outcome, None),
+                        None => {
+                            let outcome = adopt_deployment(
+                                &app,
+                                &bucket,
+                                &node,
+                                &region,
+                                pointer,
+                                request.force,
+                            )
+                            .await;
+                            (outcome, Some(identity))
                         }
-                        _ => {
-                            adopt_deployment(&app, &bucket, &node, &region, pointer, request.force)
-                                .await
-                        }
-                    };
-                    (outcome, Some(identity))
+                    }
                 }
             };
             match &outcome {
@@ -1194,7 +1199,7 @@ fn start_pointer_watcher(
                         "deployment adopted in place"
                     );
                 }
-                ReloadOutcome::Unchanged { .. } => {}
+                ReloadOutcome::Unchanged { .. } => failed = None,
                 ReloadOutcome::Failed {
                     version,
                     prefix,
@@ -1202,7 +1207,7 @@ fn start_pointer_watcher(
                 } => {
                     let already = failed
                         .as_ref()
-                        .is_some_and(|(_, previous)| previous == &outcome);
+                        .is_some_and(|previous| previous.outcome() == &outcome);
                     if !already {
                         tracing::error!(
                             event = "deployment_adoption_failed",
@@ -1212,10 +1217,12 @@ fn start_pointer_watcher(
                             "deployment did not build; the current generation keeps serving"
                         );
                     }
-                    if !version.is_empty() {
-                        if let Some(identity) = identity {
-                            failed = Some((identity, outcome.clone()));
-                        }
+                    if let Some(identity) = identity {
+                        failed = Some(celld::generation::FailedAdoption::after(
+                            failed.take(),
+                            identity,
+                            outcome.clone(),
+                        ));
                     }
                 }
             }

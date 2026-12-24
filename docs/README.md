@@ -291,8 +291,9 @@ A running node does not restart for a new deployment. Each node reads
 adopts a new deployment in place. `POST /reload` on the internal listener
 adopts it now, and also rebuilds an unchanged deployment. A request that
 started on the previous deployment finishes on it. A deployment that does
-not build leaves the current one serving, and the node reports the error
-in its log and in the `/reload` response.
+not load or build leaves the current one serving, and the node reports the
+error in its log and in the `/reload` response. The node tries it again at the
+next poll, then after 2, 4, 8 polls and so on.
 
 An inactive Durable Object runs the new deployment at its next activation.
 A resident one moves when no request, alarm handler, or regular WebSocket
