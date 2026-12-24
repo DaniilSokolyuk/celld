@@ -504,6 +504,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::LostRelease => &["release-not-written"],
         Mutation::LeaveLastCopy => &["loss-after-kill"],
         Mutation::ForgetLogStamp => &["fenced-by-itself"],
+        Mutation::FlushWhileClosing => &["sealed-over-bundle"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -717,6 +718,24 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::ForgetLogStamp => SimConfig {
             ttl_ms: 10_000,
             ..SimConfig::rollout(0).slow_store()
+        },
+        // Only a node that keeps its cells while it stops can take a write after
+        // it has decided to seal, and only when the lease write with the seal
+        // fails does a flush of the bundle loop come before it.
+        Mutation::FlushWhileClosing => SimConfig {
+            nodes: 3,
+            cells: 4,
+            fleet: true,
+            alarm_probability: 0.3,
+            faults: Faults {
+                store_definite: 0.3,
+                ..Faults::default()
+            },
+            operator: Operator {
+                preserves: 8.0,
+                ..SimConfig::calm().operator
+            },
+            ..SimConfig::calm()
         },
         _ => crashing_and_pausing(),
     };
