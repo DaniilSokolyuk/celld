@@ -33,6 +33,8 @@ pub struct OutboundWsReq {
     /// to run and no connection to open: the host only has to carry frames
     /// between two isolates.
     pub target: Option<WsTarget>,
+    /// The socket behind a `joined` target.
+    pub joined: Option<WorkerWebSocket>,
     /// The facet that dialed, when `scope` names a Durable Object facet. The
     /// op derives it from the running event, so the socket routes through
     /// the facet's root and never names the facet as a cell.

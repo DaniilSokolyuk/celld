@@ -1746,7 +1746,7 @@ pub(crate) fn claim_http_stream(stream_id: u64) -> Option<HttpStreamClaim> {
 /// JS string (cheap, lossless), binary as a byte array, and a streaming body
 /// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
 /// for real DO responses. `ws_target` is carried by the paths that can answer
-/// with a WebSocket upgrade: a Durable Object call and a service-binding call.
+/// with a WebSocket upgrade, through `js::encode_subrequest_response`.
 pub(crate) fn encode_http_response(
     mut response: HttpResponse,
     ws_target: bool,

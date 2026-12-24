@@ -1541,6 +1541,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                 id: 0,
                                 scope: scope.clone(),
                                 tunnel: Some(parked),
+                                joined: false,
                             })),
                             stream: None,
                             write_position: None,
@@ -2411,6 +2412,13 @@ pub(crate) async fn dispatch_forwarded_fetch(
                     // handler that is still running.
                     abort.handler_answered();
                     let response = result?;
+                    // The object passes on the socket of a Worker that it
+                    // called. That one has no route from another node.
+                    anyhow::ensure!(
+                        !matches!(response.websocket, Some(HttpResponseWebSocket::Worker(_))),
+                        "a WebSocket that another Worker made cannot leave the node of its \
+                         Durable Object"
+                    );
                     if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
                         accepted = Some(target.clone());
                         // The same object-level check as a local call, so a

@@ -108,6 +108,10 @@ pub struct WsTarget {
     /// survive the isolate round trip, so it serializes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<u64>,
+    /// The socket is one that a Worker in another isolate made, and not a
+    /// cell's. The event that got the response holds it (`joined_sockets`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 pub enum HttpResponseWebSocket {

@@ -160,6 +160,9 @@ The `tail` and `email` handlers are unavailable.
   See [TCP sockets](#tcp-sockets) for the limits.
 - `serializeAttachment()` has no limit of size. Cloudflare throws above 16,384
   bytes, and a Worker that is to run there too must stay below it.
+- A Durable Object can answer with a socket that it got from a loaded Worker or a
+  service binding only when its caller is on the same node. Otherwise the call
+  fails. A socket that the object itself makes has no such limit.
 - `acceptWebSocket()` throws above 90 percent of the V8 heap limit.
 - A response with a WebSocket to a request without `Upgrade: websocket` fails,
   as in workerd. A Durable Object's `stub.fetch()` call then rejects, and an
