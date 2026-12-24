@@ -2571,8 +2571,8 @@ mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};
 
 /// Wait for room for the body of a public request, before any of it is read, and
-/// then answer it. A node that stops refuses a request that still waits, as one
-/// that comes then.
+/// then answer it. A node that stops serves those that wait as well: they are among
+/// its public requests in flight.
 async fn handle_ingress(
     request: Request<Incoming>,
     app: AppHandle,
@@ -2583,15 +2583,8 @@ async fn handle_ingress(
         _ => celld::body_budget::STREAM_BYTES,
     };
     let bodies = app.request_bodies.clone();
-    let room = bodies.room(bytes);
-    tokio::pin!(room);
-    let room = loop {
-        let look = std::time::Duration::from_millis(250);
-        match tokio::time::timeout(look, &mut room).await {
-            Ok(room) => break room,
-            Err(_) if app.is_draining() => return draining_response(),
-            Err(_) => {}
-        }
+    let Ok(room) = bodies.room(bytes).await else {
+        return draining_response();
     };
     let answer = answer_ingress(request, app, connection);
     if room.is_none() {
@@ -5521,6 +5514,17 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // The handlers that run may take as long as the alarms. What is left of the
     // budget then is for the last proofs and the handoffs of their cells.
     let handlers_deadline = (shutdown_started + stall_window).min(handoff_deadline);
+    // A body that waits for room then has no time left to run. Its client hears so,
+    // before the connection goes. A preserve drain gives the connections only
+    // `connection_grace`, so it refuses them at once.
+    let bodies = app.request_bodies.clone();
+    let preserve = shutdown_mode == ShutdownMode::Preserve;
+    tokio::spawn(async move {
+        if !preserve {
+            tokio::time::sleep_until(handlers_deadline).await;
+        }
+        bodies.close();
+    });
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before
     // it could serve a health response or authenticated peer request.
