@@ -1376,6 +1376,16 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
 // right now: for a timeout that is the same id, and for an interval it is a
 // fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
+// A request that answers first drops its timers, and their entries would stay.
+const __newTimer = () => {
+  const ids = __timers_dropped();
+  if (ids !== undefined) {
+    const dropped = new Set(ids);
+    for (const [id, armed] of __timers)
+      if (dropped.has(armed)) __timers.delete(id);
+  }
+  return __timer_alloc();
+};
 const __clearTimer = (id) => {
   const armed = __timers.get(id);
   if (armed === undefined) return;
@@ -1383,7 +1393,7 @@ const __clearTimer = (id) => {
   __timer_cancel(armed);
 };
 globalThis.setTimeout = (cb, ms, ...a) => {
-  const id = __timer_alloc();
+  const id = __newTimer();
   __timers.set(id, id);
   __op_timer(id, ms | 0).then(() => {
     if (!__timers.delete(id)) return;
@@ -1392,7 +1402,7 @@ globalThis.setTimeout = (cb, ms, ...a) => {
   return id;
 };
 globalThis.setInterval = (cb, ms, ...a) => {
-  const id = __timer_alloc();
+  const id = __newTimer();
   const delay = ms | 0;
   const arm = (armed) => {
     __timers.set(id, armed);

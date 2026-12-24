@@ -569,6 +569,33 @@ fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::onesho
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// An armed timer. A request that answers first drops its timers before they fire, and
+/// nothing of them may stay in the process.
+struct ArmedTimer {
+    id: u64,
+    /// The dropped timers of the isolate, until this one has fired.
+    dropped: Option<Arc<Mutex<Vec<u64>>>>,
+}
+
+impl ArmedTimer {
+    /// It fired or was cancelled, so the harness removes its own entry.
+    fn fired(mut self) {
+        self.dropped = None;
+    }
+}
+
+impl Drop for ArmedTimer {
+    fn drop(&mut self) {
+        timer_cancels().lock().unwrap().remove(&self.id);
+        if let Some(dropped) = self.dropped.take() {
+            dropped.lock().unwrap().push(self.id);
+        }
+    }
+}
+
+/// So many timers are dropped before the harness looks for them among its own.
+const DROPPED_TIMERS_OF_A_SWEEP: usize = 256;
+
 /// Which alarm a dispatch runs, and who owns its bookkeeping.
 pub enum AlarmDispatch {
     /// Claim whatever is due now, and record the outcome.
@@ -802,6 +829,8 @@ fn fetch_error_cause<'a>(
     fixed_text.then_some(cause)
 }
 
+#[cfg(test)]
+mod dropped_timer_tests;
 #[cfg(test)]
 mod fetch_error_tests;
 
@@ -2565,6 +2594,8 @@ struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
+    /// Timers that were dropped before they fired, which `__timers` still names.
+    dropped_timers: Arc<Mutex<Vec<u64>>>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
@@ -7180,6 +7211,7 @@ ops! { OP_NAMES, install_op_functions,
         "__gate_wait" => op_gate_wait,
         "__gate_release" => op_gate_release,
         "__timer_cancel" => op_timer_cancel,
+        "__timers_dropped" => op_timers_dropped,
         "__crypto_operation" => crypto::op_crypto_operation,
         "$$randomValues" => crypto::op_webcrypto_random,
         "$$digest" => crypto::op_webcrypto_digest,
@@ -10071,12 +10103,16 @@ fn op_timer(
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    let armed = ArmedTimer {
+        id: timer_id,
+        dropped: Some(actor_runtime_state(scope).dropped_timers.clone()),
+    };
     let timer = async move {
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
-        timer_cancels().lock().unwrap().remove(&timer_id);
+        armed.fired();
         Ok(String::new())
     };
     // A true third argument keeps the event alive after its handler ends, as
@@ -10355,6 +10391,28 @@ fn op_timer_alloc(
 ) {
     let id = v8::Number::new(scope, NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed) as f64);
     rv.set(id.into());
+}
+
+/// `__timers_dropped()`: the timers that were dropped since the last answer, once they
+/// are worth a look.
+fn op_timers_dropped(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let state = actor_runtime_state(scope);
+    let dropped = {
+        let mut dropped = state.dropped_timers.lock().unwrap();
+        if dropped.len() < DROPPED_TIMERS_OF_A_SWEEP {
+            return;
+        }
+        std::mem::take(&mut *dropped)
+    };
+    let ids: Vec<v8::Local<v8::Value>> = dropped
+        .into_iter()
+        .map(|id| v8::Number::new(scope, id as f64).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &ids).into());
 }
 
 fn op_timer_cancel(
