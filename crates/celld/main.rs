@@ -4991,7 +4991,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             loop {
                 tick.tick().await;
                 checked += 1;
-                if checked < checks {
+                // The node opens no cell while it sheds, so what an isolate leaves
+                // behind goes at once, and the sample after it follows at once.
+                let freed = celld::ownership_store::node_is_shedding()
+                    && (cache_runtime.as_ref())
+                        .is_some_and(|runtime| runtime.free_empty_cell_isolates());
+                if checked < checks && !freed {
                     let services = celld::asyncrt::services();
                     let ran_out = tokio::task::spawn_blocking(move || {
                         services.memory_ran_out(pressure, before)
