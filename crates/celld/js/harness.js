@@ -603,24 +603,25 @@ globalThis.console = {
 };
 
 // async-op shims: outbound fetch + timers, driven by the host event loop.
-// Send a JavaScript stream as the body of one `fetch()`, chunk by chunk. A
-// write waits until the peer has room, so the source never runs ahead.
-// `length` is what the request promises in Content-Length, if anything.
-const __uploadBody = (body, length) => {
+// Send a JavaScript stream as the body of a `fetch()` or of a call, chunk by
+// chunk. A write waits until the receiver has room, so the source never runs
+// ahead. `length` is what the request promises in Content-Length, if anything.
+// `head` is what `__headOfBody` has read already.
+const __uploadBody = (body, length, head) => {
   // First, because it throws for a locked stream.
-  const reader = body.getReader();
+  const reader = head?.reader ?? body.getReader();
   const streamId = __fetch_stream_create();
   let ended = false;
   const upload = {
     streamId,
-    // Why the source failed. `fetch()` rejects with it, as in workerd.
+    // Why the source failed. The caller rejects with it, as in workerd.
     failure: null,
     // Nobody reads any more. The `cancel()` of the application can take for
     // ever, so nothing waits for it.
     cancel(reason) {
       if (ended) return;
       ended = true;
-      __http_stream_cancel(streamId);
+      __fetch_stream_cut(streamId);
       reader.cancel(reason).catch(() => {});
     },
   };
@@ -641,7 +642,7 @@ const __uploadBody = (body, length) => {
     for (;;) {
       let bytes;
       try {
-        const { done, value } = await reader.read();
+        const { done, value } = await (head?.reads.shift() ?? reader.read());
         if (ended) return;
         if (!done && !(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value))
           throw new TypeError("This ReadableStream did not return bytes.");
@@ -679,17 +680,59 @@ const __uploadBody = (body, length) => {
     .catch(() => {}));
   return upload;
 };
+// The beginning of a body: the first 64 KiB, or less when the stream ends or
+// gives nothing more within 10 ms. `reads` has the reads in order, the last of
+// them perhaps still open, and `bytes` the body if this is all of it.
+const __headOfBody = async (body) => {
+  const head = { reader: body.getReader(), reads: [], bytes: undefined };
+  const timer = __timer_alloc();
+  const pause = __op_timer(timer, 10);
+  const chunks = [];
+  let length = 0;
+  try {
+    while (length < 64 * 1024) {
+      const read = head.reader.read();
+      head.reads.push(read);
+      const result = await Promise.race([read, pause]);
+      if (typeof result === "string") return head;
+      if (result.done) {
+        head.bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {
+          head.bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return head;
+      }
+      const chunk = __chunkBytes(result.value);
+      chunks.push(chunk);
+      length += chunk.byteLength;
+    }
+  } catch { /* the upload reads the same error */ } finally {
+    __timer_cancel(timer);
+  }
+  return head;
+};
 // Move one request body through a host subrequest seam. A body that already
-// names a host stream keeps that stream incremental. An ordinary JavaScript
-// stream has no host owner, so it uses the existing byte fallback.
-const __subrequestBody = async (req, absent = false) => {
+// names a host stream keeps that stream, one that is in memory goes as its
+// bytes, and any other stream goes out as it is read.
+//
+// The host can send bytes again when the object has moved to another node, and
+// a stream never. `again` asks for bytes where that costs little: a small body
+// that is there at once.
+const __subrequestBody = async (req, absent = false, length = undefined, again = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
   const streamId = CelldHttpBodyStream.idOf(req.body);
   if (streamId === undefined) {
     req.bodyUsed = true;
-    return { body: await req._consume(), streamId: undefined };
+    if (req.body.__celldBodyBytes !== undefined)
+      return { body: await req._consume(), streamId: undefined };
+    const head = again ? await __headOfBody(req.body) : undefined;
+    if (head?.bytes !== undefined) return { body: head.bytes, streamId: undefined };
+    const upload = __uploadBody(req.body, length, head);
+    return { body: new Uint8Array(), streamId: upload.streamId, upload };
   }
   // The receiver now owns the one host source. Lock the wrapper so a later
   // read fails instead of racing the receiver, and expose the transfer through
@@ -697,6 +740,25 @@ const __subrequestBody = async (req, absent = false) => {
   req.bodyUsed = true;
   req.body.getReader();
   return { body: new Uint8Array(), streamId };
+};
+// Make the call that takes `sent`, a body from `__subrequestBody`. From then on
+// the target has the body, also after an error: its `waitUntil` work can read
+// on. A source that fails is the error of the call.
+const __callWithBody = async (sent, signal, call) => {
+  let answer;
+  try {
+    answer = call();
+  } catch (error) {
+    sent.upload?.cancel(error);
+    throw error;
+  }
+  try {
+    return await answer;
+  } catch (error) {
+    if (signal?.aborted && error === signal.reason) throw error;
+    if (sent.upload?.failure) throw sent.upload.failure.reason;
+    throw error;
+  }
 };
 // A data: URL carries its response inline; RFC 2397 percent-decoding
 // happens byte-wise, so a payload that is deliberately invalid UTF-8
@@ -768,21 +830,13 @@ const __outboundFetch = async (input, init, keepHost) => {
   const absent = ["GET", "HEAD"].includes(req.method);
   const streams = !absent && req._bodyBytes === null &&
     req.body.__celldBodyBytes === undefined;
-  let upload, body, streamId;
   // As workerd does: a known length is a Content-Length, any other body is
   // chunked.
   const length = streams ? __remainingLength(req.body) : undefined;
   if (length !== undefined && !req.headers.has("content-length") &&
       !req.headers.has("transfer-encoding"))
     req.headers.set("content-length", String(length));
-  if (streams && CelldHttpBodyStream.idOf(req.body) === undefined) {
-    upload = __uploadBody(req.body, length);
-    req.bodyUsed = true;
-    body = new Uint8Array();
-    streamId = upload.streamId;
-  } else {
-    ({ body, streamId } = await __subrequestBody(req, absent));
-  }
+  const { body, streamId, upload } = await __subrequestBody(req, absent, length);
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
   // for two appends and put celld's casing on the wire in place of the
@@ -2460,10 +2514,11 @@ class DurableObjectFacets {
       return invoke(async ([loader, className, id, propsSc]) => {
         const req = new Request(input, init);
         const headers = JSON.stringify(req.headers.__celldHeaderList);
-        const { body, streamId } = await __subrequestBody(req);
-        const response = JSON.parse(await __facet_fetch(
-          loader, className, manager._state._scope, record.owner, name, id,
-          propsSc, req.url, req.method, body, headers, streamId));
+        const sent = await __subrequestBody(req);
+        const response = JSON.parse(await __callWithBody(sent, null, () =>
+          __facet_fetch(
+            loader, className, manager._state._scope, record.owner, name, id,
+            propsSc, req.url, req.method, sent.body, headers, sent.streamId)));
         const responseBody = response.streamId !== undefined
           ? new CelldHttpBodyStream(response.streamId)
           : response.body !== undefined ? response.body
@@ -3567,16 +3622,18 @@ __celld.__makeLoader = () => {
         // The loaded worker rebuilds a `Headers` from these pairs, so a
         // repeat and its casing survive the isolate boundary.
         const headers = JSON.stringify(req.headers.__celldHeaderList);
-        const { body, streamId } = await __subrequestBody(req);
-        const loaded = __loader_fetch(
-          id, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc === undefined ? new Uint8Array() : propsSc,
-          limitsJson, tails.length !== 0, signal != null);
-        const dispatch = tails.length === 0 ? loaded : loaded[0];
-        const response = signal
-          ? __awaitCancellableDoCall(dispatch, signal)
-          : dispatch;
-        if (tails.length !== 0) {
+        const sent = await __subrequestBody(req);
+        let loaded;
+        const response = __callWithBody(sent, signal, () => {
+          loaded = __loader_fetch(
+            id, req.url, req.method, sent.body, headers, sent.streamId, entrypoint,
+            propsSc === undefined ? new Uint8Array() : propsSc,
+            limitsJson, tails.length !== 0, signal != null);
+          const dispatch = tails.length === 0 ? loaded : loaded[0];
+          return signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch;
+        });
+        // No report comes when the host refused the call.
+        if (tails.length !== 0 && loaded !== undefined) {
           const delivery = loaded[1]
             .then((report) => JSON.parse(report))
             .then((events) => Promise.allSettled(
@@ -3861,7 +3918,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     if (req._bodyBytes === null &&
         !req.headers.has("content-length") &&
         !req.headers.has("transfer-encoding")) {
-      const length = req.body._expectedLength;
+      const length = __remainingLength(req.body);
       if (length === undefined)
         req.headers.set("transfer-encoding", "chunked");
       else req.headers.set("content-length", String(length));
@@ -3915,18 +3972,16 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     // target isolate rebuilds a `Headers` from these pairs, so a repeat and
     // its casing survive the crossing.
     const headers = JSON.stringify(req.headers.__celldHeaderList);
-    // Cross-isolate calls carry exact bytes. A host-backed stream transfers
-    // its one source to the target, and another stream uses the byte fallback.
-    const { body, streamId } = await __subrequestBody(req);
-    const r = JSON.parse(await (signal
+    const sent = await __subrequestBody(req);
+    const r = JSON.parse(await __callWithBody(sent, signal, () => signal
       ? __awaitCancellableDoCall(
         __svc_call_cancellable(
-          script, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc),
+          script, req.url, req.method, sent.body, headers, sent.streamId,
+          entrypoint, propsSc),
         signal)
       : __svc_call(
-        script, req.url, req.method, body, headers, streamId, entrypoint,
-        propsSc)));
+        script, req.url, req.method, sent.body, headers, sent.streamId,
+        entrypoint, propsSc)));
     const responseBody = r.streamId !== undefined
       ? new CelldHttpBodyStream(r.streamId)
       : r.body !== undefined
@@ -5518,28 +5573,13 @@ class DurableObjectNamespace {
         const req = new Request(input, init);
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
-        // A body already backed by a host stream forwards to the cell as its
-        // stream id, so a proxied upload to a cell on this node costs a chunk
-        // rather than the whole body (#156). The host keeps it a stream for a
-        // local cell and collects it only to sign a cross-node frame. A held
-        // body -- or a stream with no host id -- crosses as its bytes.
-        const bodyStreamId = req._bodyBytes === null
-          ? CelldHttpBodyStream.idOf(req.body)
-          : undefined;
-        const body_ = bodyStreamId !== undefined
-          ? new Uint8Array()
-          : req._bodyBytes === null
-            ? await req._consume()
-            : req._bodyBytes;
-        if (bodyStreamId !== undefined) {
-          // The cell reads this upload through the same host stream id, so the
-          // Worker's wrapper must not also read it: lock it (a late read throws
-          // instead of racing the cell over one host stream) and mark it used,
-          // which is what awaiting the old _consume() did and what workerd
-          // reports as request.bodyUsed after the forward.
-          req.bodyUsed = true;
-          req.body.getReader();
-        }
+        if (brokenReason !== null) throw new Error(brokenReason);
+        // A stream costs a chunk of memory and not the whole body (#156),
+        // also when the cell is on another node: the tunnel carries it in
+        // parts. No wait for a held body, so that calls keep their order.
+        const sent = req._bodyBytes !== null
+          ? { body: req._bodyBytes, streamId: undefined }
+          : await __subrequestBody(req, false, undefined, true);
         // Forward the request's headers to the cell as JSON. When they were
         // never materialized -- a Worker that only routes to a cell reads
         // none -- pass the raw header string straight through, so the whole
@@ -5553,19 +5593,19 @@ class DurableObjectNamespace {
         const headersJson = req._headersJson !== undefined
           ? req._headersJson
           : JSON.stringify(req.headers.__celldHeaderList);
-        const r = JSON.parse(await invoke(() => {
+        const r = JSON.parse(await invoke(() => __callWithBody(sent, signal, () => {
           if (!signal) return __do_call(
-            scope, dispatchName ?? null, req.url, req.method, body_,
-            headersJson, bodyStreamId,
+            scope, dispatchName ?? null, req.url, req.method, sent.body,
+            headersJson, sent.streamId,
           );
           return __awaitCancellableDoCall(
             __do_call_cancellable(
-              scope, dispatchName ?? null, req.url, req.method, body_,
-              headersJson, bodyStreamId,
+              scope, dispatchName ?? null, req.url, req.method, sent.body,
+              headersJson, sent.streamId,
             ),
             signal,
           );
-        }));
+        })));
         const body = r.streamId !== undefined
           ? new CelldHttpBodyStream(r.streamId)
           : r.body !== undefined

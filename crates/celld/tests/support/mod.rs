@@ -82,6 +82,31 @@ impl Dev {
         std::fs::read_to_string(self.project.path().join("dev.log")).unwrap_or_default()
     }
 
+    /// The memory in MiB of `celld dev` and of the node that it runs.
+    #[allow(dead_code)]
+    pub fn memory(&self) -> usize {
+        let ps = Command::new("ps")
+            .args(["-axo", "pid=,ppid=,rss="])
+            .output()
+            .unwrap();
+        let all: Vec<Vec<usize>> = String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .map(|line| line.split_whitespace().flat_map(str::parse).collect())
+            .collect();
+        let mut tree = vec![self.child.id() as usize];
+        let mut kib = 0;
+        while let Some(pid) = tree.pop() {
+            for process in &all {
+                if process[0] == pid {
+                    kib += process[2];
+                } else if process[1] == pid {
+                    tree.push(process[0]);
+                }
+            }
+        }
+        kib / 1024
+    }
+
     /// The status and the body, or status 0 and the error of the request.
     pub async fn get(&self, path: &str) -> (u16, String) {
         let response = match self.client.get(format!("{}{path}", self.url)).send().await {
