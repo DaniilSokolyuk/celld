@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "celld"
-version = "0.6.3-zed.7.ds.4"
+version = "0.6.3-zed.7.ds.5"
 dependencies = [
  "aes",
  "aes-gcm",
