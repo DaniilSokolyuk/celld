@@ -104,6 +104,12 @@ An object runs one copy of its alarm at a time. A handler that runs long is not
 started again beside itself: the alarm retries when the handler has thrown, or
 when `CELLD_HANDLER_BUDGET_S` (default 300 seconds) has ended it.
 
+When the database of an object with a due alarm cannot be restored, the node
+tries again after 0.1 seconds and then waits twice as long each time, at most a
+minute. When the class of the object does not start, it waits a minute at once.
+These attempts do not count as retries of the handler, and a request to the
+object does not wait for them.
+
 ## Differences from Cloudflare
 
 - celld makes no placement, migration, or jurisdiction promise. A cell runs on

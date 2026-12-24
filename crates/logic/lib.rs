@@ -164,6 +164,14 @@ impl SwapReason {
 /// about as long as a scan of the wake entries takes to come round.
 const FAILED_START_ALARM_MS: u64 = 60_000;
 
+/// How long a due alarm waits before it claims its cell again, when it has done
+/// so `wakes` times and the cell did not start. The first repetition follows at
+/// once, for a store that refused one request. Each one writes the ownership
+/// record and restores the database, and a database can be damaged for good.
+fn alarm_wake_pause_ms(wakes: u8) -> u64 {
+    (100 << wakes.min(10)).min(FAILED_START_ALARM_MS)
+}
+
 /// The two local upper bounds on reusing an observed remote lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemoteLeaseDeadline {
@@ -497,6 +505,8 @@ struct Cell {
     /// It also suppresses repeated retirement work for unrelated cell writes.
     alarm_source: Option<wake::PublicationId>,
     alarm_wake: bool,
+    /// How often the due alarm has claimed the cell since it last ran here.
+    alarm_wakes: u8,
     /// Startup, rather than a request or alarm, demands this activation.
     resume_demand: bool,
     /// The cell's last restore here failed, and none has succeeded since.
@@ -720,6 +730,7 @@ impl Default for Cell {
             alarm: None,
             alarm_source: None,
             alarm_wake: false,
+            alarm_wakes: 0,
             resume_demand: false,
             restore_failed: false,
             unrestored_claim: false,
@@ -3710,7 +3721,10 @@ impl State {
                 // settles the older resume-vs-release race deterministically.
                 // A move owns the cell until its release has settled, and then
                 // takes this demand up.
+                let mut pause_ms = 100;
                 if !self.hands_off(&cell) {
+                    pause_ms = alarm_wake_pause_ms(cell.alarm_wakes);
+                    cell.alarm_wakes = cell.alarm_wakes.saturating_add(1);
                     self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
                 }
                 effects.push(Effect::ScheduleTimer {
@@ -3718,20 +3732,22 @@ impl State {
                         cell: id.to_string(),
                         generation,
                     },
-                    at_mono_ms: now_mono_ms.saturating_add(100),
+                    at_mono_ms: now_mono_ms.saturating_add(pause_ms),
                 });
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
             Phase::Inactive => {
                 cell.alarm_wake = true;
+                let pause_ms = alarm_wake_pause_ms(cell.alarm_wakes);
+                cell.alarm_wakes = cell.alarm_wakes.saturating_add(1);
                 self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
                         generation,
                     },
-                    at_mono_ms: now_mono_ms.saturating_add(100),
+                    at_mono_ms: now_mono_ms.saturating_add(pause_ms),
                 });
                 self.cells.insert(id.to_string(), cell);
                 return;
@@ -5385,6 +5401,7 @@ impl State {
                 cell.swapping = false;
                 cell.swap_cancelled = false;
                 cell.swap_urgent = false;
+                cell.alarm_wakes = 0;
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
             Err(_) => {
