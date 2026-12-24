@@ -377,7 +377,7 @@ TUNING:
                                   lease lifetimes, at least 20 s)
   CELLD_RECOVERY_SCRATCH_MB       Disk for the recoveries of dead nodes (default: 2048;
                                   0 uses none; 512 MiB always stay free)
-  CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
+  CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0: no limit)
   CELLD_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
   CELLD_MAX_CELL_REQUESTS         Concurrent fetches per cell (default: 64)
   CELLD_REQUEST_BODY_BUDGET_MB    What the bodies of all requests in work may hold
