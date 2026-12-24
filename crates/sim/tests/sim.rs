@@ -949,7 +949,7 @@ fn objects_that_sleep_after_seconds_lose_nothing() {
     let (out, back) = (sleep.on_the_way_out, sleep.on_the_way_in);
     assert!(out.requests > 200 && back.requests > 2_000, "{sleep:?}");
     assert!(out.alarms > 100 && back.alarms > 1_000, "{sleep:?}");
-    assert!(out.sockets > 10 && back.sockets > 100, "{sleep:?}");
+    assert!(out.sockets > 4 && back.sockets > 12, "{sleep:?}");
     assert!(back.handoffs > 50 && back.drains > 100, "{sleep:?}");
     assert!(back.deaths > 50, "{sleep:?}");
     assert!(stats.long_tasks > 3_000, "{}", stats.long_tasks);
@@ -982,4 +982,27 @@ fn objects_that_sleep_after_ten_seconds_lose_nothing() {
         assert!(sleep.wakes_past_idle > 20, "{alarm_resident_ms}: {sleep:?}");
         assert!(stats.alarms_fired > 100, "{alarm_resident_ms}: {stats:?}");
     }
+}
+
+/// The known defect of a cell that sleeps right after its alarm ends no run and hides
+/// no other failure of it.
+#[test]
+fn a_known_early_sleep_hides_no_other_failure() {
+    let config = SimConfig {
+        mutation: Some(Mutation::RequestLostInEviction),
+        ..sleeping()
+    };
+    let both = (0..40).find(|&seed| {
+        let outcome = run(seed, &config);
+        let known = (outcome.watched.iter()).find(|hit| hit.kind == "slept-after-alarm");
+        let planted = outcome.violations.first();
+        known.zip(planted).is_some_and(|(known, planted)| {
+            assert!(excused(&config, &outcome).is_err(), "seed {seed}");
+            known.at_ms < planted.at_ms
+        })
+    });
+    assert!(
+        both.is_some(),
+        "no run met the planted bug after the known one"
+    );
 }

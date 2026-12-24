@@ -863,13 +863,17 @@ impl World {
             let state = &mut self.machines[node].proc_mut().state;
             let effects = on_event(state, event);
             (self.checker).core_answered(self.t, &who, asked, &effects, &state.ledger());
+            let mut moved = false;
             for (cell, &from) in self.cell_names.iter().zip(&before) {
                 let to = coverage::name(self.machines[node].proc().state.phase(cell));
                 if from != to {
+                    moved = true;
                     *self.coverage.entry((from, to)).or_default() += 1;
                 }
             }
-            self.follow_sleep(node, told, &before);
+            if moved || told.arrives() {
+                self.follow_sleep(node, told, &before);
+            }
             for effect in effects {
                 self.record(node, "->", &effect);
                 self.execute(node, effect, &mut queue);

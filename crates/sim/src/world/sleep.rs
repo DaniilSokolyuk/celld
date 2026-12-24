@@ -17,6 +17,7 @@
 //! - `wake-loop`: a cell came to memory and left it [`LOOP_ROUNDS`] times in a row
 //!   and did nothing in between.
 //! - `slept-early`: a load sample evicted a cell that was used within the idle time.
+//!   After an alarm it is `slept-after-alarm`, which is only watched: a known defect.
 //! - `socket-forgotten`: a cell sleeps, and its core no longer knows a socket that
 //!   its client holds.
 
@@ -112,6 +113,10 @@ pub(super) struct Told {
 }
 
 impl Told {
+    pub(super) fn arrives(&self) -> bool {
+        self.arrival.is_some()
+    }
+
     pub(super) fn of(event: &Event) -> Self {
         let one = |cell: &String, arrival| Some((Some(cell.clone()), arrival));
         let arrival = match event {
@@ -187,11 +192,15 @@ impl World {
         let t = self.t;
         let mut early = Vec::new();
         for (i, (&from, &to)) in before.iter().zip(&after).enumerate() {
+            let arrival = (told.arrival.as_ref())
+                .filter(|(cell, _)| (cell.as_ref()).is_none_or(|c| *c == self.cell_names[i]))
+                .map(|(_, arrival)| *arrival);
+            if from == to && arrival.is_none() {
+                continue;
+            }
             let cell = self.cell_names[i].clone();
-            if let Some((for_cell, arrival)) = &told.arrival {
-                if for_cell.as_ref().is_none_or(|c| *c == cell) {
-                    self.arrived(node, &cell, *arrival);
-                }
+            if let Some(arrival) = arrival {
+                self.arrived(node, &cell, arrival);
             }
             if from == to {
                 continue;

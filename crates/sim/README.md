@@ -49,9 +49,9 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
   with fleet durability: the replacement claims nothing, and a peer can already
   own the cell.
 
-- `slept-early` after an alarm: the core counts the idle time from the last request, so
+- `slept-after-alarm`, only watched: the core counts the idle time from the last request, so
   a cell that an alarm wakes leaves memory with the next load sample
-  (`crates/logic/tests/idle_after_alarm.rs`).
+  (`crates/logic/tests/idle_lifecycle.rs`).
 
 ## What it cannot see
 

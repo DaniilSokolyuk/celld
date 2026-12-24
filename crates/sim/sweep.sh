@@ -35,13 +35,17 @@ echo "seeds from $first"
 # sleep after seconds.
 worker() {
   seed=$(($1 + $2 * 100000))
+  short=$seed
   while [ "$(date +%s)" -lt "$end" ]; do
     range=$seed..$((seed + 50))
     sweep target/celld-sim-validated --swarm
     sweep target/sim-unvalidated/celld-sim --swarm
     sweep target/sim-unvalidated/celld-sim --rollout
-    sweep target/celld-sim-validated --short-sleep
     seed=$((seed + 50))
+    # Its runs are longer. A part of a turn leaves the others their seeds.
+    range=$short..$((short + 20))
+    sweep target/celld-sim-validated --short-sleep
+    short=$((short + 20))
   done
 }
 sweep() {

@@ -39,6 +39,7 @@ use celld_logic::{Epoch, Event, Failure, OpId, ProofSource, RequestId, Timer};
 use super::bucket::StoreReq;
 use super::waker::WakerReq;
 use super::{Time, Work, World};
+use crate::checks::AN_ALARM;
 use crate::{Mutation, WriteId};
 
 /// How long after a request a background task of its handler writes.
@@ -456,7 +457,7 @@ impl World {
             return;
         };
         self.touch(node, &cell);
-        self.used(node, &cell, "an alarm");
+        self.used(node, &cell, AN_ALARM);
         let now = self.wall(node) as i64;
         let result = match self.seen(node, &cell, epoch) {
             None => Err(Failure::Definite),

@@ -1,4 +1,8 @@
-//! The idle time of a cell counts from its last work, whatever that was.
+//! When an idle cell leaves memory, measured against Cloudflare: 10 seconds after the
+//! last request or event of any kind, an alarm among them, and a near alarm does not keep
+//! it ("Lifecycle of a Durable Object" in the Cloudflare documentation).
+//!
+//! The ignored tests are where celld differs.
 
 // Each test binary uses its own part of the shell.
 #[allow(dead_code)]
@@ -115,9 +119,72 @@ fn a_cell_sleeps_again_after_its_alarm() {
 /// A cell that an alarm wakes every few seconds leaves memory after each one, and each
 /// time that is a claim of its record, a restore and perhaps an upload.
 #[test]
-#[ignore = "defect: the core counts the idle time from the last request, and no alarm moves it"]
+#[ignore = "differs from Cloudflare: the core counts the idle time from the last request, and no alarm moves it"]
 fn a_cell_stays_for_the_idle_time_after_its_alarm() {
     let mut shell = cell_after_its_alarm();
     shell.tick(1_000);
     assert!(!sampled(&mut shell), "evicted a second after its alarm");
+}
+
+/// An idle cell whose alarm is half an hour away.
+fn sleeps_before_an_alarm(alarm_resident_ms: u64) -> bool {
+    let mut shell = Shell::new(Config {
+        idle_evict_ms: Some(IDLE_MS),
+        alarm_resident_ms,
+        ..config()
+    });
+    let request = shell.request("a");
+    let due = shell.now + 30 * 60_000;
+    observe(&mut shell, Some(due));
+    shell.finish(request);
+    shell.tick(IDLE_MS + 1);
+    sampled(&mut shell)
+}
+
+#[test]
+fn a_far_alarm_does_not_keep_a_cell() {
+    assert!(sleeps_before_an_alarm(1_000));
+}
+
+#[test]
+#[ignore = "differs from Cloudflare: CELLD_ALARM_RESIDENT_MS keeps a cell for an hour before its alarm"]
+fn a_near_alarm_does_not_keep_a_cell_by_default() {
+    assert!(sleeps_before_an_alarm(3_600_000));
+}
+
+/// A cell with a standard WebSocket that its client closes after a minute.
+fn cell_after_its_socket() -> Shell {
+    let mut shell = Shell::new(Config {
+        idle_evict_ms: Some(IDLE_MS),
+        ..config()
+    });
+    let request = shell.request("a");
+    shell.send(Event::WebSocketOpened {
+        cell: "a".into(),
+        websocket: 1,
+        kind: WebSocketKind::Regular,
+    });
+    shell.finish(request);
+    shell.tick(60_000);
+    assert!(!sampled(&mut shell), "the socket keeps the cell");
+    shell.send(Event::WebSocketClosed {
+        cell: "a".into(),
+        websocket: 1,
+    });
+    shell
+}
+
+#[test]
+fn a_cell_sleeps_after_its_standard_socket_has_closed() {
+    let mut shell = cell_after_its_socket();
+    shell.tick(IDLE_MS + 1);
+    assert!(sampled(&mut shell));
+}
+
+#[test]
+#[ignore = "differs from Cloudflare: the close of a socket is no event for the idle time"]
+fn a_cell_stays_for_the_idle_time_after_its_socket_has_closed() {
+    let mut shell = cell_after_its_socket();
+    shell.tick(1_000);
+    assert!(!sampled(&mut shell), "evicted a second after the close");
 }
