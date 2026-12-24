@@ -117,6 +117,9 @@ object does not wait for them.
   `namespace.jurisdiction()` throw.
 - The key of a namespace contains the script name, so a rename of the script
   changes every id that `idFromName()` derives.
+- A binding reaches only a class that its own script exports. A `script_name` of
+  another script, or an `environment`, stops the deployment. Reach the objects of
+  another script through a service binding to it.
 - A `migrations` entry accepts `tag` and `new_sqlite_classes` only. A class
   rename, a class delete, and a class transfer stop the deployment.
 - A Durable Object event keeps pending I/O active after the handler returns, so
