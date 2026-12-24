@@ -826,3 +826,110 @@ fn an_alarm_does_not_keep_a_cell_in_a_condemned_heap() {
     let cut = |effect: &Effect| matches!(effect, Effect::CancelCellActivity { alarm: Some(_), .. });
     assert!(effects.iter().any(cut), "{effects:?}");
 }
+
+/// A cell sleeps with an alarm that comes due after a second, and what `fails`
+/// names fails until `heals_ms`. Returns when the alarm claimed the cell, until
+/// it ran or ten minutes were over.
+fn claims(fails: fn(&Effect) -> bool, heals_ms: u64) -> (Vec<u64>, Option<u64>) {
+    let mut state = node();
+    let mut effects = settle(&mut state, observed(1_000, true), nothing);
+    let evict = Event::Evict { cell: CELL.into() };
+    effects.extend(settle(&mut state, evict, nothing));
+    assert!(matches!(state.phase(CELL), Some(Phase::Dormant { .. })));
+
+    let mut timers: Vec<(u64, Timer)> = Vec::new();
+    let mut claimed = Vec::new();
+    loop {
+        timers.extend(effects.drain(..).filter_map(|effect| match effect {
+            Effect::ScheduleTimer {
+                timer: timer @ Timer::CellAlarm { .. },
+                at_mono_ms,
+            } => Some((at_mono_ms.saturating_sub(10), timer)),
+            _ => None,
+        }));
+        let next = (0..timers.len()).min_by_key(|at| timers[*at].0);
+        let (at, timer) = timers.swap_remove(next.expect("the alarm is not forgotten"));
+        if at > 600_000 {
+            return (claimed, None);
+        }
+        let mut events = VecDeque::from([due(timer, at)]);
+        while let Some(event) = events.pop_front() {
+            // A restore that succeeds reports the alarm that it finds.
+            let restores: fn(&Effect) -> bool = |effect| matches!(effect, Effect::Restore { .. });
+            let holds = if at < heals_ms { fails } else { restores };
+            for effect in settle(&mut state, event, holds) {
+                match &effect {
+                    Effect::ReadOwner { .. } => claimed.push(at),
+                    Effect::FireAlarm { .. } => return (claimed, Some(at)),
+                    _ => {}
+                }
+                if at < heals_ms && fails(&effect) {
+                    events.push_back(failure(&effect));
+                } else if let (Effect::Restore { op, .. }, true) = (&effect, at >= heals_ms) {
+                    let alarm = Some(RestoredAlarm {
+                        at_ms: (WALL_MS + 1_000) as i64,
+                        covered: true,
+                    });
+                    events.push_back(Event::RestoreCompleted {
+                        op: *op,
+                        result: Ok(RestoreOutcome {
+                            restored: true,
+                            alarm,
+                        }),
+                    });
+                }
+                effects.push(effect);
+            }
+        }
+    }
+}
+
+fn failure(effect: &Effect) -> Event {
+    let failed = Failure::Definite;
+    match effect {
+        Effect::ReadOwner { op, .. } => Event::OwnerRead {
+            op: *op,
+            now_ms: WALL_MS,
+            result: Err(failed),
+        },
+        Effect::Restore { op, .. } => Event::RestoreCompleted {
+            op: *op,
+            result: Err(failed),
+        },
+        Effect::Publish { op, .. } => Event::Published {
+            op: *op,
+            result: Err(failed),
+        },
+        other => panic!("no failure for {other:?}"),
+    }
+}
+
+/// A damaged database fails each restore. The alarm that is due must not write
+/// the ownership record ten times a second for it.
+#[test]
+fn a_due_alarm_claims_a_cell_that_cannot_start_more_and_more_seldom() {
+    let fails: [fn(&Effect) -> bool; 3] = [
+        |effect| matches!(effect, Effect::ReadOwner { .. }),
+        |effect| matches!(effect, Effect::Restore { .. }),
+        |effect| matches!(effect, Effect::Publish { .. }),
+    ];
+    for fails in fails {
+        let (claimed, ran) = claims(fails, u64::MAX);
+        assert_eq!(ran, None);
+        assert!(claimed.len() < 25, "{} claims", claimed.len());
+        let pauses: Vec<_> = claimed.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(pauses.is_sorted(), "{pauses:?}");
+        assert_eq!(pauses.last(), Some(&60_000), "it still tries: {pauses:?}");
+    }
+}
+
+/// A store that failed for a moment costs the alarm no more than that again.
+#[test]
+fn an_alarm_runs_soon_after_the_store_answers_again() {
+    let restore = |effect: &Effect| matches!(effect, Effect::Restore { .. });
+    for heals_ms in [1_050, 1_500, 3_000, 6_000] {
+        let (_, ran) = claims(restore, heals_ms);
+        let late = ran.expect("the alarm runs") - heals_ms;
+        assert!(late <= heals_ms - 1_000 + 100, "{late} ms after {heals_ms}");
+    }
+}
