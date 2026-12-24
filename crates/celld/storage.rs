@@ -626,6 +626,15 @@ mod device_failure_tests {
         assert!(is_device_failure(&barrier(sqlite(
             rusqlite::ffi::SQLITE_IOERR_CORRUPTFS
         ))));
+        // The capture names the file that it could not read back.
+        let file = |error| {
+            let error = celld_ltx::new_ltx_error("open", "db/0/1-1.ltx", 0, 1, 1, error);
+            celld_ltx::Error::Ltx(Box::new(error))
+        };
+        let unreadable = file(os(libc::EIO));
+        let text = format!("open ltx file db/0/1-1.ltx: {}", os(libc::EIO));
+        assert_eq!(unreadable.to_string(), text);
+        assert!(is_device_failure(&barrier(unreadable)));
         for passing in [
             os(libc::ENOSPC),
             os(libc::ENOENT),
@@ -636,6 +645,8 @@ mod device_failure_tests {
             sqlite(rusqlite::ffi::SQLITE_IOERR_SHMSIZE),
             // A paged database that the bucket does not serve.
             sqlite(rusqlite::ffi::SQLITE_IOERR_READ),
+            file(os(libc::EMFILE)),
+            file(celld_ltx::Error::LTXCorrupted),
         ] {
             let passing = barrier(passing);
             assert!(!is_device_failure(&passing), "{passing:#}");

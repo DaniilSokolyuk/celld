@@ -134,7 +134,9 @@ impl ReplicaClient for FileReplicaClient {
         host: crate::LtxHost,
     ) -> Result<FileInfo> {
         use tokio::io::AsyncWriteExt;
-        let (mut file, first, size) = super::read_upload_chunk(file, &host, 0, 1 << 20).await?;
+        let object = (level, min_txid, max_txid);
+        let (mut file, first, size) =
+            super::read_upload_chunk(object, file, &host, 0, 1 << 20).await?;
         let header = ltx::Header::parse(&first)?;
         let filename = ltx_file_path(&self.path, level as u32, min_txid, max_txid);
         tokio::fs::create_dir_all(ltx_level_dir(&self.path, level as u32)).await?;
@@ -146,7 +148,7 @@ impl ReplicaClient for FileReplicaClient {
         drop(first);
         while offset < size {
             let (next_file, bytes, _) =
-                super::read_upload_chunk(file, &host, offset, 1 << 20).await?;
+                super::read_upload_chunk(object, file, &host, offset, 1 << 20).await?;
             file = next_file;
             output.write_all(&bytes).await?;
             offset += bytes.len() as u64;

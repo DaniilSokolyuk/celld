@@ -28,21 +28,37 @@ pub type Levels = Vec<Vec<FileInfo>>;
 /// Listings of one epoch in flight, for a client that lists each level.
 const LIST_CONCURRENCY: usize = 4;
 
-/// One bounded read from a scratch file, dispatched through its host.
+/// One bounded read from a scratch file, dispatched through its host. It never returns
+/// nothing: a caller that reads on to the size it knows would not come to an end.
+///
+/// An error of the file is an [`Error::Ltx`](crate::Error::Ltx) with the name of the
+/// object, and none of the store is: only this one tells about the disk of the node.
 pub(crate) async fn read_upload_chunk(
+    (level, min_txid, max_txid): (i32, TXID, TXID),
     mut file: crate::host::HostFile,
     host: &crate::LtxHost,
     offset: u64,
     limit: usize,
 ) -> Result<(crate::host::HostFile, Vec<u8>, u64)> {
-    host.run_blocking(move || {
+    host.run_blocking(move || -> std::io::Result<_> {
         let size = file.file_len()?;
         let len = size.saturating_sub(offset).min(limit as u64) as usize;
+        if len == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the file became shorter during its upload",
+            ));
+        }
         let bytes = file.read_exact_at(offset, len)?;
         Ok((file, bytes, size))
     })
     .await
     .map_err(|error| crate::error::Error::Other(error.to_string().into()))?
+    .map_err(|error| {
+        let (min, max) = (min_txid.0, max_txid.0);
+        let error = crate::new_ltx_error("read", "", level, min, max, error.into());
+        crate::Error::Ltx(Box::new(error))
+    })
 }
 
 /// Client for reading and writing LTX files on a replica backend.

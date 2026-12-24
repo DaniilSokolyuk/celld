@@ -643,6 +643,53 @@ fn a_long_drain_goes_in_windows_and_continues_after_a_refused_one() {
     });
 }
 
+/// The file of a large transaction goes up from the disk, by itself, and the bucket
+/// has the bytes that the disk has. The small ones around it are merged as before.
+#[test]
+fn a_large_transaction_goes_up_from_the_disk_between_small_ones() {
+    run(async {
+        let node = Node::start(CELL).await;
+        node.sql("CREATE TABLE b (bytes BLOB);");
+        node.write(1..=2);
+        node.sql("INSERT INTO b VALUES (randomblob(9 << 20));");
+        let large = {
+            let txid = node.capture();
+            let handle = node.handle();
+            let mut replica = handle.replica.lock().unwrap();
+            let db = managed_db_mut(&mut replica).unwrap();
+            // A checkpoint can have added a small one behind it.
+            let files = (1..=txid).map(|txid| {
+                let file = db.read_ltx_file(0, TXID(txid), TXID(txid));
+                (txid, file.unwrap())
+            });
+            files.max_by_key(|(_, bytes)| bytes.len()).unwrap()
+        };
+        assert!(large.1.len() > 9 << 20);
+        node.write(3..=4);
+
+        let before = node.store.l0_puts.load(Ordering::SeqCst);
+        node.store.refuse_l0.store(before + 2, Ordering::SeqCst);
+        assert!(matches!(sync_cell(node.handle()).await, Some(Err(_))));
+        assert!(node.handle().durable_txid.load(Ordering::SeqCst) < large.0);
+        assert!(matches!(sync_cell(node.handle()).await, Some(Ok(()))));
+
+        let objects: Vec<_> = node.store.inner.list(None).try_collect().await.unwrap();
+        let mut found = Vec::new();
+        for object in objects {
+            if object.location.to_string().contains("/0000/") {
+                let read = node.store.inner.get(&object.location).await.unwrap();
+                found.push(read.bytes().await.unwrap().to_vec());
+            }
+        }
+        assert_eq!(found.iter().filter(|bytes| **bytes == large.1).count(), 1);
+        assert_eq!(
+            found.iter().filter(|bytes| bytes.len() > 1 << 20).count(),
+            1
+        );
+        assert_eq!(node.hand_off().await, values(4));
+    });
+}
+
 /// Rows for three windows, and the drain of them, held in its first upload.
 async fn held_in_the_first_window() -> (Node, u64, asyncrt::TaskHandle<Drained>) {
     let node = Node::start(CELL).await;
