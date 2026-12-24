@@ -115,6 +115,9 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
         }
         return peer_response(denied);
     }
+    if refuses() {
+        return old_route();
+    }
     let headers = request.headers();
     if headers
         .get(VERSION_HEADER)
@@ -193,6 +196,93 @@ impl Drop for Answering {
     }
 }
 
+/// How far a stop is with the tunnels of the peers.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Leaving {
+    No,
+    /// The objects have gone. A call gets the answer that its route is old, and its
+    /// tunnel is not used again.
+    Refuses,
+    /// The process is about to exit.
+    Closes,
+}
+
+static LEAVING: std::sync::LazyLock<watch::Sender<Leaving>> =
+    std::sync::LazyLock::new(|| watch::channel(Leaving::No).0);
+/// The tunnels that peers hold to this node.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The objects of this node have gone to other nodes, so no call can run here.
+pub(crate) fn refuse_calls() {
+    LEAVING.send_if_modified(|leaving| {
+        let first = *leaving == Leaving::No;
+        if first {
+            *leaving = Leaving::Refuses;
+        }
+        first
+    });
+}
+
+fn refuses() -> bool {
+    *LEAVING.borrow() >= Leaving::Refuses
+}
+
+/// Answer the last calls and close the tunnels. An exit alone would cut a call that has
+/// just come, and its node could not tell whether it ran.
+pub(crate) async fn close() {
+    answers_gone().await;
+    LEAVING.send_replace(Leaving::Closes);
+    while OPEN.load(Ordering::SeqCst) > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+fn old_route() -> HttpReply {
+    let mut old = response(StatusCode::CONFLICT, "stale route");
+    old.headers_mut().insert(
+        hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+        hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+    );
+    old.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    peer_response(old)
+}
+
+/// Serve the calls of one tunnel until the peer or a stop closes it.
+async fn serve<S>(upgraded: hyper::upgrade::Upgraded, service: S)
+where
+    S: hyper::service::Service<Request<Incoming>, Response = HttpReply, Error = Infallible>,
+    S::Future: Send + 'static,
+    S: Send + 'static,
+{
+    OPEN.fetch_add(1, Ordering::SeqCst);
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            OPEN.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _open = Open;
+    let connection = hyper::server::conn::http1::Builder::new()
+        .serve_connection(upgraded, service)
+        .with_upgrades();
+    tokio::pin!(connection);
+    let mut leaving = LEAVING.subscribe();
+    let closes = async {
+        let _ = leaving
+            .wait_for(|leaving| *leaving == Leaving::Closes)
+            .await;
+    };
+    celld::asyncrt::select! {
+        _ = &mut connection => return,
+        () = closes => {}
+    }
+    connection.as_mut().graceful_shutdown();
+    let _ = connection.await;
+}
+
 /// Wait until no peer waits for an answer of this node.
 pub(crate) async fn answers_gone() {
     while ANSWERING.load(Ordering::SeqCst) > 0 {
@@ -242,6 +332,9 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
         let app = app.clone();
         let answering = Answering::start();
         let call = async move {
+            if refuses() {
+                return Ok::<_, Infallible>(old_route());
+            }
             let Some(scope) = inner
                 .headers()
                 .get(SCOPE_HEADER)
@@ -374,10 +467,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
         };
         async move { call.await.map(|reply| answering.until_written(reply)) }
     });
-    let _ = hyper::server::conn::http1::Builder::new()
-        .serve_connection(upgraded, service)
-        .with_upgrades()
-        .await;
+    serve(upgraded, service).await;
 }
 
 type TunnelSender = hyper::client::conn::http1::SendRequest<TunnelBody>;
@@ -734,6 +824,9 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
         let app = app.clone();
         let answering = Answering::start();
         let call = async move {
+            if refuses() {
+                return Ok::<_, Infallible>(old_route());
+            }
             let Some(scope) = inner
                 .headers()
                 .get(SCOPE_HEADER)
@@ -779,9 +872,7 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
         };
         async move { call.await.map(|reply| answering.until_written(reply)) }
     });
-    let _ = hyper::server::conn::http1::Builder::new()
-        .serve_connection(upgraded, service)
-        .await;
+    serve(upgraded, service).await;
 }
 
 /// Node A: one RPC through the pooled rpc tunnel.

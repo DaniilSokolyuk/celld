@@ -6041,6 +6041,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             };
             // The token paces the handoffs. The cells of this node are gone or stay, and
             // neither its last clients nor the recovery below move one.
+            if core_drained && shutdown_mode == ShutdownMode::Handoff {
+                peer_tunnel::refuse_calls();
+            }
             if core_drained || given_up {
                 if let Some(release) = release_drain_token(drain_token_hold.take()) {
                     drain_token_release = Some(release);
@@ -6452,6 +6455,17 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         tokio::time::timeout(LAST_REFUSAL_GRACE, refusing),
     )
     .await;
+    let closed = before_process_deadline(
+        process_deadline,
+        tokio::time::timeout(LAST_REFUSAL_GRACE, peer_tunnel::close()),
+    )
+    .await;
+    if !matches!(closed, Some(Ok(()))) {
+        tracing::warn!(
+            event = "shutdown_tunnels_cut",
+            "peers still held tunnels at the exit; they cannot tell whether their last calls ran"
+        );
+    }
     // Exit without unwinding. Returning from here drops the tokio runtime
     // and the V8 platform underneath tasks and isolates that are still
     // alive -- on a deadline-cut drain that teardown segfaults (status 139
