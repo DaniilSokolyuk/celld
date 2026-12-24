@@ -19,7 +19,7 @@ is their S3. It needs Docker, Python and celld binaries, and nothing else:
 
 The first binary makes the databases, once, and all of them read the same ones: a new version meets
 what an old one has written. They and the results are in $SPEED_DIR (~/celld-speed).
-Containers are called $SPEED_PREFIX-* (celld-speed).
+Containers are called $SPEED_PREFIX-* (celld-speed). $SPEED_LOG is their RUST_LOG (info).
 
 Requests are sent at a fixed rate. A request that could not be sent because the one before it
 hung counts with the time it had to wait, so a silence is in the percentiles.
@@ -279,7 +279,7 @@ def call(ip, path, timeout=20, method="GET", body=None, port=8080):
     try: c.request(method, path, body); r = c.getresponse(); return r.status, r.read()
     except (OSError, http.client.HTTPException) as e: return 0, repr(e).encode()
     finally: c.close()
-AWS = ["-e", "AWS_ACCESS_KEY_ID=id", "-e", "AWS_SECRET_ACCESS_KEY=secret", "-e", "AWS_REGION=us-east-1", "-e", "CELLD_WATCH=/data", "-e", "RUST_LOG=info"]
+AWS = ["-e", "AWS_ACCESS_KEY_ID=id", "-e", "AWS_SECRET_ACCESS_KEY=secret", "-e", "AWS_REGION=us-east-1", "-e", "CELLD_WATCH=/data", "-e", "RUST_LOG=" + os.environ.get("SPEED_LOG", "info")]
 class Node:
     count = 0
     def __init__(self, binary, cpu=None, mem=None, env={}):
