@@ -42,6 +42,16 @@ const INDEX_LEN_FIELD: u64 = 8;
 /// point lookup, whose interior pages sit in runs it will not read.
 pub const READAHEAD_BYTES: u64 = 1024 * 1024;
 
+/// What one read of the background fill covers of an object at most, as it is
+/// stored, and decoded.
+const FILL_PART_BYTES: u64 = 1024 * 1024;
+const FILL_PART_DECODED_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Pages of the past, or pages that the file has, lie between those that the fill
+/// wants. Up to this many bytes of them are read along: they cost less time than
+/// one more request.
+const FILL_GAP_BYTES: u64 = 64 * 1024;
+
 /// Object page indexes fetched at once while building a map: a whale's plan
 /// of ~200 objects in a few rounds. Each holds a tail fetch at most.
 const INDEX_FETCH_CONCURRENCY: usize = 32;
@@ -291,6 +301,71 @@ impl PageMap {
     }
 }
 
+/// The background fill reads the objects from their beginning to their end, and not
+/// the tree: nobody waits for one of its pages, so it can take them as they lie.
+impl PageMap {
+    /// The pages of the cut in the order in which the objects have them. The newest
+    /// objects come first, because what was written last is often read next, and so
+    /// are the interior pages, which every write touches.
+    fn by_object(&self) -> Vec<u32> {
+        let located = (1..=self.commit).filter(|pgno| self.locate(*pgno).is_some());
+        let mut pages: Vec<u32> = located.collect();
+        pages.sort_unstable_by_key(|pgno| {
+            let page = self.pages[*pgno as usize - 1];
+            (std::cmp::Reverse(page.object), page.offset)
+        });
+        pages
+    }
+
+    /// How many of `pages`, which are in the order of [`Self::by_object`], one read
+    /// brings.
+    fn part(&self, pages: &[u32]) -> usize {
+        let Some(first) = pages.first().and_then(|pgno| self.locate(*pgno)) else {
+            return 0;
+        };
+        let end = |page: PageLocator| page.offset.saturating_add(u64::from(page.size));
+        let most = (FILL_PART_DECODED_BYTES / u64::from(self.page_size)).max(1) as usize;
+        let mut last = first;
+        let more = pages[1..].iter().take(most - 1).take_while(|pgno| {
+            let Some(next) = self.locate(**pgno) else {
+                return false;
+            };
+            let joins = next.object == first.object
+                && next.offset >= end(last)
+                && next.offset - end(last) <= FILL_GAP_BYTES
+                && end(next) - first.offset <= FILL_PART_BYTES;
+            last = next;
+            joins
+        });
+        1 + more.count()
+    }
+
+    /// Reads the pages of one [`Self::part`].
+    fn read_part(&self, reader: &dyn RangeReader, pages: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
+        let located = |pgno: &u32| self.locate(*pgno).ok_or(Error::LTXCorrupted);
+        let (Some(first), Some(last)) = (pages.first(), pages.last()) else {
+            return Ok(Vec::new());
+        };
+        let (first, last) = (located(first)?, located(last)?);
+        let len = (last.offset.checked_add(u64::from(last.size)))
+            .and_then(|end| end.checked_sub(first.offset))
+            .ok_or(Error::LTXCorrupted)?;
+        let info = &self.objects[first.object as usize];
+        let bytes = reader.read_range(info, first.offset, len)?;
+        let page = |pgno: &u32| {
+            let page = located(pgno)?;
+            let at = (page.offset - first.offset) as usize;
+            let frame = bytes.get(at..at + page.size as usize);
+            let frame = frame.ok_or(Error::LTXCorrupted)?;
+            Ok((
+                *pgno,
+                decode_page_frame_of(frame, self.page_size as usize, *pgno)?,
+            ))
+        };
+        pages.iter().map(page).collect()
+    }
+}
+
 /// A blocking ranged read of one replica object: the fault path's I/O.
 ///
 /// SQLite's `xRead` is synchronous and runs on whichever thread entered the
@@ -404,7 +479,7 @@ pub struct PageSource {
     /// fetches it alone, and a fault that continues along the tree looks
     /// ahead (see [`PageSource::read_run_blocking`]).
     scan: Mutex<Scan>,
-    /// Faults served: every `read_run_blocking`, foreground or hydration.
+    /// Faults served: every `read_run_blocking`. The fill has none.
     faults: std::sync::atomic::AtomicU64,
 }
 
@@ -438,6 +513,22 @@ impl PageSource {
     /// to `page_size * commit`.
     pub fn commit(&self) -> u32 {
         self.map.commit
+    }
+
+    /// See [`PageMap::by_object`].
+    pub fn by_object(&self) -> Vec<u32> {
+        self.map.by_object()
+    }
+
+    /// See [`PageMap::part`].
+    pub fn part(&self, pages: &[u32]) -> usize {
+        self.map.part(pages)
+    }
+
+    /// Reads one part on the calling thread. It leaves the tree alone that the
+    /// faults of the requests follow.
+    pub fn read_part_blocking(&self, pages: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
+        self.map.read_part(&*self.reader, pages)
     }
 
     /// Reads `pgno`'s run on the calling thread ([`PageMap::read_run_sync`]),
