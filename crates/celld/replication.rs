@@ -225,9 +225,10 @@ fn is_snapshot(path: &std::path::Path) -> bool {
 pub(crate) struct PreservedCache {
     filesystem: Arc<dyn celld_ltx::FileSystem>,
     entries: std::collections::BTreeMap<PathBuf, celld_logic::cache::CacheEntry>,
-    /// Where the chain of a snapshot ends, for those whose close proved it. Only
-    /// this process knows it: see [`crate::chain_end`].
-    ends: std::collections::BTreeMap<PathBuf, crate::chain_end::ChainEnd>,
+    /// What each close of this process left, and where the chain of the snapshot ends
+    /// if the close proved it: see [`crate::chain_end`]. A rebuild of the index takes
+    /// what is on the disk by then, so it does not change this.
+    left: std::collections::BTreeMap<PathBuf, Left>,
     bytes: u64,
     /// Prunes served since the index was last rebuilt from the filesystem.
     /// `None` until the first adoption or while a failed mutation requires a
@@ -243,12 +244,24 @@ pub(crate) struct PreservedCache {
 /// re-read periodically. At the 60 s prune period this is hourly.
 const RESYNC_EVERY: u32 = 60;
 
+struct Left {
+    file: celld_logic::cache::CacheEntry,
+    end: Option<crate::chain_end::ChainEnd>,
+}
+
+fn cache_entry(meta: &celld_ltx::HostMetadata) -> celld_logic::cache::CacheEntry {
+    celld_logic::cache::CacheEntry {
+        last_used_ms: meta.modified_unix_millis,
+        bytes: meta.len,
+    }
+}
+
 impl PreservedCache {
     pub(crate) fn new(filesystem: Arc<dyn celld_ltx::FileSystem>) -> Self {
         Self {
             filesystem,
             entries: std::collections::BTreeMap::new(),
-            ends: std::collections::BTreeMap::new(),
+            left: std::collections::BTreeMap::new(),
             bytes: 0,
             since_resync: None,
         }
@@ -264,7 +277,7 @@ impl PreservedCache {
         path: PathBuf,
         end: Option<crate::chain_end::ChainEnd>,
     ) -> std::io::Result<()> {
-        self.ends.remove(&path);
+        self.left.remove(&path);
         let meta = match self.filesystem.metadata(&path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -283,13 +296,8 @@ impl PreservedCache {
                 return Err(error);
             }
         };
-        let entry = celld_logic::cache::CacheEntry {
-            last_used_ms: meta.modified_unix_millis,
-            bytes: meta.len,
-        };
-        if let Some(end) = end {
-            self.ends.insert(path.clone(), end);
-        }
+        let entry = cache_entry(&meta);
+        self.left.insert(path.clone(), Left { file: entry, end });
         if let Some(previous) = self.entries.insert(path, entry) {
             self.bytes = self.bytes.saturating_sub(previous.bytes);
         }
@@ -299,20 +307,26 @@ impl PreservedCache {
 
     /// Drop a snapshot that has been consumed or deleted.
     pub(crate) fn forget(&mut self, path: &std::path::Path) {
-        self.ends.remove(path);
+        self.left.remove(path);
         if let Some(entry) = self.entries.remove(path) {
             self.bytes = self.bytes.saturating_sub(entry.bytes);
         }
     }
 
+    /// Whether a close of this process left another file at the path than the one that
+    /// is there. Of what an earlier process left nothing is known.
+    pub(crate) fn changed(&self, path: &std::path::Path) -> bool {
+        self.left.get(path).is_some_and(|left| {
+            let now = self.filesystem.metadata(path);
+            !now.is_ok_and(|now| cache_entry(&now) == left.file)
+        })
+    }
+
     /// Where the chain of a snapshot ends. `None` when no close of this process
     /// proved it, or when the file is not the one that this close left.
     pub(crate) fn end(&self, path: &std::path::Path) -> Option<crate::chain_end::ChainEnd> {
-        let end = self.ends.get(path)?;
-        let entry = self.entries.get(path)?;
-        let now = self.filesystem.metadata(path).ok()?;
-        (now.len == entry.bytes && now.modified_unix_millis == entry.last_used_ms)
-            .then(|| end.clone())
+        let end = self.left.get(path)?.end.clone()?;
+        (!self.changed(path)).then_some(end)
     }
 
     /// Bring the cache under `max_bytes`, returning (kept, evicted, bytes).
@@ -471,18 +485,12 @@ impl PreservedCache {
                     }
                     Err(error) => return Err(error),
                 };
-                let entry = celld_logic::cache::CacheEntry {
-                    last_used_ms: meta.modified_unix_millis,
-                    bytes: meta.len,
-                };
+                let entry = cache_entry(&meta);
                 bytes = bytes.saturating_add(entry.bytes);
                 entries.insert(path, entry);
             }
         }
-        // A file that is not the one the close left has lost its proof.
-        let known = &self.entries;
-        self.ends
-            .retain(|path, _| entries.contains_key(path) && entries.get(path) == known.get(path));
+        self.left.retain(|path, _| entries.contains_key(path));
         self.entries = entries;
         self.bytes = bytes;
         self.since_resync = Some(0);
