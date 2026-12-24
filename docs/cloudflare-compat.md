@@ -158,6 +158,8 @@ The `tail` and `email` handlers are unavailable.
   `wss:` follows `HTTPS_PROXY` and `ws:` follows `HTTP_PROXY`. Both go through a
   `CONNECT` tunnel, so the proxy must permit `CONNECT` to the destination port.
   See [TCP sockets](#tcp-sockets) for the limits.
+- `serializeAttachment()` has no limit of size. Cloudflare throws above 16,384
+  bytes, and a Worker that is to run there too must stay below it.
 - `acceptWebSocket()` throws above 90 percent of the V8 heap limit.
 - A response with a WebSocket to a request without `Upgrade: websocket` fails,
   as in workerd. A Durable Object's `stub.fetch()` call then rejects, and an

@@ -2982,6 +2982,8 @@ class DurableObjectState {
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
     __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
+    ws._keepsAttachment = true;
+    ws._storeAttachment();
     __sockets.set(ws._id, ws);
   }
   _socket(id) {
@@ -10633,7 +10635,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     this._bound = false;
     this._pendingClose = null;
     this._id = outbound ? __ws_alloc() : Number(id);
-    this._attachment = undefined;
+    // The serialized bytes, or null. As in workerd, each end of a pair has its
+    // own, and only `acceptWebSocket()` gives them to the host.
+    this._attachment = null;
+    this._keepsAttachment = false;
     this._target = null;
     this._accepted = false;
     this._hibernatable = false;
@@ -10934,11 +10939,20 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   serializeAttachment(value) {
     // Structured clone, not JSON: Cloudflare accepts anything cloneable
-    // here, so a Date must come back a Date and a Map a Map.
-    this._attachment = value;
-    __ws_attachment_set(this._id, __sc_encode(value));
+    // here, so a Date must come back a Date and a Map a Map. The bytes are a
+    // copy: what the caller does to the value later is not in them.
+    this._attachment = __sc_encode(value);
+    this._storeAttachment();
   }
-  deserializeAttachment() { return this._attachment; }
+  deserializeAttachment() {
+    return this._attachment === null ? null : __sc_decode(this._attachment);
+  }
+  // Both ends of a pair share the host's id, so the end that the object did
+  // not accept must not write here. Before the accept the host has no entry.
+  _storeAttachment() {
+    if (this._keepsAttachment && this._attachment !== null)
+      __ws_attachment_set(this._id, this._attachment);
+  }
   _dispatchMessage(data) {
     const early = this._beforeAccept;
     if (early) {
@@ -11001,13 +11015,8 @@ const __socketFromRow = __celld.__socketFromRow = (row) => {
   }
   ws._tags = row.tags || [];
   ws._hibernatable = true;
-  if (row.attachment != null) {
-    try {
-      ws._attachment = __sc_decode(new Uint8Array(row.attachment));
-    } catch {
-      ws._attachment = undefined;
-    }
-  }
+  ws._keepsAttachment = true;
+  if (row.attachment != null) ws._attachment = new Uint8Array(row.attachment);
   return ws;
 };
 // Workerd's api::WebSocketRequestResponsePair (websocket.h): an immutable

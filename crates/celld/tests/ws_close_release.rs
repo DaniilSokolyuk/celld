@@ -48,6 +48,9 @@ export class Room {
     } else {
       this.state.acceptWebSocket(server);
       server.serializeAttachment({ blob: "a".repeat(256 * 1024) });
+      // The attachment is bytes outside the V8 heap. This is as much inside
+      // it, so that a socket that stays still fills the heap.
+      server.ballast = Array.from({ length: 32 * 1024 }, (_, i) => i + 0.5);
     }
     return new Response(null, { status: 101, webSocket: client });
   }
