@@ -1313,6 +1313,10 @@ const KEY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHA
     .remove(b'~')
     .remove(b'/');
 
+/// How long a fault goes on trying while the bucket fails. The object and its
+/// neighbours in the Worker wait for it.
+const FAULT_RETRIES: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// One ranged read's budget on the fault path (see the agent below).
 const FAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1436,10 +1440,16 @@ impl S3RangeReader {
                 .limit(8192)
                 .read_to_string()
                 .unwrap_or_default();
-            // Not transient: the retry below is for transport errors only.
-            return Err(Error::Other(
-                format!("paged get: {status} for range {offset}+{len} of {url}: {detail}").into(),
-            ));
+            let error = format!("paged get: {status} for range {offset}+{len} of {url}: {detail}");
+            // The bucket is busy or has a fault of its own, which passes. Any other
+            // status is an answer.
+            let passes = status.is_server_error()
+                || status == http::StatusCode::TOO_MANY_REQUESTS
+                || status == http::StatusCode::REQUEST_TIMEOUT;
+            return Err(match passes {
+                true => Error::Io(std::io::Error::other(error)),
+                false => Error::Other(error.into()),
+            });
         }
         let body = response
             .body_mut()
@@ -1473,8 +1483,11 @@ impl RangeReader for S3RangeReader {
         let key = format!("{}/{:04x}/{filename}", self.prefix, info.level);
         let key = percent_encoding::utf8_percent_encode(&key, KEY_ENCODE_SET);
         let url = format!("{}/{key}", self.base);
-        // A transport hiccup on a 4KiB read is cheap to retry; a status
-        // failure is not transient and returns at once.
+        // The error of a page is an I/O error of the request's statement, so a
+        // short break of the bucket is waited out here. The first repeat comes at
+        // once: a connection that the bucket had closed meanwhile looks like this.
+        let started = std::time::Instant::now();
+        let mut pause = std::time::Duration::ZERO;
         let mut attempt = 0;
         let mut refreshed = false;
         loop {
@@ -1490,9 +1503,10 @@ impl RangeReader for S3RangeReader {
                         None => return Err(Error::Forbidden),
                     }
                 }
-                Err(error) if attempt < 1 && matches!(error, Error::Io(_)) => {
+                Err(Error::Io(_)) if attempt < 1 || started.elapsed() + pause <= FAULT_RETRIES => {
                     attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).max(std::time::Duration::from_millis(50));
                 }
                 Err(error) => return Err(error),
             }
