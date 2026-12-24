@@ -340,33 +340,68 @@ fn silent_server_fails_the_object_request_during_shutdown() {
     run(stop_during_open("/object", false));
 }
 
-/// One request holds the drain open while another one completes an upgrade.
-/// The accepted socket must work before the drain ends.
+struct AcceptedSocket {
+    client: ws_client::Connection,
+    held: JoinHandle<reqwest::Result<(u16, String)>>,
+    owner: Node,
+    _peer: Node,
+    _root: tempfile::TempDir,
+}
+
+/// The owner stops while a client opens a socket to its object, which waits for the
+/// server. `held` is a request that the server never lets end.
+async fn socket_accepted_during_shutdown(held: &str) -> AcceptedSocket {
+    let root = tempfile::tempdir().unwrap();
+    let (owner, peer) = nodes(root.path()).await;
+    let (mut silent, mut server) = (EchoServer::start().await, EchoServer::start().await);
+    let held = tokio::spawn(get(format!(
+        "http://{}{held}?at={}",
+        owner.address, silent.address
+    )));
+    silent.accepted.recv().await.unwrap();
+    let url = format!("ws://{}/accept?at={}", owner.address, server.address);
+    let client = tokio::spawn(async move { ws_client::connect(&url, Default::default()).await });
+    server.accepted.recv().await.unwrap();
+
+    owner.terminate().await;
+    server.release.send(true).unwrap();
+    let client = client.await.unwrap();
+    let client = client.unwrap_or_else(|error| panic!("{error}"));
+    AcceptedSocket {
+        client,
+        held,
+        owner,
+        _peer: peer,
+        _root: root,
+    }
+}
+
+/// The object has another request that runs, so it stays, and so does its socket.
 #[test]
 fn accepted_socket_carries_messages_during_shutdown() {
     run(async {
-        let root = tempfile::tempdir().unwrap();
-        let (owner, _peer) = nodes(root.path()).await;
-        let (mut silent, mut server) = (EchoServer::start().await, EchoServer::start().await);
-        let held = tokio::spawn(get(format!(
-            "http://{}/worker?at={}",
-            owner.address, silent.address
-        )));
-        silent.accepted.recv().await.unwrap();
-        let url = format!("ws://{}/accept?at={}", owner.address, server.address);
-        let client =
-            tokio::spawn(async move { ws_client::connect(&url, Default::default()).await });
-        server.accepted.recv().await.unwrap();
-
-        owner.terminate().await;
-        server.release.send(true).unwrap();
-        let mut client = client
-            .await
-            .unwrap()
-            .unwrap_or_else(|error| panic!("{error}"));
+        let mut accepted = socket_accepted_during_shutdown("/object").await;
+        let client = &mut accepted.client;
         let ping = Frame::text(b"ping".to_vec().into());
         client.socket.write_frame(ping).await.unwrap();
         assert_eq!(&*client.socket.read_frame().await.unwrap().payload, b"ping");
-        assert!(!held.is_finished(), "the drain ended before the reply");
+        assert!(
+            !accepted.held.is_finished(),
+            "the drain ended before the reply"
+        );
+    });
+}
+
+/// The request that holds the node does not use the object, which leaves at once. Its
+/// socket hears that the service restarts, and does not just break.
+#[test]
+fn accepted_socket_of_an_object_that_leaves_is_closed_cleanly() {
+    run(async {
+        let mut accepted = socket_accepted_during_shutdown("/worker").await;
+        let frame = accepted.client.socket.read_frame().await;
+        let log = accepted.owner.log.lock().unwrap().clone();
+        let frame = frame.unwrap_or_else(|error| panic!("{error}\n{log}"));
+        assert_eq!(frame.opcode, OpCode::Close);
+        assert_eq!(frame.payload[..2], 1012_u16.to_be_bytes());
     });
 }

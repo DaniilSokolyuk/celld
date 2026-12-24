@@ -576,6 +576,8 @@ pub struct FacetSocket {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct WsRegistry {
+    /// The closes of sockets whose cell has gone before their client was attached.
+    farewells: std::collections::BTreeMap<u64, WsOut>,
     pub(crate) outputs: HashMap<u64, WsSender>,
     pub metadata: HashMap<u64, WsMeta>,
     pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
@@ -587,13 +589,24 @@ impl WsRegistry {
             for pending in meta.pending.drain(..) {
                 tx.send(pending);
             }
+        } else if let Some(farewell) = self.farewells.remove(&id) {
+            tx.send(farewell);
         }
         self.outputs.insert(id, tx);
     }
 
     fn unregister(&mut self, id: u64) -> Option<WsMeta> {
-        self.outputs.remove(&id);
-        let meta = self.metadata.remove(&id)?;
+        let attached = self.outputs.remove(&id).is_some();
+        let mut meta = self.metadata.remove(&id)?;
+        let last = meta.pending.pop();
+        if let Some(farewell) = last.filter(|out| !attached && matches!(out, WsOut::Close(..))) {
+            // The 101 can still be on its way. Its client would see the connection
+            // break. A client that never comes leaves its entry behind.
+            self.farewells.insert(id, farewell);
+            if self.farewells.len() > MAX_FAREWELLS {
+                self.farewells.pop_first();
+            }
+        }
         for releases in meta.holders.iter().filter_map(std::sync::Weak::upgrade) {
             releases.0.lock().unwrap().push(id);
         }
@@ -615,6 +628,8 @@ impl WsRegistry {
         }
     }
 }
+const MAX_FAREWELLS: usize = 1024;
+
 /// Every piece of one instance's WebSocket state.
 ///
 /// A socket's id is allocated by `next_id` here, so an id identifies a socket
