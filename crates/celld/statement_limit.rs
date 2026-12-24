@@ -60,6 +60,7 @@ impl Drop for Limited {
 /// by then, or are part of the open transaction, and an error would say that they
 /// are not. Such a statement is no longer busy.
 fn check() -> bool {
+    crate::long_turn::passes();
     let expired = DEADLINE.get().is_some_and(|(statement, deadline)| {
         // SAFETY: the statement lives while its limit does, and this reads one
         // field of it.

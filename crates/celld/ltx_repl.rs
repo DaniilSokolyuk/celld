@@ -843,6 +843,21 @@ struct RemoteRestoreTiming {
     paged: bool,
 }
 
+/// Reads the pages of a cell for its turns. A read waits for the bucket, so the
+/// turn does not hold a worker of Tokio during it.
+struct ReaderOfTurns(celld_ltx::paged::EpochChainReader);
+
+impl celld_ltx::paged::RangeReader for ReaderOfTurns {
+    fn read_range(
+        &self,
+        info: &celld_ltx::FileInfo,
+        offset: u64,
+        len: u64,
+    ) -> celld_ltx::Result<Vec<u8>> {
+        crate::long_turn::wait(|| self.0.read_range(info, offset, len))
+    }
+}
+
 /// A paged VFS registration that unregisters itself unless the activation
 /// reaches its handle: every failure after the registration (the managed
 /// db's open, the seed, the marker's upload, admission) otherwise leaked a
@@ -2907,6 +2922,7 @@ impl LtxRepl {
                     }));
                     joinable = Some(plan.clone());
                     let reader = celld_ltx::paged::EpochChainReader::new(readers);
+                    let reader = ReaderOfTurns(reader);
                     let source = celld_ltx::paged::PageSource::new(map, Box::new(reader));
                     let name = celld_ltx::paged_vfs::next_registration_name();
                     celld_ltx::paged_vfs::register_paged_vfs(

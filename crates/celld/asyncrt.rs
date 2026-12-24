@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -242,6 +242,23 @@ pub(crate) fn in_place<T>(operation: impl FnOnce() -> T) -> T {
         tokio::runtime::RuntimeFlavor::CurrentThread => operation(),
         _ => tokio::task::block_in_place(operation),
     }
+}
+
+/// Whether this thread is a worker of Tokio. After [`in_place`] another thread can
+/// have become the worker instead. A worker keeps the waker of a task that yields
+/// for later, and any other thread wakes it at once.
+pub(crate) fn holds_a_worker() -> bool {
+    struct Woken(AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = std::task::Waker::from(woken.clone());
+    let yielded = std::pin::pin!(tokio::task::yield_now());
+    let _ = yielded.poll(&mut Context::from_waker(&waker));
+    !woken.0.load(Ordering::Relaxed)
 }
 
 /// Let the tasks run that this task has woken.
