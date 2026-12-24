@@ -4900,9 +4900,13 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
                 .last_sync_ms
                 .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
             handle.ready.notify_waiters();
-            // Text only: an I/O error from the store says nothing about the
-            // cell's own files, and `is_device_failure` reads the chain.
-            return Some(Err(anyhow!("ltx upload: {error}")));
+            return Some(Err(match error {
+                // The cell's own file, which a large transaction is read from.
+                celld_ltx::Error::Ltx(_) => anyhow::Error::new(error).context("ltx upload"),
+                // Text only: an I/O error from the store says nothing about the
+                // cell's own files, and `is_device_failure` reads the chain.
+                error => anyhow!("ltx upload: {error}"),
+            }));
         }
         // Advance the replica's uploaded watermark.
         // A close can win after staging, so credit only a still-open replica.
@@ -4946,8 +4950,8 @@ struct DrainWindow {
 enum DrainFiles {
     /// Small files, each with its transaction, in order.
     Small(Vec<(u64, Vec<u8>)>),
-    /// The open file of one large transaction.
-    Large(u64, HostFile),
+    /// The open file of one large transaction, and its length.
+    Large(u64, HostFile, u64),
 }
 
 impl DrainWindow {
@@ -4955,7 +4959,7 @@ impl DrainWindow {
     fn last(&self) -> Option<u64> {
         match &self.files {
             DrainFiles::Small(files) => files.last().map(|(txid, _)| *txid),
-            DrainFiles::Large(txid, _) => Some(*txid),
+            DrainFiles::Large(txid, ..) => Some(*txid),
         }
     }
 }
@@ -4980,13 +4984,13 @@ fn read_drain_window(
             .open_ltx_file(0, TXID(txid), TXID(txid))
             .and_then(|(mut file, length)| {
                 if length >= DRAIN_LARGE_BYTES as u64 {
-                    return Ok((Some(file), Vec::new()));
+                    return Ok((Some((file, length)), Vec::new()));
                 }
                 Ok((None, file.read_exact_at(0, length as usize)?))
             });
         match read {
-            Ok((Some(large), _)) if files.is_empty() => {
-                return Some(Ok(window(DrainFiles::Large(txid, large))));
+            Ok((Some((large, length)), _)) if files.is_empty() => {
+                return Some(Ok(window(DrainFiles::Large(txid, large, length))));
             }
             // The next window has it.
             Ok((Some(_), _)) => break,
@@ -5038,8 +5042,7 @@ async fn upload_drain_window(
     let _ = captured;
     let DrainWindow { files, host } = window;
     let uploads: Vec<(u64, u64, DrainObject)> = match files {
-        DrainFiles::Large(txid, mut file) => {
-            let length = file.file_len()?;
+        DrainFiles::Large(txid, file, length) => {
             vec![(txid, txid, DrainObject::File(file, length))]
         }
         DrainFiles::Small(files) => match LtxRepl::merge_l0_rows(&files) {

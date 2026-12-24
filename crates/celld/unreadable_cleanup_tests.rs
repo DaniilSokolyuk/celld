@@ -9,9 +9,10 @@ use crate::facet_streams::FacetStreams;
 use crate::ltx_replication::Replication;
 use crate::replication::DatabaseUnreadable;
 use crate::runtime::{RuntimeManager, StopMode};
-use celld_ltx::{DirectFileSystem, FileSystem, HostDirEntry, HostFile, HostMetadata};
+use celld_ltx::{DirectFileSystem, FileSystem, HostDirEntry, HostFile, HostFileIo, HostMetadata};
 use std::future::Future;
 use std::io;
+use std::sync::atomic::AtomicI32;
 
 const ROOT: &str = "Room:a";
 const EPOCH: u64 = 1;
@@ -25,6 +26,28 @@ fn run(test: impl Future<Output = ()>) {
 struct Disk {
     direct: DirectFileSystem,
     fault: Mutex<Option<(PathBuf, i32)>>,
+    /// Reads of a transaction file fail with this error, and not its open.
+    reads: Arc<AtomicI32>,
+}
+
+struct TransactionFile(HostFile, Arc<AtomicI32>);
+
+impl HostFileIo for TransactionFile {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all(bytes)
+    }
+    fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        match self.1.load(Ordering::SeqCst) {
+            0 => self.0.read_exact_at(offset, len),
+            code => Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+    fn file_len(&mut self) -> io::Result<u64> {
+        self.0.file_len()
+    }
 }
 
 impl Disk {
@@ -55,7 +78,12 @@ impl FileSystem for Disk {
     }
     fn open(&self, path: &Path) -> io::Result<HostFile> {
         self.check(path)?;
-        self.direct.open(path)
+        let file = self.direct.open(path)?;
+        if path.extension().is_some_and(|extension| extension == "ltx") {
+            let reads = self.reads.clone();
+            return Ok(HostFile::from_io(TransactionFile(file, reads)));
+        }
+        Ok(file)
     }
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.check(path)?;
@@ -269,5 +297,38 @@ fn an_unreadable_facet_ends_the_cleanup_and_the_reset_discards_it() {
 
         node.stop(StopMode::Discard).await.unwrap();
         assert!(!node.holds(&node.facet));
+    });
+}
+
+/// A large transaction is read while it goes up. What fails then can be the disk, or
+/// the bucket, and only the disk gives the database up.
+#[test]
+fn a_disk_that_fails_during_an_upload_counts_and_a_bucket_does_not() {
+    run(async {
+        for (code, refuse, discards) in [
+            (libc::EIO, false, true),
+            (libc::ENOMEM, false, false),
+            (0, true, false),
+        ] {
+            let node = Node::start().await;
+            rusqlite::Connection::open(node.ltx().db_path(ROOT, EPOCH))
+                .unwrap()
+                .execute_batch("INSERT INTO kept VALUES (randomblob(9000000));")
+                .unwrap();
+            node.disk.reads.store(code, Ordering::SeqCst);
+            if refuse {
+                node.refuse_bucket(true);
+            }
+            let error = node.stop(StopMode::Rebase).await.unwrap_err();
+            assert!(format!("{error:#}").contains("ltx upload"), "{error:#}");
+            assert_eq!(error.is::<DatabaseUnreadable>(), discards, "{error:#}");
+
+            node.disk.reads.store(0, Ordering::SeqCst);
+            if refuse {
+                node.refuse_bucket(false);
+            }
+            node.stop(StopMode::Rebase).await.unwrap();
+            assert!(node.ltx().epoch_replicated(ROOT, EPOCH).await);
+        }
     });
 }
