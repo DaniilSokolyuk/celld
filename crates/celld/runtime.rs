@@ -2425,6 +2425,7 @@ async fn drive_worker(
                 entry.time_out(budget);
                 Vec::new()
             }
+            Wake::InstanceEnded(_) => unreachable!("a stateless event has no instance"),
             Wake::Idle => {
                 entry.stuck();
                 Vec::new()
@@ -2466,6 +2467,8 @@ enum Wake {
     Cancelled { shutdown: bool },
     /// It ran past the handler budget without answering.
     Expired,
+    /// The instance of the object that it ran for has ended.
+    InstanceEnded(String),
     /// Nothing outstanding could ever move it.
     Idle,
     /// A nested Worker entrypoint is pending without native work. Reject that
@@ -2504,6 +2507,9 @@ async fn wake_with_cross_entry_gate(
 
 async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake {
     loop {
+        if let Some(reason) = entry.take_instance_end() {
+            return Wake::InstanceEnded(reason);
+        }
         // An op this event enqueued from inside another event's turn reaches
         // this driver here rather than through `adopt`, because the turn that
         // took it belongs to another entry. See `js::adopt`.
@@ -3649,6 +3655,12 @@ async fn drive_cell_inner(
                     .await;
                 #[cfg(celld_internal_tests)]
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
+                (Vec::new(), Vec::new())
+            }
+            Wake::InstanceEnded(reason) => {
+                // No turn: the database can be closed or be the one of the next instance.
+                entry.end_with_instance(reason);
+                abort_ops(&mut ops, &mut entry);
                 (Vec::new(), Vec::new())
             }
             Wake::Idle => {

@@ -2722,6 +2722,7 @@ class Container {
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;
+    this._serial = __instance_serial(scope);
     this._aborted = false;
     this.storage = new DurableObjectStorage(scope, this);
     this.facets = new DurableObjectFacets(this);
@@ -2933,6 +2934,7 @@ class DurableObjectState {
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
+    __instance_end(this._scope, this._serial, __describeFailure(error));
     // Under a stub-mediated caller (this scope is not the current
     // event) the failure breaks the actor, as Workerd joins it
     // into the on-abort promise; a direct event keeps reset-only
@@ -2951,6 +2953,7 @@ class DurableObjectState {
       ? reason.message
       : String(reason);
     this.facets._abortAll(reason instanceof Error ? reason : new Error(message));
+    __instance_end(this._scope, this._serial, message);
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
@@ -3148,6 +3151,8 @@ __celld.__retireInputGateContext = (context) => {
     __storage_cancel_pending_puts(scope);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
+    const { _serial } = holderRecord.storage._state;
+    __instance_end(scope, _serial, "the cell's critical section ended without releasing");
     for (const record of block.events.values()) {
       record.retired = true;
       record.settleReady();

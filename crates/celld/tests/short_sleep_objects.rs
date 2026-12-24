@@ -53,6 +53,8 @@ const CONFIG: &str = r#"{
 const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+// The objects of a test share an isolate, and so they share this.
+const shared = {};
 
 // A Worker that the object loads. Its work tells another object of its end.
 const LOADED = `
@@ -143,6 +145,27 @@ export class Room extends Base {
       case "interval-fetch":
         setInterval(() => fetch(`${url.origin}/worker?ms=0`).then((reply) => reply.text()), ms);
         break;
+      // Work that only an event of another object resumes.
+      case "park": (async () => {
+        this.add("begin");
+        await new Promise((resolve) => { shared[value] = resolve; });
+        console.log("resumed " + value);
+        for (const [kind, act] of Object.entries({
+          sql: () => this.add("late"),
+          kv: () => this.ctx.storage.put("late", 1),
+          sync: () => this.ctx.storage.transactionSync(() => this.add("late")),
+          alarm: () => this.ctx.storage.setAlarm(Date.now()),
+          socket: () => this.ctx.getWebSockets().forEach((socket) => socket.send("late")),
+        })) {
+          try { await act(); console.log(`late ${kind} of ${value}`); } catch {}
+        }
+        fetch(`${url.origin}/late-${value}/put?value=late`);
+        setTimeout(() => console.log("late timer of " + value), 10);
+      })(); break;
+      case "stop": this.ctx.abort(new Error("stopped by the test"));
+      case "reset":
+        await this.ctx.blockConcurrencyWhile(() => { throw new Error("stopped by the test"); });
+      case "resume": shared[value](); await wait(200); break;
       case "awaited-fetch": await (await fetch(`${url.origin}/worker?ms=${ms}`)).text(); break;
       case "wait-until": this.ctx.waitUntil(this.work(ms)); break;
       case "unawaited": this.work(ms); break;
@@ -564,7 +587,6 @@ fn background_work_keeps_an_object_only_for_its_limit() {
 
 /// A timer that repeats ends with its instance, or keeps the instance awake.
 #[test]
-#[ignore = "defect: the JavaScript of an instance goes on after its sleep"]
 fn a_repeating_timer_does_not_outlive_its_instance() {
     run(async {
         let node = Node::start(&[CUT_WORK]).await;
@@ -592,7 +614,6 @@ fn a_repeating_timer_does_not_outlive_its_instance() {
 /// The timer of an instance that has ended does not wake the object. It would sleep, wake
 /// and sleep again without end, and each wake costs requests to the bucket.
 #[test]
-#[ignore = "defect: the JavaScript of an instance goes on after its sleep"]
 fn a_repeating_fetch_does_not_wake_an_object_that_sleeps() {
     run(async {
         let node = Node::start(&[CUT_WORK]).await;
@@ -646,7 +667,6 @@ fn background_work_of_a_loaded_worker_outlasts_the_sleep_of_its_object() {
 /// The instance that a sleep has ended must not write any more. The next instance
 /// has the same database.
 #[test]
-#[ignore = "defect: the JavaScript of an instance goes on after its sleep"]
 fn an_instance_that_slept_writes_nothing_more() {
     run(async {
         let node = Node::start(&[CUT_WORK]).await;
@@ -678,10 +698,80 @@ fn an_instance_that_slept_writes_nothing_more() {
     });
 }
 
+/// An instance that `ctx.abort()` or a failed critical section ends has no work left
+/// either, and a request that it was still answering hears why.
+#[test]
+fn an_instance_that_was_reset_does_nothing_more() {
+    run(async {
+        let node = Node::start(&[]).await;
+        let node = &node;
+        join_all(["stop", "reset"].map(|end| async move {
+            let first: State = node.json(&format!("{end}/interval?ms=50")).await;
+            let path = format!("{end}/awaited-fetch?ms=5000");
+            let running = node.get(&path);
+            let ended = async {
+                sleep(Duration::from_millis(500)).await;
+                let ended = node.get(&format!("{end}/{end}")).await;
+                assert!(
+                    ended.0 == 500 && ended.1.contains("stopped by the test"),
+                    "{ended:?}"
+                );
+            };
+            let started = Instant::now();
+            let (cut, ()) = tokio::join!(running, ended);
+            assert!(
+                cut.0 == 500 && cut.1.contains("stopped by the test"),
+                "{end}: {cut:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{end}: it went on"
+            );
+            let ticks = || node.logged(&format!("tick of {}", first.me));
+            sleep(Duration::from_millis(300)).await;
+            let before = ticks();
+            assert!(before > 5, "the interval did not run");
+            sleep(Duration::from_millis(1000)).await;
+            assert_eq!(ticks(), before, "{end}: the interval goes on");
+            assert_ne!(node.state(end).await.me, first.me);
+        }))
+        .await;
+    });
+}
+
+/// The same for code that an event of another object resumes, while the next instance is
+/// there: it does not write, and neither calls nor sends anything.
+#[test]
+fn code_of_an_instance_that_slept_does_nothing_more() {
+    run(async {
+        let node = Node::start(&[CUT_WORK]).await;
+        let node = &node;
+        join_all((0..ROUNDS).map(|round| async move {
+            let name = format!("parked-{round}");
+            let mut socket = node.socket(&format!("{name}/hibernate?value=1")).await;
+            node.json::<State>(&format!("{name}/park?value={round}"))
+                .await;
+            sleep(Duration::from_millis(3300)).await;
+            let next = node.state(&name).await;
+            assert_eq!(next.births, 2, "the object did not sleep");
+            node.json::<State>(&format!("other-{round}/resume?value={round}"))
+                .await;
+            assert_eq!(node.logged(&format!("resumed {round}")), 1);
+            // Nothing but the answer to this comes on the socket.
+            let heard: Heard = serde_json::from_str(&say(&mut socket, "a").await).unwrap();
+            assert_eq!(heard.me, next.me);
+            assert_eq!(node.state(&name).await.rows, ["begin", "a"]);
+            let called = node.state(&format!("late-{round}")).await;
+            assert!(called.rows.is_empty(), "it called another object");
+        }))
+        .await;
+        assert_eq!(node.logged("INFO cell_console: late "), 0, "{}", node.log());
+    });
+}
+
 /// A transaction that is open when the object falls asleep is kept whole or not at all,
 /// and does not hold up the next instance.
 #[test]
-#[ignore = "defect: the JavaScript of an instance goes on after its sleep"]
 fn a_transaction_that_a_sleep_cuts_leaves_no_part() {
     run(async {
         let node = Node::start(&[CUT_WORK]).await;
