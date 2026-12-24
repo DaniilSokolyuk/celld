@@ -4018,6 +4018,8 @@ const DEFAULT_REBALANCE_BATCH_CELLS: usize = 32;
 /// The walk is O(cached cells), so keep it off the hot maintenance cadence.
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
+const DISK_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn main() -> anyhow::Result<()> {
     celld::env_vars::validate()?;
     // Parse the telemetry group once, before any command or runtime work.
@@ -5455,6 +5457,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         LOCAL_CACHE_PRUNE_PERIOD,
     );
     local_cache_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // One fill of a paged cell alone writes 16 MiB in a second.
+    let mut disk_checks = FuturesUnordered::new();
+    let mut disk_check = tokio::time::interval(DISK_CHECK_PERIOD);
+    disk_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut public_accept = AcceptBackoff::new(HttpSurface::Public.name())
         .with_reserve(celld::startup::open_file_limit());
     let mut internal_accept = AcceptBackoff::new(HttpSurface::Internal.name());
@@ -5580,6 +5586,29 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     }
                     Err(error) => {
                         tracing::warn!(%error, "local cache pruning task failed");
+                    }
+                }
+            }
+            _ = disk_check.tick(), if local_cache_replication.is_some()
+                && disk_checks.is_empty() => {
+                let replication = local_cache_replication.clone().unwrap();
+                disk_checks.push(celld::asyncrt::blocking(move || replication.keep_disk_free()));
+            }
+            Some(result) = disk_checks.next(), if !disk_checks.is_empty() => {
+                match result {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(evicted)) => tracing::info!(
+                        event = "local_cache_gave_way",
+                        evicted,
+                        "deleted eviction snapshots because the disk is nearly full"
+                    ),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "the local cache could not give way");
+                        disk_check.reset_after(LOCAL_CACHE_PRUNE_PERIOD);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the check of the disk failed");
+                        disk_check.reset_after(LOCAL_CACHE_PRUNE_PERIOD);
                     }
                 }
             }

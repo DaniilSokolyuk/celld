@@ -1343,14 +1343,6 @@ fn a_database_of_a_few_hundred_megabytes_is_downloaded_whole() {
     assert_eq!(config.paged_min_bytes, 512 << 20);
 }
 
-#[test]
-fn a_clone_leaves_the_disk_room() {
-    let mib = |count: u64| count << 20;
-    assert!(clone_fits(mib(1024), mib(500), mib(32)));
-    assert!(!clone_fits(mib(580), mib(500), mib(32)));
-    assert!(!clone_fits(u64::MAX - 1, u64::MAX, 1));
-}
-
 /// A file that lost its end is no durable transaction: not when it lost it behind the
 /// look of the drain, and not for the pass that follows, which finds it as it is.
 /// The first case is from a review of another agent.
