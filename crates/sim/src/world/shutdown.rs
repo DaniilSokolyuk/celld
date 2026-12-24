@@ -24,6 +24,8 @@ use super::{Pending, Time, Work, World};
 
 /// How long a shutdown may take before the process exits anyway.
 const SHUTDOWN_DEADLINE_MS: u64 = 20_000;
+/// How long the handlers that run may go on, from the signal.
+const SHUTDOWN_HANDLERS_MS: u64 = SHUTDOWN_DEADLINE_MS * 5 / 8;
 /// How often the shell asks whether the shutdown is done.
 const SHUTDOWN_POLL_MS: u64 = 50;
 
@@ -109,6 +111,7 @@ impl World {
                 self.note(|| format!("drain {who}"));
                 let event = Event::HoldAlarms {
                     unwaited_classes: Vec::new(),
+                    handlers_until_mono_ms: self.t + SHUTDOWN_HANDLERS_MS,
                 };
                 self.drive(node, event);
                 if !self.machines[node].up() {

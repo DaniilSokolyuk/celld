@@ -347,6 +347,10 @@ impl State {
         if !self.draining || !self.quiescing_cells.contains(id) {
             return;
         }
+        // The drain still waits for the handlers of this cell, and for their bodies.
+        if self.last_handlers.contains_key(id) {
+            return;
+        }
         let requests: Vec<RequestId> = answered
             .into_iter()
             .filter(|request| self.active_requests.contains_key(request))

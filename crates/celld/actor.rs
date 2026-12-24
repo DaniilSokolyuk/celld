@@ -69,6 +69,8 @@ pub enum TimerSlot {
     /// Keyed like `QueuedActivation`: one pending retry per cell, and a
     /// newer episode's arming supersedes a stale one.
     OwnerLogRecoveryRetry(String, u64),
+    /// Keyed by its time: a drain gives each cell its own.
+    DrainHandlers(u64),
 }
 
 impl TimerSlot {
@@ -84,6 +86,7 @@ impl TimerSlot {
             Timer::OwnerLogRecoveryRetry { cell, generation } => {
                 Self::OwnerLogRecoveryRetry(cell.clone(), *generation)
             }
+            Timer::DrainHandlers { until_mono_ms } => Self::DrainHandlers(*until_mono_ms),
         }
     }
 }
@@ -502,6 +505,7 @@ pub enum Message {
     /// shell then waits for `DrainStatus::running_alarms`.
     HoldAlarms {
         unwaited_classes: Vec<String>,
+        handlers_until_mono_ms: u64,
     },
     /// Give up to `cells` idle cells to the fleet. The balancing loop sends
     /// this after it has confirmed from the leases that this node is the
@@ -703,6 +707,8 @@ pub struct DrainStatus {
     pub handed_off: u64,
     /// Alarm handlers, crons among them, that a stop waits for.
     pub running_alarms: usize,
+    /// Cells with a request that has not ended.
+    pub busy: usize,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -3072,9 +3078,16 @@ impl Actor {
                 self.drive(Event::WorkerRequest { request }, out);
             }
             Message::ReleaseAll => self.drive(Event::ReleaseAll, out),
-            Message::HoldAlarms { unwaited_classes } => {
-                self.drive(Event::HoldAlarms { unwaited_classes }, out)
-            }
+            Message::HoldAlarms {
+                unwaited_classes,
+                handlers_until_mono_ms,
+            } => self.drive(
+                Event::HoldAlarms {
+                    unwaited_classes,
+                    handlers_until_mono_ms,
+                },
+                out,
+            ),
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
             Message::RuntimeBroken { cell, at_mono_ms } => {
@@ -3103,6 +3116,7 @@ impl Actor {
                     adopting: self.state.adopting(),
                     handed_off: self.state.handed_off(),
                     running_alarms: self.state.running_alarms(),
+                    busy: self.state.busy(),
                 });
             }
             Message::ResidentEpoch { cell, reply } => {

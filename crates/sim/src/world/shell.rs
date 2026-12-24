@@ -24,6 +24,7 @@ pub(super) enum Slot {
     Deadline(u64),
     Queued(String, u64),
     Recovery(String, u64),
+    Handlers(u64),
 }
 
 impl Slot {
@@ -37,6 +38,7 @@ impl Slot {
             Timer::OwnerLogRecoveryRetry { cell, generation } => {
                 Slot::Recovery(cell.clone(), *generation)
             }
+            Timer::DrainHandlers { until_mono_ms } => Slot::Handlers(*until_mono_ms),
         }
     }
 }

@@ -510,12 +510,16 @@ reports 503 during a drain and before a joining node settles.
 ## Shut down and roll out a node
 
 celld shuts down gracefully on SIGTERM or SIGINT. The health path reports
-503, new public requests receive 503 with the connection closed, and
-accepted requests finish. So do the alarm and `scheduled` handlers that run
-already, in the same time, and no new one starts: an alarm that comes due now
-runs on the successor. The node then hands its cells off in batches: it
-cancels the alarms that still run (the successor retries them), proves the data
-durable, publishes a final snapshot, and releases each ownership record to
+503, and new public requests receive 503 with the connection closed. The alarm
+and `scheduled` handlers that run already finish, and no new one starts: an
+alarm that comes due now runs on the successor. The node then hands its cells
+off in batches. A cell with a request that runs, also one from another node,
+goes last and serves until that request ends. Handlers get five eighths of
+`CELLD_SHUTDOWN_TOTAL_MS` (25 of 40 seconds) from the signal. A longer one, a
+WebSocket or a streamed answer of minutes for example, is cut then: a call that
+has not answered yet gets an error that says that it ran and did not finish.
+For each cell the node cancels the alarms that still run (the successor retries
+them), proves the data durable, publishes a final snapshot, and releases each ownership record to
 a peer. The peer keeps the cell dormant until a request arrives. A
 database larger than the durability deadline can upload (80 MiB at the
 default 10 seconds), or than 1/16 of the memory of the container, hands off

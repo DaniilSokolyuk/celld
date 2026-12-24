@@ -5805,7 +5805,13 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
         finish_retired_input_gate_context(tc, &entry.context);
     }
     drop(guard);
-    entry.fail_cancelled(anyhow!("The client has disconnected"));
+    entry.fail_cancelled(match shutdown {
+        true => anyhow!(
+            "the node stops the object; the call ran and did not finish, and what it wrote \
+             can be kept"
+        ),
+        false => anyhow!("The client has disconnected"),
+    });
     if shutdown {
         // A lifecycle cancellation can be consumed either between turns or
         // during an operation turn. Keep the background cleanup here so both

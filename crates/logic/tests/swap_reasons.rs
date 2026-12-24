@@ -337,6 +337,7 @@ fn a_node_that_leaves_still_replaces_a_broken_runtime() {
         let waiting = shell.request("a");
         shell.send(Event::HoldAlarms {
             unwaited_classes: Vec::new(),
+            handlers_until_mono_ms: 0,
         });
         assert_eq!(completed(&mut shell, waiting), None, "{what}");
         if replaced {
