@@ -956,6 +956,9 @@ pub struct WorkerRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {
     NodeUnavailable,
+    /// This node leaves and takes no cell that nobody owns, and it knows no peer
+    /// that can. Nothing has run, so the caller can ask again.
+    NoPeer,
     ResolveFailed,
     AcquireFailed,
     RestoreFailed,

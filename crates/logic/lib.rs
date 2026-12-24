@@ -2383,6 +2383,7 @@ impl State {
 
     /// A leaving node can still discover a live successor, but it must not
     /// acquire somebody else's or an unowned cell just to hand it off again.
+    /// [`Self::pass_on_during_drain`] has asked for a peer before.
     /// Keep this check at claim admission as well as before recovery and
     /// placement: queued work or a delayed recovery can cross ReleaseAll.
     /// Restores after an issued CAS and work on authority already held here
@@ -2399,8 +2400,46 @@ impl State {
         }
         cell.waiting_for = None;
         set_phase(&mut self.occupied, cell, Phase::Inactive);
-        self.finish_requests(id, cell, Err(RequestError::NodeUnavailable), effects);
+        self.finish_requests(id, cell, Err(RequestError::NoPeer), effects);
         true
+    }
+
+    /// A leaving node looks for a peer that takes a cell which nobody serves, as
+    /// a full node does. It refuses what a peer sent to it, and the peer then
+    /// looks for another one: two nodes that leave do not pass a request to and
+    /// fro. An alarm has no request to send, and the peers find it themselves.
+    fn pass_on_during_drain(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        claim: &Claim,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        if !self.draining || claim.prior.as_deref() == Some(self.node.as_str()) {
+            return false;
+        }
+        self.refuse_capacity_requests(id, cell, effects);
+        if cell.requests.is_empty() || !self.config.require_node_lease {
+            let prior = claim.prior.as_deref();
+            return self.refuse_new_ownership_during_drain(id, cell, prior, effects);
+        }
+        self.begin_capacity_lookup(id, cell, claim.clone(), effects);
+        true
+    }
+
+    /// Refuse the requests that a peer sent here to place their cell.
+    fn refuse_capacity_requests(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
+        let handoffs: Vec<RequestId> = cell
+            .requests
+            .iter()
+            .copied()
+            .filter(|request| self.capacity_requests.contains(request))
+            .collect();
+        for request in handoffs {
+            cell.requests.remove(&request);
+            self.request_cells.remove(&request);
+            self.complete_request(id, request, Err(RequestError::CapacityExhausted), effects);
+        }
     }
 
     fn begin_activation(
@@ -4017,10 +4056,6 @@ impl State {
                     request,
                     result: Err(RequestError::RuntimeFailed),
                 }),
-            Phase::Inactive if self.draining => effects.push(Effect::Complete {
-                request,
-                result: Err(RequestError::NodeUnavailable),
-            }),
             Phase::Cleaning {
                 op,
                 cause: StopCause::Evict { .. },
@@ -4337,7 +4372,7 @@ impl State {
         claim: Claim,
         effects: &mut Vec<Effect>,
     ) {
-        if self.refuse_new_ownership_during_drain(id, cell, claim.prior.as_deref(), effects) {
+        if self.pass_on_during_drain(id, cell, &claim, effects) {
             return;
         }
         if self.has_capacity() {
@@ -4372,17 +4407,7 @@ impl State {
             return;
         }
 
-        let handoffs: Vec<RequestId> = cell
-            .requests
-            .iter()
-            .copied()
-            .filter(|request| self.capacity_requests.contains(request))
-            .collect();
-        for request in handoffs {
-            cell.requests.remove(&request);
-            self.request_cells.remove(&request);
-            self.complete_request(id, request, Err(RequestError::CapacityExhausted), effects);
-        }
+        self.refuse_capacity_requests(id, cell, effects);
 
         if cell.requests.is_empty() || !self.config.require_node_lease {
             // Alarm wakes cannot be proxied as an HTTP capacity handoff. They
@@ -4847,8 +4872,16 @@ impl State {
                 );
             }
             Ok(lease) => {
-                if self.refuse_new_ownership_during_drain(id, cell, record.node.as_deref(), effects)
-                {
+                // A leaving node leaves the recovery below to the peer that takes
+                // the cell, so this claim is never made here.
+                let claim = Claim {
+                    guard: CasGuard::Match(record.etag.clone()),
+                    epoch: record.epoch,
+                    takeover: true,
+                    prior: record.node.clone(),
+                    reconciles: 0,
+                };
+                if self.pass_on_during_drain(id, cell, &claim, effects) {
                     return;
                 }
                 // The takeover interlock, decided HERE on the lease the

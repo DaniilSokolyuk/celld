@@ -56,6 +56,8 @@ pub(super) struct Op {
     socket: Option<WebSocketId>,
     /// Its handler upgrades it to a WebSocket.
     upgrade: bool,
+    /// It crossed the public gate of its ingress, so a stop there still serves it.
+    admitted: bool,
 }
 
 /// Why a forward came back without running.
@@ -338,6 +340,7 @@ impl World {
             sent_at: self.t,
             socket,
             upgrade,
+            admitted: false,
         };
         self.ops.insert(op, entry);
         if goal.is_none() && self.work_rng.chance(self.config.cancel_probability) {
@@ -367,7 +370,7 @@ impl World {
             entry.write,
             entry.sent_at,
         );
-        let (socket, upgrade) = (entry.socket, entry.upgrade);
+        let (socket, upgrade, admitted) = (entry.socket, entry.upgrade, entry.admitted);
         let paused = self.machines[node]
             .proc
             .as_ref()
@@ -399,11 +402,15 @@ impl World {
             return;
         }
         let shutdown = self.machines[node].proc().shutdown.is_some();
-        if (via == Via::Client && socket.is_none() && shutdown) || self.preserving(node) {
+        let refused = via == Via::Client && socket.is_none() && !admitted && shutdown;
+        if refused || self.preserving(node) {
             // A shutting-down node admits no new public request
             // (`admit_public`), though a socket it holds still runs its last
             // messages; a preserving actor refuses every request.
             return self.settle(op, false);
+        }
+        if via == Via::Client {
+            self.ops.get_mut(&op).expect("it is here").admitted = true;
         }
         let req = Req {
             op,
@@ -476,10 +483,22 @@ impl World {
                     _ => self.bounce(op, Bounce::Stale),
                 }
             }
-            Err(RequestError::CapacityExhausted) if via != Via::Client => {
+            Err(RequestError::CapacityExhausted | RequestError::NoPeer) if via != Via::Client => {
                 // The peer has no room: the same `409 stale route`.
                 self.machines[node].proc_mut().take_client(request);
                 self.bounce(op, Bounce::Stale);
+            }
+            Err(RequestError::NoPeer) => {
+                // `RemoteRouteRetry::wait_for_peer`
+                self.machines[node].proc_mut().take_client(request);
+                let t = self.t;
+                let Some(entry) = self.ops.get_mut(&op) else {
+                    return;
+                };
+                match entry.retry.wait(t) {
+                    Some(wait) => self.redispatch_after(op, wait),
+                    None => self.settle(op, false),
+                }
             }
             Err(_) => {
                 self.machines[node].proc_mut().take_client(request);
@@ -558,8 +577,10 @@ impl World {
             return;
         };
         let (ingress, cell) = (entry.ingress, entry.cell.clone());
-        let (node, epoch) = entry.retry.generation.clone().expect("a route was tried");
-        self.drive(ingress, Event::InvalidateRemote { cell, node, epoch });
+        // A request that waits for its first peer has tried no route yet.
+        if let Some((node, epoch)) = entry.retry.generation.clone() {
+            self.drive(ingress, Event::InvalidateRemote { cell, node, epoch });
+        }
         self.arrive(ingress, op, Via::Client);
     }
 

@@ -23,7 +23,7 @@ use futures_util::stream::FuturesUnordered;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::time::{delay_queue, DelayQueue};
@@ -1397,6 +1397,9 @@ pub struct AppHandle {
     /// This includes the complete top-level Worker call, so a cell write it
     /// goes on to make cannot outlive the pre-handoff durability boundary.
     pub public_in_flight: Arc<AtomicUsize>,
+    /// When a stop ends the time of the handlers, on the monotonic clock. Never,
+    /// until the node stops.
+    pub handlers_until_mono_ms: Arc<AtomicU64>,
     /// Shell-side phases joined to the decision core's exact eviction pins.
     pub drain_pins: DrainPinRegistry,
     /// What peers ask of this node's wake scan.
@@ -4765,7 +4768,7 @@ fn request_error_phase(error: RequestError) -> &'static str {
     match error {
         RequestError::NodeUnavailable | RequestError::NodeFenced => "node_authority",
         RequestError::ResolveFailed | RequestError::PeerIncompatible => "ownership_lookup",
-        RequestError::CapacityExhausted => "capacity_wait",
+        RequestError::CapacityExhausted | RequestError::NoPeer => "capacity_wait",
         RequestError::AcquireFailed => "ownership_acquire",
         RequestError::RestoreFailed => "restore",
         RequestError::RuntimeFailed => "isolate_startup",
