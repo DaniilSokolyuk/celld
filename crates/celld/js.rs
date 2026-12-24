@@ -2886,6 +2886,21 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
     let _ = abandon_context_input_gates(context);
     let context_id = context.continuation_id().unwrap_or_default();
     retire_input_gate_js_context(scope, context_id);
+    roll_back_cut_transactions(scope, context_id);
+}
+
+/// Roll back what the event `context_id` left open, and reset each object whose
+/// transaction that was: its memory can hold what the database does not.
+fn roll_back_cut_transactions(scope: &mut v8::PinScope, context_id: u64) {
+    for cell in storage::roll_back_cut_transactions(context_id) {
+        tracing::warn!(scope = %cell, "rolled back the transaction of an event that was cut");
+        let Ok(function) = internal_function(scope, "__transactionCut") else {
+            return;
+        };
+        let cell = v8::String::new(scope, &cell).unwrap();
+        let recv = v8::undefined(scope).into();
+        let _ = function.call(scope, recv, &[cell.into()]);
+    }
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
@@ -2954,6 +2969,16 @@ fn take_execution_termination_in_context(
                 finish_terminated_actor_event(scope, context);
             } else {
                 finish_terminated_actor_event(scope, &current_context());
+            }
+        } else {
+            // The CPU limit. What the turn was in the middle of has nobody left to
+            // end it: neither a critical section nor a transaction.
+            let current = current_context();
+            let context = context.unwrap_or(&current);
+            if context.holds_input_gate() {
+                finish_terminated_actor_event(scope, context);
+            } else if let Some(context_id) = context.continuation_id() {
+                roll_back_cut_transactions(scope, context_id);
             }
         }
         return Some(anyhow!(termination.error));
@@ -4515,6 +4540,7 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let context_id = entry.context.continuation_id().unwrap_or_default();
         retire_input_gate_js_context(cs, context_id);
+        roll_back_cut_transactions(cs, context_id);
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
@@ -11875,6 +11901,10 @@ impl IoContext {
         }
         claims.held.remove(&event);
         true
+    }
+
+    fn holds_input_gate(&self) -> bool {
+        !self.input_gates.lock().unwrap().held.is_empty()
     }
 
     fn retire_input_gates(&self) -> Vec<(String, celld_logic::gate::EventId)> {
