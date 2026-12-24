@@ -1381,3 +1381,49 @@ fn a_paged_database_with_holes_is_not_kept() {
         assert_eq!(node.image(), wanted);
     });
 }
+
+/// A copy that is not the one the close left is of no use, whatever its size is: a large
+/// one that lost its end looks like a small one, and the epoch would open with it as the
+/// whole of the database. The first case is from a review of another agent.
+#[test]
+fn a_copy_that_changed_is_dropped_at_any_size() {
+    let cut = |copy: &Path, length| {
+        let file = std::fs::OpenOptions::new().write(true).open(copy);
+        file.unwrap().set_len(length).unwrap();
+    };
+    let write = |copy: &Path, _| {
+        let other = rusqlite::Connection::open(copy).unwrap();
+        other
+            .execute_batch("PRAGMA journal_mode = DELETE; UPDATE base SET written = 99;")
+            .unwrap();
+    };
+    run(async move {
+        for (large, change, length) in [
+            (true, &cut as &dyn Fn(&Path, u64), 0),
+            (true, &cut, 8192),
+            (false, &cut, 0),
+            (false, &write, 0),
+        ] {
+            for looked_through in [false, true] {
+                let mut node = Node::start_large().await;
+                if large {
+                    let whole = &node.ltx.whole_image_bytes;
+                    whole.store(SMALL_IMAGE, Ordering::Relaxed);
+                }
+                let image = node.image();
+                node.sleep().await;
+                change(&node.evicted_file(), length);
+                if looked_through {
+                    // The index of the copies is made anew from the disk.
+                    node.ltx.prune_local_cache(u64::MAX).unwrap();
+                }
+                assert!(!node.wake().await, "{large} {length} {looked_through}");
+                assert_eq!(node.image(), image);
+                node.write(4..=4);
+                let image = node.image();
+                node.sleep().await;
+                assert_eq!(node.restored().await, image);
+            }
+        }
+    });
+}

@@ -2703,21 +2703,30 @@ impl LtxRepl {
             .then(|| previous.and_then(first_present))
             .flatten();
         // A large copy is of use only if it is known to be the end of the chain. The
-        // epoch would else open with the whole database in its first write.
+        // epoch would else open with the whole database in its first write. A copy that
+        // changed since the close is of no use at any size: the size it has now is not
+        // the size of the database.
         let whole_image_bytes = self.whole_image_bytes.load(Ordering::Relaxed);
         let local_snapshot = local_snapshot.and_then(|path| {
             let bytes = self.ltx_host.metadata(&path).map_or(0, |file| file.len);
-            if bytes <= whole_image_bytes {
-                return Some((path, None));
-            }
             let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
-            if let Some(end) = preserved.end(&path) {
-                return Some((path, Some(end)));
+            if preserved.changed(&path) {
+                warn!(
+                    cell,
+                    epoch, bytes, "a local snapshot changed since its close; reading the bucket"
+                );
+            } else {
+                if bytes <= whole_image_bytes {
+                    return Some((path, None));
+                }
+                if let Some(end) = preserved.end(&path) {
+                    return Some((path, Some(end)));
+                }
+                info!(
+                    cell,
+                    epoch, bytes, "a local snapshot of an unknown state; reading the bucket"
+                );
             }
-            info!(
-                cell,
-                epoch, bytes, "a local snapshot of an unknown state; reading the bucket"
-            );
             preserved.forget(&path);
             let _ = self.ltx_host.remove_file(&path);
             None
