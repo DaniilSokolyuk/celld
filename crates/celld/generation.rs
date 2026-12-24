@@ -535,6 +535,12 @@ impl Generation {
             && self.cell_isolates.values().all(|pool| pool.is_drained())
     }
 
+    /// The isolates that house the cells of this generation.
+    pub(crate) fn housing(&self) -> Vec<Arc<crate::pool::Slot>> {
+        let pools = self.cell_isolates.values();
+        pools.flat_map(|pool| pool.housing()).collect()
+    }
+
     /// One maintenance pass over the cell pools: retire and free every empty
     /// isolate. An empty cell heap carries no warm request capacity worth
     /// preserving, unlike a stateless one.

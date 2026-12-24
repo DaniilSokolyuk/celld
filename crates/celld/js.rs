@@ -6336,6 +6336,22 @@ impl Worker {
         })
     }
 
+    /// The last use and the page cache of each cell.
+    pub(crate) fn page_caches(&self) -> Vec<(u64, u64)> {
+        self.inner.as_ref().map_or_else(Vec::new, |inner| {
+            let _entered = inner.lock();
+            storage::page_caches()
+        })
+    }
+
+    /// Give back the page caches of the cells that were idle since `before_ms`.
+    pub(crate) fn release_idle_page_caches(&self, before_ms: u64) {
+        if let Some(inner) = &self.inner {
+            let _entered = inner.lock();
+            storage::release_idle_page_caches(before_ms);
+        }
+    }
+
     /// Restore an idFromName() actor's human-readable identity before its
     /// constructor runs. The host calls this on activation and before a named
     /// request is dispatched.

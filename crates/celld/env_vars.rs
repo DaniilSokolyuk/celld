@@ -288,6 +288,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_READY_FLEET_GATE_MS",
         "CELLD_REBALANCE_INTERVAL_MS",
         "CELLD_RECOVERY_SCRATCH_MB",
+        "CELLD_SQLITE_CACHE_MAX_MB",
     ] {
         optional::<u64>(name)?;
     }

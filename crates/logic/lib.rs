@@ -26,6 +26,7 @@ mod ledger;
 pub mod log_evict;
 pub mod log_tier;
 mod output_gate;
+pub mod page_cache;
 pub mod peer;
 pub mod pressure;
 pub mod queue;
