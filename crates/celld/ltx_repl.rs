@@ -1142,11 +1142,25 @@ const DEFAULT_DURABILITY_TIMEOUT_SECS: u64 = 10;
 /// database. 128 pages keep the WAL of a cell at about 512 KiB.
 const DEFAULT_TRUNCATE_PAGES: u32 = 128;
 
-/// The chain size from which a restore pages, in MiB. A clone of this much
-/// takes a few seconds at fleet bandwidth and fits a node's memory with
-/// room to spare; the 5 GB whale's clone did not (OOM at 7.75 GB RSS on an
-/// 8 GB node), and its paged takeover moved 90 MiB.
-const DEFAULT_PAGED_MIN_MB: u64 = 256;
+/// The size from which a restore pages, in MiB. The first answer of a paged
+/// database comes at once, but until its fill has completed each page that a
+/// request needs is a round trip to the bucket, in which the object and its
+/// neighbours in the Worker stand still. A clone makes the first request wait, holds
+/// nobody else up and is fast from then on. It takes 15 MB of memory whatever the
+/// size, so time is what counts: with a quarter of a CPU 88 MB take 2 seconds,
+/// 500 MB take 4 to 6, and 2 GB take 44.
+const DEFAULT_PAGED_MIN_MB: u64 = 512;
+
+/// What a clone leaves free on the disk, for the writes of the live cells.
+const CLONE_LEAVES_FREE: u64 = 64 << 20;
+
+/// Whether a disk with `free` bytes has room for the clone of `database` bytes. A
+/// larger object of the chain lies beside the database while it is applied.
+fn clone_fits(free: u64, database: u64, largest_object: u64) -> bool {
+    free >= database
+        .saturating_add(largest_object)
+        .saturating_add(CLONE_LEAVES_FREE)
+}
 
 /// The default background hydration rate of a paged cell, in MiB/s. A 2 GB
 /// whale fills in about two minutes; a fault of the foreground never waits
@@ -1460,7 +1474,7 @@ pub struct LtxRepl {
     paged_restore: AtomicBool,
     /// The chain size, in bytes, from which a restore pages instead of
     /// cloning (`CELLD_LTX_PAGED_MIN_MB`). Below it the clone is cheaper:
-    /// one download the node can afford, no fault path, no hydration.
+    /// one download of a few seconds, no fault path, no hydration.
     paged_min_bytes: AtomicU64,
     /// Bytes per second a paged cell hydrates in the background, 0 for none
     /// (`CELLD_LTX_HYDRATE_MBPS`). A hydrated cell reads only its file.
@@ -2805,10 +2819,10 @@ impl LtxRepl {
                         .saturating_mul(1_000);
                     let bytes: u64 = plan.iter().map(|info| info.size.max(0) as u64).sum();
                     let min = self.paged_min_bytes.load(Ordering::Relaxed);
-                    // A clone holds the database in memory, and a small chain can
-                    // have a large one. LZ4 makes a page at most 255 times
-                    // smaller, so a chain far below the limit needs no request
-                    // for the header.
+                    // A small chain can have a large database, whose clone takes
+                    // long and may not fit the disk. LZ4 makes a page at most 255
+                    // times smaller, so a chain far below the limit needs no
+                    // request for the header.
                     let database_bytes = if bytes < min && bytes >= min / 256 {
                         replica::database_size(&chain, &plan)
                             .await
@@ -2816,7 +2830,22 @@ impl LtxRepl {
                     } else {
                         0
                     };
-                    if bytes.max(database_bytes) >= min {
+                    let size = bytes.max(database_bytes);
+                    let largest = plan.iter().map(|info| info.size.max(0) as u64).max();
+                    // Without an answer of the disk the clone finds out itself.
+                    let free = dst.parent().map(crate::node_log::scratch::free_bytes);
+                    let free = free.and_then(Result::ok).unwrap_or(u64::MAX);
+                    let fits = clone_fits(free, size, largest.unwrap_or(0));
+                    if size < min && !fits {
+                        warn!(
+                            cell,
+                            epoch,
+                            size,
+                            free,
+                            "the disk has no room for the whole database, so it is paged in"
+                        );
+                    }
+                    if size >= min || !fits {
                         paged_plan = Some((plan, plan_us));
                     } else {
                         info!(
