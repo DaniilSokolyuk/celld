@@ -837,6 +837,7 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 return Ok::<_, Infallible>(peer_response(malformed_scope()));
             };
             let name = text(inner.headers(), NAME_HEADER);
+            let capacity_handoff = inner.headers().contains_key(HANDOFF_HEADER);
             let structured = inner
                 .headers()
                 .get(hyper::header::CONTENT_TYPE)
@@ -867,7 +868,8 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     }
                 }
             };
-            let reply = dispatch_forwarded_rpc(app, scope, name, method, args).await;
+            let reply =
+                dispatch_forwarded_rpc(app, scope, name, method, args, capacity_handoff).await;
             Ok(reply)
         };
         async move { call.await.map(|reply| answering.until_written(reply)) }
@@ -882,6 +884,7 @@ pub(crate) async fn rpc(
     name: Option<&str>,
     method: &str,
     args: &celld::js::RpcData,
+    capacity_handoff: bool,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
     let (content_type, payload) = match args {
         celld::js::RpcData::Json(json) => ("application/json", Bytes::from(json.clone())),
@@ -899,6 +902,9 @@ pub(crate) async fn rpc(
                 .header(hyper::header::CONTENT_TYPE, content_type);
             if let Some(name) = name {
                 inner = inner.header(NAME_HEADER, name);
+            }
+            if capacity_handoff {
+                inner = inner.header(HANDOFF_HEADER, "1");
             }
             Ok(inner.body(body)?)
         },
