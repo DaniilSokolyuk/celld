@@ -844,11 +844,20 @@ impl Hydrator {
 
 /// Unregisters a paged VFS registered by [`register_paged_vfs`]. Its last user
 /// frees it.
-pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<()> {
-    let registration = REGISTRATIONS.lock().unwrap().remove(name);
+///
+/// Returns whether the file is the whole database now: it has every page that the
+/// cut still has, and no connection is left that could change it. The pages of the
+/// cut went past SQLite, so the caller has to sync the file before it relies on it.
+pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<bool> {
+    let mut registrations = REGISTRATIONS.lock().unwrap();
+    let registration = registrations.remove(name);
+    let mut whole = false;
     if let Some(registration) = registration {
+        // A new user comes only through the name, under this lock.
+        let app = registration.app();
+        whole = app.users.load(Ordering::Acquire) == 1 && app.hydration().complete();
         // SAFETY: SQLite forgets the pointer before this use of it ends.
         unsafe { ffi::sqlite3_vfs_unregister(registration.0) };
     }
-    Ok(())
+    Ok(whole)
 }
