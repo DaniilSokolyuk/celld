@@ -1496,13 +1496,6 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         }
                         owner_unreachable(scope, &addr, error)
                     })?;
-                    // Only after the tunnel has taken the stream: `disarm`
-                    // releases the guard's registry claim, and a claim that
-                    // drops to zero deletes the entry, so disarming before
-                    // the take deletes the body out from under the attempt.
-                    // An error above keeps the guard armed so an untaken
-                    // stream is still cleaned up.
-                    body_guard.disarm();
                     if response
                         .headers()
                         .get(STALE_ROUTE_HEADER)
@@ -1517,6 +1510,14 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             }),
                         ));
                     }
+                    // Only after the tunnel has taken the stream: `disarm`
+                    // releases the guard's registry claim, and a claim that
+                    // drops to zero deletes the entry, so disarming before
+                    // the take deletes the body out from under the attempt.
+                    // An error or an old route above keeps the guard
+                    // armed: the next attempt can need the stream, and one
+                    // that nobody took is still cleaned up.
+                    body_guard.disarm();
                     let status = response.status().as_u16();
                     if status == 101 {
                         // Park the inner upgrade; once this node's client socket
@@ -1620,10 +1621,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // A streamed upload is not replayable after the HTTP
                     // client starts pulling it. Retrying would send only the
                     // unread suffix as a new request, so fail this attempt
-                    // instead of manufacturing a truncated body. Without a
-                    // tunnel nothing has pulled it.
-                    let sent = error.downcast_ref::<peer_tunnel::NothingSent>();
-                    if streamed_attempt && !sent.is_some_and(|nothing| nothing.whole) {
+                    // instead of manufacturing a truncated body. Until the
+                    // owner asks for the body nothing has pulled it.
+                    if streamed_attempt && !body_guard.is_whole() {
                         break Err(error);
                     }
                     // Epoch zero is a candidate, not an owner. A peer refusal

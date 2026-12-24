@@ -47,11 +47,20 @@ pub(crate) const SCOPE_HEADER: &str = "x-cells-scope";
 pub(crate) const NAME_HEADER: &str = "x-cells-do-name";
 pub(crate) const REQUEST_ID_HEADER: &str = "x-cells-request-id";
 pub(crate) const HANDOFF_HEADER: &str = "x-cells-capacity-handoff";
+/// The `Expect` of the application, empty without one, because node A sets its own on a
+/// call whose body it sends only when the owner asks for it.
+const EXPECT_HEADER: &str = "x-cells-expect";
 
 /// The inner headers node A owns. A overwrites them on the way in and B
 /// strips them on the way out, so an application header with a reserved name
 /// is dropped rather than obeyed.
-const CONTROL_HEADERS: [&str; 4] = [SCOPE_HEADER, NAME_HEADER, REQUEST_ID_HEADER, HANDOFF_HEADER];
+const CONTROL_HEADERS: [&str; 5] = [
+    SCOPE_HEADER,
+    NAME_HEADER,
+    REQUEST_ID_HEADER,
+    HANDOFF_HEADER,
+    EXPECT_HEADER,
+];
 
 enum TunnelKind {
     Do,
@@ -354,6 +363,12 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     .and_then(celld::js::parse_request_id),
                 capacity_handoff: inner.headers().get(HANDOFF_HEADER).is_some(),
             };
+            if let Some(expect) = inner.headers_mut().remove(EXPECT_HEADER) {
+                inner.headers_mut().remove(hyper::header::EXPECT);
+                if !expect.is_empty() {
+                    inner.headers_mut().insert(hyper::header::EXPECT, expect);
+                }
+            }
             let headers: Vec<_> = header_pairs(inner.headers())
                 .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
                 .collect();
@@ -668,6 +683,60 @@ impl std::fmt::Display for AnswerLost {
 
 impl std::error::Error for AnswerLost {}
 
+/// A body that can be read only once, and stays where it is until the owner asks for it.
+///
+/// An owner that has handed the object over answers without a look at the body. The call
+/// then goes to the next owner, which needs the body whole. The owner asks as HTTP has
+/// it: the request says `Expect: 100-continue`, and hyper answers 100 when the object
+/// reads the body for the first time.
+struct WaitingBody {
+    stream_id: u64,
+    asked: Arc<tokio::sync::Notify>,
+    begins: tokio::sync::oneshot::Sender<HttpChunkStream>,
+}
+
+impl WaitingBody {
+    fn new(stream_id: u64) -> (Self, TunnelBody) {
+        let (begins, begun) = tokio::sync::oneshot::channel::<HttpChunkStream>();
+        let body = futures_util::stream::once(begun)
+            .map(|begun| match begun {
+                Ok(chunks) => chunks,
+                // The call is over, and so is its connection.
+                Err(_) => futures_util::stream::iter([Err("the body was not sent".into())]).boxed(),
+            })
+            .flatten();
+        let waiting = Self {
+            stream_id,
+            asked: Arc::default(),
+            begins,
+        };
+        (waiting, stream_body(Box::pin(body)))
+    }
+
+    fn mark(&self, request: &mut Request<TunnelBody>) {
+        use hyper::header::{HeaderValue, EXPECT};
+        let own = request
+            .headers_mut()
+            .insert(EXPECT, HeaderValue::from_static("100-continue"));
+        let own = own.unwrap_or(HeaderValue::from_static(""));
+        request.headers_mut().insert(EXPECT_HEADER, own);
+        let asked = self.asked.clone();
+        hyper::ext::on_informational(request, move |said| {
+            if said.status() == StatusCode::CONTINUE {
+                asked.notify_one();
+            }
+        });
+    }
+
+    fn begin(self) -> anyhow::Result<()> {
+        let chunks = celld::js::take_body_stream(self.stream_id)
+            .map_err(|error| anyhow::anyhow!("take tunnel body: {error}"))?;
+        // A connection that is gone, or a method without a body, takes none.
+        let _ = self.begins.send(chunks);
+        Ok(())
+    }
+}
+
 /// Send one inner request, preferring a pooled tunnel. A pooled connection can
 /// be dead, because its peer restarted since, or die between checkout and use.
 /// hyper gives a request back that it has not begun to write, whatever its body,
@@ -680,53 +749,71 @@ async fn send_inner(
     body: celld::js::RequestBody,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
     let key = format!("{}#{kind}", peer.addr);
-    // The first tunnel comes before the body, which can be read only once.
-    let (mut sender, mut fresh) = match checkout(&key) {
-        Some(sender) => (sender, false),
-        None => {
-            let established = establish(peer, kind).await;
-            let sender = established.map_err(|error| error.context(NothingSent { whole: true }))?;
-            (sender, true)
-        }
-    };
-    let body = match body {
-        celld::js::RequestBody::Bytes(bytes) => full_body(bytes),
+    let (mut waiting, mut request) = match body {
+        celld::js::RequestBody::Bytes(bytes) => (None, build(full_body(bytes))?),
         celld::js::RequestBody::Stream(stream_id) => {
-            let payload = celld::js::take_body_stream(stream_id)
-                .map_err(|error| anyhow::anyhow!("take tunnel body: {error}"))?;
-            stream_body(payload)
+            let (waiting, body) = WaitingBody::new(stream_id);
+            let mut request = build(body)?;
+            waiting.mark(&mut request);
+            (Some(waiting), request)
         }
     };
-    let mut request = build(body)?;
     loop {
-        match send_on_tunnel(&key, sender, request).await {
-            Ok(response) => return Ok(response),
+        let (sender, fresh) = match checkout(&key) {
+            Some(sender) => (sender, false),
+            None => {
+                let established = establish(peer, kind).await;
+                (
+                    established.map_err(|error| error.context(NothingSent))?,
+                    true,
+                )
+            }
+        };
+        let answer = send_on_tunnel(&key, sender, request);
+        tokio::pin!(answer);
+        let asked = waiting.as_ref().map(|waiting| waiting.asked.clone());
+        let asked = async {
+            match asked {
+                Some(asked) => asked.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        let answered = celld::asyncrt::select! {
+            answered = &mut answer => answered,
+            () = asked => {
+                if let Some(waiting) = waiting.take() {
+                    waiting.begin()?;
+                }
+                answer.await
+            }
+        };
+        match answered {
+            Ok(response) => {
+                let old_route = response.headers().get(STALE_ROUTE_HEADER);
+                if old_route.is_none_or(|value| value != STALE_ROUTE_VALUE) {
+                    // The object can answer first and read the body later, and hyper asks
+                    // for no body after an answer.
+                    if let Some(waiting) = waiting {
+                        waiting.begin()?;
+                    }
+                }
+                return Ok(response);
+            }
             Err(mut error) => match error.take_message() {
                 Some(_) if fresh => {
                     let error = anyhow::Error::new(error.into_error());
-                    return Err(error.context(NothingSent { whole: false }));
+                    return Err(error.context(NothingSent));
                 }
                 Some(unsent) => request = unsent,
                 None => return Err(answer_lost(error)),
             },
         }
-        (sender, fresh) = match checkout(&key) {
-            Some(sender) => (sender, false),
-            None => {
-                let established = establish(peer, kind).await;
-                let lost = NothingSent { whole: false };
-                (established.map_err(|error| error.context(lost))?, true)
-            }
-        };
     }
 }
 
-/// No byte of the request went to the owner. The body is still there to be sent
-/// again when it is `whole`; a stream that went into a request is lost with it.
+/// No byte of the request went to the owner.
 #[derive(Debug)]
-pub(crate) struct NothingSent {
-    pub(crate) whole: bool,
-}
+pub(crate) struct NothingSent;
 
 impl std::fmt::Display for NothingSent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
