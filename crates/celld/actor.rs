@@ -1397,6 +1397,8 @@ pub struct AppHandle {
     /// This includes the complete top-level Worker call, so a cell write it
     /// goes on to make cannot outlive the pre-handoff durability boundary.
     pub public_in_flight: Arc<AtomicUsize>,
+    /// True when a stop has no more time for the public requests that still run.
+    pub public_cut: watch::Receiver<bool>,
     /// When a stop ends the time of the handlers, on the monotonic clock. Never,
     /// until the node stops.
     pub handlers_until_mono_ms: Arc<AtomicU64>,

@@ -3186,7 +3186,34 @@ fn draining_response() -> HttpReply {
     refused
 }
 
+/// Answer a public request. One that still runs when a stop has no more time gets an
+/// error: a connection that only breaks says less.
 async fn handle_public(
+    request: Request<Incoming>,
+    app: AppHandle,
+    connection: ConnectionWorkerRequests,
+) -> Result<HttpReply, Infallible> {
+    let mut cut = app.public_cut.clone();
+    celld::asyncrt::select_biased! {
+        "an answer that is there goes out";
+        answer = answer_public(request, app, connection) => answer,
+        Ok(_) = cut.wait_for(|cut| *cut) => Ok(cut_response()),
+    }
+}
+
+fn cut_response() -> HttpReply {
+    let mut cut = response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the node stops before the call has ended; whether it ran is not known",
+    );
+    cut.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    cut
+}
+
+async fn answer_public(
     request: Request<Incoming>,
     app: AppHandle,
     connection: ConnectionWorkerRequests,
@@ -4728,6 +4755,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         shutdown_accept_failure_test_active
             .then(|| Arc::new(celld::node_log::FollowerStore::new(&data_dir, None, &node)))
     });
+    let (public_cut_tx, public_cut) = watch::channel(false);
     let app = AppHandle {
         tx,
         runtime,
@@ -4739,6 +4767,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         public_in_flight: Arc::new(AtomicUsize::new(0)),
+        public_cut,
         handlers_until_mono_ms: Arc::new(AtomicU64::new(u64::MAX)),
         drain_pins,
         wake_scans: Arc::default(),
@@ -5586,6 +5615,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     );
     app.handlers_until_mono_ms
         .store(handlers_until_mono_ms, Ordering::SeqCst);
+    // A handler on another node can end later, and this node has to carry its answer to
+    // the client. What is left after that is for the last proofs.
+    let answers_deadline = (handoff_deadline
+        - std::time::Duration::from_millis(shutdown_total_ms / 8))
+    .max(handlers_deadline);
     // A body that waits for room then has no time left to run. Its client hears so,
     // before the connection goes. A preserve drain gives the connections only
     // `connection_grace`, so it refuses them at once.
@@ -5983,18 +6017,23 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 }
                 ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
             });
+            if shutdown_mode == ShutdownMode::Handoff && now >= answers_deadline {
+                public_cut_tx.send_replace(true);
+            }
             let completely_drained = match shutdown_mode {
                 ShutdownMode::Handoff => {
-                    core_drained && (!own_requests || now >= handlers_deadline + CUT_ANSWER_GRACE)
+                    core_drained && (!own_requests || now >= answers_deadline + CUT_ANSWER_GRACE)
                 }
                 ShutdownMode::Preserve => shell_drained && core_drained,
             };
-            if completely_drained || given_up {
-                // The token paces the handoffs. The cells of this node are gone
-                // or stay, and the recovery below moves none.
+            // The token paces the handoffs. The cells of this node are gone or stay, and
+            // neither its last clients nor the recovery below move one.
+            if core_drained || given_up {
                 if let Some(release) = release_drain_token(drain_token_hold.take()) {
                     drain_token_release = Some(release);
                 }
+            }
+            if completely_drained || given_up {
                 if last_copies_kept() {
                     break handoff_started && completely_drained;
                 }
