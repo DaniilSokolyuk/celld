@@ -1736,7 +1736,14 @@ class DurableObjectStorage {
     if (!this._flushPendingPuts()) return;
     __alarm_delete(this._scope);
   }
+  // The host has rolled back what a cut event left open. Code of that event that
+  // something else resumes must not end a transaction of the next instance.
+  _assertTransactionNotCut() {
+    if (this._state?._transactionCut)
+      throw new Error("the Durable Object was reset during the transaction");
+  }
   _transactionStart() {
+    this._assertTransactionNotCut();
     const root = this._transactionRoot;
     const savepoint = "cells_tx_" + (++root._transactionSerial);
     __storage_transaction_control(
@@ -1745,11 +1752,13 @@ class DurableObjectStorage {
     return savepoint;
   }
   _transactionCommit(savepoint) {
+    this._assertTransactionNotCut();
     __storage_transaction_control(
       this._scope, "commit", this._transactionDepth > 0, savepoint,
     );
   }
   _transactionRollback(savepoint, explicit = false) {
+    if (this._state?._transactionCut) return;
     __storage_transaction_control(
       this._scope,
       explicit ? "rollback_explicit" : "rollback",
@@ -3144,6 +3153,7 @@ __celld.__retireInputGateContext = (context) => {
     );
     const instance = __cell.instances[scope];
     if (instance !== undefined) instance.__celldState._aborted = true;
+    holderRecord.storage._state._transactionCut = true;
     holderRecord.storage._wakeQueuedTransactions();
     __storage_cancel_pending_puts(scope);
     if (instance !== undefined && __cell.instances[scope] === instance)
@@ -3159,6 +3169,14 @@ __celld.__retireInputGateContext = (context) => {
     if (__cellBlocks.get(scope) === block) __cellBlocks.delete(scope);
   }
   __endActorEventsForContext(context);
+};
+__celld.__transactionCut = (scope) => {
+  const instance = __cell.instances[scope];
+  if (instance === undefined) return;
+  instance.__celldState._aborted = true;
+  instance.__celldState._transactionCut = true;
+  __storage_cancel_pending_puts(scope);
+  delete __cell.instances[scope];
 };
 // Race a pending dispatch against the caller's abort signal: on abort,
 // run `abandon` (which reaches the target's side) and reject with the

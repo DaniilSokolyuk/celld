@@ -725,6 +725,9 @@ pub(super) fn op_storage_transaction_control(
     // flushing after rollback would commit the canceled writes outside it.
     let result = flush_pending_puts(scope, &cell)
         .and_then(|()| storage::transaction_control(&cell, &action, nested, &savepoint));
+    if action == "start" && !nested && result.is_ok() {
+        storage::transaction_opened_by(&cell, operation_continuation_id(scope));
+    }
     if let Some(timing_started) = timing_started {
         tracing::debug!(
             target: "queue_timing",

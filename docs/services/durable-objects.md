@@ -137,6 +137,8 @@ object does not wait for them.
   Without an object store, it resolves after the local commit.
 - A transaction and `blockConcurrencyWhile()` have a 30-second limit. A timeout
   resets the object and rolls back an open transaction.
+- `ctx.abort()`, the end of the handler budget, a CPU limit and a stop also roll
+  back the transaction of the event that they cut, before the next event runs.
 - A failed handler still waits for the durability of any value or write that it
   can expose. A celld-generated failure that exposes no object value returns
   immediately.

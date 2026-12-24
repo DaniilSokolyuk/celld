@@ -97,6 +97,9 @@ struct OpenCell {
     published_position: Option<u64>,
     /// When the database was last used, on the monotonic clock.
     used_ms: std::cell::Cell<u64>,
+    /// The event that opened the last transaction of the application, by the id of
+    /// its `IoContext`. See [`roll_back_cut_transactions`].
+    transaction_event: Option<u64>,
 }
 
 impl OpenCell {
@@ -1229,6 +1232,7 @@ fn finish_open(
                 backing,
                 published_position: None,
                 used_ms: std::cell::Cell::new(crate::asyncrt::mono_ms()),
+                transaction_event: None,
             },
         )
     });
@@ -3749,6 +3753,37 @@ pub fn transaction_control(
         }
     }
     result
+}
+
+/// Remember that `event` opened the transaction which is open on `scope` now.
+pub(crate) fn transaction_opened_by(scope: &str, event: Option<u64>) {
+    dbs(|databases| {
+        if let Some(cell) = databases.borrow_mut().get_mut(scope) {
+            cell.transaction_event = event;
+        }
+    });
+}
+
+/// Roll back what `event` left open, and name the scopes. JavaScript that is cut
+/// cannot do it: no `catch` or `finally` of it runs any more. The next event would
+/// write into the open transaction, its proof would find nothing committed, and the
+/// rows that it acknowledged would go with the connection.
+pub(crate) fn roll_back_cut_transactions(event: u64) -> Vec<String> {
+    let open: Vec<String> = dbs(|databases| {
+        let databases = databases.borrow();
+        let open = databases.iter().filter(|(_, cell)| {
+            cell.transaction_event == Some(event) && !cell.connection.is_autocommit()
+        });
+        open.map(|(scope, _)| scope.clone()).collect()
+    });
+    for scope in &open {
+        close_sql_cursors(scope);
+        if let Err(error) = transaction_control(scope, "rollback", false, "") {
+            // The object starts again on another connection.
+            latch_critical_error(scope, &format!("roll back a cut transaction: {error}"));
+        }
+    }
+    open
 }
 
 #[cfg(celld_internal_tests)]
