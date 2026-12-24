@@ -455,7 +455,10 @@ restores, so no write past the cut can be acknowledged.
 
 Each node holds a lease in the bucket with an expiry, renewed after one third of
 the lifetime (`CELLD_TTL_MS`, default 10000 ms). A failed renewal is retried
-while the published expiry has not passed.
+while the published expiry has not passed. A node therefore outlives an outage
+of the store of a little less than two thirds of the lifetime, some six seconds
+by default. A longer one can fence all nodes at once. A longer lifetime outlives
+more, but the cells of a dead node wait longer for their next owner.
 
 When the expiry passes, the node fences itself: it stops each active cell and
 fails every incomplete request. It also fences at once when its lease record is
