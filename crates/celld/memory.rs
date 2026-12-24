@@ -498,12 +498,30 @@ fn give_back_after(bytes: u64, window: u64) {
     }
 }
 
-/// Give the free pages of the allocator back before they close a node to new
+/// Less than this is not worth a walk through every arena.
+const WORTH_A_PURGE: u64 = 4 << 20;
+
+/// Give the free pages of both allocators back before they close a node to new
 /// cells or evict one. It walks every arena, so it runs on a blocking thread,
 /// and only when enough would return.
-/// Returns what the allocator kept.
-pub fn purge_if_retained() -> Option<u64> {
-    const WORTH_A_PURGE: u64 = 4 << 20;
+/// Returns what the allocators kept.
+///
+/// [`trim_c_heap_if_retained`] is not enough for the C allocator. It waits until
+/// the free lists have grown, and pages that were given back, used and freed again
+/// count as free before and after. A pod of 256 MiB that read large values kept 80
+/// MB of them so, and opened no cell for them.
+pub fn give_back_free_pages() -> Option<u64> {
+    let kept = purge_if_retained();
+    let c_free = libc_malloc_stats().map_or(0, |stats| stats.free_bytes);
+    if c_free < WORTH_A_PURGE {
+        return kept;
+    }
+    trim_c_heap();
+    Some(kept.unwrap_or(0) + c_free)
+}
+
+/// The part of jemalloc. Returns what it kept.
+fn purge_if_retained() -> Option<u64> {
     tikv_jemalloc_ctl::epoch::advance().ok()?;
     // Unlike `allocator_slack_bytes`, without metadata and the holes in pages
     // that are in use: no purge returns those. 4096 is `MALLCTL_ARENAS_ALL`.
@@ -572,6 +590,46 @@ mod internal_tests {
 mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout};
+
+    /// The free lists of the C allocator are as long as at the last trim, but their
+    /// pages were used since then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pages_that_the_c_allocator_used_again_go_back_too() {
+        const BYTES: usize = 64 << 10;
+        const COUNT: usize = 2048;
+        // For the clock of the trim.
+        crate::asyncrt::unit_test_runtime();
+        // Every other one stays, so that no arena shrinks by itself.
+        // SAFETY: each buffer is written within its size, and freed once.
+        unsafe {
+            let fill = || -> Vec<*mut libc::c_void> {
+                let one = |_| {
+                    let buffer = libc::malloc(BYTES);
+                    assert!(!buffer.is_null());
+                    std::ptr::write_bytes(buffer.cast::<u8>(), 1, BYTES);
+                    buffer
+                };
+                (0..COUNT).map(one).collect()
+            };
+            let free = |buffers: &[*mut libc::c_void], odd: usize| {
+                let some = buffers.iter().skip(odd).step_by(2);
+                some.for_each(|buffer| libc::free(*buffer));
+            };
+            let first = fill();
+            free(&first, 0);
+            trim_c_heap_if_retained();
+            let second = fill();
+            free(&second, 0);
+            assert_eq!(trim_c_heap_if_retained(), None);
+            let before = resident_bytes();
+            assert!(give_back_free_pages().is_some());
+            let after = resident_bytes();
+            assert!(after + (32 << 20) < before, "{before} {after}");
+            free(&first, 1);
+            free(&second, 1);
+        }
+    }
 
     /// The unit tests run on the allocator of the system, so this one asks
     /// jemalloc itself.

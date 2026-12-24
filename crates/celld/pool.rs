@@ -992,16 +992,17 @@ impl Pool {
 
     /// Retire every empty isolate. Cell pools use this after eviction because
     /// an empty cell heap carries no warm request capacity worth preserving.
-    pub fn reap_empty(&self) {
+    /// Returns whether a heap went.
+    pub fn reap_empty(&self) -> bool {
         let Ok(_maintenance) = self.maintenance.try_write() else {
             tracing::debug!(
                 event = "isolate_reap_skipped",
                 "a cell start holds the pool; empty isolates wait for the next pass"
             );
-            return;
+            return false;
         };
         while self.retire_one(0) {}
-        self.free_retired();
+        self.free_retired()
     }
 
     /// Retire every isolate, housed or not: the pool belongs to a superseded
@@ -1049,7 +1050,9 @@ impl Pool {
         true
     }
 
-    fn free_retired(&self) {
+    /// Returns whether a heap went.
+    fn free_retired(&self) -> bool {
+        let mut freed = false;
         // A retiring isolate takes no new work, so once its counters reach
         // zero nothing can enter it again and its heap can go. `try_lock`
         // rather than blocking: if a turn holds it, it is not drained and
@@ -1062,9 +1065,11 @@ impl Pool {
                 continue;
             };
             if worker.take().is_some() {
+                freed = true;
                 tracing::info!(isolate = %slot.heap_id, slot = slot.id, "isolate freed");
             }
         }
+        freed
     }
 
     /// The condemned isolates that still house a cell.

@@ -890,6 +890,22 @@ impl RuntimeManager {
         true
     }
 
+    /// Free the isolates that no cell is left in. Returns whether a heap went.
+    ///
+    /// The maintenance does the same every [`REAP_INTERVAL`]. A node that sheds
+    /// cannot wait for it: the heap keeps what its cells have left behind, so the
+    /// memory of a cell that was evicted comes back only with its isolate.
+    pub fn free_empty_cell_isolates(&self) -> bool {
+        let generations: Vec<_> = {
+            let generations = self.generations.read().expect("generation lock poisoned");
+            let all = std::iter::once(&generations.current).chain(&generations.draining);
+            all.cloned().collect()
+        };
+        generations.iter().fold(false, |freed, generation| {
+            generation.reap_cell_pools() || freed
+        })
+    }
+
     /// Spawn the maintenance loop for one generation's cell pools.
     ///
     /// The loop holds a weak reference. A strong one would keep a superseded

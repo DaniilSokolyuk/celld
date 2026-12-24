@@ -233,7 +233,7 @@ impl HostServices {
     }
 
     /// A sample for the core, which refuses and evicts cells by it. If this one
-    /// would do either, the free pages of the allocator go back first and the
+    /// would do either, the free pages of the allocators go back first and the
     /// second measurement counts. `before` is the sample that the core had last.
     /// It blocks.
     pub fn sample_to_decide(
@@ -248,7 +248,7 @@ impl HostServices {
         if !pressure.closes(load, shedding) {
             return sample;
         }
-        let Some(kept_bytes) = crate::memory::purge_if_retained() else {
+        let Some(kept_bytes) = crate::memory::give_back_free_pages() else {
             return sample;
         };
         let memory = crate::memory::sample();
@@ -257,7 +257,7 @@ impl HostServices {
             kept_bytes,
             used_before = load.used_bytes(),
             rss_bytes = memory.rss_bytes,
-            "gave the free pages of the allocator back before a decision on memory"
+            "gave the free pages of the allocators back before a decision on memory"
         );
         HostMetricsSample {
             rss_bytes: memory.rss_bytes,

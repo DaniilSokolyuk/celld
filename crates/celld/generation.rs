@@ -543,11 +543,10 @@ impl Generation {
 
     /// One maintenance pass over the cell pools: retire and free every empty
     /// isolate. An empty cell heap carries no warm request capacity worth
-    /// preserving, unlike a stateless one.
-    pub(crate) fn reap_cell_pools(&self) {
-        for pool in self.cell_isolates.values() {
-            pool.reap_empty();
-        }
+    /// preserving, unlike a stateless one. Returns whether a heap went.
+    pub(crate) fn reap_cell_pools(&self) -> bool {
+        let pools = self.cell_isolates.values();
+        pools.fold(false, |freed, pool| pool.reap_empty() || freed)
     }
 
     /// The isolates this generation holds right now, for `/state`.
