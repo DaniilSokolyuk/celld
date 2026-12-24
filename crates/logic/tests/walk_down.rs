@@ -10,8 +10,9 @@ use celld_logic::{
     on_event, CasOutcome, Config, Effect, Event, OwnershipOnEvict, RestoreOutcome, State,
 };
 
-/// Send `event`, answer every effect at once with success, except the claim of
-/// `held`, and return the operation of that claim and the evictions begun.
+/// Send `event`, answer every effect at once with success, except the claim and
+/// the stop of `held`, and return the operation of that one and the evictions
+/// begun.
 fn send(state: &mut State, event: Event, held: &str) -> (Option<u64>, usize) {
     let (mut claim, mut evictions) = (None, 0);
     let mut events = VecDeque::from([event]);
@@ -50,6 +51,10 @@ fn send(state: &mut State, event: Event, held: &str) -> (Option<u64>, usize) {
                     evictions += 1;
                     Some(Event::DurabilityChecked { op, result: Ok(()) })
                 }
+                Effect::StopRuntime { op, cell, .. } if cell == held => {
+                    claim = Some(op);
+                    None
+                }
                 Effect::StopRuntime { op, .. } => Some(Event::RuntimeStopped { op }),
                 _ => None,
             });
@@ -68,10 +73,14 @@ fn request(id: u64, cell: &str) -> Event {
 
 /// 100 bytes over the resume line, and exactly at the ceiling.
 fn sample(resident_cells: usize, now_mono_ms: u64) -> Event {
+    sample_of(1_000, resident_cells, now_mono_ms)
+}
+
+fn sample_of(bytes: u64, resident_cells: usize, now_mono_ms: u64) -> Event {
     let load = Load {
         resident_cells,
-        rss_bytes: 1_000,
-        in_use_bytes: 1_000,
+        rss_bytes: bytes,
+        in_use_bytes: bytes,
         cgroup_working_set_bytes: None,
         cgroup_current_bytes: None,
         cgroup_unreclaimable_bytes: None,
@@ -132,6 +141,37 @@ fn a_cell_that_lands_after_the_cut_does_not_end_the_walk_down() {
     // A cut that weighed every cell and gave nothing back is the end.
     let (_, evictions) = send(&mut state, sample(1, 30), "");
     assert_eq!(evictions, 0);
+}
+
+/// A cell gives its memory back before its stop is over. A sample between the two
+/// still counts the cell, and must not hide what the cut gave back.
+#[test]
+fn a_sample_within_a_stop_does_not_end_the_walk_down() {
+    let mut state = State::new(
+        "n0",
+        config(PressureConfig {
+            high_bytes: Some(1_000),
+            rss_hard_bytes: None,
+            limit_bytes: None,
+        }),
+    );
+    for (id, cell) in [(1, "a"), (2, "b"), (3, "c")] {
+        send(&mut state, request(id, cell), "");
+    }
+    let (stop, evictions) = send(&mut state, sample_of(1_200, 3, 10), "a");
+    assert_eq!(evictions, 1);
+    let op = stop.expect("a stops");
+
+    let (_, evictions) = send(&mut state, sample_of(1_000, 3, 20), "");
+    assert_eq!(evictions, 0, "one cut at a time");
+    send(&mut state, Event::RuntimeStopped { op }, "");
+    assert_eq!(state.occupied(), 2);
+
+    // Another cell gives back 200 bytes, and the resume line is at 800.
+    let (_, evictions) = send(&mut state, sample_of(1_000, 2, 30), "");
+    assert_eq!(evictions, 1, "the node stays over its ceiling for good");
+    send(&mut state, sample_of(800, 1, 40), "");
+    assert!(!state.shedding());
 }
 
 /// No sample shows a cell that opened after it, so a burst of new cells would

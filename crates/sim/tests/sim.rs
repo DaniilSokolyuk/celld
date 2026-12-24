@@ -783,3 +783,53 @@ fn every_planted_bug_is_caught_by_its_check() {
         "never fired in 40 seeds, on a seed it passes unplanted: {missed:#?}"
     );
 }
+
+/// A bucket that needs seconds makes a stop take longer than the time between two
+/// load samples. The sample within the stop hid what the stop gave back, and the
+/// node shed for good: it kept idle cells and refused one that it owned. The three
+/// seeds 114, 221 and 287 did so.
+#[test]
+fn a_node_that_sheds_opens_again() {
+    let drawn = SimConfig::swarm(20_811_007_119);
+    let config = SimConfig {
+        trace: false,
+        nodes: 3,
+        max_resident: 8,
+        cells_per_heap: 8,
+        alarm_probability: 0.0,
+        write_probability: 0.2,
+        operator: SimConfig::calm().operator,
+        faults: Faults {
+            store_spike_probability: 0.1,
+            store_spike_ms: 3_000,
+            ..drawn.faults.clone()
+        },
+        ..drawn
+    };
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let shed = std::sync::atomic::AtomicU64::new(0);
+    let stuck = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seed >= 300 {
+                    return;
+                }
+                let outcome = run(seed, &config);
+                shed.fetch_add(
+                    outcome.stats.shedding_samples,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let hits = outcome.violations.iter().chain(&outcome.watched);
+                stuck.lock().unwrap().extend(
+                    hits.filter(|v| ["liveness", "idle-not-evicted"].contains(&v.kind))
+                        .map(|v| format!("seed {seed} t={} {}: {}", v.at_ms, v.kind, v.detail)),
+                );
+            });
+        }
+    });
+    assert!(shed.into_inner() > 0, "no node was over its ceiling");
+    let stuck = stuck.into_inner().unwrap();
+    assert!(stuck.is_empty(), "{stuck:#?}");
+}

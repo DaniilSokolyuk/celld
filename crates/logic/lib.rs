@@ -6999,6 +6999,7 @@ impl State {
         if self.shed_cut.is_some_and(|cut| cut.metric != metric) {
             self.shed_cut = None;
         }
+        let mut baseline = None;
         if let Some(cut) = self.shed_cut {
             let cut_landed = self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
             // A rising sample re-arms the walk down: the projection was built
@@ -7019,17 +7020,24 @@ impl State {
             {
                 return;
             }
+            // A cell gives its memory back before its stop is over, so a sample
+            // between the two shows the yield of the cut and still counts the
+            // cell. As a new baseline it would hide that yield: the next sample
+            // is flat, and the node holds its last cells for good.
+            if !cut_landed && !rose && !landed_since {
+                baseline = Some(cut);
+            }
         }
         // How far this resource sample asks the node to come down: a proportion
         // of what was just measured, because the effect of an eviction on the
         // sample is not visible until the next one.
         self.shed_floor = pressure::PressureConfig::release_target(load.resident_cells);
-        self.shed_cut = Some(ShedCut {
+        self.shed_cut = Some(baseline.unwrap_or(ShedCut {
             metric,
             bytes: sample_bytes,
             cells: load.resident_cells,
             unweighed: self.unweighed_cells(),
-        });
+        }));
         self.shed_toward_floor(effects);
     }
 
