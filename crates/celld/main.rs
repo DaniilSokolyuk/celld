@@ -1487,7 +1487,15 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         attempt_body,
                     )
                     .await
-                    .map_err(|error| owner_unreachable(scope, &addr, error))?;
+                    .map_err(|error| {
+                        if error.is::<peer_tunnel::NothingSent>() {
+                            // The owner has nothing to abort. The next attempt has the
+                            // same request id, and an abort that comes there first
+                            // would cancel it.
+                            abort.disarm();
+                        }
+                        owner_unreachable(scope, &addr, error)
+                    })?;
                     // Only after the tunnel has taken the stream: `disarm`
                     // releases the guard's registry claim, and a claim that
                     // drops to zero deletes the entry, so disarming before
