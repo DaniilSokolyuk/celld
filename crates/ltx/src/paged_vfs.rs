@@ -861,6 +861,19 @@ impl Hydrator {
                 // again from the same place.
                 return Err(error);
             }
+            // The segment of each request's write is synced, and on ext4 that can wait
+            // for whatever this file has unwritten. So the fill waits for its pages
+            // itself, without the lock, and leaves little behind for a request.
+            // SAFETY: `file` is the live main file of this connection.
+            let rc = unsafe {
+                let sync = (*base_methods(file)).xSync.unwrap();
+                sync((*(file as *mut PagedFile)).base, ffi::SQLITE_SYNC_NORMAL)
+            };
+            if rc != ffi::SQLITE_OK {
+                return Err(crate::error::Error::Other(
+                    format!("hydrate: sync: sqlite rc {rc}").into(),
+                ));
+            }
             self.cursor = next;
             let progress = app.hydration();
             if progress.complete() || progress.hydrated.saturating_sub(start) >= pages {
