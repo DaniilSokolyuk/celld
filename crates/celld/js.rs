@@ -4279,8 +4279,15 @@ fn op_with_input_gate_context(
     let previous = scope.get_continuation_preserved_embedder_data();
     let token = cped_io_context(scope);
     // A nested block inherits its driver's identity, even if a third event
-    // runs the checkpoint. A new block uses the entry driving this turn.
-    if !token.is_array() {
+    // runs the checkpoint. A new block uses the entry driving this turn. So
+    // does one of work that a block started and did not wait for, such as that
+    // of a constructor, when the driver of that block has ended: the block is
+    // over, and nobody is left to take the gate (denoland/celld#277).
+    let nested = token.is_array()
+        && operation_continuation_id(scope)
+            .and_then(|id| actor_runtime_state(scope).io_context(id))
+            .is_some_and(|driver| driver.accepts_handed_ops());
+    if !nested {
         if let Some(origin) = reaction_continuation_id(scope) {
             let current = current_context();
             let driver = current.continuation_id().unwrap_or(origin);
