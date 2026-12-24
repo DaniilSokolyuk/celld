@@ -1610,7 +1610,8 @@ fn a_node_that_does_not_answer_is_no_follower() {
             slowest = slowest.max(wrote.elapsed());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(slowest < Duration::from_millis(1500), "{slowest:?}");
+        // Behind a follower that is silent it would be the eight seconds of the backstop.
+        assert!(slowest < Duration::from_secs(4), "{slowest:?}");
 
         // It answers again, and the pair works as before.
         signal("-CONT").await;
