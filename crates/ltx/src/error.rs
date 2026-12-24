@@ -330,6 +330,9 @@ pub fn new_ltx_error(
                         restart to recover from replica."
                 .to_string();
             (Box::new(ChecksumMismatchMarker), hint)
+        } else if matches!(err, Error::Io(_)) {
+            // With its number, which tells a failed device from a full one.
+            (Box::new(err), String::new())
         } else {
             (Box::new(OpaqueError(err.to_string())), String::new())
         };
