@@ -1,3 +1,5 @@
+// The backpressure of TransformStream is adapted from anolilab/celld and Cello
+// (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // WritableStream (WHATWG subset)
 //
 // The stream follows the spec state machine: 'writable' | 'erroring' |
@@ -12,6 +14,15 @@
 
 // Brand-check sentinel for internal construction.
 const _wsc_brand = Symbol("WritableStreamController");
+
+// Per-stream hook a TransformStream installs on its writable side: its sink
+// write parks on the readable's backpressure promise, so entering 'erroring'
+// has to release it (the write then rejects with the stored error) or an
+// abort, a readable cancel, or a controller error could never settle. Kept
+// in a module-private WeakMap rather than an own field: a tenant that
+// shadows a public property must not be able to make abort()/cancel throw
+// before the sink's abort algorithm runs.
+const _unblockWriteHooks = new WeakMap();
 
 class WritableStreamDefaultController {
   #stream;
@@ -179,7 +190,13 @@ class WritableStreamDefaultWriter {
     // with the same error; the chunks are dropped.
     for (const entry of s._queue) entry.reject(err);
     s._queue = [];
-    s._queueSize = 0;
+    // A write the sink is running stays in the queue total until it settles,
+    // as the spec has it: it still occupies capacity.
+    s._queueSize = s._inFlightWrite ? s._inFlightWrite.size : 0;
+    // Recompute rather than leave the stale flag: a new writer's ready
+    // resolves on construction only when backpressure is clear, and nothing
+    // else re-runs the check while the start gate is still open.
+    s._backpressure = s._queueSize >= s._hwm;
     s._locked = false;
     s._writer = null;
     this.#released = true;
@@ -370,6 +387,8 @@ class WritableStream {
   _startErroring(reason) {
     this._storedError = reason;
     this._state = 'erroring';
+    const unblockWrite = _unblockWriteHooks.get(this);
+    if (unblockWrite) unblockWrite();
     if (this._writer) this._writer._rejectReady(reason);
     if (this._started && !this._inFlightWrite &&
         !this._inFlightClose)
@@ -556,20 +575,59 @@ class WritableStream {
 class TransformStreamDefaultController {
   #rsc;
   #onError;
-  constructor(rsc, onError) {
+  #onEnqueue;
+  #onTerminate;
+  constructor(rsc, onError, onEnqueue, onTerminate) {
     this.#rsc = rsc;
     this.#onError = onError;
+    this.#onEnqueue = onEnqueue;
+    this.#onTerminate = onTerminate;
   }
-  enqueue(chunk) { this.#rsc.enqueue(chunk); }
-  terminate() { this.#rsc.close(); }
+  enqueue(chunk) {
+    try {
+      this.#rsc.enqueue(chunk);
+    } catch (e) {
+      // Spec TransformStreamDefaultControllerEnqueue: a strategy size()
+      // that throws (or returns a bad value) errors the readable; the
+      // writable must follow, or a write parked on the handshake waits
+      // for a pull the dead readable will never make. An enqueue on an
+      // already closed or errored readable leaves desiredSize as it was.
+      if (this.#rsc.desiredSize === null) this.#onError(e);
+      throw e;
+    }
+    // Per spec the backpressure flag follows the enqueue, not
+    // precedes it: the chunk may have satisfied a pending read.
+    this.#onEnqueue();
+  }
+  terminate() {
+    // Spec ReadableStreamDefaultControllerClose returns quietly when the
+    // readable can no longer close (already closed or errored); the
+    // writable side is still errored below.
+    try { this.#rsc.close(); } catch {}
+    // Spec: terminate also errors the writable side. Without it a write
+    // the closed readable will never pull again would park forever.
+    this.#onTerminate(
+      new TypeError('The transform stream was terminated.'));
+  }
   error(e) {
-    this.#onError(e);
+    // Spec TransformStreamError: error the readable side first, then error
+    // the writable side and unblock a write parked on the handshake.
     this.#rsc.error(e);
+    this.#onError(e);
   }
   get desiredSize() { return this.#rsc.desiredSize; }
 }
 
 // TransformStream -- pairs a readable + writable
+//
+// The pair runs the spec's backpressure handshake: the readable
+// defaults to a highWaterMark of 0, so it holds the writable side
+// back until a consumer pulls. A queued write waits on
+// [[backpressureChangePromise]] before its transform runs, which is
+// what keeps `await writer.write(...)` (and `writer.ready`) pending
+// while nobody reads -- and, end to end, keeps a Worker writing a
+// streamed Response, whose HTTP client stopped reading, from
+// buffering the body in the isolate's heap.
 class TransformStream {
   readable;
   writable;
@@ -591,6 +649,24 @@ class TransformStream {
     let cancelled = false;
     let flushing = false;
     let writable;
+    // [[backpressure]] and [[backpressureChangePromise]]. Flipping the
+    // flag settles the promise the other side is parked on and installs
+    // the one it must wait on next: a parked write waits for a pull, and
+    // a pull waits for the write that stalls the readable again.
+    let backpressure = false;
+    let backpressureChangeResolve = null;
+    let backpressureChangePromise = null;
+    const setBackpressure = (value) => {
+      if (backpressure === value) return;
+      backpressure = value;
+      if (backpressureChangeResolve) backpressureChangeResolve();
+      backpressureChangePromise = new Promise((resolve) => {
+        backpressureChangeResolve = resolve;
+      });
+    };
+    // Spec: TransformStreamSetBackpressure(stream, true) before the
+    // writable side exists, so the first write waits for a consumer.
+    setBackpressure(true);
     const runCancel = (reason) => {
       if (cancelled) return Promise.resolve();
       cancelled = true;
@@ -600,15 +676,27 @@ class TransformStream {
     };
     this.readable = new ReadableStream({
       start(c) { rsc = c; },
+      pull() {
+        // The consumer wants data: release the parked write and hand
+        // the readable the promise for the next stall. A second read
+        // while a write is in flight reuses that promise.
+        setBackpressure(false);
+        return backpressureChangePromise;
+      },
       async cancel(reason) {
         if (flushing) return;
+        // Spec TransformStreamDefaultSourceCancelAlgorithm: the writable ends
+        // errored with the cancel reason, or with the transformer's cancel
+        // failure when that fails, and then a write parked on the handshake
+        // is released with that error. A transformer cancel that never
+        // settles keeps the parked write parked, as the spec does.
         try {
           await runCancel(reason);
-          writable?._errorStream(reason);
         } catch (e) {
           writable?._errorStream(e);
           throw e;
         }
+        writable?._errorStream(reason);
       },
     }, {
       // Spec: the readable side defaults to a highWaterMark of 0,
@@ -625,10 +713,38 @@ class TransformStream {
     // Track the first controller.error() so that
     // transformer.flush()'s side effect can be replayed
     // on writer.close() (rsc's error state is private).
-    let readableError = null;
+    // Whether the readable recorded an error, and the first one: a flag rather
+    // than a sentinel value, since `controller.error(null)` is a real reason.
+    let hasReadableError = false;
+    let readableError;
+    // start() runs before the writable exists (the readable side is
+    // constructed first), so a controller error or terminate from inside
+    // start has nowhere to go yet. Stash it and apply it as soon as the
+    // writable is constructed: otherwise the write that later arrives parks
+    // on a handshake nothing will ever release.
+    // The first error only, as the readable keeps its first; a flag rather
+    // than a sentinel value, since `controller.error(null)` is a real reason.
+    let hasStartError = false;
+    let startWindowError;
+    const errorWritable = (e) => {
+      if (writable) writable._errorStream(e);
+      else if (!hasStartError) {
+        hasStartError = true;
+        startWindowError = e;
+      }
+    };
     const ctrl = new TransformStreamDefaultController(rsc, (e) => {
-      if (readableError === null) readableError = e;
-    });
+      if (!hasReadableError) {
+        hasReadableError = true;
+        readableError = e;
+      }
+      // Spec: TransformStreamErrorWritableAndUnblockWrite.
+      errorWritable(e);
+    }, () => {
+      // Spec: TransformStreamDefaultControllerEnqueue sets the
+      // backpressure flag when the readable no longer needs data.
+      setBackpressure(!(rsc.desiredSize > 0));
+    }, (e) => { errorWritable(e); });
     // start runs once at construction per spec. A throw -- sync or
     // async -- must error both sides rather than escape the
     // constructor, so wrap it: the executor turns a sync throw into
@@ -638,17 +754,40 @@ class TransformStream {
       ? new Promise((res) => res(startFn.call(transformer, ctrl)))
       : undefined;
     started?.catch((e) => rsc.error(e));
+    // The transform itself, once the readable has asked for it. A throw
+    // or rejection errors both sides and settles the write.
+    const performTransform = (chunk) => {
+      let result;
+      try {
+        result = transformFn
+          ? transformFn.call(transformer, chunk, ctrl)
+          : ctrl.enqueue(chunk);
+      } catch (e) {
+        rsc.error(e);
+        throw e;
+      }
+      return Promise.resolve(result).catch((e) => {
+        rsc.error(e);
+        throw e;
+      });
+    };
     writable = new WritableStream({
       start() { return started; },
-      async write(chunk) {
-        if (!transformFn) { rsc.enqueue(chunk); return; }
-        try {
-          await transformFn.call(transformer, chunk, ctrl);
-        } catch (e) {
-          // Transform failure errors both sides.
-          rsc.error(e);
-          throw e;
-        }
+      write(chunk) {
+        // The default sink-write algorithm: stay parked while the
+        // readable is full, so the producer's write -- and with it the
+        // producer's `await` -- waits for the consumer to pull.
+        if (!backpressure) return performTransform(chunk);
+        const change = backpressureChangePromise;
+        return change.then(() => {
+          // Abort, controller.error(), or a failed flush may have
+          // errored the stream while this write was parked: fail it
+          // with the stored error instead of transforming into a dead
+          // readable.
+          if (writable._state === 'erroring')
+            throw writable._storedError;
+          return performTransform(chunk);
+        });
       },
       close() {
         if (cancelled) return;
@@ -670,7 +809,7 @@ class TransformStream {
           // flush may have called controller.error;
           // propagate that to writer.close() so it
           // rejects with the original error.
-          if (readableError !== null) throw readableError;
+          if (hasReadableError) throw readableError;
           rsc.close();
         }, (e) => {
           rsc.error(e);
@@ -687,6 +826,15 @@ class TransformStream {
         }
       },
     }, writableStrategy);
+    // An abort or a readable failure enters 'erroring'; the hook wakes a
+    // write parked on the handshake so it can reject with the stored
+    // error instead of waiting for a pull that will never come. Module
+    // private so tenant code cannot shadow it.
+    _unblockWriteHooks.set(writable, () => setBackpressure(false));
+    // A controller.error()/terminate() from start() ran before the
+    // writable existed; apply it now, before any write can queue.
+    if (hasStartError)
+      writable._errorStream(startWindowError);
     this.writable = writable;
   }
 }
