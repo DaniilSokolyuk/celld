@@ -58,13 +58,13 @@ def cells():
     c("fts", 88, "134", 50, pod="m"); c("fts", 88, "134", 20, pod="l"); c("fts", 88, "134", 50, pod="l")
     c("fts", 88, "500", 20); c("fts", 88, "500", 50, first="count"); c("fts", 88, "image", 20); c("fts", 88, "image", 50, first="count")
     c("fts", 88, "epochs", 20); c("fts", 88, "epochs", 50, first="count")
-    c("fts", 88, "134", 50, settings="auto"); c("fts", 88, "134", 20, settings="pair", long=True)
+    c("fts", 88, "134", 50, settings="auto"); c("fts", 88, "134", 50, settings="auto", first="count"); c("fts", 88, "134", 20, settings="pair", long=True)
     # The same text in other sizes.
     c("fts", 1, "image", 50); c("fts", 10, "134", 50); c("fts", 50, "134", 50, quick=True); c("fts", 200, "134", 50, quick=True)
     c("fts", 500, "500", 50, pod="m")
     # Rows of 1 KB.
     c("rows", 1, "image", 20, quick=True); c("rows", 10, "134", 20); c("rows", 50, "epochs", 20)
-    c("rows", 88, "134", 20, long=True); c("rows", 88, "134", 50, first="count"); c("rows", 200, "image", 20, settings="default")
+    c("rows", 88, "134", 20, long=True); c("rows", 88, "134", 20, pod="l", long=True); c("rows", 88, "134", 50, first="count"); c("rows", 200, "image", 20, settings="default")
     c("rows", 200, "500", 50, quick=True); c("rows", 500, "image", 50, settings="default"); c("rows", 2000, "image", 20, first="parts")
     # Documents of 100 KB to 1 MB.
     c("blob", 10, "image", 20); c("blob", 88, "134", 20, long=True, quick=True); c("blob", 200, "134", 50); c("blob", 500, "image", 20, pod="m")
@@ -447,10 +447,12 @@ def run(label, binary, cell, times):
         minute = max(5, (20 if QUICK else 60) - (a - start)); p = alone({o: MIX[o] for o in ops(cell.kind)}, minute); moment("minute", a, p=p)
         if cell.long and not NEW_ONLY:
             a = time.time()
-            while time.time() - a < 90 and re.search(r'restore_plan.*Room:' + meta["scope"][5:] + ".*paged=true", n.log()) and "paged_hydrated" not in n.log(): call(n.ip, req.make("key")[1]); time.sleep(1)
-            moment("fill", a); a = time.time(); p = {}
+            filling = lambda: re.search(r'restore_plan.*Room:' + meta["scope"][5:] + ".*paged=true", n.log()) and "paged_hydrated" not in n.log()
+            while time.time() - a < 240 and filling(): call(n.ip, req.make("key")[1]); time.sleep(1)
+            # Requests beside a fill that goes on are not warm, and must not stand in the columns of the warm ones.
+            warm = "beside fill" if filling() else "warm"; moment("fill", a); a = time.time(); p = {}
             for o in ops(cell.kind): p.update(alone({o: WARM[o]}, 15 if o == "key" else 4 if QUICK else 6))
-            moment("warm", a, p=p); a = time.time(); p = alone({"key": 10, "import": 2}, 6 if QUICK else 15); moment("beside import", a, p=p)
+            moment(warm, a, p=p); a = time.time(); p = alone({"key": 10, "import": 2}, 6 if QUICK else 15); moment("beside import", a, p=p)
             a = time.time(); asleep = False
             while time.time() - a < 60 and "CELLD_IDLE_EVICT_S" in env and not asleep: time.sleep(1); asleep = not any(meta["scope"] in cells_of(x) for x in nodes)
             if not asleep:
@@ -540,19 +542,21 @@ def report(names=None):
         if why and (not names or c in names): print(f"- {c} {v}: " + "; ".join(f"{k} ×{n}" for k, n in why.items()))
 
 def winners(runs, versions, names, first, p, top, total):
-    """A version wins a line when its worst run is better than the best run of each other, and by a tenth."""
+    """A version wins a line when its worst run is better than the best run of each other, and by a tenth.
+    A run that failed has no numbers to compare: what it did not do would look like a saving."""
     print("\n### Who is faster: the median of each version, the lowest is the best\n\n| cell | what | " + " | ".join(versions) + " | winner |\n|" + "---|" * (len(versions) + 3)); won = collections.Counter()
     lines = [(f"first {o} s", first("new", o)) for o in ["parts"] + OPS["fts"]] + [(f"minute {o} {q} ms", p("minute", o, q)) for o in ("key", "write", "import") for q in ("p50", "p99")]
     lines += [(f"warm {o} {q} ms", p("warm", o, q)) for o in ("key", "range", "write", "import", "frequent") for q in ("p50", "p99")] + [(f"{o} after sleep s", first("after sleep", o)) for o in ("key", "count", "write")]
     lines += [("health silent s", top("health")), ("other object worst s", top("other")), ("S3 reads, new pod", total("gets", ["new", "minute"])), ("MB read, new pod", total("got_mb", ["new", "minute"])), ("anon MB", lambda r: max(r["anon_mb"] or [0]))]
     for c in names:
         for what, get in lines:
-            v = {x: [y for y in map(get, runs.get((c, x), [])) if y is not None] for x in versions}; have = {x: y for x, y in v.items() if y}
+            v = {x: [y for y in map(get, (r for r in runs.get((c, x), []) if not r.get("failed"))) if y is not None] for x in versions}; have = {x: y for x, y in v.items() if y}
             if len(have) < 2: continue
-            best = min(have, key=lambda x: statistics.median(have[x])); rest = [min(y) for x, y in have.items() if x != best]
-            clear = max(have[best]) < 0.9 * min(rest); won[best] += clear
-            print(f"| {c} | {what} | " + " | ".join(f"{statistics.median(v[x]):.4g}" if v[x] else "–" for x in versions) + f" | {'**' + best + '**' if clear else 'even'} |")
-    print("\nClear wins: " + (", ".join(f"{k} {n}" for k, n in won.most_common()) or "none") + ". `even`: the runs of the best overlap with those of another, or it is less than a tenth better.")
+            best = min(have, key=lambda x: statistics.median(have[x]))
+            near = [x for x in have if x == best or max(have[best]) >= 0.9 * min(have[x])]; clear = len(near) == 1; won[best] += clear
+            word = f"**{best}**" if clear else "even" if len(near) == len(have) else "even: " + ", ".join(near)
+            print(f"| {c} | {what} | " + " | ".join(f"{statistics.median(v[x]):.4g}" if v[x] else "–" for x in versions) + f" | {word} |")
+    print("\nClear wins: " + (", ".join(f"{k} {n}" for k, n in won.most_common()) or "none") + ". `even`: the runs of the best overlap with those of the versions named (of all, if none is named), or it is less than a tenth better.")
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["_s3"]:
