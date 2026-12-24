@@ -952,11 +952,19 @@ pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Re
 
 /// Every connection to a database that was paged in goes through its `vfs`.
 fn connect(path: impl AsRef<std::path::Path>, vfs: Option<&str>) -> rusqlite::Result<Connection> {
-    match vfs {
-        Some(vfs) => celld_ltx::paged_vfs::connect(path, Default::default(), vfs),
-        None => Connection::open(path),
-    }
+    let connection = match vfs {
+        Some(vfs) => celld_ltx::paged_vfs::connect(path, Default::default(), vfs)?,
+        None => Connection::open(path)?,
+    };
+    connection.busy_timeout(LOCK_WAIT)?;
+    Ok(connection)
 }
+
+/// How long a statement waits for the lock of the database. Only the replicator
+/// takes it beside the object: for a checkpoint, in which it copies the end of the
+/// WAL to a file and syncs that. A disk that stalls keeps it for longer than the 5
+/// seconds that rusqlite waits, and the application then read "database is locked".
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Open a production cell database with the epoch that authorized the
 /// activation. A paged restore leaves the file sparse behind a fault-in VFS,
