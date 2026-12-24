@@ -21,8 +21,8 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -200,6 +200,39 @@ pub(crate) async fn answers_gone() {
     }
 }
 
+/// Whether the call has read its request body to the end.
+///
+/// hyper closes a connection whose request body was not read, and does not announce
+/// it. The other node had sent the body whole, into the buffers of the kernels, so it
+/// put the tunnel back into its pool, and its next call was lost there.
+#[derive(Clone)]
+struct BodyRead(Arc<AtomicBool>);
+
+impl BodyRead {
+    fn of(body: &Incoming) -> Self {
+        Self(Arc::new(AtomicBool::new(body.is_end_stream())))
+    }
+
+    /// `chunks`, which tell when they have ended.
+    fn watch(&self, chunks: HttpChunkStream) -> HttpChunkStream {
+        let read = self.0.clone();
+        let end = futures_util::stream::poll_fn(move |_| {
+            read.store(true, Ordering::SeqCst);
+            std::task::Poll::Ready(None)
+        });
+        Box::pin(chunks.chain(end))
+    }
+
+    /// Announce the close with the answer.
+    fn mark(&self, mut reply: HttpReply) -> HttpReply {
+        if !self.0.load(Ordering::SeqCst) {
+            let close = hyper::header::HeaderValue::from_static("close");
+            reply.headers_mut().insert(hyper::header::CONNECTION, close);
+        }
+        reply
+    }
+}
+
 /// One inner request, one call: parse the app request hyper already framed,
 /// dispatch it exactly as the enveloped path did, and let the reply stream
 /// back as an ordinary HTTP response. The connection serves calls until the
@@ -263,6 +296,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             // Streaming by construction: the inner body is handed to the
             // isolate as a stream whatever its size, bounded the way the
             // enveloped path bounded its frame.
+            let read = BodyRead::of(&body);
             let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
             let chunks: HttpChunkStream = Box::pin(
                 http_body_util::BodyStream::new(limited)
@@ -270,7 +304,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     .map_ok(|data: Bytes| data.to_vec())
                     .map_err(|error| error.to_string()),
             );
-            let stream_id = match celld::js::register_body_stream(chunks) {
+            let stream_id = match celld::js::register_body_stream(read.watch(chunks)) {
                 Ok(stream_id) => stream_id,
                 Err(error) => {
                     return Ok(peer_response(response(
@@ -290,7 +324,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             };
             let outcome = dispatch_forwarded_fetch(app.clone(), control.scope, fetch, body).await;
             let (target, worker_headers) = match outcome {
-                ForwardedFetchOutcome::Reply(reply) => return Ok(reply),
+                ForwardedFetchOutcome::Reply(reply) => return Ok(read.mark(reply)),
                 ForwardedFetchOutcome::WebSocket { target, headers } => (target, headers),
             };
             let Some((accept, upgrade)) = tunnel_upgrade else {

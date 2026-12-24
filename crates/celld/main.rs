@@ -1511,7 +1511,10 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             message.to_string(),
                         )));
                     }
-                    let response_headers = header_pairs(response.headers()).collect();
+                    // `connection` is about the tunnel, and no header of the object.
+                    let response_headers = header_pairs(response.headers())
+                        .filter(|(header, _)| header != "connection")
+                        .collect();
                     let stream = forwarder_response_stream(
                         peer_tunnel::response_stream(response.into_body()),
                         abort,
