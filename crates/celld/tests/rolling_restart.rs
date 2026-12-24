@@ -61,6 +61,7 @@ export default {
       const answer = await stub.fetch(request);
       return new Response([...answer.headers.keys()].join());
     }
+    if (url.searchParams.has("large")) return new Response("x".repeat(64 << 20));
     const value = url.searchParams.get("rpc");
     if (value === null) return stub.fetch(request);
     return stub.add(value, url.searchParams.has("stay")).then(
@@ -1196,9 +1197,24 @@ fn a_stop_signal_ends_a_node_that_waits_for_the_store() {
     });
 }
 
+/// The node took the connection, and nobody served it until the exit, which waits a
+/// quarter of a second for such ones.
+const HELD: u16 = 0;
+/// The connection came between the last look of the node at its queue and the close of
+/// its listener. The kernel ends it at once, and no node can answer it. The machine can
+/// stop the process just there, and then several come.
+const TOO_LATE: u16 = 1;
+
+/// No client was left without an answer, but for one each that came too late.
+fn assert_answered(answers: &BTreeMap<u16, usize>, clients: usize) {
+    let count = |kind| answers.get(&kind).copied().unwrap_or_default();
+    assert_eq!(count(HELD), 0, "nobody served them: {answers:?}");
+    assert!(count(TOO_LATE) <= clients, "cut off: {answers:?}");
+}
+
 /// Send requests to `address` one after another, each on a connection of its
-/// own, until the task is aborted. Count the answers by their status, and as
-/// zero the connections that the node took and then closed without an answer.
+/// own, until the task is aborted. Count the answers by their status, and the
+/// connections that ended without one as [`HELD`] or [`TOO_LATE`].
 async fn ask(address: String, answers: Arc<Mutex<BTreeMap<u16, usize>>>) {
     loop {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1207,12 +1223,17 @@ async fn ask(address: String, answers: Arc<Mutex<BTreeMap<u16, usize>>>) {
         };
         let request = format!("GET /0 HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n");
         let mut reply = Vec::new();
+        let began = Instant::now();
         let _ = stream.write_all(request.as_bytes()).await;
         let _ = stream.read_to_end(&mut reply).await;
+        let without = match began.elapsed() < Duration::from_millis(100) {
+            true => TOO_LATE,
+            false => HELD,
+        };
         let status = String::from_utf8_lossy(&reply)
             .split(' ')
             .nth(1)
-            .map_or(0, |status| status.parse().unwrap());
+            .map_or(without, |status| status.parse().unwrap());
         *answers.lock().unwrap().entry(status).or_default() += 1;
     }
 }
@@ -1242,9 +1263,7 @@ fn a_node_that_stops_refuses_requests_until_it_exits() {
             answers[&503] > 0,
             "nobody came while it stopped: {answers:?}"
         );
-        // The listener itself closes between two system calls.
-        let cut = answers.get(&0).copied().unwrap_or_default();
-        assert!(cut <= 1, "cut off: {answers:?}");
+        assert_answered(&answers, 12);
     });
 }
 
@@ -1276,14 +1295,14 @@ impl Clients {
     /// The node is gone. It refused these clients for all the time of `least`,
     /// and cut nobody off.
     fn assert_refused(self, least: usize) {
+        let clients = self.tasks.len();
         for task in self.tasks {
             task.abort();
         }
         let answers = self.answers.lock().unwrap();
         let count = |status| answers.get(&status).copied().unwrap_or_default();
         assert!(count(503) > least, "{answers:?}");
-        // The listener itself closes between two system calls.
-        assert!(count(0) <= 1, "{answers:?}");
+        assert_answered(&answers, clients);
     }
 }
 
@@ -3205,5 +3224,49 @@ fn calls_wait_for_a_node_that_starts_at_its_old_address() {
         for cell in 0..4 {
             second.assert_rows(cell, "a,b").await;
         }
+    });
+}
+
+/// A handler on the other node outlasts the stop of the node that its client talks to.
+/// The client hears so before its connection goes, and the handler runs once. A client
+/// that does not read its answer holds nothing up.
+#[test]
+fn a_stop_answers_a_request_that_does_not_end_elsewhere() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "16000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        assert_eq!(owner.get("/0").await.unwrap().0, 200);
+        let endless = tokio::spawn({
+            let url = format!("http://{}/0?put=a&stay", caller.address);
+            let sent = caller.client.get(url).send();
+            async move {
+                let reply = sent.await.unwrap();
+                (reply.status().as_u16(), reply.text().await.unwrap())
+            }
+        });
+        owner.assert_rows_within(0, "a").await;
+        let started = Instant::now();
+        let log = caller.stop().await;
+        let took = started.elapsed();
+        let (status, said) = endless.await.unwrap();
+        assert_eq!(status, 500, "{said}");
+        assert!(said.contains("the node stops"), "{said}");
+        assert!(took < Duration::from_secs(16), "{took:?}: {log}");
+        owner.assert_rows(0, "a").await;
+
+        let mut deaf = TcpStream::connect(&owner.address).await.unwrap();
+        let request = format!("GET /0?large HTTP/1.1\r\nhost: {}\r\n\r\n", owner.address);
+        deaf.write_all(request.as_bytes()).await.unwrap();
+        deaf.peek(&mut [0]).await.unwrap();
+        let started = Instant::now();
+        let log = owner.stop().await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(8), "{took:?}: {log}");
     });
 }
