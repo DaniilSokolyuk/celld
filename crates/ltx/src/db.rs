@@ -1463,10 +1463,21 @@ impl Db {
             info.salt1,
             info.salt2,
         ));
+        #[cfg(test)]
+        capture_tests::before_the_first_pass(self);
         let mut scanned = self.with_wal_file(|file| WalPages::scan(file, resume))?;
-        // A previous-frame mismatch falls back to a read from the header, mirroring
-        // NewWALReaderWithOffset's PrevFrameMismatchError handling (db.go:1565-1581).
-        if matches!(scanned, Err(WalError::PrevFrameMismatch)) {
+        let started_over = match &scanned {
+            Ok(wal) => resume.is_none() && wal.salts != (info.salt1, info.salt2),
+            Err(error) => matches!(error, WalError::PrevFrameMismatch),
+        };
+        if started_over && !info.snapshotting {
+            // This is no longer the WAL that `verify` saw. Its last commits can be in
+            // the database file by now and in no WAL, so what the new one has is not
+            // all that is missing. Litestream reads on from the header here
+            // (db.go:1565-1581), and a copy without those commits is damaged.
+            return Ok(None);
+        }
+        if resume.is_some() && scanned.is_err() && started_over {
             info.offset = WAL_HEADER_SIZE as i64;
             self.last_sync_timing.wal_read_kind = 3;
             scanned = self.with_wal_file(|file| WalPages::scan(file, None))?;

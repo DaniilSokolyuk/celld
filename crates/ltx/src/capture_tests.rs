@@ -14,7 +14,14 @@ thread_local! {
     static COMPARED: Cell<usize> = const { Cell::new(0) };
     /// Another thread writes meanwhile.
     static BESIDE_A_WRITER: Cell<bool> = const { Cell::new(false) };
+    static BEFORE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BETWEEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
+}
+
+pub(super) fn before_the_first_pass(db: &mut Db) {
+    if let Some(hook) = BEFORE.take() {
+        hook(db);
+    }
 }
 
 pub(super) fn between_the_passes(db: &mut Db) {
@@ -361,4 +368,37 @@ fn a_writer_that_never_stops_loses_nothing() {
     let compared = COMPARED.get();
     assert!(written > 50 && compared > 5, "{written} {compared}");
     fixture.check();
+}
+
+/// `verify` found a place to go on from, and then the WAL starts over. What is in the
+/// old WAL behind that place is in the database file by then, and in no WAL.
+#[test]
+fn a_wal_that_starts_over_after_the_check_loses_nothing() {
+    // The capture goes on from a frame, or from the header of the WAL.
+    for from_the_header in [false, true] {
+        let mut fixture = Fixture::new(4096);
+        let insert = "INSERT INTO t (value) VALUES (randomblob(9000))";
+        fixture.app.execute_batch(insert).unwrap();
+        fixture.db().sync().unwrap();
+        if from_the_header {
+            fixture.db().checkpoint(CheckpointMode::Truncate).unwrap();
+        }
+        // These rows are not captured yet.
+        for _ in 0..5 {
+            fixture.app.execute_batch(insert).unwrap();
+        }
+        let path = fixture.directory.path().join("db.sqlite");
+        BEFORE.set(Some(Box::new(move |db| {
+            let other = Connection::open(path).unwrap();
+            other.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            start_the_wal_over(
+                db,
+                &other,
+                "UPDATE t SET value = randomblob(50) WHERE id = 1;",
+            );
+        })));
+        fixture.db().sync().unwrap();
+        assert!(BEFORE.take().is_none());
+        fixture.check();
+    }
 }
