@@ -49,13 +49,17 @@ const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
 export default {
-  fetch(request, env, ctx) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const [, room] = url.pathname.split("/");
     const stub = env.ROOM.get(env.ROOM.idFromName(room));
     if (url.searchParams.has("unasked")) {
       ctx.waitUntil(stub.fetch(request).catch(() => {}));
       return new Response("sent");
+    }
+    if (url.searchParams.has("headers")) {
+      const answer = await stub.fetch(request);
+      return new Response([...answer.headers.keys()].join());
     }
     const value = url.searchParams.get("rpc");
     if (value === null) return stub.fetch(request);
@@ -86,7 +90,7 @@ export class Room extends DurableObject {
   }
   async fetch(request) {
     const params = new URL(request.url).searchParams;
-    if (request.body) await request.arrayBuffer();
+    if (request.body && !params.has("unread")) await request.arrayBuffer();
     if (params.has("alarm")) {
       await this.ctx.storage.setAlarm(Date.now());
       await new Promise((done) => { this.rang = done; });
@@ -3082,5 +3086,57 @@ fn a_request_for_a_new_cell_without_another_node_says_that_it_did_not_run() {
         for cell in 0..4 {
             next.assert_rows(cell, "").await;
         }
+    });
+}
+
+/// An object refuses a call without a look at its body, as for a wrong key. The owner
+/// closes the tunnel after such an answer, and the next call must not go out on it.
+#[test]
+fn a_call_after_a_refused_body_gets_its_answer() {
+    run(async {
+        const CELLS: usize = 24;
+        const CALLS: usize = 40;
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [("CELLD_DURABILITY", "bucket")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        for cell in 0..CELLS {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
+        for kib in [128, 900] {
+            let calls = (0..CELLS).map(|cell| {
+                let url = format!("http://{}/{cell}?unread&put={kib}", caller.address);
+                let client = caller.client.clone();
+                async move {
+                    let mut wrong = Vec::new();
+                    for _ in 0..CALLS {
+                        let sent = client.post(&url).body(vec![7; kib << 10]).send();
+                        let reply = sent.await.unwrap();
+                        if reply.status() != 200 {
+                            wrong.push(reply.text().await.unwrap());
+                        }
+                    }
+                    wrong
+                }
+            });
+            let wrong = futures_util::future::join_all(calls).await.concat();
+            let all = CELLS * CALLS;
+            assert!(
+                wrong.is_empty(),
+                "{} of {all} calls with {kib} KiB: {}",
+                wrong.len(),
+                wrong[0]
+            );
+        }
+        for cell in 0..CELLS {
+            let rows = owner.rows(cell).await;
+            assert_eq!(rows.split(',').count(), 2 * CALLS, "cell {cell}");
+        }
+        // The close is between the nodes, and the Worker does not see it.
+        let url = format!("http://{}/0?headers&unread", caller.address);
+        let reply = caller.client.post(url).body(vec![7; 128 << 10]).send();
+        let headers = reply.await.unwrap().text().await.unwrap();
+        assert!(!headers.contains("connection"), "{headers}");
     });
 }
