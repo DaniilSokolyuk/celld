@@ -18,9 +18,10 @@
 //! Both kinds have a deadline. A process that reaches it exits as it
 //! stands, and its cells recover as a crashed node's do.
 
-use celld_logic::Event;
+use celld_logic::{Event, RequestId};
 
 use super::{Pending, Time, Work, World};
+use crate::Mutation;
 
 /// How long a shutdown may take before the process exits anyway.
 const SHUTDOWN_DEADLINE_MS: u64 = 20_000;
@@ -111,7 +112,10 @@ impl World {
                 self.note(|| format!("drain {who}"));
                 let event = Event::HoldAlarms {
                     unwaited_classes: Vec::new(),
-                    handlers_until_mono_ms: self.t + SHUTDOWN_HANDLERS_MS,
+                    handlers_until_mono_ms: match self.config.mutation {
+                        Some(Mutation::DrainWindowOver) => self.t,
+                        _ => self.mono(node),
+                    } + SHUTDOWN_HANDLERS_MS,
                 };
                 self.drive(node, event);
                 if !self.machines[node].up() {
@@ -125,6 +129,31 @@ impl World {
             }
         }
         self.work(node, SHUTDOWN_POLL_MS, Work::Shutdown(ShutdownWork::Poll));
+    }
+
+    /// The core cuts `requests` on `cell`. One that ran when the drain began may go on
+    /// until the time for the handlers is over (`pump_release`).
+    pub(super) fn judge_cut(&mut self, node: usize, cell: &str, requests: &[RequestId]) {
+        let p = self.machines[node].proc();
+        let Some(shutdown) = p.shutdown else {
+            return;
+        };
+        let began = shutdown.deadline - SHUTDOWN_DEADLINE_MS;
+        let drains = matches!(shutdown.phase, Phase::HoldingAlarms | Phase::Draining);
+        // A move to a new generation that had begun goes on.
+        let old = (p.watch.generations.get(cell)).is_some_and(|on| *on < p.generation);
+        if !drains || old || self.t >= began + SHUTDOWN_HANDLERS_MS {
+            return;
+        }
+        let ran = requests.iter().find(|request| {
+            let answered = p.tasks.get(request).map(|(_, since)| *since);
+            let runs = || p.client(**request).filter(|req| req.runs());
+            (answered.or_else(|| runs().map(|req| req.admitted))).is_some_and(|at| at < began)
+        });
+        if let Some(request) = ran {
+            let (who, left) = (self.who(node), began + SHUTDOWN_HANDLERS_MS - self.t);
+            (self.checker).cut_in_window(self.t, &who, cell, *request, left);
+        }
     }
 
     fn shutdown_poll(&mut self, node: usize) {

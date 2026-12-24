@@ -31,16 +31,26 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 echo "seeds from $first"
 # Each worker takes its own part of the seeds, and turns between the core with
-# its invariants, the core as it ships, and the rolling update of pods.
+# its invariants, the core as it ships, the rolling update of pods, and objects that
+# sleep after seconds.
 worker() {
   seed=$(($1 + $2 * 100000))
+  short=$seed
   while [ "$(date +%s)" -lt "$end" ]; do
     range=$seed..$((seed + 50))
-    target/celld-sim-validated --swarm --strict --seeds "$range" || true
-    target/sim-unvalidated/celld-sim --swarm --strict --seeds "$range" || true
-    target/sim-unvalidated/celld-sim --rollout --strict --seeds "$range" || true
+    sweep target/celld-sim-validated --swarm
+    sweep target/sim-unvalidated/celld-sim --swarm
+    sweep target/sim-unvalidated/celld-sim --rollout
     seed=$((seed + 50))
+    # Its runs are longer. A part of a turn leaves the others their seeds.
+    range=$short..$((short + 20))
+    sweep target/celld-sim-validated --short-sleep
+    short=$((short + 20))
   done
+}
+sweep() {
+  echo "BEGIN $* $range"
+  "$@" --strict --seeds "$range" || true
 }
 i=0
 while [ "$i" -lt "$threads" ]; do
@@ -52,6 +62,14 @@ cat "$out"/* | awk '/^(FAIL|WATCH) / {
   if (match($0, /t=[0-9]+:? [a-z-]+/)) { split(substr($0, RSTART, RLENGTH), a, " "); print $1, a[2] }
 }' | sort | uniq -c | sort -rn
 cat "$out"/* | awk '/ seeds failed$/ {f += $1; n += $3} END {print f + 0, "of", n + 0, "runs failed"}'
+# A binary that dies prints no count, and its seeds have shown nothing.
+begun=$(cat "$out"/* | grep -c '^BEGIN ' || true)
+ended=$(cat "$out"/* | grep -c ' seeds failed$' || true)
+echo "$ended of $begun ranges ran to the end"
+if [ "$ended" -eq 0 ] || [ "$ended" -ne "$begun" ]; then
+  echo "seeds are missing" >&2
+  exit 1
+fi
 if cat "$out"/* | grep '^NEW '; then
   echo "failures that no documented bug explains" >&2
   exit 1

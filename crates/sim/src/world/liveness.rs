@@ -100,6 +100,7 @@ impl World {
     pub(super) fn audit(&mut self) {
         // The probe is over: every alarm due well before now has fired.
         self.judge_alarms(false);
+        self.judge_unanswered();
         self.note(|| "audit: the fleet dies; a fresh node restores every cell".into());
         let node = self.machines.len();
         let deadline = self.t + self.audit_window();
