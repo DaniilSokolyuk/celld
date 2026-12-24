@@ -64,6 +64,11 @@ pub(crate) struct NodeLeaseWire {
 // A separate, versioned key keeps advisory samples out of the node-lease
 // namespace. Neither a cached lease nor the refresh claim grants authority.
 const CAPACITY_SAMPLE_KEY: &str = "fleet/capacity-v1.json";
+/// How long a look at the leases themselves answers those who ask again.
+const DIRECT_VIEW_MS: u64 = 1_000;
+
+/// The instant of a look at the fleet, and the nodes in it.
+pub type CapacityView = (u64, Vec<CapacityPeer>);
 const CAPACITY_REFRESH_TIMEOUT_MS: u64 = 30_000;
 
 /// How many sample intervals a reader still accepts the displaced sample
@@ -405,6 +410,9 @@ pub struct BucketOwnership {
     /// interval in production. Placement and recruitment read the sample
     /// through it so a burst of either costs one GET each, not a fleet scan.
     fleet_sample_ms: u64,
+    /// The last look at the leases themselves, and when it ended. `None` when it
+    /// failed.
+    direct_view: tokio::sync::Mutex<Option<(u64, Option<CapacityView>)>>,
     /// A deterministic execution must not publish ambient process telemetry into
     /// its authoritative store. The override leaves the simulated clock and
     /// the live Actor counters load-bearing.
@@ -520,6 +528,7 @@ impl BucketOwnership {
             live: Arc::new(LiveLoad::default()),
             lease_ttl_ms: 0,
             fleet_sample_ms: 5_000,
+            direct_view: Default::default(),
             #[cfg(all(test, celld_internal_tests))]
             ambient_load_override: None,
             own_log: std::sync::Mutex::new((0, None)),
@@ -755,6 +764,47 @@ impl BucketOwnership {
         self.read_shared_capacity_peers(self.fleet_sample_ms).await
     }
 
+    /// The peers for a request that this node cannot serve itself: it stops, or it
+    /// is full. The shared sample can be refused for as long as a claim lasts whose
+    /// refresher died, 15 seconds, and one that shows no other node can be older than
+    /// the pod that replaces this one. A stop has no time for either. Then the leases
+    /// say which nodes live. Those who ask at one moment share one look, and the next one
+    /// comes a second later at the earliest.
+    pub async fn read_placement_view(&self) -> anyhow::Result<CapacityView> {
+        let stops = self.live.draining.load(Ordering::Relaxed);
+        let alone = |(at, peers): &CapacityView| {
+            let other = |peer: &CapacityPeer| {
+                peer.node != self.node && !peer.draining && peer.expires_ms > *at
+            };
+            !peers.iter().any(other)
+        };
+        let refused = match self.read_shared_capacity_view().await {
+            Ok(view) if stops && alone(&view) => anyhow::anyhow!("it shows no other node"),
+            Ok(view) => return Ok(view),
+            Err(refused) => refused,
+        };
+        let mut last = self.direct_view.lock().await;
+        let now = crate::asyncrt::mono_ms();
+        let known = last.as_ref().filter(|(at, _)| now < at + DIRECT_VIEW_MS);
+        let view = match known {
+            Some((_, view)) => view.clone(),
+            None => {
+                let started_ms = now_ms();
+                let peers = self.read_capacity_peers().await;
+                tracing::info!(
+                    event = "fleet_leases_read",
+                    refused = format!("{refused:#}"),
+                    peers = ?peers.as_ref().map(Vec::len),
+                    "read the leases of the nodes in place of the shared sample"
+                );
+                let view = peers.ok().map(|peers| (started_ms, peers));
+                *last = Some((crate::asyncrt::mono_ms(), view.clone()));
+                view
+            }
+        };
+        view.ok_or(refused)
+    }
+
     /// Read the periodic fleet sample shared by balancing and format checks.
     /// One conditional claim admits a refresher; other nodes read its result.
     /// This bounds periodic lease GETs to one fleet scan instead of one scan
@@ -884,20 +934,26 @@ impl BucketOwnership {
         let leases = match scan {
             Ok(leases) => leases,
             Err(error) => {
-                // Give the previous sample back under the claim. The next
-                // reader then claims again at once instead of every node
-                // waiting out the claim with a closed gate.
-                if let Some(previous) = previous {
-                    let restored = CapacitySampleWire::Ready(previous);
-                    let _ = self
-                        .bucket
-                        .put_cas(
-                            CAPACITY_SAMPLE_KEY,
-                            serde_json::to_vec(&restored)?,
-                            Some(&claim_token),
-                        )
-                        .await;
-                }
+                // Give the previous sample back under the claim, or a claim that
+                // has ended when there is none: the first node of a fleet can look
+                // before the bucket has its own lease. The next reader then claims
+                // again at once instead of every node waiting out the claim with a
+                // closed gate.
+                let restored = match previous {
+                    Some(previous) => CapacitySampleWire::Ready(previous),
+                    None => CapacitySampleWire::Refreshing {
+                        expires_ms: 0,
+                        previous: None,
+                    },
+                };
+                let _ = self
+                    .bucket
+                    .put_cas(
+                        CAPACITY_SAMPLE_KEY,
+                        serde_json::to_vec(&restored)?,
+                        Some(&claim_token),
+                    )
+                    .await;
                 return Err(error);
             }
         };

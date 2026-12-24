@@ -3270,3 +3270,75 @@ fn a_stop_answers_a_request_that_does_not_end_elsewhere() {
         assert!(took < Duration::from_secs(8), "{took:?}: {log}");
     });
 }
+
+/// The first node of a fleet looks for the leases of the others before the bucket has
+/// its own, and finds none. It gives the claim on the shared sample back, so the next
+/// look is not refused for as long as the claim would last, 15 seconds.
+#[test]
+fn a_look_at_an_empty_fleet_gives_its_claim_back() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let slow = SlowS3::serve(&store, |method, target, _| {
+            if method == "PUT" && target.contains("/nodes/") {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            false
+        });
+        let node = Node::start_with(root.path(), "node", &slow.env()).await;
+        node.wait_for("found no live node lease").await;
+        node.wait_within("fleet_sample_refreshed", 9).await;
+    });
+}
+
+/// The node that refreshed the shared sample died, and there is no older one. A request
+/// that needs another node does not wait for the end of that claim: the leases of the
+/// nodes say which ones live.
+#[test]
+fn a_stop_finds_the_other_node_without_the_shared_sample() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, &BODIES);
+        let (owner, next) = tokio::join!(start("owner"), start("next"));
+        let expires_ms = celld::ownership_store::now_ms() + 120_000;
+        store.execute(&format!(
+            "UPDATE objects SET body = CAST('{{\"refreshing\":{{\"expires_ms\":{expires_ms}}}}}'
+             AS BLOB) WHERE key LIKE '%fleet/capacity-v1.json'"
+        ));
+        let sent = writes_after_the_stop(&owner, 24).await;
+        let log = owner.stop().await;
+        for (value, reply) in sent.into_iter().enumerate() {
+            let reply = reply.await.unwrap();
+            assert_eq!(reply, (200, format!("v{value}")), "{log}");
+            next.assert_rows(value, &format!("v{value}")).await;
+        }
+        // Many requests asked at once, again and again, and shared a few looks.
+        let looks = log.matches("fleet_leases_read").count();
+        assert!((1..=4).contains(&looks), "{looks} looks: {log}");
+    });
+}
+
+/// The shared sample answers, but it is from before the new pod came. A node that stops
+/// alone has no time to wait for the next one.
+#[test]
+fn a_stop_finds_a_pod_that_is_younger_than_the_shared_sample() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [&BODIES[..], &[("CELLD_REBALANCE_INTERVAL_MS", "60000")]].concat();
+        let owner = Node::start_with(root.path(), "owner", &env).await;
+        owner.wait_for("fleet_sample_refreshed").await;
+        let sent = writes_after_the_stop(&owner, 8).await;
+        let next = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Node::start_with(root.path(), "next", &env).await
+        };
+        let (log, next) = tokio::join!(owner.stop(), next);
+        for (value, reply) in sent.into_iter().enumerate() {
+            let reply = reply.await.unwrap();
+            assert_eq!(reply, (200, format!("v{value}")), "{log}");
+            next.assert_rows(value, &format!("v{value}")).await;
+        }
+    });
+}
