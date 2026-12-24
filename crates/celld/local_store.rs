@@ -90,12 +90,27 @@ impl LocalStore {
                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                    next_etag INTEGER NOT NULL
                  );
-                 INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);
-                 -- What a listing needs. In the table it stands behind the body.
-                 CREATE INDEX IF NOT EXISTS objects_listing
-                   ON objects(key, etag, modified_ms, length(body));",
+                 INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);",
             )
             .map_err(db_error)?;
+        // `IF NOT EXISTS` would look at the table first. The tests put a broken view
+        // in its place to make an outage, and a node has to start in one.
+        let indexed: bool = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'objects_listing')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if !indexed {
+            // What a listing needs. In the table it stands behind the body.
+            connection
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS objects_listing
+                       ON objects(key, etag, modified_ms, length(body));",
+                )
+                .map_err(db_error)?;
+        }
         store.hold()?;
         Ok(store)
     }
