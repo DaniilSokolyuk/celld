@@ -1413,15 +1413,18 @@ impl Db {
     /// tmp→fsync→rename with the pos cache + anti-feedback flags updated after.
     ///
     /// The capture reads the WAL twice ([`crate::capture`]). When the WAL started
-    /// over in between, nothing of the first attempt stays and `verify` decides
-    /// anew. A snapshot takes every page, so it is right to try it again as it was.
+    /// over in between, nothing of the first attempt stays, and the next one takes
+    /// every page. A second `verify` could not tell what is missing: it finds the
+    /// salts that the WAL has now, and not those of a WAL that came and went since.
     fn sync_inner(&mut self, mut info: SyncInfo) -> Result<bool> {
         for _ in 0..CAPTURE_ATTEMPTS {
             if let Some(written) = self.capture(&mut info)? {
                 return Ok(written);
             }
+            info.offset = WAL_HEADER_SIZE as i64;
             if !info.snapshotting {
-                info = self.verify()?;
+                info.snapshotting = true;
+                info.reason = "wal started over during the capture".to_string();
             }
         }
         Err(wal_changed().into())

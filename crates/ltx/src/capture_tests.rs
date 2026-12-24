@@ -402,3 +402,33 @@ fn a_wal_that_starts_over_after_the_check_loses_nothing() {
         fixture.check();
     }
 }
+
+/// The WAL starts over before the check, and again behind it. The second time a few
+/// small commits lie over all that the WAL in between had, and the frames of the first
+/// one follow. So no salts are left that nobody knows, and a second check finds a place
+/// to go on from.
+#[test]
+fn a_wal_that_starts_over_twice_loses_nothing() {
+    for again in [false, true] {
+        let mut fixture = Fixture::new(4096);
+        let insert = "INSERT INTO t (value) VALUES (randomblob(9000));";
+        fixture.app.execute_batch(&insert.repeat(40)).unwrap();
+        fixture.db().sync().unwrap();
+        let other = Connection::open(fixture.directory.path().join("db.sqlite")).unwrap();
+        other.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        // No capture has this row yet.
+        start_the_wal_over(fixture.db(), &other, insert);
+        if again {
+            BEFORE.set(Some(Box::new(move |db| {
+                let small = "UPDATE t SET value = randomblob(50) WHERE id = 1;";
+                start_the_wal_over(db, &other, &small.repeat(8));
+            })));
+        }
+        fixture.db().sync().unwrap();
+        assert!(BEFORE.take().is_none());
+        let timing = fixture.db().last_sync_timing();
+        fixture.check();
+        // One start before the check costs no copy of the whole database.
+        assert_eq!(timing.snapshot, again);
+    }
+}
