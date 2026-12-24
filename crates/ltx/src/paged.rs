@@ -18,7 +18,7 @@ use crate::ltx::{FileInfo, Header, HEADER_SIZE, TRAILER_SIZE};
 use crate::ltx_file_path;
 use crate::TXID;
 use futures_util::StreamExt;
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::io::Read;
 use std::io::Seek;
 use std::sync::Mutex;
@@ -481,20 +481,90 @@ pub struct PageSource {
     map: PageMap,
     reader: Box<dyn RangeReader>,
     /// B-tree child pages named by an interior page this source has decoded
-    /// and not yet delivered, and the last one that faulted: a fault on one
-    /// fetches it alone, and a fault that continues along the tree looks
-    /// ahead (see [`PageSource::read_run_blocking`]).
+    /// and not yet delivered: a fault on one fetches it alone, and a fault that
+    /// continues along the tree looks ahead (see
+    /// [`PageSource::read_run_blocking`]).
     scan: Mutex<Scan>,
     /// Faults served: every `read_run_blocking`. The fill has none.
     faults: std::sync::atomic::AtomicU64,
 }
 
+/// The ways of the requests through the b-trees. Each interior page keeps its own
+/// place: the tables of a database lie among each other, and a statement can walk
+/// several at once.
 #[derive(Default)]
 struct Scan {
-    children: BTreeSet<u32>,
-    last: Option<u32>,
-    /// The bytes that the last fault fetched ahead.
+    /// The interior page that named a page which has not come yet.
+    parent_of: HashMap<u32, u32>,
+    parents: HashMap<u32, Parent>,
+    /// What a scan fetched ahead at last when its interior page came to an end. The
+    /// next one goes on from there.
+    goes_on: Option<u64>,
+}
+
+struct Parent {
+    /// In the order of the tree.
+    children: Vec<u32>,
+    /// The child that faulted last, and the bytes fetched ahead of it.
+    last: Option<usize>,
     ahead: u64,
+}
+
+impl Scan {
+    /// The page came, and names its children if it is an interior one.
+    fn came(&mut self, pgno: u32, page: &[u8]) {
+        self.parent_of.remove(&pgno);
+        let children = prefetch_plan(pgno, page).children;
+        if children.is_empty() || self.parents.contains_key(&pgno) {
+            return;
+        }
+        self.parent_of
+            .extend(children.iter().map(|child| (*child, pgno)));
+        let parent = Parent {
+            children,
+            last: None,
+            ahead: 0,
+        };
+        self.parents.insert(pgno, parent);
+    }
+
+    /// What to fetch with the fault of `pgno`: `None` when no interior page has named
+    /// it, else the children that a scan needs next.
+    fn fault(
+        &mut self,
+        pgno: u32,
+        page_size: u64,
+        lacks: &dyn Fn(u32) -> bool,
+    ) -> Option<Vec<u32>> {
+        let above = *self.parent_of.get(&pgno)?;
+        let Some(parent) = self.parents.get_mut(&above) else {
+            return Some(Vec::new());
+        };
+        let children = &parent.children;
+        let Some(at) = children.iter().position(|child| *child == pgno) else {
+            return Some(Vec::new());
+        };
+        // A child that the file has does not fault, so the way leads over it.
+        let from = parent.last.map_or(0, |last| last + 1);
+        let next = from <= at && !children[from..at].iter().any(|child| lacks(*child));
+        let before = match parent.last {
+            Some(_) => Some(parent.ahead),
+            None => self.goes_on,
+        };
+        parent.last = Some(at);
+        parent.ahead = match before.filter(|_| next) {
+            Some(ahead) => (ahead * 2).clamp(SCAN_AHEAD_FIRST_BYTES, SCAN_AHEAD_BYTES),
+            None => 0,
+        };
+        let most = parent.ahead.div_ceil(page_size) as usize;
+        let mut wanted = children[at + 1..].iter().filter(|child| lacks(**child));
+        let ahead: Vec<u32> = wanted.by_ref().take(most).copied().collect();
+        self.goes_on = None;
+        if parent.ahead > 0 && wanted.next().is_none() {
+            self.goes_on = Some(parent.ahead);
+        }
+        Some(ahead)
+    }
 }
 
 impl PageSource {
@@ -556,40 +626,11 @@ impl PageSource {
         // neighbours in page order — for a leaf of a big-row table, the rows'
         // overflow chains, megabytes a scan never reads (the whale's
         // count(*) faulted 700 MB). Fetch it alone. When the fault continues
-        // along the tree (the last child fault was the nearest one below),
+        // along the tree (the file has every child between it and the last one),
         // it is a scan: bring the next children with it, a window at a time.
         // A point read walks one path, so it never looks ahead: its cost
         // stays one request per level.
-        let ahead = {
-            let mut scan = self.scan.lock().unwrap();
-            scan.children.remove(&pgno).then(|| {
-                // A child that the fill has brought since does not fault, so the
-                // way through the tree leads over it.
-                let sequential = scan.last.is_some_and(|last| {
-                    last < pgno && !scan.children.range(last + 1..pgno).any(|p| lacks(*p))
-                });
-                scan.last = Some(pgno);
-                scan.ahead = match sequential {
-                    true => (scan.ahead * 2).clamp(SCAN_AHEAD_FIRST_BYTES, SCAN_AHEAD_BYTES),
-                    false => 0,
-                };
-                let most = scan.ahead.div_ceil(page) as usize;
-                let (mut next, mut held) = (Vec::new(), Vec::new());
-                for child in scan.children.range(pgno + 1..) {
-                    if next.len() >= most {
-                        break;
-                    }
-                    match lacks(*child) {
-                        true => next.push(*child),
-                        false => held.push(*child),
-                    }
-                }
-                for p in next.iter().chain(&held) {
-                    scan.children.remove(p);
-                }
-                next
-            })
-        };
+        let ahead = self.scan.lock().unwrap().fault(pgno, page, lacks);
         let mut run = self.map.read_run_sync(
             &*self.reader,
             pgno,
@@ -603,23 +644,12 @@ impl PageSource {
             return Ok(run);
         }
         if let Some(wanted) = ahead.filter(|w| !w.is_empty()) {
-            let fetched = self.read_ahead(&wanted);
-            // A child a failed fetch did not deliver goes back on the list;
-            // dropped, its own fault would come as a run of its rows.
-            let delivered: std::collections::HashSet<u32> =
-                fetched.iter().map(|(p, _)| *p).collect();
-            let mut scan = self.scan.lock().unwrap();
-            scan.children
-                .extend(wanted.iter().copied().filter(|p| !delivered.contains(p)));
-            drop(scan);
-            run.extend(fetched);
+            // A child that a failed request did not bring faults by itself.
+            run.extend(self.read_ahead(&wanted));
         }
-        // Every page delivered is off the list; every interior page among
-        // them names the children the next faults fetch alone and ahead.
         let mut scan = self.scan.lock().unwrap();
         for (p, page) in &run {
-            scan.children.remove(p);
-            scan.children.extend(prefetch_plan(*p, page).children);
+            scan.came(*p, page);
         }
         Ok(run)
     }

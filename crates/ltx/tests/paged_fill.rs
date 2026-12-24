@@ -192,3 +192,47 @@ async fn a_scan_joins_the_leaves_that_lie_together() {
     // One for each level.
     assert!(point <= 3, "{point}");
 }
+
+/// The tables of a database that is written over time lie among each other, and so do
+/// their leaves in each object.
+#[tokio::test]
+async fn a_scan_is_not_disturbed_by_the_leaves_of_other_tables() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("source");
+    let mut db = Db::open(&path).unwrap();
+    let app = Connection::open(&path).unwrap();
+    app.execute_batch(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB);
+         CREATE TABLE u (id INTEGER PRIMARY KEY, k BLOB, b BLOB);
+         CREATE INDEX uk ON u (k);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+         INSERT INTO t SELECT i, randomblob(900) FROM n;",
+    )
+    .unwrap();
+    for _ in 0..200 {
+        app.execute_batch(
+            "BEGIN;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO t SELECT NULL, randomblob(900) FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO u SELECT NULL, randomblob(100), randomblob(900) FROM n;
+             COMMIT;",
+        )
+        .unwrap();
+    }
+    db.sync().unwrap();
+    let client = FileReplicaClient::new(root.path().join("replica").to_str().unwrap());
+    for txid in 1..=db.pos().unwrap().txid.0 {
+        let bytes = db.read_ltx_file(0, TXID(txid), TXID(txid)).unwrap();
+        let written = client.write_ltx_file(0, TXID(txid), TXID(txid), &bytes);
+        written.await.unwrap();
+    }
+    let sql = "SELECT count(length(b)) FROM t";
+    let one = reads_of(&client, root.path(), sql).await;
+    // Another statement walks another tree at the same time.
+    let sql = "SELECT count(length(t.b) + length(u.b)) FROM t JOIN u USING (id)";
+    let both = reads_of(&client, root.path(), sql).await;
+    eprintln!("a scan of one table of three takes {one} reads, a join {both}");
+    assert!(one < 100, "{one}");
+    assert!(both < 200, "{both}");
+}
