@@ -14,7 +14,7 @@ use celld_ltx::client::file::FileReplicaClient;
 use celld_ltx::ltx::{self, Header, HEADER_FLAG_NO_CHECKSUM};
 use celld_ltx::{
     replica, Db, DirectFileSystem, Error, FileSystem, HostDirEntry, HostFile, HostFileIo,
-    HostMetadata, LtxHost, ReplicaClient, TXID,
+    HostMetadata, LtxHost, ReplicaClient, UploadFile, TXID,
 };
 use tokio::sync::Semaphore;
 
@@ -341,17 +341,9 @@ async fn the_lock_page_stays_empty() {
     db.sync().unwrap();
     db.checkpoint(celld_ltx::CheckpointMode::Truncate).unwrap();
     let pos = db.pos().unwrap();
-    let mut file = HostFile::from_io(DiskFile(tempfile::tempfile_in(root.path()).unwrap()));
-    struct Out<'a>(&'a mut HostFile);
-    impl io::Write for Out<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.write_all(bytes).map(|()| bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    db.snapshot_to_writer(&mut io::BufWriter::new(Out(&mut file)))
+    let file = HostFile::from_io(DiskFile(tempfile::tempfile_in(root.path()).unwrap()));
+    let mut file = UploadFile::empty(file);
+    db.snapshot_to_writer(&mut io::BufWriter::new(&mut file))
         .unwrap();
     let client = client(root.path());
     let host = LtxHost::default();

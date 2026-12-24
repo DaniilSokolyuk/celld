@@ -98,6 +98,33 @@ impl HostFile {
     }
 }
 
+/// A file for the bucket, with the length that its writer gave it. The length that the
+/// file has when the upload begins says nothing: one that lost its end by then would go
+/// up as it is, and count as durable.
+pub struct UploadFile {
+    pub file: HostFile,
+    pub length: u64,
+}
+
+impl UploadFile {
+    /// A file that nothing is written to yet. It counts what is.
+    pub fn empty(file: HostFile) -> Self {
+        Self { file, length: 0 }
+    }
+}
+
+impl io::Write for UploadFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.write_all(bytes)?;
+        self.length += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A scratch file in memory, for a few MB when the disk has no room.
 #[derive(Default)]
 pub struct MemoryFile(Vec<u8>);

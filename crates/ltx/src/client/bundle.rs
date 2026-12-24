@@ -173,7 +173,7 @@ impl<C: ReplicaClient> ReplicaClient for BundleOverlayClient<C> {
         level: i32,
         min_txid: TXID,
         max_txid: TXID,
-        file: crate::host::HostFile,
+        file: crate::UploadFile,
         host: crate::LtxHost,
     ) -> Result<FileInfo> {
         self.inner

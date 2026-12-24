@@ -74,8 +74,9 @@ async fn a_point_becomes_a_snapshot_of_a_later_transaction() {
         let mut file = point::snapshot_at(&client, &plan, TXID(9), 77, &host)
             .await
             .unwrap();
-        let size = file.file_len().unwrap();
-        let bytes = file.read_exact_at(0, size as usize).unwrap();
+        let size = file.file.file_len().unwrap();
+        assert_eq!(file.length, size);
+        let bytes = file.file.read_exact_at(0, size as usize).unwrap();
         let header = Header::parse(&bytes).unwrap();
         assert_eq!(
             (header.min_txid, header.max_txid, header.timestamp),

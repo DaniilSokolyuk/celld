@@ -22,7 +22,7 @@ use celld_ltx::host::MemoryFile;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::paged::EpochChainReader;
 use celld_ltx::{
-    replica, FileInfo, HostFile, LtxHost, ObjectStoreClient, ReplicaClient as _, TXID,
+    replica, FileInfo, HostFile, LtxHost, ObjectStoreClient, ReplicaClient as _, UploadFile, TXID,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -348,7 +348,7 @@ impl Listed {
 
 /// One object that joins the last epochs of a chain, not in the bucket yet.
 pub(crate) struct Fold {
-    object: HostFile,
+    object: UploadFile,
     level: i32,
     range: (TXID, TXID),
     /// The chain below the object.

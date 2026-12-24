@@ -13,8 +13,8 @@ use celld_ltx::ltx::FileInfo;
 use celld_ltx::object_store::memory::InMemory;
 use celld_ltx::replica_compactor::{CompactionResult, DestinationTail, ReplicaCompactor};
 use celld_ltx::{
-    restore, BundleFetcher, BundleOverlayClient, Db, HostFile, LocatedRow, LtxHost,
-    ObjectStoreClient, ObjectStoreConfig, TXID,
+    restore, BundleFetcher, BundleOverlayClient, Db, LocatedRow, LtxHost, ObjectStoreClient,
+    ObjectStoreConfig, UploadFile, TXID,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -124,7 +124,7 @@ impl<C: ReplicaClient> ReplicaClient for Counting<C> {
         level: i32,
         min: TXID,
         max: TXID,
-        file: HostFile,
+        file: UploadFile,
         host: LtxHost,
     ) -> Result<FileInfo> {
         self.file_writes.fetch_add(1, Ordering::SeqCst);

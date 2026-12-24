@@ -1,23 +1,25 @@
 // The files of the test are no files of a node.
 #![allow(clippy::disallowed_methods)]
 
-//! A file that becomes shorter while it goes up ends the upload with an error.
+//! A file that is not as long as its writer made it ends its upload with an error, and
+//! no object is there: it lost its end before the first read, or while it went up.
 
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use celld_ltx::ltx::Header;
+use celld_ltx::ltx::{self, Header};
 use celld_ltx::object_store::memory::InMemory;
 use celld_ltx::{
     FileReplicaClient, HostFile, HostFileIo, LtxHost, ObjectStoreClient, ObjectStoreConfig,
-    ReplicaClient, TXID,
+    ReplicaClient, UploadFile, TXID,
 };
 
-/// Has 12 MiB at the first look and 6 MiB from then on.
+/// Has 6 MiB of 12 from one of the looks on.
 struct Shortened {
     bytes: Vec<u8>,
     looks: usize,
+    from: usize,
 }
 
 impl HostFileIo for Shortened {
@@ -32,7 +34,7 @@ impl HostFileIo for Shortened {
     }
     fn file_len(&mut self) -> io::Result<u64> {
         self.looks += 1;
-        if self.looks == 2 {
+        if self.looks == self.from {
             self.bytes.truncate(6 << 20);
         }
         Ok(self.bytes.len() as u64)
@@ -51,20 +53,65 @@ async fn a_file_that_becomes_shorter_ends_its_upload() {
         Box::new(FileReplicaClient::new(directory.path().to_str().unwrap())),
     ];
     for client in clients {
-        let header = Header {
-            min_txid: TXID(1),
-            max_txid: TXID(1),
-            ..Default::default()
+        for from in [1, 2, 3] {
+            let header = Header {
+                min_txid: TXID(1),
+                max_txid: TXID(1),
+                ..Default::default()
+            };
+            let mut bytes = header.marshal().to_vec();
+            bytes.resize(12 << 20, 0);
+            let length = bytes.len() as u64;
+            let looks = 0;
+            let file = HostFile::from_io(Shortened { bytes, looks, from });
+            let file = UploadFile { file, length };
+            let upload =
+                client.write_ltx_file_from_file(0, TXID(1), TXID(1), file, LtxHost::default());
+            let ended = tokio::time::timeout(Duration::from_secs(5), upload).await;
+            let error = ended.expect("the upload goes on without an end");
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("6291456 bytes, and 12582912"), "{error}");
+            let written = client.ltx_files(0, TXID(0)).await.unwrap();
+            assert!(written.is_empty(), "{written:?}");
+        }
+    }
+}
+
+/// What a file lost is found at its end, wherever the cut is, and also when the disk
+/// gives zeros for it.
+#[test]
+fn a_file_without_its_end_is_found() {
+    let header = |commit| Header {
+        version: ltx::VERSION,
+        flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+        page_size: 512,
+        commit,
+        min_txid: TXID(2),
+        max_txid: TXID(2),
+        ..Default::default()
+    };
+    for count in [0, 1, 40] {
+        // One page in two is made of zeros, as the header of an empty page is.
+        let page = |n: u32| {
+            (
+                n,
+                (0..512).map(|i| ((i * n) % 251 * (n % 2)) as u8).collect(),
+            )
         };
-        let mut bytes = header.marshal().to_vec();
-        bytes.resize(12 << 20, 0);
-        let file = HostFile::from_io(Shortened { bytes, looks: 0 });
-        let upload = client.write_ltx_file_from_file(0, TXID(1), TXID(1), file, LtxHost::default());
-        let ended = tokio::time::timeout(Duration::from_secs(5), upload).await;
-        let error = ended.expect("the upload goes on without an end");
-        let error = error.unwrap_err().to_string();
-        assert!(error.contains("shorter"), "{error}");
-        let written = client.ltx_files(0, TXID(0)).await.unwrap();
-        assert!(written.is_empty(), "{written:?}");
+        let pages: Vec<(u32, Vec<u8>)> = (1..=count).map(page).collect();
+        let whole = ltx::encode_file(&header(count.max(1)), &pages, 0).unwrap();
+        let check = |bytes: &[u8]| {
+            ltx::check_end(bytes.len() as u64, |offset, len| {
+                Ok(bytes[offset as usize..][..len].to_vec())
+            })
+        };
+        check(&whole).unwrap();
+        for cut in 0..whole.len() {
+            assert!(check(&whole[..cut]).is_err(), "{count} pages, {cut} bytes");
+            let mut zeros = whole[..cut].to_vec();
+            zeros.resize(whole.len(), 0);
+            // Behind the index is only the trailer, which the decoder checks.
+            assert!(check(&zeros).is_err() || cut + 17 >= whole.len() || zeros == whole);
+        }
     }
 }

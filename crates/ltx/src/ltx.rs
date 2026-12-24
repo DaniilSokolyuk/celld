@@ -401,6 +401,8 @@ pub fn decode_file(bytes: &[u8]) -> Result<DecodedFile> {
     decode_file_inner(bytes, false).map(|(file, _)| file)
 }
 
+pub use crate::codec::check_end;
+
 /// Decodes a complete LTX file and retains each decompressed page.
 pub(crate) fn decode_file_with_pages(bytes: &[u8]) -> Result<(DecodedFile, DecodedPages)> {
     decode_file_inner(bytes, true)

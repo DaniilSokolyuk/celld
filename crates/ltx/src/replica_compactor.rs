@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::ltx::{FileInfo, HEADER_FLAG_NO_CHECKSUM};
 use crate::ltx_file_path;
 use crate::LtxHost;
+use crate::UploadFile;
 use crate::TXID;
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
@@ -320,12 +321,12 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                     let (header, bytes) = merge(Vec::new(), readers, min_txid, &ranges)?;
                     return Ok((header, Merged::Memory(bytes)));
                 };
-                let writer = BufWriter::new(ScratchWriter(output));
+                let writer = BufWriter::new(UploadFile::empty(output));
                 let (header, writer) = merge(writer, readers, min_txid, &ranges)?;
                 let output = writer
                     .into_inner()
                     .map_err(|error| Error::Io(error.into_error()))?;
-                Ok::<_, Error>((header, Merged::File(output.0)))
+                Ok::<_, Error>((header, Merged::File(output)))
             })
             .await
             .map_err(|_| invalid("the compaction merge task panicked"))??;
@@ -387,7 +388,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                 }
                 // Buffered adapters avoid a syscall for every codec field.
                 let mut compactor = Compactor::new(
-                    BufWriter::new(ScratchWriter(output)),
+                    BufWriter::new(UploadFile::empty(output)),
                     vec![BufReader::new(reader)],
                 );
                 compactor.header_flags = HEADER_FLAG_NO_CHECKSUM;
@@ -396,7 +397,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                     .into_writer()
                     .into_inner()
                     .map_err(|error| Error::Io(error.into_error()))?;
-                Ok::<_, Error>(output.0)
+                Ok::<_, Error>(output)
             })
             .await
             .map_err(|_| invalid("the compaction merge task panicked"))??;
@@ -561,7 +562,7 @@ impl Read for Source {
 
 enum Merged {
     Memory(Vec<u8>),
-    File(crate::host::HostFile),
+    File(UploadFile),
 }
 
 pub(crate) struct ScratchReader {
@@ -590,17 +591,5 @@ impl Read for ScratchReader {
         bytes[..len].copy_from_slice(&self.file.read_exact_at(self.offset, len)?);
         self.offset += len as u64;
         Ok(len)
-    }
-}
-
-struct ScratchWriter(crate::host::HostFile);
-
-impl Write for ScratchWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.write_all(bytes)?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }

@@ -1350,3 +1350,47 @@ fn a_clone_leaves_the_disk_room() {
     assert!(!clone_fits(mib(580), mib(500), mib(32)));
     assert!(!clone_fits(u64::MAX - 1, u64::MAX, 1));
 }
+
+/// A file that lost its end is no durable transaction: not when it lost it behind the
+/// look of the drain, and not for the pass that follows, which finds it as it is.
+/// The first case is from a review of another agent.
+#[test]
+fn a_transaction_file_that_lost_its_end_is_not_uploaded() {
+    run(async {
+        for mib in [9, 1] {
+            let node = Node::start(CELL).await;
+            node.synced().await;
+            node.sql(&format!(
+                "CREATE TABLE base (id INTEGER PRIMARY KEY, written INTEGER, fill BLOB);
+                 INSERT INTO base VALUES (1, 0, randomblob({mib} << 20));"
+            ));
+            let through = node.capture();
+            let handle = node.handle();
+            let objects = node.store.object_puts.load(Ordering::SeqCst);
+            let read = || read_drain_window(&handle, through, DRAIN_WINDOW_BYTES).unwrap();
+            let window = read().unwrap();
+            let (txid, large) = match &window.files {
+                DrainFiles::Large(txid, _) => (*txid, true),
+                DrainFiles::Small(files) => (files[0].0, false),
+            };
+            assert_eq!(large, mib == 9);
+            let path = managed_db_mut(&mut handle.replica.lock().unwrap())
+                .unwrap()
+                .ltx_path(0, TXID(txid), TXID(txid));
+            let whole = std::fs::read(&path).unwrap();
+            std::fs::write(&path, &whole[..whole.len() * 2 / 3]).unwrap();
+            if large {
+                let error = upload_drain_window(&handle, 1, window).await.unwrap_err();
+                assert!(matches!(error, celld_ltx::Error::Ltx(_)), "{error}");
+            }
+            assert!(read().is_err());
+            assert!(sync_cell(handle.clone()).await.unwrap().is_err());
+            assert_eq!(node.store.object_puts.load(Ordering::SeqCst), objects);
+            assert!(handle.durable_txid.load(Ordering::SeqCst) < txid);
+
+            std::fs::write(&path, &whole).unwrap();
+            sync_cell(handle.clone()).await.unwrap().unwrap();
+            assert_eq!(node.restored().await, node.image());
+        }
+    });
+}

@@ -30,6 +30,7 @@ use crate::chain_end::{self, Below, Chain as BucketChain, ChainEnd, ChainSize};
 use anyhow::anyhow;
 use celld_logic::epoch_gc::Mark;
 use celld_ltx::client::epochs::EpochChain;
+use celld_ltx::ltx::check_end;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
 use celld_ltx::replica_compactor::{CompactionResult, DestinationTail, ReplicaCompactor};
@@ -42,7 +43,7 @@ use celld_ltx::Replica;
 use celld_ltx::ReplicaClient;
 use celld_ltx::TimestampMetadataKey;
 use celld_ltx::TXID;
-use celld_ltx::{Db, HostFile};
+use celld_ltx::{Db, UploadFile};
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
@@ -158,7 +159,7 @@ impl ReplicaClient for SharedObjectStoreClient {
         level: i32,
         min_txid: TXID,
         max_txid: TXID,
-        file: celld_ltx::host::HostFile,
+        file: celld_ltx::UploadFile,
         host: LtxHost,
     ) -> celld_ltx::Result<celld_ltx::FileInfo> {
         self.0
@@ -878,7 +879,7 @@ fn by_level(plan: &[celld_ltx::FileInfo]) -> String {
 struct HandoffSnapshot {
     max_txid: TXID,
     /// The encoded file, without a name on the disk.
-    file: celld_ltx::HostFile,
+    file: UploadFile,
 }
 
 /// One resident cell's replication state: the `celld_ltx::Db` shadowing its WAL
@@ -1092,19 +1093,18 @@ fn note_proof(handle: &Cell) {
 /// A writer that refuses to grow past its budget, so an oversized snapshot
 /// stops at the budget instead of writing the whole database.
 struct BoundedWriter {
-    file: celld_ltx::HostFile,
-    written: u64,
+    file: UploadFile,
+    refused: bool,
     budget: u64,
 }
 
 impl std::io::Write for BoundedWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.written = self.written.saturating_add(buf.len() as u64);
-        if self.written > self.budget {
+        self.refused |= self.file.length.saturating_add(buf.len() as u64) > self.budget;
+        if self.refused {
             return Err(std::io::Error::other("handoff snapshot exceeds its budget"));
         }
-        self.file.write_all(buf)?;
-        Ok(buf.len())
+        self.file.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -4548,8 +4548,8 @@ impl LtxRepl {
             let mut refused = false;
             let written = (|| -> celld_ltx::Result<_> {
                 let writer = BoundedWriter {
-                    file: filesystem.temporary_file(directory.as_deref())?,
-                    written: 0,
+                    file: UploadFile::empty(filesystem.temporary_file(directory.as_deref())?),
+                    refused: false,
                     budget,
                 };
                 let mut writer = std::io::BufWriter::with_capacity(256 * 1024, writer);
@@ -4559,7 +4559,7 @@ impl LtxRepl {
                 });
                 // Without another try to write what a failure left behind.
                 let (writer, _) = writer.into_parts();
-                refused = writer.written > budget;
+                refused = writer.refused;
                 Ok((written?, writer.file))
             })();
             let (position, file) = match written {
@@ -5009,8 +5009,8 @@ struct DrainWindow {
 enum DrainFiles {
     /// Small files, each with its transaction, in order.
     Small(Vec<(u64, Vec<u8>)>),
-    /// The open file of one large transaction, and its length.
-    Large(u64, HostFile, u64),
+    /// The open file of one large transaction.
+    Large(u64, UploadFile),
 }
 
 impl DrainWindow {
@@ -5018,13 +5018,16 @@ impl DrainWindow {
     fn last(&self) -> Option<u64> {
         match &self.files {
             DrainFiles::Small(files) => files.last().map(|(txid, _)| *txid),
-            DrainFiles::Large(txid, ..) => Some(*txid),
+            DrainFiles::Large(txid, _) => Some(*txid),
         }
     }
 }
 
 /// The next local L0 files above the replica's position, up to `through` and
 /// to about `max_bytes`. `None` means that the replica lost its database.
+///
+/// A file that lost its end is an error. Its transaction must not count as durable, and
+/// a pass that follows a failed one would take the length that the file has by then.
 fn read_drain_window(
     handle: &CellHandle,
     through: u64,
@@ -5043,13 +5046,18 @@ fn read_drain_window(
             .open_ltx_file(0, TXID(txid), TXID(txid))
             .and_then(|(mut file, length)| {
                 if length >= DRAIN_LARGE_BYTES as u64 {
-                    return Ok((Some((file, length)), Vec::new()));
+                    check_end(length, |offset, len| file.read_exact_at(offset, len))?;
+                    return Ok((Some(UploadFile { file, length }), Vec::new()));
                 }
-                Ok((None, file.read_exact_at(0, length as usize)?))
+                let bytes = file.read_exact_at(0, length as usize)?;
+                check_end(length, |offset, len| {
+                    Ok(bytes[offset as usize..][..len].to_vec())
+                })?;
+                Ok((None, bytes))
             });
         match read {
-            Ok((Some((large, length)), _)) if files.is_empty() => {
-                return Some(Ok(window(DrainFiles::Large(txid, large, length))));
+            Ok((Some(large), _)) if files.is_empty() => {
+                return Some(Ok(window(DrainFiles::Large(txid, large))));
             }
             // The next window has it.
             Ok((Some(_), _)) => break,
@@ -5072,14 +5080,14 @@ fn read_drain_window(
 /// One object of a direct drain.
 enum DrainObject {
     Bytes(Vec<u8>),
-    File(HostFile, u64),
+    File(UploadFile),
 }
 
 impl DrainObject {
     fn len(&self) -> u64 {
         match self {
             Self::Bytes(bytes) => bytes.len() as u64,
-            Self::File(_, length) => *length,
+            Self::File(file) => file.length,
         }
     }
 }
@@ -5101,9 +5109,7 @@ async fn upload_drain_window(
     let _ = captured;
     let DrainWindow { files, host } = window;
     let uploads: Vec<(u64, u64, DrainObject)> = match files {
-        DrainFiles::Large(txid, file, length) => {
-            vec![(txid, txid, DrainObject::File(file, length))]
-        }
+        DrainFiles::Large(txid, file) => vec![(txid, txid, DrainObject::File(file))],
         DrainFiles::Small(files) => match LtxRepl::merge_l0_rows(&files) {
             Some(merged) => {
                 let (first, last) = (files[0].0, files[files.len() - 1].0);
@@ -5139,7 +5145,7 @@ async fn upload_drain_window(
                 crate::memory::large_buffers_freed(length);
                 written
             }
-            DrainObject::File(file, _) => {
+            DrainObject::File(file) => {
                 let host = host.clone();
                 (handle.client)
                     .write_ltx_file_from_file(0, min, max, file, host)
