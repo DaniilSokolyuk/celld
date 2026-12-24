@@ -632,6 +632,22 @@ fn a_deployment_without_crons_ends_the_schedule() {
     });
 }
 
+/// The schedule is all that changes, and the node that runs takes it.
+#[test]
+fn a_deployment_of_only_a_new_cron_reaches_a_running_node() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let yearly = CONFIG.replace("* * * * *", "0 0 1 1 *");
+        deploy_with(root.path(), &yearly, 0, 0).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        assert_eq!(node.get("/").await.unwrap(), (200, String::new()));
+
+        deploy_with(root.path(), CONFIG, 0, 0).await;
+        node.lines(2, 90).await;
+    });
+}
+
 /// A run that outlives the maximum age is cut, and a new schedule does not
 /// repeat it when it has dropped its expression.
 #[test]
