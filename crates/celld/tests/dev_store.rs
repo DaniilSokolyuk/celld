@@ -144,3 +144,115 @@ fn a_new_store_opens_for_many_at_once() {
         });
     }
 }
+
+/// Every key of a listing by pages, one entry a page, as `bucket cells` walks.
+async fn walk(bucket: &Bucket, prefix: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut token = None;
+    loop {
+        let page = bucket
+            .common_prefixes_page(prefix, None, token, 1)
+            .await
+            .unwrap();
+        found.extend(page.prefixes);
+        token = page.page_token;
+        if token.is_none() {
+            return found;
+        }
+    }
+}
+
+async fn keys(bucket: &Bucket, prefix: &str) -> Vec<String> {
+    let objects = bucket.list(prefix).await.unwrap();
+    objects.iter().map(|o| o.location.to_string()).collect()
+}
+
+/// A node lists small prefixes from timers, and most of the store is the bodies
+/// of assets. Here the pages of a big body are broken, so a listing that goes
+/// through them fails.
+#[test]
+fn a_listing_does_not_read_the_bodies() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("objects.sqlite3");
+        const BODY: usize = 1 << 20;
+        let bucket = open_local_bucket(&file).unwrap();
+        bucket.put("assets/big", vec![0xAB; BODY]).await.unwrap();
+        bucket.put("nodes/a.json", b"{}".to_vec()).await.unwrap();
+        drop(bucket);
+        let store = rusqlite::Connection::open(&file).unwrap();
+        let checkpoint = "PRAGMA wal_checkpoint(TRUNCATE)";
+        store.query_row(checkpoint, [], |_| Ok(())).unwrap();
+        drop(store);
+
+        // An overflow page is the number of the next one and then the body.
+        let mut bytes = std::fs::read(&file).unwrap();
+        let size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let mut broken = 0;
+        for page in bytes.chunks_mut(size) {
+            if page[4..].iter().all(|byte| *byte == 0xAB) {
+                page[..4].fill(0xFF);
+                broken += 1;
+            }
+        }
+        assert!(broken * size > BODY / 2, "{broken} pages of a body");
+        std::fs::write(&file, bytes).unwrap();
+
+        let bucket = open_local_bucket(&file).unwrap();
+        assert!(bucket.get("assets/big").await.is_err(), "nothing is broken");
+        assert_eq!(keys(&bucket, "nodes").await, ["nodes/a.json"]);
+        assert_eq!(keys(&bucket, "").await, ["assets/big", "nodes/a.json"]);
+        let sizes = bucket.list("assets").await.unwrap();
+        assert_eq!(sizes[0].size, BODY as u64);
+        let top = bucket.common_prefixes("").await.unwrap();
+        assert_eq!(top, ["assets", "nodes"]);
+        assert_eq!(walk(&bucket, "").await, ["assets", "nodes"]);
+    });
+}
+
+/// A listing goes from its prefix to its end, and a page to its limit. A key
+/// that no client can write makes every listing fail that comes by it.
+#[test]
+fn a_listing_reads_only_its_own_keys() {
+    RUNTIME.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("objects.sqlite3");
+        let bucket = open_local_bucket(&file).unwrap();
+        for key in ["b/x/1", "b/x/2", "b/y", "b/z/1", "b0", "bb/1"] {
+            bucket.put(key, b"1".to_vec()).await.unwrap();
+        }
+        let store = rusqlite::Connection::open(&file).unwrap();
+        let bad = "INSERT INTO objects VALUES (?1, X'01', 1, 1, '[]')";
+        for key in ["a//bad", "b/zz//bad", "c//bad"] {
+            store.execute(bad, [key]).unwrap();
+        }
+
+        assert!(bucket.list("b").await.is_err(), "a bad key is no obstacle");
+        assert_eq!(keys(&bucket, "b/x").await, ["b/x/1", "b/x/2"]);
+        assert_eq!(keys(&bucket, "bb/").await, ["bb/1"]);
+        assert!(keys(&bucket, "b/y").await.is_empty());
+        assert!(keys(&bucket, "missing").await.is_empty());
+        // Three entries come before the bad key, so two of them make a page.
+        let page = bucket.common_prefixes_page("b/", None, None, 2);
+        let page = page.await.unwrap();
+        assert_eq!(page.prefixes, ["b/x"]);
+        assert_eq!(page.page_token.as_deref(), Some("b/y"));
+
+        store
+            .execute("DELETE FROM objects WHERE key LIKE '%//%'", [])
+            .unwrap();
+        assert_eq!(walk(&bucket, "b/").await, ["b/x", "b/z"]);
+        assert_eq!(walk(&bucket, "").await, ["b", "bb"]);
+        let rest = bucket.common_prefixes_page("b/", Some("b/x"), None, 9);
+        assert_eq!(rest.await.unwrap().prefixes, ["b/x", "b/z"]);
+        // A page of R2 begins after a key, and a prefix there can be half a name.
+        for key in ["r2/shop/p/1", "r2/shop/p/2", "r2/shop/p/3", "r2/shop/q"] {
+            bucket.put(key, b"1".to_vec()).await.unwrap();
+        }
+        store.execute(bad, ["r2/shop/a//bad"]).unwrap();
+        let page = bucket.list_page("r2/shop/p", Some("r2/shop/p/1"), 1, None);
+        let page = page.await.unwrap();
+        assert_eq!(page.objects[0].key, "r2/shop/p/2");
+        assert_eq!(page.cursor.as_deref(), Some("r2/shop/p/2"));
+    });
+}

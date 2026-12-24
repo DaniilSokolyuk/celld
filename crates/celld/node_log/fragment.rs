@@ -212,6 +212,27 @@ fn read_batch(bytes: &[u8], named: (u64, u64), piece_bytes: usize) -> anyhow::Re
     })
 }
 
+/// The encoded entries of one file, whose name says its layout, or why it cannot
+/// be read whole.
+pub(super) fn entries_of<'a>(path: &Path, bytes: &'a [u8]) -> anyhow::Result<Vec<&'a [u8]>> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let mut rest = match follower_batch_range(name, ".batch") {
+        Some(named) => {
+            read_batch(bytes, named, usize::MAX)?;
+            &bytes[BATCH_HEADER_LEN..bytes.len() - COMMITTED_BATCH_DIGEST_LEN]
+        }
+        None => bytes,
+    };
+    let mut entries = Vec::new();
+    while !rest.is_empty() {
+        entries.push(next_entry(&mut rest)?.1);
+    }
+    Ok(entries)
+}
+
 /// One reading of the directory of a leader.
 struct Scan {
     batches: Vec<Batch>,

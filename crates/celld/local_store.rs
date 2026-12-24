@@ -17,7 +17,7 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::TryStreamExt as _;
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
-use object_store::path::Path;
+use object_store::path::{Path, DELIMITER};
 use object_store::{
     Attribute, AttributeValue, Attributes, Error, GetOptions, GetResult, GetResultPayload,
     ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions,
@@ -26,7 +26,6 @@ use object_store::{
 use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OptionalExtension as _, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -91,7 +90,10 @@ impl LocalStore {
                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                    next_etag INTEGER NOT NULL
                  );
-                 INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);",
+                 INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);
+                 -- What a listing needs. In the table it stands behind the body.
+                 CREATE INDEX IF NOT EXISTS objects_listing
+                   ON objects(key, etag, modified_ms, length(body));",
             )
             .map_err(db_error)?;
         store.hold()?;
@@ -160,36 +162,77 @@ impl LocalStore {
             .ok_or_else(|| not_found(key))
     }
 
-    /// Every object without its body, read off the runtime's threads: a busy
-    /// store can take the whole busy timeout.
-    async fn metadata(&self) -> object_store::Result<Vec<StoredObject>> {
+    /// Visit the objects whose key begins with `prefix` and comes after `after`,
+    /// in the order of the keys, until `visit` returns false. Nodes list small
+    /// prefixes from timers, so this reads neither a body nor another prefix
+    /// (denoland/celld#328).
+    fn scan(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        mut visit: impl FnMut(ObjectMeta) -> object_store::Result<bool>,
+    ) -> object_store::Result<()> {
+        let connection = self.connect()?;
+        // SQLite is free to take the index of the primary key and to go through
+        // the bodies, so the index has a name here.
+        let mut statement = connection
+            .prepare(
+                "SELECT key, etag, modified_ms, length(body)
+                 FROM objects INDEXED BY objects_listing
+                 WHERE key >= ?1 AND key IS NOT ?2 ORDER BY key",
+            )
+            .map_err(db_error)?;
+        let start = after.unwrap_or_default().max(prefix);
+        let mut rows = statement.query(params![start, after]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let key: String = row.get(0).map_err(db_error)?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let meta = object_meta(
+                &key,
+                row.get(1).map_err(db_error)?,
+                row.get(2).map_err(db_error)?,
+                row.get(3).map_err(db_error)?,
+            )?;
+            if !visit(meta)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a listing off the runtime's threads: a busy store can take the whole
+    /// busy timeout.
+    async fn listing<T: Send + 'static>(
+        &self,
+        listing: impl FnOnce(&Self) -> object_store::Result<T> + Send + 'static,
+    ) -> object_store::Result<T> {
         let store = self.clone();
-        crate::asyncrt::blocking(move || store.metadata_sync())
+        crate::asyncrt::blocking(move || listing(&store))
             .await
             .map_err(db_error)?
     }
 
-    fn metadata_sync(&self) -> object_store::Result<Vec<StoredObject>> {
-        let connection = self.connect()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT key, CAST(X'' AS BLOB), etag, modified_ms, attributes, length(body)
-                 FROM objects ORDER BY key",
-            )
-            .map_err(db_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok(StoredObject {
-                    key: row.get(0)?,
-                    body: row.get(1)?,
-                    size: row.get(5)?,
-                    etag: row.get(2)?,
-                    modified_ms: row.get(3)?,
-                    attributes: row.get(4)?,
-                })
-            })
-            .map_err(db_error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+    fn list_after(
+        &self,
+        prefix: Option<&Path>,
+        after: Option<String>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let prefix = directory(prefix);
+        let store = self.clone();
+        let objects = async move {
+            let objects = store.listing(move |store| {
+                let mut objects = Vec::new();
+                store.scan(&prefix, after.as_deref(), |meta| {
+                    objects.push(Ok(meta));
+                    Ok(true)
+                })?;
+                Ok(objects)
+            });
+            Ok::<_, Error>(stream::iter(objects.await?))
+        };
+        stream::once(objects).try_flatten().boxed()
     }
 
     fn put_sync(
@@ -349,7 +392,7 @@ impl ObjectStore for LocalStore {
         let object = crate::asyncrt::blocking(move || store.read(&key))
             .await
             .map_err(db_error)??;
-        let meta = object_meta(&object)?;
+        let meta = object_meta(&object.key, object.etag, object.modified_ms, object.size)?;
         options.check_preconditions(&meta)?;
         let full = 0..object.body.len() as u64;
         let range = match options.range {
@@ -380,48 +423,24 @@ impl ObjectStore for LocalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        // As the client of every fleet backend lists: it adds a slash to the
-        // prefix, so part of a name finds nothing, and neither does the prefix
-        // find an object at itself. A listing that found more here hid a lookup
-        // that never found anything on S3.
-        let prefix = prefix.cloned().unwrap_or_default();
-        let store = self.clone();
-        let objects = async move {
-            let objects = store.metadata().await?;
-            let metas = objects.iter().map(object_meta).filter(|meta| {
-                meta.as_ref().map_or(true, |meta| {
-                    let mut below = meta.location.prefix_match(&prefix).into_iter().flatten();
-                    below.next().is_some()
-                })
-            });
-            let metas = metas.collect::<object_store::Result<Vec<_>>>()?;
-            Ok::<_, Error>(stream::iter(metas.into_iter().map(Ok)))
-        };
-        stream::once(objects).try_flatten().boxed()
+        self.list_after(prefix, None)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_after(prefix, Some(offset.to_string()))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        let prefix = prefix.cloned().unwrap_or_default();
-        let mut common_prefixes = BTreeSet::new();
-        let mut objects = Vec::new();
-        for object in self.metadata().await? {
-            let location = stored_location(&object.key)?;
-            let Some(mut remainder) = location.prefix_match(&prefix) else {
-                continue;
-            };
-            let Some(child) = remainder.next() else {
-                continue;
-            };
-            if remainder.next().is_some() {
-                common_prefixes.insert(prefix.child(child));
-            } else {
-                objects.push(object_meta(&object)?);
-            }
-        }
-        Ok(ListResult {
-            common_prefixes: common_prefixes.into_iter().collect(),
-            objects,
-        })
+        let options = PaginatedListOptions {
+            delimiter: Some(DELIMITER.into()),
+            ..PaginatedListOptions::default()
+        };
+        let prefix = directory(prefix);
+        Ok(self.list_paginated(Some(&prefix), options).await?.result)
     }
 
     async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
@@ -450,36 +469,38 @@ impl PaginatedListStore for LocalStore {
         prefix: Option<&str>,
         options: PaginatedListOptions,
     ) -> object_store::Result<PaginatedListResult> {
-        let prefix = prefix.unwrap_or_default();
-        let after = options.page_token.as_deref().or(options.offset.as_deref());
-        let delimiter = options.delimiter.as_deref();
+        let prefix = prefix.unwrap_or_default().to_string();
         let limit = options.max_keys.unwrap_or(usize::MAX);
-        let mut entries: Vec<(String, Option<Path>, Option<ObjectMeta>)> = Vec::new();
-        for object in self.metadata().await? {
-            let Some(remainder) = object.key.strip_prefix(prefix) else {
-                continue;
-            };
-            if after.is_some_and(|after| object.key.as_str() <= after) {
-                continue;
-            }
-            let common = delimiter.and_then(|delimiter| {
-                remainder.find(delimiter).map(|index| {
-                    stored_location(&format!("{prefix}{}{}", &remainder[..index], delimiter))
-                })
-            });
-            let common = common.transpose()?;
-            if let Some(common) = common {
-                if let Some((last, Some(previous), _)) = entries.last_mut() {
-                    if *previous == common {
-                        *last = object.key;
-                        continue;
+        let listing = self.listing(move |store| {
+            let after = options.page_token.as_deref().or(options.offset.as_deref());
+            let delimiter = options.delimiter.as_deref();
+            let mut entries: Vec<(String, Option<Path>, Option<ObjectMeta>)> = Vec::new();
+            store.scan(&prefix, after, |object| {
+                let key = object.location.to_string();
+                let remainder = &key[prefix.len()..];
+                let common = delimiter.and_then(|delimiter| {
+                    remainder.find(delimiter).map(|index| {
+                        stored_location(&format!("{prefix}{}{}", &remainder[..index], delimiter))
+                    })
+                });
+                let common = common.transpose()?;
+                if let Some(common) = common {
+                    if let Some((last, Some(previous), _)) = entries.last_mut() {
+                        if *previous == common {
+                            *last = key;
+                            return Ok(true);
+                        }
                     }
+                    entries.push((key, Some(common), None));
+                } else {
+                    entries.push((key, None, Some(object)));
                 }
-                entries.push((object.key, Some(common), None));
-            } else {
-                entries.push((object.key.clone(), None, Some(object_meta(&object)?)));
-            }
-        }
+                // The first entry of the next page says that there is one.
+                Ok(entries.len() <= limit)
+            })?;
+            Ok(entries)
+        });
+        let mut entries = listing.await?;
         let truncated = entries.len() > limit;
         entries.truncate(limit);
         let page_token = truncated
@@ -541,17 +562,33 @@ impl MultipartUpload for LocalUpload {
     }
 }
 
-fn object_meta(object: &StoredObject) -> object_store::Result<ObjectMeta> {
+fn object_meta(
+    key: &str,
+    etag: i64,
+    modified_ms: i64,
+    size: u64,
+) -> object_store::Result<ObjectMeta> {
     let modified = SystemTime::UNIX_EPOCH
-        .checked_add(Duration::from_millis(object.modified_ms.max(0) as u64))
+        .checked_add(Duration::from_millis(modified_ms.max(0) as u64))
         .ok_or_else(|| message_error("the object timestamp is outside the system clock range"))?;
     Ok(ObjectMeta {
-        location: stored_location(&object.key)?,
+        location: stored_location(key)?,
         last_modified: modified.into(),
-        size: object.size,
-        e_tag: Some(object.etag.to_string()),
+        size,
+        e_tag: Some(etag.to_string()),
         version: None,
     })
+}
+
+/// What the keys below the directory `prefix` begin with. The client of every
+/// fleet backend lists so: it adds a slash to the prefix, so part of a name finds
+/// nothing, and neither does the prefix find an object at itself. A listing that
+/// found more here hid a lookup that never found anything on S3.
+fn directory(prefix: Option<&Path>) -> String {
+    match prefix {
+        Some(prefix) if !prefix.as_ref().is_empty() => format!("{prefix}{DELIMITER}"),
+        _ => String::new(),
+    }
 }
 
 fn encode_attributes(attributes: &Attributes) -> object_store::Result<String> {
