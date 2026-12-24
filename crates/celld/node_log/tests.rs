@@ -1242,6 +1242,138 @@ async fn append_at(follower: &FollowerStore, epoch: u64, seq: u64) -> bool {
     follower.append(request).await.ok
 }
 
+/// The txids in the objects of lost rows, in the order of their names.
+async fn late_rows(fleet: &Fleet) -> Vec<Vec<u64>> {
+    let mut objects = Vec::new();
+    // A listing takes whole segments of a name only.
+    for key in fleet.keys("log/n0/").await {
+        if !key.starts_with("log/n0/g1.e1.late-f1-") {
+            assert!(!key.contains(".late-"), "{key}");
+            continue;
+        }
+        let (bytes, _) = fleet.bucket.get(&key).await.unwrap().unwrap();
+        let rows = celld_ltx::bundle::decode_rows(&bytes).unwrap();
+        for kept in &rows {
+            let payload = celld_ltx::bundle::slice(&bytes, kept).unwrap();
+            assert_eq!(payload, row(kept.txid, kept.txid));
+            assert_eq!((kept.cell.as_str(), kept.cell_epoch), ("c", 1));
+        }
+        objects.push(rows.iter().map(|row| row.txid).collect());
+    }
+    objects
+}
+
+/// A disk goes with its pod, so the rows go to the bucket, and only then from
+/// the disk. Neither the GC of a successor nor one of the node deletes them.
+#[test]
+fn lost_rows_of_a_late_follower_go_to_the_bucket() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        // One file with more rows than an object takes, and one small file.
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        acknowledge(&follower, &[1, 2, 3]).await;
+        assert!(append_at(&follower, 1, 4).await);
+        fleet.network.0.lock().unwrap().remove("f1:1");
+        fleet.manager("n2/g1").recover("n0/g1").await.unwrap();
+        let (loss, _) = fleet.bucket.get(FOLD_LOSS).await.unwrap().unwrap();
+        let loss: serde_json::Value = serde_json::from_slice(&loss).unwrap();
+        assert_eq!(loss["late_rows"], "log/n0/g1.e1.late-");
+
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        follower.gc_fragments().await;
+        // The bucket refuses the write, and the files stay.
+        let sql = rusqlite::Connection::open(fleet.disk("bucket.sqlite")).unwrap();
+        sql.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON objects WHEN NEW.key LIKE '%.late-%'
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        )
+        .unwrap();
+        assert!(follower.copy_lost_rows().await.is_err());
+        assert_eq!(lost_and_served(&fleet, "f1"), (2, 0));
+        sql.execute_batch("DROP TRIGGER refuse").unwrap();
+
+        follower.copy_lost_rows().await.unwrap();
+        assert_eq!(late_rows(&fleet).await, [vec![1, 2], vec![3, 4]]);
+        assert_eq!(lost_and_served(&fleet, "f1"), (0, 0));
+        assert_eq!(
+            follower
+                .filesystem
+                .read_dir(&fleet.disk("f1/peerlog/n0/g1/lost-e1"))
+                .map_err(|error| error.kind())
+                .err(),
+            Some(std::io::ErrorKind::NotFound)
+        );
+
+        // A successor of the leader collects what its predecessor left.
+        fleet.manager("n0/g2").recover_self().await.unwrap();
+        follower.gc_fragments().await;
+        follower.copy_lost_rows().await.unwrap();
+        assert_eq!(late_rows(&fleet).await, [vec![1, 2], vec![3, 4]]);
+    });
+}
+
+/// A damaged file holds back no other one, and stays for a person.
+#[test]
+fn a_damaged_file_of_lost_rows_stays_on_the_disk() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        for seq in 1..=3 {
+            assert!(append_at(&follower, 1, seq).await);
+        }
+        fleet.bucket.put(FOLD_LOSS, b"{}".to_vec()).await.unwrap();
+        reopen_at(&fleet, 2).await;
+        assert!(append_at(&follower, 2, 1).await);
+        let aside = fleet.disk("f1/peerlog/n0/g1/lost-e1");
+        damage(&aside.join("2-2.batch"));
+
+        follower.copy_lost_rows().await.unwrap();
+        follower.copy_lost_rows().await.unwrap();
+        assert_eq!(late_rows(&fleet).await, [[1, 3]]);
+        assert_eq!(walkdir(&aside), [aside.join("2-2.batch.damaged")]);
+        // The fragment that the leader ships now is untouched.
+        assert_eq!(lost_and_served(&fleet, "f1"), (0, 1));
+    });
+}
+
+#[allow(clippy::disallowed_methods)] // Changes a follower's disk from outside.
+fn damage(file: &Path) {
+    std::fs::write(file, b"damaged").unwrap();
+}
+
+/// The leader runs again under its name, so its lease says nothing about the
+/// session that the follower holds. The record of the loss does, and without one
+/// the files stay.
+#[test]
+fn a_follower_finds_the_loss_of_a_session_that_was_replaced() {
+    run(async {
+        for lost in [true, false] {
+            let fleet = Fleet::new();
+            fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+            acknowledge(&fleet.listen("f1", "f1", "f1:1"), &[1, 2]).await;
+            if lost {
+                fleet.bucket.put(FOLD_LOSS, b"{}".to_vec()).await.unwrap();
+            }
+            fleet.dead_lease("n0/g2", "n0:1", &["f2"]).await;
+
+            let follower = fleet.listen("f1", "f1", "f1:1");
+            follower.gc_fragments().await;
+            let expected = if lost { (1, 0) } else { (0, 1) };
+            assert_eq!(lost_and_served(&fleet, "f1"), expected);
+            follower.gc_fragments().await;
+            assert_eq!(lost_and_served(&fleet, "f1"), expected);
+            follower.copy_lost_rows().await.unwrap();
+            assert_eq!(
+                late_rows(&fleet).await.concat().len(),
+                if lost { 2 } else { 0 }
+            );
+        }
+    });
+}
+
 /// One follower is enough to serve, and a third node that comes later still
 /// becomes the second one (denoland/celld#245).
 #[test]

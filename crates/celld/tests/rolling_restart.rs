@@ -969,7 +969,8 @@ fn a_node_without_a_proof_gives_its_rows_to_a_log_that_another_one_gave_up() {
     run(another_node_recovers_the_log_first(false, true, false));
 }
 
-/// The same with a disk that is empty: the wait and the record of the loss.
+/// The same with a disk that is empty: the wait, the record of the loss, and what
+/// becomes of the rows that the follower has.
 #[test]
 fn a_node_that_lost_its_disk_waits_and_records_the_loss() {
     run(async {
@@ -982,6 +983,13 @@ fn a_node_that_lost_its_disk_waits_and_records_the_loss() {
         let took = started.elapsed();
         assert!(took > Duration::from_secs(20), "{took:?}");
         assert_eq!(pair.store.count("%log/first/%.loss.json"), 1);
+
+        // The follower comes back too late, with the only copy of the rows. Its
+        // disk can go with its pod, so it brings them to the bucket.
+        let second = Node::start_with(root.path(), "second", &env).await;
+        second.wait_for("copied lost rows to the bucket").await;
+        assert!(pair.store.count("%log/first/%.late-second-%.ltxb") > 0);
+        assert!(second.logged("this follower came back after a loss was recorded"));
     });
 }
 

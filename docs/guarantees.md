@@ -276,14 +276,28 @@ Recovery has these limits:
   recorded loss is final: the cells go on from what recovery found, and new
   writes can get the same transaction numbers, row ids, or counters of the
   application as the lost ones. A client that kept such a value can later find
-  other data under it. A follower that comes back after the loss was recorded
-  does not restore its rows. Its fragment GC, or its next log epoch with the
-  same leader session, moves their files to
+  other data under it.
+
+  A follower that comes back after the loss was recorded does not restore its
+  rows, but keeps them. Within ten minutes, and at once after a start, or when
+  the same leader session recruits it again, it moves their files to
   `peerlog/<node>/<generation>/lost-e<epoch>/` in its data directory and logs
-  one error with the path. celld never deletes them there, and a disk that goes
-  with its pod takes them along. If the dead node already runs again under its
-  name, the files stay in `peerlog/<node>/<generation>/` without a log line.
-  Some of these rows can also be in the bucket.
+  one error with the path. It then copies the rows to
+  `log/<session>.e<epoch>.late-<follower>-<first>-<last>.ltxb`, where the
+  numbers are positions in the lost log epoch, and deletes each file once the
+  bucket has its rows. `late_rows` in the loss record is the prefix of these
+  names. celld never deletes the objects. Some of their rows can also be in the
+  cells. They have the format of [the kept rows](#rows-past-a-missing-one), and
+  the same warning holds: do not upload the files to the prefix of a cell.
+
+  The copy costs one PUT for each 16 MiB of rows, or for each row that is
+  larger, with a pause of one second between two objects. After a failure it
+  goes on a minute later. It delays no append, no recovery, and no stop: a pod
+  that is stopped before the copy ends takes the remaining rows with its disk.
+  Each closed log epoch of which a follower still has rows costs one GET, and so
+  does each session with rows whose node runs again under its name, once per
+  start of the follower. A damaged file is not copied and stays on the disk as
+  `.damaged`.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
 - A restore applies a cell's rows as one unbroken chain. If no bundle and no
@@ -372,17 +386,21 @@ other, then an index. The last 4 bytes are `CLB1`, and the 4 bytes before them
 are the length of the index. Each index entry is a 2-byte length and the stream
 name, then the cell epoch, the transaction, the offset of its file, and the
 length of its file, each of 8 bytes. All numbers are little-endian. This script
-writes each file under the name that Litestream tools use:
+writes each file under the name that Litestream tools use, in a directory for its
+cell and epoch:
 
 ```python
-import struct, sys
+import os, struct, sys, urllib.parse
 data = open(sys.argv[1], "rb").read()
 assert data[-4:] == b"CLB1"
 index = data[-8 - struct.unpack("<I", data[-8:-4])[0] : -8]
 while index:
     size = struct.unpack("<H", index[:2])[0]
+    cell = urllib.parse.quote(index[2 : 2 + size].decode(), safe="")
     epoch, txid, offset, length = struct.unpack("<4Q", index[2 + size : 34 + size])
-    open(f"{txid:016x}-{txid:016x}.ltx", "wb").write(data[offset : offset + length])
+    os.makedirs(f"{cell}/e{epoch}", exist_ok=True)
+    name = f"{cell}/e{epoch}/{txid:016x}-{txid:016x}.ltx"
+    open(name, "wb").write(data[offset : offset + length])
     index = index[34 + size :]
 ```
 

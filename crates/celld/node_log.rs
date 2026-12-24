@@ -52,6 +52,7 @@ use tail_reader::TailReader;
 mod bundle_reader;
 mod fragment;
 mod last_copy;
+mod lost_rows;
 mod own_disk;
 mod recovery_fold;
 mod recovery_progress;
@@ -1519,6 +1520,9 @@ pub struct FollowerStore {
     disk_grace_ms: std::sync::atomic::AtomicU64,
     /// The session that this process runs, `<node>/<generation>`.
     session: std::sync::OnceLock<String>,
+    /// The sessions that a later one replaced and whose files this process has
+    /// judged, so that each costs one read of the bucket at most.
+    replaced: Mutex<BTreeSet<String>>,
     #[cfg(celld_internal_tests)]
     directory_sync_for_test: Arc<DirectorySyncForTest>,
 }
@@ -1545,6 +1549,7 @@ impl FollowerStore {
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             heard: Default::default(),
+            replaced: Default::default(),
             unreadable: Default::default(),
             disk_grace_ms: std::sync::atomic::AtomicU64::new(member_grace_ms(0)),
             session: Default::default(),
@@ -1898,67 +1903,6 @@ impl FollowerStore {
             },
         )
         .is_ok()
-    }
-
-    /// Clear a fragment whose log epoch is closed. The bucket has its rows, or a
-    /// loss was recorded: then this can be their only copy, because the follower
-    /// was away while the others were asked, and the rows are set aside.
-    ///
-    /// The record of the loss is written before the epoch closes, so its absence
-    /// is final. One that cannot be read says nothing, and the files stay.
-    async fn retire_rows(
-        &self,
-        bucket: &Bucket,
-        leader: &str,
-        state: FollowerState,
-    ) -> anyhow::Result<()> {
-        let epoch = state.fragment_epoch;
-        let aside = self.dir(leader).join(format!("lost-e{epoch}"));
-        // A move that a crash cut leaves a gap, and the state can look empty.
-        if self.filesystem.read_dir(&aside).is_ok() {
-            return self.set_rows_aside(leader, state, &aside);
-        }
-        if state.base < state.end {
-            if let Some((loss, _)) = bucket.get(&epoch_loss_key(leader, epoch)).await? {
-                // The disk of the leader can have given every row since.
-                let made_good = serde_json::from_slice::<serde_json::Value>(&loss)
-                    .is_ok_and(|loss| loss["own_disk_complete"] == true);
-                if !made_good {
-                    return self.set_rows_aside(leader, state, &aside);
-                }
-            }
-        }
-        self.remove_entries_below(leader, u64::MAX)
-    }
-
-    /// Move the files of a fragment where neither a seal nor a GC looks for them.
-    fn set_rows_aside(
-        &self,
-        leader: &str,
-        state: FollowerState,
-        aside: &Path,
-    ) -> anyhow::Result<()> {
-        let dir = self.dir(leader);
-        self.filesystem.create_dir_all(aside)?;
-        for item in self.filesystem.read_dir(&dir)? {
-            let extension = item.path.extension().and_then(|suffix| suffix.to_str());
-            if matches!(extension, Some("batch" | "entry" | "entries")) {
-                self.filesystem
-                    .rename(&item.path, &aside.join(&item.file_name))?;
-            }
-        }
-        self.sync_directory(aside)?;
-        self.sync_directory(&dir)?;
-        error!(
-            leader,
-            epoch = state.fragment_epoch,
-            first_seq = state.base + 1,
-            last_seq = state.end,
-            path = %aside.display(),
-            "this follower came back after a loss was recorded, and has acknowledged \
-             writes of the lost log epoch; they are not restored, and their files are kept"
-        );
-        Ok(())
     }
 
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
@@ -2369,10 +2313,16 @@ impl FollowerStore {
             }
         };
         for leader in leaders {
-            let Ok(Some(folded)) = read_record(bucket, &leader).await else {
-                continue;
+            let record = match read_record(bucket, &leader).await {
+                Ok(Some(folded)) => folded.record,
+                Ok(None) => {
+                    if let Err(error) = self.retire_replaced(bucket, &leader).await {
+                        warn!(leader, %error, "cannot judge the rows of a replaced session");
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
-            let record = folded.record;
             let guard = self.guard(&leader);
             let _held = guard.lock().await;
             let Ok(state) = self.load(&leader) else {
@@ -7688,7 +7638,8 @@ fn spawn_fragment_gc(
     tasks: &crate::ltx_repl::TaskGroup,
 ) {
     tasks.spawn_owned("follower_fragment_gc", async move {
-        let mut tick = crate::asyncrt::interval(std::time::Duration::from_secs(600));
+        let mut tick = crate::asyncrt::interval(std::time::Duration::from_secs(60));
+        let mut ticks = 0_u64;
         tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
         loop {
             crate::asyncrt::select_biased! {
@@ -7696,7 +7647,21 @@ fn spawn_fragment_gc(
                 _ = stop.stopped() => break,
                 _ = tick.tick() => {},
             }
-            store.gc_fragments().await;
+            if ticks.is_multiple_of(10) {
+                store.gc_fragments().await;
+            }
+            ticks += 1;
+            // Without such rows this asks only the disk. A stop does not wait for
+            // the copy, which goes on when a process has the disk again.
+            crate::asyncrt::select_biased! {
+                "a stop signal that ties the end of a copy is not delayed by it";
+                _ = stop.stopped() => break,
+                copied = store.copy_lost_rows() => {
+                    if let Err(error) = copied {
+                        warn!(error = format!("{error:#}"), "lost rows are not in the bucket yet; trying again");
+                    }
+                }
+            }
         }
     });
 }
@@ -7960,6 +7925,8 @@ impl NodeLogManager {
             "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
             "cause": cause,
             "note": note,
+            // A follower that comes back later puts its rows there.
+            "late_rows": lost_rows::late_rows_prefix(leader, record.epoch),
         });
         // Nothing proves that these rows were the last ones.
         if let Some(disk) = own_disk {
