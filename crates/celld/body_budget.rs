@@ -13,6 +13,9 @@
 //! answer, or after [`HOLD`], whichever is first.
 //!
 //! Requests between nodes take no part, or two nodes could wait for each other.
+//!
+//! A request that waits has crossed the public gate, so a node that stops still
+//! gives it its turn. The queue closes when the time for the handlers is over.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +41,9 @@ pub struct BodyBudget {
     room: Option<(Arc<Semaphore>, u32)>,
 }
 
+/// The queue has closed, and the request has not run.
+pub struct Closed;
+
 /// Gives the room back when it goes.
 pub type BodyRoom = Option<OwnedSemaphorePermit>;
 
@@ -59,12 +65,19 @@ impl BodyBudget {
 
     /// Wait for room for a body of `bytes`. One that is larger than the whole
     /// budget takes all of it. Whoever stops waiting leaves the queue.
-    pub async fn room(&self, bytes: u64) -> BodyRoom {
-        let (room, all) = self.room.as_ref()?;
-        if bytes <= SMALL_BYTES {
-            return None;
-        }
+    pub async fn room(&self, bytes: u64) -> Result<BodyRoom, Closed> {
+        let Some((room, all)) = self.room.as_ref().filter(|_| bytes > SMALL_BYTES) else {
+            return Ok(None);
+        };
         let units = u32::try_from(bytes.div_ceil(UNIT)).unwrap_or(u32::MAX);
-        room.clone().acquire_many_owned(units.min(*all)).await.ok()
+        let room = room.clone().acquire_many_owned(units.min(*all)).await;
+        room.map(Some).map_err(|_| Closed)
+    }
+
+    /// Send away all that wait, and all that come. Those that have room keep it.
+    pub fn close(&self) {
+        if let Some((room, _)) = &self.room {
+            room.close();
+        }
     }
 }

@@ -22,6 +22,7 @@ use fastwebsockets::Frame;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 
 /// The deploy library runs in this process and takes one host runtime.
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -85,6 +86,7 @@ export class Room extends DurableObject {
   }
   async fetch(request) {
     const params = new URL(request.url).searchParams;
+    if (request.body) await request.arrayBuffer();
     if (params.has("alarm")) {
       await this.ctx.storage.setAlarm(Date.now());
       await new Promise((done) => { this.rang = done; });
@@ -2869,5 +2871,122 @@ fn a_call_that_a_stop_cuts_is_not_sent_again() {
         for cell in 0..2 {
             caller.assert_rows_within(cell, "a").await;
         }
+    });
+}
+
+/// Write `value` to a cell, with a body of 128 KiB. The status and the answer.
+fn post(node: &Node, cell: usize, value: usize, more: &str) -> JoinHandle<(u16, String)> {
+    let url = format!("http://{}/{cell}?put=v{value}{more}", node.address);
+    let sent = node.client.post(url).body(vec![7; 128 << 10]).send();
+    tokio::spawn(async move {
+        let reply = sent.await.unwrap();
+        (reply.status().as_u16(), reply.text().await.unwrap())
+    })
+}
+
+/// How often a cell has kept each value.
+fn times(rows: &str) -> BTreeMap<String, usize> {
+    let mut times = BTreeMap::new();
+    for row in rows.split(',').filter(|row| !row.is_empty()) {
+        *times.entry(row.to_owned()).or_default() += 1;
+    }
+    times
+}
+
+/// The node took these requests before the stop, and their bodies wait for room. Each
+/// one gets its turn, here or at the next owner of its cell, and runs once.
+#[test]
+fn a_stop_answers_the_requests_whose_bodies_wait() {
+    run(async {
+        const REQUESTS: usize = 40;
+        const ROOMS: usize = 20;
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        // Room for eight bodies, so these take five turns.
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+            ("CELLD_REQUEST_BODY_BUDGET_MB", "1"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, next) = tokio::join!(start("owner"), start("next"));
+        for cell in 0..ROOMS {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
+        let sent: Vec<_> = (0..REQUESTS)
+            .map(|value| post(&owner, value % ROOMS, value, "&ms=1500"))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let late = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let gone = ROOMS - store.owned_by("owner");
+            let url = format!("http://{}/0?put=late", owner.address);
+            let late = reqwest::Client::builder().no_proxy().build().unwrap();
+            let late = late.post(url).body(vec![7; 128 << 10]).send().await;
+            (gone, late.map(|reply| reply.status().as_u16()))
+        };
+        let pid = owner.child.id().unwrap().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(kill.unwrap().success());
+        let (gone, late) = late.await;
+
+        let mut wrong = Vec::new();
+        for (value, reply) in sent.into_iter().enumerate() {
+            let (status, said) = reply.await.unwrap();
+            if status != 200 || !times(&said).contains_key(&format!("v{value}")) {
+                wrong.push(format!("{value}: {status} {said}"));
+            }
+        }
+        let log = owner.stop().await;
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}\n{log}", wrong.len());
+        assert!(gone > 0, "no cell went while requests waited");
+        assert_eq!(late.unwrap(), 503);
+        for cell in 0..ROOMS {
+            let expected = [cell, cell + ROOMS].map(|value| (format!("v{value}"), 1));
+            assert_eq!(
+                times(&next.rows(cell).await),
+                expected.into(),
+                "cell {cell}"
+            );
+        }
+    });
+}
+
+/// The time of the stop ends before all have had their turn. The others hear that they
+/// did not run. A connection that just breaks would not tell.
+#[test]
+fn a_stop_refuses_the_bodies_that_wait_until_its_end() {
+    run(async {
+        const REQUESTS: usize = 48;
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        // Six turns of four seconds, and fifteen seconds for the handlers.
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "24000"),
+            ("CELLD_REQUEST_BODY_BUDGET_MB", "1"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, next) = tokio::join!(start("owner"), start("next"));
+        for cell in 0..REQUESTS {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
+        let sent: Vec<_> = (0..REQUESTS)
+            .map(|value| post(&owner, value, value, "&ms=4000"))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let log = owner.stop().await;
+        let mut refused = 0;
+        for (value, reply) in sent.into_iter().enumerate() {
+            let (status, said) = reply.await.unwrap();
+            let expected = match status {
+                200 => format!("v{value}"),
+                503 => String::new(),
+                _ => panic!("{value}: {status} {said}\n{log}"),
+            };
+            assert_eq!(next.rows(value).await, expected, "{value}: {status}");
+            refused += usize::from(status == 503);
+        }
+        assert!((8..=24).contains(&refused), "{refused} refused\n{log}");
     });
 }
