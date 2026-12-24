@@ -3446,6 +3446,15 @@ async fn drive_cell_inner(
     // a parked event (denoland/celld#147).
     let slot = affiliation.slot().clone();
     let scope = job.scope().to_string();
+    // The alarm of a Workflow drives all its steps. On Cloudflare a step has no
+    // limit of wall time but its own `timeout`, and that and the stall timer of
+    // the drive end whatever hangs in it. A cut from here would also leave the
+    // instance waiting for a drive that never settles.
+    let class = scope.split_once(':').map_or("", |(class, _)| class);
+    let budget = match &job {
+        CellJob::Alarm { .. } if crate::deploy::is_workflow_class(class) => Duration::MAX,
+        _ => budget,
+    };
     let _queue_producer = if job.is_queue_producer() {
         match slot.queue_producer(&scope) {
             Some(permit) => Some(permit),
