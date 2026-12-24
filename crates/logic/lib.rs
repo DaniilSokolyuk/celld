@@ -137,6 +137,9 @@ pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 const BROKEN_ACTIVITY_MS: u64 = 1_000;
 /// The least time between two replacements of the runtime of one cell.
 const BROKEN_AGAIN_MS: u64 = 5_000;
+/// How long a drain waits for the last handlers of a cell whose new requests wait for
+/// its successor.
+const LAST_HANDLERS_MS: u64 = 10_000;
 
 /// Why a resident cell gets another runtime at the same epoch, in the order in
 /// which cells go. A cell can have all of these reasons at once.
@@ -772,6 +775,13 @@ pub struct State {
     /// Set from the stop signal on: no alarm starts here any more. Holds the
     /// classes whose running alarm the node does not wait for.
     alarms_held: Option<BTreeSet<String>>,
+    /// Until when a drain waits for handlers. 0 waits for none.
+    handlers_until_mono_ms: u64,
+    /// The requests that ran when the drain began. Their cells serve until these
+    /// have ended.
+    ran_at_drain: BTreeSet<RequestId>,
+    /// The quiescing cells whose last handlers the drain waits for, and until when.
+    last_handlers: BTreeMap<CellId, u64>,
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
@@ -980,6 +990,9 @@ impl State {
             draining: false,
             drain_handoff_ceiling: 0,
             alarms_held: None,
+            handlers_until_mono_ms: 0,
+            ran_at_drain: BTreeSet::new(),
+            last_handlers: BTreeMap::new(),
             #[cfg(celld_internal_tests)]
             drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
@@ -1404,6 +1417,11 @@ impl State {
             .saturating_add(self.eviction_permits.len())
             .saturating_add(self.releasing())
             .saturating_add(self.adopting())
+    }
+
+    /// The cells with a request that has not ended.
+    pub fn busy(&self) -> usize {
+        self.active_cells.len()
     }
 
     /// Completed successor ownership acknowledgements during this process lifetime.
@@ -3219,6 +3237,8 @@ impl State {
                 self.expire_operation(op, now_ms, effects);
                 return;
             }
+            // The pump runs after every event.
+            Timer::DrainHandlers { .. } => return,
             // Also unconditional on node authority: a cell parked behind the
             // gate is waiting on this node's own capacity, not on its lease.
             Timer::QueuedActivation { cell, generation } => {
@@ -5765,8 +5785,20 @@ impl State {
     ///
     /// A cell that the swap has cut already goes on with it, and so does one in
     /// a condemned heap and one with a broken instance, which answer nothing.
-    fn hold_alarms(&mut self, unwaited_classes: Vec<String>, effects: &mut Vec<Effect>) {
+    fn hold_alarms(
+        &mut self,
+        unwaited_classes: Vec<String>,
+        handlers_until_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
         self.alarms_held = Some(unwaited_classes.into_iter().collect());
+        self.handlers_until_mono_ms = handlers_until_mono_ms;
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::DrainHandlers {
+                until_mono_ms: handlers_until_mono_ms,
+            },
+            at_mono_ms: handlers_until_mono_ms,
+        });
         for id in self.swap_nominations() {
             let mut cell = self.cells.remove(&id).expect("nominated cell listed above");
             if !cell.swap_cancelled
@@ -6202,6 +6234,7 @@ impl State {
         }
         if !self.draining {
             self.drain_handoff_ceiling = self.config.max_releases.max(self.handoffs_in_flight());
+            self.ran_at_drain = self.active_requests.keys().copied().collect();
         }
         self.draining = true;
         self.alarms_held.get_or_insert_default();
@@ -6270,6 +6303,11 @@ impl State {
     /// queues new requests for its successor, so continuous traffic cannot
     /// keep finding a fresh activity between eviction attempts. Work already
     /// admitted on the cell finishes before its durability proof starts.
+    ///
+    /// A cell whose handlers ran when the drain began serves on until these have
+    /// ended, and is nominated after that. Then it waits, for a shorter time, for
+    /// the ones that began meanwhile. Both waits end at `handlers_until_mono_ms`,
+    /// and what still runs is cut.
     /// Releases in flight count against the same ceiling as the proofs: the
     /// bound exists to keep shutdown from flooding the store, and a release
     /// is one more write in that flood.
@@ -6283,6 +6321,13 @@ impl State {
         // ordinary eviction state without spending another handoff permit.
         let quiescing: Vec<CellId> = self.quiescing_cells.iter().cloned().collect();
         for id in quiescing {
+            if let Some(until) = self.last_handlers.get(&id) {
+                if self.now_mono_ms < *until && self.active_cells.contains_key(&id) {
+                    continue;
+                }
+                self.last_handlers.remove(&id);
+                self.cut_for_handoff(&id, effects);
+            }
             let _ = self.begin_eviction(&id, true, effects);
         }
 
@@ -6334,6 +6379,10 @@ impl State {
         // the runtime pinned until their activity guards finish.
         #[cfg(celld_internal_tests)]
         self.record_drain_table_visits(self.cells.len());
+        let busy: BTreeSet<CellId> = match self.now_mono_ms < self.handlers_until_mono_ms {
+            true => self.active_cells.keys().cloned().collect(),
+            false => BTreeSet::new(),
+        };
         let mut residents: Vec<(CellId, bool, u64, RequestId, u64)> = self
             .cells
             .iter()
@@ -6378,29 +6427,27 @@ impl State {
             if !matches!(self.phase(&id), Some(Phase::Resident { .. })) {
                 continue;
             }
-            let answered = self.answers_held(&id);
-            let requests = self
-                .active_requests
-                .iter()
-                .filter(|(request, cell)| *cell == &id && !answered.contains(request))
-                .map(|(request, _)| *request)
-                .collect();
+            let wait = busy.contains(&id);
+            let mut active = self.active_requests.iter().filter(|(_, cell)| **cell == id);
+            if wait && active.any(|(request, _)| self.ran_at_drain.contains(request)) {
+                continue;
+            }
             let cell = self.cells.get_mut(&id).expect("resident cell listed above");
-            let alarm = match cell.alarm {
-                Some(AlarmState::Firing { op, .. }) => Some(op),
-                _ => None,
-            };
             cell.quiescing = true;
             self.quiescing_cells.insert(id.clone());
-            let websockets = cell.websockets.keys().copied().collect();
-            self.cancel_cell_outputs(&id, effects);
-            effects.push(Effect::CancelCellActivity {
-                cell: id.clone(),
-                requests,
-                websockets,
-                alarm,
-                keep_hibernatable: false,
-            });
+            if wait {
+                let until = self.now_mono_ms.saturating_add(LAST_HANDLERS_MS);
+                let until = until.min(self.handlers_until_mono_ms);
+                self.last_handlers.insert(id, until);
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::DrainHandlers {
+                        until_mono_ms: until,
+                    },
+                    at_mono_ms: until,
+                });
+                continue;
+            }
+            self.cut_for_handoff(&id, effects);
             let _ = self.begin_eviction(&id, true, effects);
         }
         in_flight = self.handoffs_in_flight();
@@ -6429,6 +6476,35 @@ impl State {
             self.release_dormant(&id, epoch, !self.draining, effects);
             in_flight += 1;
         }
+    }
+
+    /// The requests to `id` whose handler runs.
+    fn running_requests(&self, id: &str) -> Vec<RequestId> {
+        let answered = self.answers_held(id);
+        self.active_requests
+            .iter()
+            .filter(|(request, cell)| *cell == id && !answered.contains(request))
+            .map(|(request, _)| *request)
+            .collect()
+    }
+
+    /// Cut what still runs on a cell that takes nothing new, before its last proof.
+    fn cut_for_handoff(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        let requests = self.running_requests(id);
+        let cell = self.cells.get(id).expect("a quiescing cell");
+        let alarm = match cell.alarm {
+            Some(AlarmState::Firing { op, .. }) => Some(op),
+            _ => None,
+        };
+        let websockets = cell.websockets.keys().copied().collect();
+        self.cancel_cell_outputs(id, effects);
+        effects.push(Effect::CancelCellActivity {
+            cell: id.to_string(),
+            requests,
+            websockets,
+            alarm,
+            keep_hibernatable: false,
+        });
     }
 
     /// Release one dormant cell's record for a successor. The runtime is
@@ -6594,6 +6670,7 @@ impl State {
         // shedding can enter here before the drain pump, so caller-only
         // cleanup double-counts a handoff and breaks the phase index.
         self.quiescing_cells.remove(id);
+        self.last_handlers.remove(id);
         self.eviction_permits.insert(id.to_string());
         effects.push(Effect::EnsureDurable {
             op,
@@ -7339,6 +7416,7 @@ impl State {
         self.activation_permits.clear();
         self.capacity_waiters.clear();
         self.quiescing_cells.clear();
+        self.last_handlers.clear();
         self.adopting_cells.clear();
         // The owner read of a cell that still confirms can settle nothing now.
         self.confirming = false;
@@ -7710,7 +7788,10 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::NodeFenced => state.fence_node(HaltReason::NodeLeaseExpired, &mut effects),
         Event::ReleaseAll => state.release_all(&mut effects),
-        Event::HoldAlarms { unwaited_classes } => state.hold_alarms(unwaited_classes, &mut effects),
+        Event::HoldAlarms {
+            unwaited_classes,
+            handlers_until_mono_ms,
+        } => state.hold_alarms(unwaited_classes, handlers_until_mono_ms, &mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
     }
     state.pump_activations(&mut effects);

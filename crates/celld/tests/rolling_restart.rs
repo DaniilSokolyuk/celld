@@ -105,6 +105,9 @@ export class Room extends DurableObject {
     const after = params.get("after");
     if (after) setTimeout(() => this.sql.exec("INSERT INTO kept VALUES (?)", after), 200);
     if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
+    if (params.has("ms")) {
+      await new Promise((done) => setTimeout(done, Number(params.get("ms"))));
+    }
     // The write is done, and the answer does not come.
     if (params.has("stay")) await new Promise(() => setTimeout(() => {}, 1e6));
     const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
@@ -1707,9 +1710,9 @@ fn a_pod_that_stops_recovers_the_dead_log_that_needs_it() {
     });
 }
 
-/// A request that never ends keeps the pod from its handoff. That must not keep
-/// it from the recovery: the lease of the dead pod outlives the time that the
-/// request gets, and ends within the bound of the stop.
+/// A request that never ends keeps its cell on the pod for a while. That must not
+/// keep the pod from the recovery: the lease of the dead pod outlives the time that
+/// the request gets, and ends within the bound of the stop.
 #[test]
 fn a_pod_whose_request_hangs_still_recovers_the_dead_log() {
     run(async {
@@ -1724,7 +1727,7 @@ fn a_pod_whose_request_hangs_still_recovers_the_dead_log() {
         store.end_lease("first", 17_000);
         let (log, took) = stop_pod(root.path(), "second", second).await;
         request.abort();
-        assert!(log.contains("shutdown_handoff_not_started"), "{log}");
+        assert!(!log.contains("shutdown_handoff_stalled"), "{log}");
         assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
         assert!(took < Duration::from_secs(24), "{took:?}: {log}");
 
@@ -2708,5 +2711,163 @@ fn a_node_that_starts_again_is_reached_at_once() {
         caller
             .assert_rows(0, &rows.collect::<Vec<_>>().join(","))
             .await;
+    });
+}
+
+/// The owner of a cell dies without a word, or leaves its cells behind. A request to
+/// such a cell gets no connection, so it has not run. It waits for the next owner.
+#[test]
+fn a_request_without_a_connection_waits_for_the_next_owner() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [("CELLD_DURABILITY", "bucket"), ("CELLD_TTL_MS", "300000")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        for cell in 0..3 {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+            // This leaves an open tunnel between the nodes.
+            let reply = caller.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+        owner.kill().await;
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            store.end_lease("owner", 0);
+        };
+        let posted = async {
+            let url = format!("http://{}/2?put=b", caller.address);
+            let body = "x".repeat(100_000);
+            let reply = caller.client.post(url).body(body).send().await.unwrap();
+            (reply.status().as_u16(), reply.text().await.unwrap())
+        };
+        let (_, fetched, called, posted) =
+            tokio::join!(ends, caller.get("/0?put=b"), caller.get("/1?rpc=b"), posted,);
+        for reply in [fetched.unwrap(), called.unwrap(), posted] {
+            assert_eq!(reply, (200, "a,b".into()));
+        }
+    });
+}
+
+/// The owner stops while the other node waits for a handler there. The handler ends in
+/// time, so its caller gets the answer.
+#[test]
+fn a_stop_lets_the_handlers_end_that_another_node_waits_for() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "24000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        assert_eq!(owner.get("/0").await.unwrap().0, 200);
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            owner.stop().await
+        };
+        let slow = caller.get("/0?put=a&ms=4000");
+        // The cell still serves meanwhile.
+        let next = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let started = Instant::now();
+            (caller.get("/0?put=b").await.unwrap(), started.elapsed())
+        };
+        let (_, slow, (next, took)) = tokio::join!(stop, slow, next);
+        assert_eq!(slow.unwrap(), (200, "a,b".into()));
+        assert_eq!(next, (200, "a,b".into()));
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        caller.assert_rows(0, "a,b").await;
+    });
+}
+
+/// A client of the node that stops has a request without an end. The cells that it does
+/// not use go to the other node at once, and its own one goes when the time is over.
+#[test]
+fn a_request_without_an_end_does_not_hold_back_the_other_cells() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        // Nobody else can take a cell that the node leaves behind.
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "24000"),
+            ("CELLD_TTL_MS", "300000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        for cell in 0..8 {
+            assert_eq!(owner.get(&format!("/{cell}?put=a")).await.unwrap().0, 200);
+        }
+        let endless = tokio::spawn({
+            let url = format!("http://{}/endless?put=a&stay", owner.address);
+            let sent = owner.client.get(url).send();
+            async move {
+                let reply = sent.await.unwrap();
+                (reply.status().as_u16(), reply.text().await.unwrap())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = Instant::now();
+        let stop = async {
+            let log = owner.stop().await;
+            (log, started.elapsed())
+        };
+        let others = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            for cell in 0..8 {
+                let reply = caller.get(&format!("/{cell}")).await.unwrap();
+                assert_eq!(reply, (200, "a".into()));
+            }
+            started.elapsed()
+        };
+        let ((log, stopped), took) = tokio::join!(stop, others);
+        assert!(took < Duration::from_secs(12), "{took:?}: {log}");
+        assert!(stopped > Duration::from_secs(14), "{stopped:?}: {log}");
+        assert!(stopped < Duration::from_secs(24), "{stopped:?}: {log}");
+        let (status, said) = endless.await.unwrap();
+        assert_eq!(status, 500, "{said}");
+        assert!(said.contains("did not finish"), "{said}");
+        caller.assert_rows_within(0, "a").await;
+        let row = caller.get("/endless").await.unwrap();
+        assert_eq!(row, (200, "a".into()));
+    });
+}
+
+/// The same for a call of another node. It has run, so nobody sends it again.
+#[test]
+fn a_call_that_a_stop_cuts_is_not_sent_again() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [("CELLD_DURABILITY", "bucket")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        let calls = ["/0?put=a&stay", "/1?rpc=a&stay"].map(|path| {
+            let url = format!("http://{}{path}", caller.address);
+            let client = caller.client.clone();
+            (path, client, url)
+        });
+        for cell in 0..2 {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
+        let calls = calls.map(|(path, client, url)| {
+            tokio::spawn(async move {
+                let reply = client.get(url).send().await.unwrap();
+                (path, reply.status().as_u16(), reply.text().await.unwrap())
+            })
+        });
+        owner.assert_rows_within(0, "a").await;
+        owner.assert_rows_within(1, "a").await;
+        let log = owner.stop().await;
+        for call in calls {
+            let (path, status, said) = call.await.unwrap();
+            assert_eq!(status, 500, "{path}: {said}");
+            assert!(said.contains("did not finish"), "{path}: {said}\n{log}");
+        }
+        for cell in 0..2 {
+            caller.assert_rows_within(cell, "a").await;
+        }
     });
 }

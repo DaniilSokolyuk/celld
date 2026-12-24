@@ -40,6 +40,7 @@ fn deploy(shell: &mut Shell, eager_classes: &[&str]) {
 fn hold(shell: &mut Shell) {
     shell.send(Event::HoldAlarms {
         unwaited_classes: Vec::new(),
+        handlers_until_mono_ms: 0,
     });
 }
 

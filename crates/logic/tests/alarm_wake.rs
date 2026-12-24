@@ -428,6 +428,7 @@ fn a_due_alarm_of_a_cell_that_cannot_start_waits_a_minute() {
 fn hold(unwaited: &[&str]) -> Event {
     Event::HoldAlarms {
         unwaited_classes: unwaited.iter().map(|class| class.to_string()).collect(),
+        handlers_until_mono_ms: 0,
     }
 }
 

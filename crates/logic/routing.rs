@@ -29,10 +29,9 @@ pub enum Attempt {
     Ambiguous,
 }
 
-/// Per-request redispatch state. Each recoverable failure class gets one retry,
-/// counted separately so a route that is both stale and unreachable still
-/// terminates. A connection retry costs a full connect timeout, so a second
-/// retry would add the same latency when the owner is genuinely down.
+/// Per-request state of the redispatches that go out at once. Each recoverable
+/// failure class gets one, counted separately. After it the caller waits for
+/// another owner until its deadline.
 #[derive(Debug, Default)]
 pub struct Dispatcher {
     retried_not_owner: bool,
@@ -56,5 +55,65 @@ impl Dispatcher {
                 true
             }
         }
+    }
+}
+
+/// The requests that wait for the successor of an owner that takes no connection.
+///
+/// Each of them stays in memory with its body, for as long as the lease of a node
+/// that died without a word. A small node has no room for all that arrive meanwhile,
+/// so the ones above these bounds fail at once. Nothing has run of them.
+#[derive(Debug, Default)]
+pub struct WaitingRoom {
+    requests: usize,
+    bytes: usize,
+}
+
+impl WaitingRoom {
+    pub const MAX_REQUESTS: usize = 512;
+    pub const MAX_BYTES: usize = 16 << 20;
+
+    pub const fn new() -> Self {
+        Self {
+            requests: 0,
+            bytes: 0,
+        }
+    }
+
+    /// False when a request with a body of `bytes` cannot wait.
+    pub fn enter(&mut self, bytes: usize) -> bool {
+        let full = self.bytes.saturating_add(bytes);
+        if self.requests == Self::MAX_REQUESTS || full > Self::MAX_BYTES {
+            return false;
+        }
+        self.requests += 1;
+        self.bytes = full;
+        true
+    }
+
+    pub fn leave(&mut self, bytes: usize) {
+        self.requests -= 1;
+        self.bytes -= bytes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_waiting_room_has_a_bound_of_requests_and_of_bytes() {
+        let mut room = WaitingRoom::new();
+        for _ in 0..WaitingRoom::MAX_REQUESTS {
+            assert!(room.enter(0));
+        }
+        assert!(!room.enter(0));
+        room.leave(0);
+        assert!(!room.enter(WaitingRoom::MAX_BYTES + 1));
+        assert!(room.enter(WaitingRoom::MAX_BYTES));
+        room.leave(0);
+        assert!(!room.enter(1));
+        room.leave(WaitingRoom::MAX_BYTES);
+        assert!(room.enter(1));
     }
 }

@@ -389,6 +389,10 @@ pub enum Timer {
         cell: CellId,
         generation: u64,
     },
+    /// Fires when a drain cuts handlers that it has waited for.
+    DrainHandlers {
+        until_mono_ms: u64,
+    },
 }
 
 /// Every way a cell's state can leave this process, and the one promise the
@@ -903,8 +907,10 @@ pub enum Event {
     /// The node is shutting down: release every resident cell and wait for a
     /// successor to publish it. Unlike an on-demand evict this always
     /// releases, whatever `ownership_on_evict` is set to. Complete handoffs
-    /// run at most `max_releases` at a time, and a cell that is active when
-    /// the drain begins is picked up once its activity finishes.
+    /// run at most `max_releases` at a time. A cell that is active when the
+    /// drain begins is picked up once its activity finishes, or when the time
+    /// that [`Event::HoldAlarms`] gives the handlers is over. Without that
+    /// event the drain cuts them at once.
     ReleaseAll,
     /// The node is about to leave, so a deployment moves no cell here any more.
     /// An alarm that comes due from here on is the successor's; the shell waits
@@ -913,8 +919,13 @@ pub enum Event {
     ///
     /// `unwaited_classes` run no work of the application in their alarm that
     /// would be worth the wait.
+    ///
+    /// A handler that runs when the handoff begins can go on until
+    /// `handlers_until_mono_ms`. Its cell is one of the last to go, and serves
+    /// until then.
     HoldAlarms {
         unwaited_classes: Vec<String>,
+        handlers_until_mono_ms: u64,
     },
     /// Give up to `cells` idle cells to the fleet through the shutdown
     /// handoff pipeline without draining. The core picks dormant cells
