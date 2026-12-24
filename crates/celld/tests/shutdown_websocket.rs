@@ -344,6 +344,8 @@ struct AcceptedSocket {
     client: ws_client::Connection,
     held: JoinHandle<reqwest::Result<(u16, String)>>,
     owner: Node,
+    /// A server that is dropped closes its connections, and `held` would end.
+    _silent: EchoServer,
     _peer: Node,
     _root: tempfile::TempDir,
 }
@@ -371,12 +373,14 @@ async fn socket_accepted_during_shutdown(held: &str) -> AcceptedSocket {
         client,
         held,
         owner,
+        _silent: silent,
         _peer: peer,
         _root: root,
     }
 }
 
 /// The object has another request that runs, so it stays, and so does its socket.
+/// The request ends by its own limit, and the stop does not cut it.
 #[test]
 fn accepted_socket_carries_messages_during_shutdown() {
     run(async {
@@ -385,10 +389,10 @@ fn accepted_socket_carries_messages_during_shutdown() {
         let ping = Frame::text(b"ping".to_vec().into());
         client.socket.write_frame(ping).await.unwrap();
         assert_eq!(&*client.socket.read_frame().await.unwrap().payload, b"ping");
-        assert!(
-            !accepted.held.is_finished(),
-            "the drain ended before the reply"
-        );
+        let (status, body) = accepted.held.await.unwrap().unwrap();
+        let log = accepted.owner.exit().await;
+        assert_eq!(status, 502, "{body}\n{log}");
+        assert!(body.contains("handshake timed out"), "{body}\n{log}");
     });
 }
 
