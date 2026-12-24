@@ -478,3 +478,71 @@ fn a_late_renewal_does_not_bridge_the_end_of_the_lease() {
         assert!(!state.node_authoritative());
     }
 }
+
+/// Runs a node through a store that fails from `from` until `until`, and says
+/// whether the node still has its lease two lifetimes later. A store that
+/// `hangs` holds each request until its bound (`lease_attempt_bound` in the
+/// shell); another one refuses it at once.
+fn survives(from: u64, until: u64, hangs: bool) -> bool {
+    const ANSWER_MS: u64 = 20;
+    let (mut state, mut timer, mut at) = leased();
+    let mut held = NodeLeaseRecord {
+        node: "node".into(),
+        addr: "node:8081".into(),
+        expires_ms: EXPIRES_MS,
+        peer_protocol: 1,
+        generation: "g".into(),
+        log_state: None,
+        etag: "e1".into(),
+    };
+    // When a request ends, and whether the store served it.
+    let ends = |at: u64, held: &NodeLeaseRecord| {
+        let left = held.expires_ms.saturating_sub(WALL_MS + at);
+        let bound = (left / 2).clamp(250, 2_500).min(left);
+        let served = !(from..until).contains(&at);
+        let takes = if hangs && !served { bound } else { ANSWER_MS };
+        (at + takes, served)
+    };
+    while at < until + 2 * TTL_MS {
+        let effects = fire(&mut state, timer, at);
+        if !state.node_authoritative() {
+            return false;
+        }
+        let (op, _, record) = write(&effects);
+        let (done, served) = ends(at, &held);
+        let mut effects;
+        if served {
+            let etag = format!("e{at}");
+            effects = write_done(&mut state, op, done, applied(&etag));
+            held = NodeLeaseRecord { etag, ..record };
+        } else {
+            effects = write_done(&mut state, op, done, Err(Failure::Ambiguous));
+            let (op, _) = read(&effects);
+            let (done, served) = ends(done, &held);
+            let result = if served {
+                Ok(Some(held.clone()))
+            } else {
+                Err(Failure::Definite)
+            };
+            effects = read_done(&mut state, op, done, result);
+        }
+        (timer, at) = renewal(&effects);
+    }
+    true
+}
+
+/// All nodes of a fleet share one store, so an outage that ends one lease ends
+/// them all (denoland/celld#264). The outage can begin just before a renewal,
+/// when a third of the lifetime is over.
+#[test]
+fn a_lease_outlives_a_store_that_fails_for_six_seconds() {
+    for hangs in [false, true] {
+        for from in (0..=TTL_MS / 3 + 100).step_by(20) {
+            assert!(
+                survives(from, from + 6_000, hangs),
+                "the store failed at {from} ms, hangs: {hangs}"
+            );
+        }
+        assert!(!survives(3_000, 3_000 + TTL_MS, hangs));
+    }
+}
