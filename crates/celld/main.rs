@@ -615,7 +615,9 @@ struct WaitingPlace(usize);
 impl WaitingPlace {
     fn take(bytes: usize) -> Option<Self> {
         let entered = WAITING_ROOM.lock().unwrap().enter(bytes);
-        entered.then_some(Self(bytes))
+        // Not `then_some`: that builds the place in any case, and its drop would
+        // give back what was never taken.
+        entered.then(|| Self(bytes))
     }
 }
 
@@ -6494,4 +6496,14 @@ fn forwarder_response_stream(
 #[cfg(all(test, celld_internal_tests))]
 mod durability_lifecycle_private {
     include!(env!("CELLD_CONFORMANCE_MAIN_DURABILITY_TESTS"));
+}
+
+#[test]
+fn a_full_waiting_room_stays_full() {
+    let most = celld_logic::routing::WaitingRoom::MAX_REQUESTS;
+    let places: Vec<_> = (0..most).map(|_| WaitingPlace::take(0).unwrap()).collect();
+    let more = (0..3).filter(|_| WaitingPlace::take(0).is_some()).count();
+    assert_eq!(more, 0);
+    drop(places);
+    assert!(WaitingPlace::take(0).is_some());
 }
