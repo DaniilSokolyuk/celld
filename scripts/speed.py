@@ -39,7 +39,7 @@ PORT = int(os.environ.get("SPEED_PORT", "19711"))
 MB = 1 << 20
 
 # ---- the cells
-PODS = {"s": (0.25, 256), "m": (0.25, 512), "l": (1, 1024)}
+PODS = {"s": (0.25, 256), "m": (0.25, 512), "l": (1, 1024), "x": (4, 4096), "w": (4, 512)}
 OWNER = dict(CELLD_LTX_PAGED_MIN_MB=16, CELLD_IDLE_EVICT_S=10, CELLD_LOCAL_CACHE_MAX_BYTES=268435456,
              CELLD_HANDLER_BUDGET_S=900, CELLD_V8_HEAP_LIMIT_MB=128, CELLD_DURABILITY="bucket")
 AUTO = {k: v for k, v in OWNER.items() if k != "CELLD_LTX_PAGED_MIN_MB"}   # each version pages from the size it thinks right
@@ -64,10 +64,10 @@ def cells():
     c("fts", 500, "500", 50, pod="m")
     # Rows of 1 KB.
     c("rows", 1, "image", 20, quick=True); c("rows", 10, "134", 20); c("rows", 50, "epochs", 20)
-    c("rows", 88, "134", 20, long=True); c("rows", 88, "134", 20, pod="l", long=True); c("rows", 88, "134", 50, first="count"); c("rows", 200, "image", 20, settings="default")
+    c("rows", 88, "134", 20, long=True); c("rows", 88, "134", 20, pod="l", long=True); c("rows", 88, "134", 20, pod="x", long=True); c("rows", 88, "134", 50, first="count"); c("rows", 200, "image", 20, settings="default")
     c("rows", 200, "500", 50, quick=True); c("rows", 500, "image", 50, settings="default"); c("rows", 2000, "image", 20, first="parts")
     # Documents of 100 KB to 1 MB.
-    c("blob", 10, "image", 20); c("blob", 88, "134", 20, long=True, quick=True); c("blob", 200, "134", 50); c("blob", 500, "image", 20, pod="m")
+    c("blob", 10, "image", 20); c("blob", 88, "134", 20, long=True, quick=True); c("blob", 88, "134", 20, pod="w", long=True); c("blob", 200, "134", 50); c("blob", 500, "image", 20, pod="m")
     # A log.
     c("log", 10, "134", 20); c("log", 88, "500", 50, long=True); c("log", 200, "epochs", 20); c("log", 2000, "image", 50, pod="l")
     return out
@@ -298,6 +298,9 @@ class Node:
                 self.kills = max(self.kills, int(re.search(r"^oom_kill (\d+)", open(self.cgroup + "/memory.events").read(), re.M)[1]))
             except OSError: return
             time.sleep(0.05)
+    def cpu(self):   # seconds of CPU so far
+        try: return int(re.search(r"^usage_usec (\d+)", open(self.cgroup + "/cpu.stat").read(), re.M)[1]) / 1e6
+        except (OSError, TypeError): return 0
     def alive(self): return docker("inspect", "-f", "{{.State.Running}}", self.name, check=False) == "true"
     def killed(self): return docker("inspect", "-f", "{{.State.OOMKilled}}", self.name, check=False) == "true"
     def log(self): r = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True); return re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr)
@@ -443,7 +446,7 @@ def run(label, binary, cell, times):
                 out[op] = round(time.time() - a, 3)
             return out
         def alone(rates, seconds):
-            us = {op: User(n.ip, (lambda op=op: req.make(op)), rate, req.written) for op, rate in rates.items()}; end = time.time() + seconds
+            us = {op: User(n.ip, (lambda op=op: req.make(op)), rate, req.written) for op, rate in rates.items()}; end = time.time() + seconds; cpu = n.cpu()
             while time.time() < end and n.alive(): time.sleep(min(0.5, max(0, end - time.time())))
             for u in us.values(): u.on = False
             if not n.alive():   # no answer comes from a pod that is gone, and nothing says so to a request that waits for one
@@ -451,7 +454,9 @@ def run(label, binary, cell, times):
             for u in us.values(): u.stop()
             for op, u in us.items():
                 for e, k in u.errors.items(): r.setdefault("errors", {}); r["errors"][f"{op}: {e}"] = r["errors"].get(f"{op}: {e}", 0) + k
-            return {op: percentiles([d for _, d in u.took]) for op, u in us.items()}
+            p = {op: percentiles([d for _, d in u.took]) for op, u in us.items()}
+            if len(us) == 1: p[op]["cpu_ms"] = round(max(0, n.cpu() - cpu) * 1000 / max(1, len(u.took)), 2)   # with what the node does besides
+            return p
         order = [cell.first] + [o for o in ops(cell.kind) if o != cell.first]
         f = firsts(order); moment("new", start, first=f); a = time.time()
         minute = max(5, (20 if QUICK else 60) - (a - start)); p = alone({o: MIX[o] for o in ops(cell.kind)}, minute); moment("minute", a, p=p)
@@ -542,7 +547,7 @@ def report(names=None):
     table("A new pod: seconds to the first answer of each kind, one after the other", [(o, first("new", o)) for o in OPS["fts"]] + [("S3 reads", total("gets", ["new"])), ("MB read", total("got_mb", ["new"]))] + tail, lambda rs: True)
     table("The first minute under a mix: ms", [(f"{o} {q}", p("minute", o, q)) for o, q in [("key", "p50"), ("key", "p95"), ("key", "p99"), ("range", "p99"), ("rare", "p99"), ("frequent", "p99"), ("count", "max"), ("write", "p50"), ("write", "p99"), ("import", "max")]] + [("S3 requests", total("requests", ["minute"])), ("MB read", total("got_mb", ["minute"])), ("MB written", total("put_mb", ["minute"]))], lambda rs: True)
     long = lambda rs: any("warm" in r["moments"] for r in rs)
-    table("Warm, each kind alone: ms", [(f"{o} {q}", p("warm", o, q)) for o, q in [("key", "p50"), ("key", "p95"), ("key", "p99"), ("range", "p99"), ("rare", "p99"), ("frequent", "p50"), ("frequent", "p99"), ("count", "p50"), ("write", "p50"), ("write", "p99"), ("import", "p50"), ("import", "max")]], long)
+    table("Warm, each kind alone: ms", [(f"{o} {q}", p("warm", o, q)) for o, q in [("key", "p50"), ("key", "p95"), ("key", "p99"), ("key", "cpu_ms"), ("range", "p99"), ("rare", "p99"), ("frequent", "p50"), ("frequent", "p99"), ("count", "p50"), ("write", "p50"), ("write", "p99"), ("write", "cpu_ms"), ("import", "p50"), ("import", "max")]], long)
     table("Beside an import, after a sleep and a new version", [("key p50 ms beside import", p("beside import", "key", "p50")), ("key p99 ms", p("beside import", "key", "p99")), ("import p50 ms", p("beside import", "import", "p50")), ("other worst s", top("other", ["beside import"]))]
           + [(f"{o} after sleep s", first("after sleep", o)) for o in OPS["fts"]] + [("MB read", total("got_mb", ["after sleep"])), ("MB written", total("put_mb", ["after sleep"])), ("new version seen s", lambda r: r["moments"].get("new version", {}).get("adopted")), ("silence s", lambda r: r["moments"].get("new version", {}).get("silence"))], long)
     if len(versions) > 1: winners(runs, versions, [c for c in order if not names or c in names], first, p, top, total)
@@ -556,7 +561,7 @@ def winners(runs, versions, names, first, p, top, total):
     A run that failed has no numbers to compare: what it did not do would look like a saving."""
     print("\n### Who is faster: the median of each version, the lowest is the best\n\n| cell | what | " + " | ".join(versions) + " | winner |\n|" + "---|" * (len(versions) + 3)); won = collections.Counter()
     lines = [(f"first {o} s", first("new", o)) for o in ["parts"] + OPS["fts"]] + [(f"minute {o} {q} ms", p("minute", o, q)) for o in ("key", "write", "import") for q in ("p50", "p99")]
-    lines += [(f"warm {o} {q} ms", p("warm", o, q)) for o in ("key", "range", "write", "import", "frequent") for q in ("p50", "p99")] + [(f"{o} after sleep s", first("after sleep", o)) for o in ("key", "count", "write")]
+    lines += [(f"warm {o} {q} ms", p("warm", o, q)) for o in ("key", "range", "write", "import", "frequent") for q in ("p50", "p99", "cpu_ms")] + [(f"{o} after sleep s", first("after sleep", o)) for o in ("key", "count", "write")]
     lines += [("health silent s", top("health")), ("other object worst s", top("other")), ("S3 reads, new pod", total("gets", ["new", "minute"])), ("MB read, new pod", total("got_mb", ["new", "minute"])), ("anon MB", lambda r: max(r["anon_mb"] or [0]))]
     for c in names:
         for what, get in lines:
