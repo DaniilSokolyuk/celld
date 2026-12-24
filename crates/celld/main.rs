@@ -751,6 +751,25 @@ impl RemoteRouteRetry {
             .await;
     }
 
+    /// This node stops, and no peer can take the cell of the request. The pod that
+    /// replaces another one can be seconds away, so wait while the handlers of this
+    /// node have time.
+    async fn wait_for_peer(
+        &mut self,
+        app: &AppHandle,
+        cancel: Option<&mut oneshot::Receiver<()>>,
+    ) -> RemoteRetryOutcome {
+        if self.place.is_none() {
+            self.place = WaitingPlace::take(self.body_bytes);
+        }
+        if self.place.is_none() {
+            return RemoteRetryOutcome::Stop;
+        }
+        let until = app.handlers_until_mono_ms.load(Ordering::SeqCst);
+        self.deadline_ms = self.deadline_ms.min(until);
+        self.wait(cancel).await
+    }
+
     async fn wait(&mut self, cancel: Option<&mut oneshot::Receiver<()>>) -> RemoteRetryOutcome {
         let remaining_ms = self.deadline_ms.saturating_sub(celld::asyncrt::mono_ms());
         if remaining_ms == 0 {
@@ -1311,7 +1330,27 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             .await;
             let (node, addr, epoch, peer_protocol) = match attempt {
                 CallAttempt::Unstarted(error) => break Err(error),
-                CallAttempt::RouteError(error) => {
+                CallAttempt::RouteError {
+                    error: RequestError::NoPeer,
+                    payload: returned,
+                } => {
+                    payload = returned;
+                    let cancel = match call.deliver_abort_to_handler {
+                        true => None,
+                        false => call.cancel.as_mut(),
+                    };
+                    match dispatcher.wait_for_peer(&app, cancel).await {
+                        RemoteRetryOutcome::Ready => continue,
+                        RemoteRetryOutcome::Cancelled => {
+                            break Err(anyhow::anyhow!("Durable Object call cancelled"));
+                        }
+                        RemoteRetryOutcome::Stop => {
+                            break Err(RoutedRequestError(RequestError::NoPeer).into());
+                        }
+                    }
+                }
+                CallAttempt::RouteError { error, .. } => {
+                    let error = anyhow::Error::new(RoutedRequestError(error));
                     if let Some(timing) = websocket_timing.as_mut() {
                         timing.route_resolution_us = timing
                             .route_resolution_us
@@ -1630,10 +1669,21 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
         };
         let mut dispatcher = RemoteRouteRetry::new(app.operation_deadline_ms, body_bytes);
         loop {
-            let Routed { request, route } = app
-                .request(scope.clone())
-                .await
-                .map_err(|error| anyhow::anyhow!("route RPC {scope}: {error:?}"))?;
+            let Routed { request, route } = match app.request(scope.clone()).await {
+                Ok(routed) => routed,
+                Err(error @ RequestError::NoPeer) => {
+                    match dispatcher.wait_for_peer(&app, None).await {
+                        RemoteRetryOutcome::Ready => continue,
+                        RemoteRetryOutcome::Stop => {
+                            return Err(RoutedRequestError(error).into());
+                        }
+                        RemoteRetryOutcome::Cancelled => {
+                            unreachable!("RPC route waits have no cancel")
+                        }
+                    }
+                }
+                Err(error) => anyhow::bail!("route RPC {scope}: {error:?}"),
+            };
             let (node, addr, epoch, peer_protocol) = match route {
                 Route::Local => {
                     let local_request_id = local_dispatch_request_id(None);
@@ -2409,8 +2459,9 @@ pub(crate) async fn dispatch_forwarded_fetch(
             );
             stale
         }
-        Err(RequestError::CapacityExhausted) => {
-            let mut stale = response(StatusCode::CONFLICT, "capacity exhausted");
+        // The caller looks for another node, or waits for one.
+        Err(RequestError::CapacityExhausted | RequestError::NoPeer) => {
+            let mut stale = response(StatusCode::CONFLICT, "no room here");
             stale.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
                 hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
@@ -2523,7 +2574,8 @@ pub(crate) async fn dispatch_forwarded_rpc(
         Ok(Routed {
             route: Route::Remote { .. },
             ..
-        }) => {
+        })
+        | Err(RequestError::NoPeer) => {
             let mut stale = response(StatusCode::CONFLICT, "stale route");
             stale.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
@@ -4675,6 +4727,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         public_in_flight: Arc::new(AtomicUsize::new(0)),
+        handlers_until_mono_ms: Arc::new(AtomicU64::new(u64::MAX)),
         drain_pins,
         wake_scans: Arc::default(),
         trust_forwarded_headers: settings.trust_forwarded_headers,
@@ -5514,6 +5567,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // The handlers that run may take as long as the alarms. What is left of the
     // budget then is for the last proofs and the handoffs of their cells.
     let handlers_deadline = (shutdown_started + stall_window).min(handoff_deadline);
+    let handlers_until_mono_ms = celld::asyncrt::mono_ms().saturating_add(
+        handlers_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis() as u64,
+    );
+    app.handlers_until_mono_ms
+        .store(handlers_until_mono_ms, Ordering::SeqCst);
     // A body that waits for room then has no time left to run. Its client hears so,
     // before the connection goes. A preserve drain gives the connections only
     // `connection_grace`, so it refuses them at once.
@@ -5599,11 +5659,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 .as_ref()
                 .map(|runtime| runtime.generation().container_classes())
                 .unwrap_or_default(),
-            handlers_until_mono_ms: celld::asyncrt::mono_ms().saturating_add(
-                handlers_deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .as_millis() as u64,
-            ),
+            handlers_until_mono_ms,
         });
         // Serialize donors: claim the fleet drain token, so simultaneous stop
         // signals hand off one node at a time. A waiting donor keeps serving peers and refuses

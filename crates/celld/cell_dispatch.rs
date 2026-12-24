@@ -32,7 +32,13 @@ pub fn local_request_error(failure: LocalRequestFailure) -> anyhow::Error {
 
 impl std::fmt::Display for RoutedRequestError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "route failed: {:?}", self.0)
+        match self.0 {
+            RequestError::NoPeer => formatter.write_str(
+                "this node stops, and there is no other node for the object yet; \
+                 the call did not run",
+            ),
+            error => write!(formatter, "route failed: {error:?}"),
+        }
     }
 }
 
@@ -175,8 +181,12 @@ pub enum CallAttempt {
     /// request survived, so the binary emits no timing record.
     Unstarted(anyhow::Error),
     /// `AppHandle::request` refused the route, in the Actor shell or in the
-    /// decision core. No handler ran.
-    RouteError(anyhow::Error),
+    /// decision core. No handler ran. The payload comes back, for a caller that
+    /// waits until a peer can take the cell.
+    RouteError {
+        error: RequestError,
+        payload: CallPayload,
+    },
     /// The route was local, and the local dispatch result is the call's
     /// result. A missing runtime or a refused admission can end it before
     /// the handler starts.
@@ -253,7 +263,7 @@ pub async fn dispatch_call_attempt(
     let Routed { request, route } = match routed {
         Ok(routed) => routed,
         Err(error) => {
-            return CallAttempt::RouteError(anyhow::Error::new(RoutedRequestError(error)));
+            return CallAttempt::RouteError { error, payload };
         }
     };
     on_routed();

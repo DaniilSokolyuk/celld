@@ -1252,8 +1252,19 @@ struct Clients {
 
 impl Clients {
     fn of(node: &Node) -> Self {
+        Self::later(node, Duration::ZERO)
+    }
+
+    /// Clients that come after this time.
+    fn later(node: &Node, after: Duration) -> Self {
         let answers = Arc::<Mutex<BTreeMap<u16, usize>>>::default();
-        let client = || tokio::spawn(ask(node.address.clone(), answers.clone()));
+        let client = || {
+            let asks = ask(node.address.clone(), answers.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                asks.await;
+            })
+        };
         let tasks = (0..4).map(|_| client()).collect();
         Self { tasks, answers }
     }
@@ -1303,7 +1314,8 @@ fn a_stop_that_recovers_a_dead_log_refuses_requests() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let (store, second, promised) = dead_leader(root.path(), &POD).await;
-        let clients = Clients::of(&second);
+        // One that came before would wait for a node that takes the cell of the dead one.
+        let clients = Clients::later(&second, Duration::from_millis(500));
         let (log, took) = stop_pod(root.path(), "second", second).await;
         assert!(took > Duration::from_secs(3), "{took:?}: {log}");
         clients.assert_refused(100);
@@ -2988,5 +3000,87 @@ fn a_stop_refuses_the_bodies_that_wait_until_its_end() {
             refused += usize::from(status == 503);
         }
         assert!((8..=24).contains(&refused), "{refused} refused\n{log}");
+    });
+}
+
+/// Writes that a node accepted before its stop, and that ask for their new cells only
+/// after it: other bodies keep the queue busy until then.
+async fn writes_after_the_stop(node: &Node, cells: usize) -> Vec<JoinHandle<(u16, String)>> {
+    for value in 100..108 {
+        drop(post(node, value, value, "&ms=1500"));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent = (0..cells)
+        .map(|value| post(node, value, value, ""))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    sent
+}
+
+const BODIES: [(&str, &str); 3] = [
+    ("CELLD_DURABILITY", "bucket"),
+    ("CELLD_SHUTDOWN_TOTAL_MS", "16000"),
+    ("CELLD_REQUEST_BODY_BUDGET_MB", "1"),
+];
+
+/// New ids are ordinary while pods are replaced. Nobody owns such a cell, and a node
+/// that stops takes none, so another one gets the request.
+#[test]
+fn a_stop_sends_a_request_for_a_new_cell_to_another_node() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, &BODIES);
+        let (owner, next) = tokio::join!(start("owner"), start("next"));
+        let sent = writes_after_the_stop(&owner, 24).await;
+        let log = owner.stop().await;
+        for (value, reply) in sent.into_iter().enumerate() {
+            let reply = reply.await.unwrap();
+            assert_eq!(reply, (200, format!("v{value}")), "{log}");
+            next.assert_rows(value, &format!("v{value}")).await;
+        }
+    });
+}
+
+/// The only node stops, and the pod that replaces it comes a moment later.
+#[test]
+fn a_request_for_a_new_cell_waits_for_the_next_pod() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let owner = Node::start_with(root.path(), "owner", &BODIES).await;
+        let sent = writes_after_the_stop(&owner, 24).await;
+        let next = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Node::start_with(root.path(), "next", &BODIES).await
+        };
+        let (log, next) = tokio::join!(owner.stop(), next);
+        for (value, reply) in sent.into_iter().enumerate() {
+            let reply = reply.await.unwrap();
+            assert_eq!(reply, (200, format!("v{value}")), "{log}");
+            next.assert_rows(value, &format!("v{value}")).await;
+        }
+    });
+}
+
+/// The only node stops, and no other one comes. The clients hear that nothing ran, in
+/// the time of the stop.
+#[test]
+fn a_request_for_a_new_cell_without_another_node_says_that_it_did_not_run() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let node = Node::start_with(root.path(), "node", &BODIES).await;
+        let sent = writes_after_the_stop(&node, 4).await;
+        let log = node.stop().await;
+        for reply in sent {
+            let (status, said) = reply.await.unwrap();
+            assert_eq!(status, 500, "{said}\n{log}");
+            assert!(said.contains("the call did not run"), "{said}\n{log}");
+        }
+        let next = Node::start_with(root.path(), "next", &BODIES).await;
+        for cell in 0..4 {
+            next.assert_rows(cell, "").await;
+        }
     });
 }

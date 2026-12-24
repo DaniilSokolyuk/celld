@@ -270,3 +270,137 @@ fn a_draining_peer_is_not_a_place_for_a_cell() {
         Some("c")
     );
 }
+
+/// A node with room that got the signal to stop.
+fn leaving(name: &str) -> Shell {
+    let mut shell = node(name, config());
+    shell.send(Event::ReleaseAll);
+    shell
+}
+
+/// Send a request for a cell that has no owner record, or one that names nobody.
+fn ask_for_unowned(shell: &mut Shell, event: Event, record: Option<OwnerRecord>) {
+    shell.send(event);
+    let op = shell.expect("an owner read", |effect| match effect {
+        Effect::ReadOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    let now_ms = shell.now;
+    shell.send(Event::OwnerRead {
+        op,
+        now_ms,
+        result: Ok(record),
+    });
+}
+
+fn released() -> OwnerRecord {
+    OwnerRecord {
+        node: None,
+        epoch: 3,
+        etag: "owner".into(),
+    }
+}
+
+fn claims_nothing(shell: &Shell) -> bool {
+    !shell.inbox.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::CasOwner { .. } | Effect::RecoverNodeLog { .. }
+        )
+    })
+}
+
+/// It must not take the cell itself, and the client must not hear of the stop.
+#[test]
+fn a_node_that_leaves_sends_a_cell_without_an_owner_to_a_peer() {
+    for record in [None, Some(released())] {
+        let mut shell = leaving("a");
+        let event = from_client(&shell);
+        ask_for_unowned(&mut shell, event, record);
+        let leaves_too = CapacityPeer {
+            draining: true,
+            ..peer("b", shell.now)
+        };
+        let peers = vec![leaves_too, peer("c", shell.now)];
+        assert_eq!(placed_on(&mut shell, peers).as_deref(), Some("c"));
+        assert!(claims_nothing(&shell));
+    }
+    // The peer recovers the log of a dead owner as well.
+    for log_state in [LogState::Sealed, LogState::Open] {
+        let mut shell = leaving("a");
+        let event = from_client(&shell);
+        ask(&mut shell, event, log_state);
+        let peers = vec![peer("c", shell.now)];
+        assert_eq!(placed_on(&mut shell, peers).as_deref(), Some("c"));
+        assert!(claims_nothing(&shell));
+    }
+}
+
+/// Without a peer the caller hears at once that nothing ran. It can ask again, and
+/// a peer that has come by then gets the request.
+#[test]
+fn a_node_that_leaves_finds_the_peer_that_comes_later() {
+    let mut shell = leaving("a");
+    let event = from_client(&shell);
+    ask_for_unowned(&mut shell, event, None);
+    let op = shell.expect("a lookup", |effect| match effect {
+        Effect::ReadCapacityPeers { op, .. } => Some(*op),
+        _ => None,
+    });
+    let now_ms = shell.now;
+    shell.send(Event::CapacityPeersRead {
+        op,
+        now_ms,
+        result: Ok(Vec::new()),
+    });
+    assert_eq!(answer(&mut shell), Some(Err(RequestError::NoPeer)));
+    assert_eq!(
+        shell.state.activating(),
+        0,
+        "the drain does not wait for it"
+    );
+
+    let event = from_client(&shell);
+    ask_for_unowned(&mut shell, event, None);
+    let peers = vec![peer("c", shell.now)];
+    assert_eq!(placed_on(&mut shell, peers).as_deref(), Some("c"));
+    assert!(claims_nothing(&shell));
+}
+
+/// Two nodes leave, and the sample of the first is from before the second got its
+/// signal. The second refuses at once, and the first does not ask it again.
+#[test]
+fn two_nodes_that_leave_do_not_pass_a_request_to_and_fro() {
+    let (mut a, mut b) = (leaving("a"), leaving("b"));
+    let sample = a.now;
+    let event = from_client(&a);
+    ask_for_unowned(&mut a, event, None);
+    let placed = placed_on(&mut a, vec![peer("b", sample)]);
+    assert_eq!(placed.as_deref(), Some("b"));
+
+    let event = from_peer(&b);
+    ask_for_unowned(&mut b, event, None);
+    assert_eq!(answer(&mut b), Some(Err(RequestError::CapacityExhausted)));
+    let looks = |effect: &Effect| matches!(effect, Effect::ReadCapacityPeers { .. });
+    assert!(!b.inbox.iter().any(looks), "it passed the request on");
+
+    a.send(Event::InvalidateRemote {
+        cell: CELL.into(),
+        node: "b".into(),
+        epoch: 0,
+    });
+    let event = from_client(&a);
+    ask_for_unowned(&mut a, event, None);
+    let op = a.expect("a lookup", |effect| match effect {
+        Effect::ReadCapacityPeers { op, .. } => Some(*op),
+        _ => None,
+    });
+    let now_ms = a.now;
+    a.send(Event::CapacityPeersRead {
+        op,
+        now_ms,
+        result: Ok(vec![peer("b", sample)]),
+    });
+    assert_eq!(answer(&mut a), Some(Err(RequestError::NoPeer)));
+    assert!(claims_nothing(&a) && claims_nothing(&b));
+}
