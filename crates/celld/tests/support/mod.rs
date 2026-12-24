@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 pub struct Dev {
     child: Child,
     client: reqwest::Client,
-    url: String,
+    pub url: String,
     pub project: tempfile::TempDir,
 }
 

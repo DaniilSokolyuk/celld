@@ -1,0 +1,117 @@
+// Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
+
+// The tests drive a real node process outside the execution domain.
+#![allow(clippy::disallowed_methods)]
+
+//! The bodies of public requests share a part of the memory of the node while they
+//! go through it. A request without room waits its turn, and none is refused. Small
+//! ones do not wait, and a long handler does not keep its room.
+
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncWriteExt;
+
+mod support;
+use support::Dev;
+
+const CONFIG: &str = r#"{
+  "name":"bodies", "main":"index.js", "no_bundle":true,
+  "compatibility_date":"2026-01-01"
+}"#;
+
+/// Answers with the length of the body, after a time.
+const WORKER: &str = r#"
+export default {
+  async fetch(request) {
+    const { byteLength } = await request.arrayBuffer();
+    const ms = Number(new URL(request.url).searchParams.get("ms"));
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    return new Response(String(byteLength));
+  },
+};
+"#;
+
+const KIB: usize = 1 << 10;
+
+/// The status and the body, and how long it took.
+async fn post(url: String, bytes: usize, ms: u64) -> (u16, String, Duration) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let started = Instant::now();
+    let request = client.post(format!("{url}/?ms={ms}")).body(vec![7; bytes]);
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.text().await.unwrap(), started.elapsed())
+}
+
+/// A budget of 1 MiB, which is eight bodies of 128 KiB.
+async fn start() -> Dev {
+    Dev::start(CONFIG, WORKER, &[("CELLD_REQUEST_BODY_BUDGET_MB", "1")]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodies_wait_their_turn_and_small_ones_do_not() {
+    let dev = start().await;
+    let send = |bytes, ms| tokio::spawn(post(dev.url.clone(), bytes, ms));
+
+    // Three times as many as there is room for take three turns, and all pass.
+    let started = Instant::now();
+    let all: Vec<_> = (0..24).map(|_| send(128 * KIB, 1_500)).collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, body, took) = send(4 * KIB, 0).await.unwrap();
+    assert_eq!((status, body.as_str()), (200, "4096"));
+    assert!(took < Duration::from_secs(1), "a small one took {took:?}");
+    assert_eq!(dev.get("/?ms=0").await, (200, "0".into()));
+    assert_eq!(dev.get("/.well-known/celld/health").await.0, 200);
+    for answer in all {
+        let (status, body, _) = answer.await.unwrap();
+        assert_eq!((status, body.as_str()), (200, "131072"));
+    }
+    let took = started.elapsed();
+    assert!(took > Duration::from_millis(4_400), "{took:?}");
+
+    // A stream counts what the host holds of it, and not its length.
+    let (status, body, _) = send(5 * KIB * KIB, 0).await.unwrap();
+    assert_eq!((status, body.as_str()), (200, "5242880"));
+}
+
+/// Handlers that call a model run for minutes after they have read their body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_handlers_do_not_shut_the_node() {
+    let dev = Dev::start(CONFIG, WORKER, &[("CELLD_REQUEST_BODY_BUDGET_MB", "4")]).await;
+    let send = |bytes, ms| tokio::spawn(post(dev.url.clone(), bytes, ms));
+    let long: Vec<_> = (0..200).map(|_| send(64 * KIB, 60_000)).collect();
+    // Four turns of 64 of them, five seconds each.
+    let mut worst = Duration::ZERO;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(40) {
+        let (status, body, took) = send(64 * KIB, 0).await.unwrap();
+        assert_eq!((status, body.as_str()), (200, "65536"));
+        worst = worst.max(took);
+        let (status, _, took) = send(KIB, 0).await.unwrap();
+        assert_eq!(status, 200);
+        assert!(took < Duration::from_secs(2), "a small one took {took:?}");
+    }
+    assert!(worst < Duration::from_secs(25), "{worst:?}");
+    let (_, _, took) = send(64 * KIB, 0).await.unwrap();
+    assert!(took < Duration::from_secs(2), "{took:?} after all have run");
+    for answer in long {
+        assert_eq!(answer.await.unwrap().0, 200);
+    }
+}
+
+/// A client that goes away gives up its place, and what it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_goes_away_holds_no_place() {
+    let dev = start().await;
+    let address = dev.url.trim_start_matches("http://").to_string();
+    for _ in 0..40 {
+        // It announces a body, sends a part of it, and closes.
+        let mut client = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let head = "POST /?ms=0 HTTP/1.1\r\nhost: x\r\ncontent-length: 131072\r\n\r\n";
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&[7; 1000]).await.unwrap();
+    }
+    let (status, _, took) = post(dev.url.clone(), 128 * KIB, 0).await;
+    assert_eq!(status, 200);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
