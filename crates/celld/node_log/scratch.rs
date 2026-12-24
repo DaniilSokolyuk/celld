@@ -17,6 +17,8 @@ pub(crate) struct Budget {
     used: std::sync::atomic::AtomicU64,
     pub(crate) limit: u64,
     pub(crate) free: u64,
+    /// The databases of evicted cells, which make room for a recovery.
+    pub(crate) cache: Option<Arc<Mutex<crate::replication::PreservedCache>>>,
 }
 
 impl Budget {
@@ -27,6 +29,21 @@ impl Budget {
             used: Default::default(),
             limit: (megabytes.unwrap_or(2048) as u64).saturating_mul(1 << 20),
             free: FREE_BYTES,
+            cache: None,
+        }
+    }
+
+    /// Rows that only a dead log has are worth more than copies of databases that the
+    /// bucket has too. A fold only saves requests, so it does not ask for this.
+    pub(crate) async fn ask_the_cache(&self, bytes: u64) {
+        let used = self.used.load(Ordering::SeqCst).saturating_add(bytes);
+        let Some(cache) = self.cache.clone().filter(|_| used <= self.limit) else {
+            return;
+        };
+        let bytes = self.free.saturating_add(bytes);
+        let room = move || cache.lock().unwrap().make_room(bytes);
+        if let Ok(Err(error)) = crate::asyncrt::blocking(room).await {
+            tracing::warn!(%error, "the local cache could not make room for a recovery");
         }
     }
 
@@ -60,7 +77,7 @@ impl Budget {
         if taken.is_err() {
             return full("the recoveries of this node use their share of the disk");
         }
-        let result = match free_bytes(directory) {
+        let result = match space(directory).map(|disk| disk.free) {
             Ok(free) if free >= self.free.saturating_add(bytes) => return Ok(()),
             Ok(_) => full("the disk has no room to spare for a recovery"),
             Err(error) => Err(error),
@@ -81,8 +98,14 @@ impl Drop for Reserved {
     }
 }
 
-/// What an unprivileged process can still write to the file system of `path`.
-pub(crate) fn free_bytes(path: &Path) -> std::io::Result<u64> {
+/// A file system, as an unprivileged process can use it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Space {
+    pub(crate) free: u64,
+    pub(crate) total: u64,
+}
+
+pub(crate) fn space(path: &Path) -> std::io::Result<Space> {
     use std::os::unix::ffi::OsStrExt as _;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -95,7 +118,11 @@ pub(crate) fn free_bytes(path: &Path) -> std::io::Result<u64> {
         stat.assume_init()
     };
     #[allow(clippy::unnecessary_cast)] // The width differs by platform.
-    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    let bytes = |blocks| (blocks as u64).saturating_mul(stat.f_frsize as u64);
+    Ok(Space {
+        free: bytes(stat.f_bavail),
+        total: bytes(stat.f_blocks),
+    })
 }
 
 /// Bytes of a scratch file, with their hash. A disk can return zeros for a block
@@ -173,6 +200,7 @@ impl Scratch {
         spare: u64,
         write: impl FnOnce(&mut Writer) -> std::io::Result<()> + Send + 'static,
     ) -> std::io::Result<Vec<Segment>> {
+        self.budget.ask_the_cache(bytes).await;
         let file = self.file.take().ok_or_else(lost)?;
         if let Err(error) = self.budget.take(bytes, spare, &self.directory) {
             self.file = Some(file);

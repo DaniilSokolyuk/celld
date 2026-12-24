@@ -9,6 +9,9 @@ use super::*;
 
 const MIB: u64 = 1 << 20;
 
+#[path = "full_disk_tests.rs"]
+mod full_disk_tests;
+
 impl Node {
     async fn start_with_mib(mib: u64) -> Self {
         let node = Self::start(CELL).await;

@@ -77,6 +77,12 @@ impl Replication {
         self.ltx.prune_local_cache(max_bytes)
     }
 
+    /// Delete eviction snapshots when the disk is nearly full. Returns how many went.
+    /// Synchronous, as [`Self::prune_local_cache`].
+    pub fn keep_disk_free(&self) -> std::io::Result<usize> {
+        self.ltx.keep_disk_free()
+    }
+
     pub async fn close_for_reload(
         &self,
         cell: &str,

@@ -1169,14 +1169,6 @@ const DEFAULT_PAGED_MIN_MB: u64 = 512;
 /// What a clone leaves free on the disk, for the writes of the live cells.
 const CLONE_LEAVES_FREE: u64 = 64 << 20;
 
-/// Whether a disk with `free` bytes has room for the clone of `database` bytes. A
-/// larger object of the chain lies beside the database while it is applied.
-fn clone_fits(free: u64, database: u64, largest_object: u64) -> bool {
-    free >= database
-        .saturating_add(largest_object)
-        .saturating_add(CLONE_LEAVES_FREE)
-}
-
 /// The default background hydration rate of a paged cell, in MiB/s. A 2 GB
 /// whale fills in about two minutes; a fault of the foreground never waits
 /// on a hydration step, which fetches outside the hydration lock.
@@ -1506,7 +1498,7 @@ pub struct LtxRepl {
     /// Preserved eviction snapshots, tracked in memory so the local-cache
     /// prune answers without walking the data directory. See
     /// [`crate::replication::PreservedCache`].
-    preserved: Mutex<crate::replication::PreservedCache>,
+    preserved: Arc<Mutex<crate::replication::PreservedCache>>,
     /// The size of a database, in bytes, up to which an epoch may open with the
     /// whole of it, and a handoff uploads it ([`crate::chain_end`]).
     whole_image_bytes: AtomicU64,
@@ -1775,9 +1767,12 @@ impl LtxRepl {
         let tasks = TaskGroup::new(stop.clone());
         let replica_close_stop = StopToken::new();
         let replica_close_tasks = TaskGroup::new(replica_close_stop.clone());
-        let preserved = Mutex::new(crate::replication::PreservedCache::new(
+        let preserved = Arc::new(Mutex::new(crate::replication::PreservedCache::new(
             ltx_host.filesystem(),
-        ));
+            watch.to_path_buf(),
+        )));
+        let mut scratch_budget = crate::node_log::scratch::Budget::from_env();
+        scratch_budget.cache = Some(preserved.clone());
         // Retain every root until the unique durability owner claims them.
         // Dropping a task handle detaches the task, so a cloneable replicator
         // cannot be the final lifecycle capability.
@@ -1863,7 +1858,7 @@ impl LtxRepl {
             replaced_grace_ms: AtomicU64::new(celld_logic::epoch_gc::REPLACED_GRACE_MS),
             opening_folds: Semaphore::new(OPENING_FOLDS),
             fold_turn: Arc::new(Semaphore::new(1)),
-            scratch_budget: Arc::new(crate::node_log::scratch::Budget::from_env()),
+            scratch_budget: Arc::new(scratch_budget),
             chain_folds: Arc::default(),
             covered_by_cell: Mutex::new(BTreeMap::new()),
             retired_marks: Mutex::new(BTreeMap::new()),
@@ -2778,6 +2773,20 @@ impl LtxRepl {
                 self.fold_dirty_tail(&stream).await?;
             }
         }
+        // Since it was found, another cell that opens can have needed its room.
+        let local_snapshot = match local_snapshot {
+            Some((snapshot, end)) => {
+                let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
+                let end = match self.ltx_host.rename(&snapshot, &dst) {
+                    Ok(()) => Some(end),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                };
+                preserved.forget(&snapshot);
+                end
+            }
+            None => None,
+        };
         if resume_local {
             anyhow::ensure!(
                 is_file(&dst),
@@ -2785,17 +2794,12 @@ impl LtxRepl {
                 dst.display()
             );
             info!(cell, epoch, "resumed clean local replica");
-        } else if let Some((snapshot, end)) = local_snapshot {
+        } else if let Some(end) = local_snapshot {
             let continued = end.is_some();
             if let Some(end) = end {
                 continuation = Some((TXID(end.txid.0 + 1), end.commit, epoch - 1));
                 below = Below::Chain(end.chain);
             }
-            self.ltx_host.rename(&snapshot, &dst)?;
-            self.preserved
-                .lock()
-                .expect("preserved cache poisoned")
-                .forget(&snapshot);
             info!(cell, epoch, continued, "reused local eviction snapshot");
             restored = true;
         } else if !fresh {
@@ -2839,6 +2843,7 @@ impl LtxRepl {
                 // deciding costs no request.
                 let mut joinable = None;
                 let mut paged_plan = None;
+                let mut _room = None;
                 if self.paged_restore.load(Ordering::Relaxed) {
                     let plan_started = asyncrt::mono_ms();
                     let plan = replica::calc_restore_plan(&chain, TXID(0))
@@ -2862,20 +2867,31 @@ impl LtxRepl {
                     };
                     let size = bytes.max(database_bytes);
                     let largest = plan.iter().map(|info| info.size.max(0) as u64).max();
-                    // Without an answer of the disk the clone finds out itself.
-                    let free = dst.parent().map(crate::node_log::scratch::free_bytes);
-                    let free = free.and_then(Result::ok).unwrap_or(u64::MAX);
-                    let fits = clone_fits(free, size, largest.unwrap_or(0));
-                    if size < min && !fits {
-                        warn!(
-                            cell,
-                            epoch,
-                            size,
-                            free,
-                            "the disk has no room for the whole database, so it is paged in"
-                        );
+                    if size < min {
+                        // A larger object of the chain lies beside the database while it
+                        // is applied.
+                        let bytes = size.saturating_add(largest.unwrap_or(0));
+                        let cache = &self.preserved;
+                        _room = crate::replication::PreservedCache::claim(
+                            cache,
+                            bytes,
+                            CLONE_LEAVES_FREE,
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            warn!(cell, epoch, %error, "the local cache gave no room");
+                            None
+                        });
+                        if _room.is_none() {
+                            warn!(
+                                cell,
+                                epoch,
+                                size,
+                                "the disk has no room for the whole database, so it is paged in"
+                            );
+                        }
                     }
-                    if size >= min || !fits {
+                    if _room.is_none() {
                         paged_plan = Some((plan, plan_us));
                     } else {
                         info!(
@@ -4766,7 +4782,14 @@ impl LtxRepl {
         self.preserved
             .lock()
             .expect("preserved cache poisoned")
-            .prune(&self.watch, max_bytes)
+            .prune(max_bytes)
+    }
+
+    pub fn keep_disk_free(&self) -> std::io::Result<usize> {
+        self.preserved
+            .lock()
+            .expect("preserved cache poisoned")
+            .keep_disk_free()
     }
 
     /// Prove the stopped database position durable, then close the replicator
