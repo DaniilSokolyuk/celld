@@ -996,7 +996,12 @@ fn epoch_gc_deletes_what_a_fold_has_joined() {
         node.write(64..=64);
         node.synced().await;
         let image = node.image();
-        let listed = async || list_epochs(node.store.as_ref(), "", CELL).await.unwrap();
+        let clients = node.ltx.clients_of(CELL);
+        let listed = async || {
+            let store = node.store.as_ref();
+            let listed = list_chain(store, "", CELL, |_| true, |e| clients(e)).await;
+            listed.unwrap().0
+        };
         assert_eq!(listed().await.len(), 61);
         let collect = async |grace| {
             let owner = || async { Ok(true) };
@@ -1053,6 +1058,241 @@ fn the_chain_of_a_cell_that_sleeps_often_stays_short() {
             assert_eq!(node.image().values, values(33));
             node.sleep().await;
             assert_eq!(node.restored().await.values, values(33));
+        }
+    });
+}
+
+impl Node {
+    /// The listings that `work` makes.
+    async fn listings<T>(&self, work: impl Future<Output = T>) -> (T, u64) {
+        let before = self.store.listings.load(Ordering::SeqCst);
+        let done = work.await;
+        (done, self.store.listings.load(Ordering::SeqCst) - before)
+    }
+
+    /// Fill epoch 1 until a listing of the stream needs a second page.
+    async fn fill_a_page(&self) {
+        let key = |n| ObjPath::from(format!("cells/{}/ltx/e1/left-{n:04}", self.cell));
+        for n in 0..1_000 {
+            let put = self.store.inner.put(&key(n), "".into()).await;
+            put.unwrap();
+        }
+    }
+
+    /// The first and the last transaction and the epochs of the chain that a restore
+    /// finds, and the number of listings.
+    async fn found(&self) -> (u64, u64, Vec<u64>, u64) {
+        let clients = self.ltx.clients_of(&self.cell);
+        let store = self.store.as_ref();
+        let listed = list_chain(store, "", &self.cell, |_| true, |e| clients(e));
+        let (listed, listings) = self.listings(listed).await;
+        let chain = listed.unwrap().1.unwrap();
+        let (first, last) = (chain.spans()[0].1, chain.max_txid());
+        let plan = replica::calc_restore_plan(&chain, TXID(0)).await.unwrap();
+        assert_eq!(plan.last().unwrap().max_txid, last, "a plan without a gap");
+        let epochs = chain.spans().iter().map(|(epoch, _)| *epoch).collect();
+        (first.0, last.0, epochs, listings)
+    }
+}
+
+/// An object with ten facets, each with an epoch of one small snapshot. S3 charges a
+/// listing like an upload, and an object that sleeps after a few minutes wakes often.
+#[test]
+fn a_wake_lists_each_facet_once() {
+    run(async {
+        let mut root = Node::start_for_sleep().await;
+        let mut facets = Vec::new();
+        for n in 0..10 {
+            let mut facet = root.elsewhere(false);
+            facet.ltx = root.ltx.clone();
+            facet.cell = format!("{CELL}/facets/f{n}");
+            activate(&facet.ltx, &facet.cell, 1, true, false).await;
+            facet.sql(
+                "CREATE TABLE t (value INTEGER);
+                 CREATE TABLE base (id INTEGER PRIMARY KEY, written INTEGER, fill BLOB);",
+            );
+            facet.write(n..=n);
+            facet.evict().await;
+            facets.push(facet);
+        }
+        let mut listings = 0;
+        for (n, facet) in facets.iter_mut().enumerate() {
+            facet.epoch += 1;
+            let wake = activate(&facet.ltx, &facet.cell, 2, false, false);
+            let listed = root.listings(wake).await.1;
+            listings += listed;
+            assert_eq!(facet.image().values, [n as i64]);
+        }
+        assert_eq!(listings, 10);
+
+        // The keys of its facets are not in the listing of the object.
+        facets[0].fill_a_page().await;
+        root.write(4..=4);
+        let image = root.image();
+        root.sleep().await;
+        root = root.restarted();
+        let store = root.store.clone();
+        let before = store.listings.load(Ordering::SeqCst);
+        root.wake_as(true).await;
+        assert_eq!(store.listings.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(root.image(), image);
+    });
+}
+
+/// The keys come in the order of their bytes: e1, e10, e11, e12, e2.
+#[test]
+fn a_restore_lists_a_chain_of_many_epochs_once() {
+    run(async {
+        let mut node = Node::start_for_sleep().await;
+        let _no_fold = node.ltx.fold_turn.clone().acquire_owned().await.unwrap();
+        for value in 4..15 {
+            node.write(value..=value);
+            node.sleep().await;
+            let epochs: Vec<u64> = (1..=node.epoch).collect();
+            let (first, _, found, listings) = node.found().await;
+            assert_eq!((first, found, listings), (1, epochs, 1));
+            assert!(node.wake().await);
+        }
+        node.write(15..=15);
+        let image = node.image();
+        node.sleep().await;
+        for paged in [false, true] {
+            let mut other = node.elsewhere(paged);
+            other.epoch += u64::from(paged);
+            let store = node.store.clone();
+            let before = store.listings.load(Ordering::SeqCst);
+            other.wake_as(true).await;
+            assert_eq!(store.listings.load(Ordering::SeqCst) - before, 1);
+            assert_eq!(other.vfs.is_some(), paged);
+            assert_eq!(other.image(), image);
+            other.ltx.discard(CELL, other.epoch);
+        }
+
+        // More keys than a page has: the epochs, and then each of them.
+        node.fill_a_page().await;
+        let (first, _, found, listings) = node.found().await;
+        assert!(found.len() >= 12);
+        assert_eq!((first, listings), (1, 2 + found.len() as u64));
+        assert_eq!(node.restored().await, image);
+    });
+}
+
+/// Another node writes while a reader lists: at each listing, the last row and the next
+/// epoch arrive, or the object that joins the last epochs, or epoch GC deletes what
+/// this object replaced. The reader finds a chain without a gap, from the base to a
+/// transaction that was the last one at some moment of its listings.
+#[test]
+fn a_chain_is_whole_when_another_node_writes_between_its_listings() {
+    run(async {
+        for many_keys in [false, true] {
+            let mut node = Node::start_for_sleep().await;
+            let turn = node.ltx.fold_turn.clone().acquire_owned().await.unwrap();
+            for value in 4..14 {
+                node.write(value..=value);
+                node.sleep().await;
+                assert!(node.wake().await);
+            }
+            if many_keys {
+                node.fill_a_page().await;
+            }
+            let now = async || {
+                let listed = node.store.inner.list(None);
+                let listed: Vec<_> = listed.try_collect().await.unwrap();
+                let paths = listed.into_iter().map(|object| object.location);
+                paths.collect::<BTreeSet<_>>()
+            };
+            let new = async |old: &BTreeSet<ObjPath>| {
+                let mut put = Vec::new();
+                for path in now().await.difference(old) {
+                    let object = node.store.inner.get(path).await.unwrap();
+                    put.push((path.clone(), object.bytes().await.unwrap()));
+                }
+                put
+            };
+            let old = now().await;
+            node.write(14..=14);
+            node.sleep().await;
+            let mut next = node.elsewhere(false);
+            next.wake_as(true).await;
+            next.write(15..=15);
+            next.synced().await;
+            let written = Meanwhile {
+                put: new(&old).await,
+                delete: Vec::new(),
+            };
+            let old = now().await;
+            let end = (next.epoch, TXID(next.found().await.1));
+            let clients = next.ltx.clients_of(CELL);
+            let listed =
+                chain_end::Listed::read(next.store.as_ref(), "", CELL, end, &clients).await;
+            let rule = chain_end::Rule {
+                database: 1 << 30,
+                small: 0,
+                base: false,
+            };
+            let room = next.ltx.fold_room();
+            let fold = listed.unwrap().fold(rule, &clients, &room).await;
+            let fold = fold.unwrap().expect("the chain is long");
+            fold.publish(clients(end.0)).await.unwrap();
+            let folded = Meanwhile {
+                put: new(&old).await,
+                delete: Vec::new(),
+            };
+            let left = next.found().await.2;
+            assert!(left.len() < 4, "{left:?}");
+            let replaced = |path: &ObjPath| {
+                let epoch = path.as_ref().split("/ltx/e").nth(1).unwrap();
+                let epoch = epoch.split('/').next().unwrap().parse().unwrap();
+                !left.contains(&epoch)
+            };
+            let collected = Meanwhile {
+                put: Vec::new(),
+                delete: old.iter().filter(|path| replaced(path)).cloned().collect(),
+            };
+            assert!(!collected.delete.is_empty());
+            let image = next.image();
+
+            // Back, one step at a time.
+            for (name, change) in [
+                ("collected", collected),
+                ("folded", folded),
+                ("written", written),
+            ] {
+                let back = {
+                    let mut put = Vec::new();
+                    for path in &change.delete {
+                        let object = node.store.inner.get(path).await.unwrap();
+                        put.push((path.clone(), object.bytes().await.unwrap()));
+                    }
+                    let delete = change.put.iter().map(|(path, _)| path.clone());
+                    Meanwhile {
+                        put,
+                        delete: delete.collect(),
+                    }
+                };
+                let inner = node.store.inner.clone();
+                let after = next.found().await.1;
+                if name != "collected" {
+                    back.clone().apply(inner.as_ref()).await;
+                }
+                let before = next.found().await;
+                for at in 1..=before.3 {
+                    let made = node.store.listings.load(Ordering::SeqCst);
+                    *node.store.meanwhile.lock().unwrap() = Some((made + at, change.clone()));
+                    let (first, last, epochs, _) = next.found().await;
+                    assert!(node.store.meanwhile.lock().unwrap().is_none());
+                    assert_eq!(first, 1, "{name} at {at}: {epochs:?}");
+                    assert!(
+                        (before.1..=after).contains(&last),
+                        "{name} at {at}: t{last}"
+                    );
+                    if name != "written" {
+                        assert_eq!(next.restored().await, image, "{name} at {at}");
+                    }
+                    back.clone().apply(inner.as_ref()).await;
+                }
+            }
+            drop(turn);
         }
     });
 }

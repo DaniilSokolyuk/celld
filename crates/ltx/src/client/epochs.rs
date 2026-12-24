@@ -4,13 +4,13 @@
 //! follows the cut's last txid instead of opening the epoch with a
 //! whole-database snapshot (see [`crate::db::Db::seed_continuation`]). The
 //! objects a restore needs can therefore span epochs. The chain walks down
-//! from the newest epoch until one that opens with a snapshot, lists every
-//! level of each visited epoch once, clips an epoch to the txids before the
+//! from the newest epoch until one that opens with a snapshot, takes every
+//! level of each visited epoch from one listing, clips an epoch to the txids before the
 //! next epoch's first (a fold that landed after the cut was never part of
 //! it), and routes every read by txid. The planner and the page map then
 //! run over it unchanged.
+use crate::client::Levels;
 use crate::client::ReplicaClient;
-use crate::compaction_level::SNAPSHOT_LEVEL;
 use crate::error::Error;
 use crate::error::Result;
 use crate::ltx::FileInfo;
@@ -18,12 +18,6 @@ use crate::ltx::Header;
 use crate::ltx::HEADER_SIZE;
 use crate::TXID;
 use async_trait::async_trait;
-use futures_util::stream;
-use futures_util::StreamExt;
-use futures_util::TryStreamExt;
-
-/// Listings per epoch in flight while a chain builds.
-const LIST_CONCURRENCY: usize = 4;
 
 struct Span<C> {
     epoch: u64,
@@ -31,7 +25,7 @@ struct Span<C> {
     /// The first txid this epoch serves; the span before it ends just short.
     lo: TXID,
     /// Files by level, clipped to this span.
-    levels: Vec<Vec<FileInfo>>,
+    levels: Levels,
 }
 
 pub struct EpochChain<C> {
@@ -66,12 +60,20 @@ impl<C: ReplicaClient> EpochChain<C> {
     /// Such a file can also arrive late, when the epoch that it names is gone already.
     /// The files that it joined are the chain then, and it is left out.
     pub async fn build_until(epochs: Vec<(u64, C)>, last: TXID) -> Result<Self> {
+        let epochs = epochs.into_iter();
+        let listed = epochs.map(|(epoch, client)| (epoch, client, None));
+        Self::build_listed(listed.collect(), last).await
+    }
+
+    /// [`Self::build_until`] with the files of the epochs that the caller has listed
+    /// already, by level.
+    pub async fn build_listed(epochs: Vec<(u64, C, Option<Levels>)>, last: TXID) -> Result<Self> {
         let mut listed: Vec<Listed<C>> = epochs
             .into_iter()
-            .map(|(epoch, client)| Listed {
+            .map(|(epoch, client, levels)| Listed {
                 epoch,
                 client,
-                levels: None,
+                levels,
             })
             .collect();
         loop {
@@ -138,14 +140,14 @@ impl<C: ReplicaClient> EpochChain<C> {
 struct Listed<C> {
     epoch: u64,
     client: C,
-    levels: Option<Vec<Vec<FileInfo>>>,
+    levels: Option<Levels>,
 }
 
 /// One step of a walk: the epoch at `at` of the list.
 struct Walked {
     at: usize,
     lo: TXID,
-    levels: Vec<Vec<FileInfo>>,
+    levels: Levels,
     /// The level and the first transaction of the file that joined the epochs below.
     joined: Option<(usize, TXID)>,
 }
@@ -161,7 +163,7 @@ async fn walk<C: ReplicaClient>(epochs: &mut [Listed<C>], last: TXID) -> Result<
             continue;
         }
         if epoch.levels.is_none() {
-            epoch.levels = Some(list_levels(&epoch.client).await?);
+            epoch.levels = Some(epoch.client.ltx_files_by_level().await?);
         }
         let mut levels = epoch.levels.clone().expect("listed above");
         match spans.last() {
@@ -232,14 +234,6 @@ async fn source_of<C: ReplicaClient>(
         .await?;
     let source = Header::parse(&header)?.node_id;
     Ok((source != 0).then_some(source))
-}
-
-async fn list_levels<C: ReplicaClient>(client: &C) -> Result<Vec<Vec<FileInfo>>> {
-    stream::iter(0..=SNAPSHOT_LEVEL)
-        .map(|level| async move { client.ltx_files(level, TXID(0)).await })
-        .buffered(LIST_CONCURRENCY)
-        .try_collect()
-        .await
 }
 
 #[async_trait]

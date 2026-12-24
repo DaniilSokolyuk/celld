@@ -26,6 +26,8 @@
 
 #![cfg(feature = "s3")]
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat};
@@ -40,6 +42,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, RetryConfig,
 };
 
+use crate::compaction_level::SNAPSHOT_LEVEL;
 use crate::paged::RangeReader;
 
 use crate::error::{Error, Result};
@@ -49,6 +52,7 @@ use crate::replica_url::{
 };
 use crate::TXID;
 
+use super::Levels;
 use super::ReplicaClient;
 
 /// The standard Litestream S3 metadata key for an LTX header timestamp.
@@ -842,8 +846,106 @@ fn map_os_error(e: object_store::Error) -> Error {
     }
 }
 
+/// The keys that S3 answers to one listing at most.
+const LIST_PAGE: usize = 1000;
+
+/// The epochs of one stream that hold any object, ascending, from one request.
+///
+/// The files of each epoch come with it, by level, when all of them are in the first
+/// page. The keys of a page are in the order of their bytes, e1 then e10 then e2, and
+/// between two pages an owner can write to an epoch of the first one and open a later
+/// epoch that goes on from there. So a stream of more keys has its epochs alone here,
+/// and [`super::EpochChain`] lists each one, the newest first.
+pub async fn list_stream(
+    store: &dyn ObjectStore,
+    path: &str,
+) -> std::result::Result<Vec<(u64, Option<Levels>)>, object_store::Error> {
+    let base = ObjPath::from(path);
+    let epoch_of = |name: &str| name.strip_prefix('e')?.parse::<u64>().ok();
+    let mut listed = store.list(Some(&base));
+    let mut epochs = BTreeMap::<u64, Levels>::new();
+    let mut keys = 0;
+    while let Some(meta) = listed.try_next().await? {
+        keys += 1;
+        if keys == LIST_PAGE {
+            let listed = store.list_with_delimiter(Some(&base)).await?;
+            let names = listed.common_prefixes.iter().filter_map(|p| p.filename());
+            let epochs: BTreeSet<u64> = names.filter_map(epoch_of).collect();
+            return Ok(epochs.into_iter().map(|epoch| (epoch, None)).collect());
+        }
+        let mut below = meta.location.prefix_match(&base).into_iter().flatten();
+        let epoch = below.next().and_then(|name| epoch_of(name.as_ref()));
+        let (Some(epoch), Some(level)) = (epoch, below.next()) else {
+            continue;
+        };
+        let levels = epochs.entry(epoch).or_insert_with(no_files);
+        add_file(levels, level.as_ref(), &meta);
+    }
+    Ok(epochs
+        .into_iter()
+        .map(|(epoch, levels)| (epoch, Some(in_order(levels))))
+        .collect())
+}
+
+fn no_files() -> Levels {
+    vec![Vec::new(); SNAPSHOT_LEVEL as usize + 1]
+}
+
+/// Adds an object below the directory `level`, if it is an LTX file of a known level.
+fn add_file(levels: &mut [Vec<FileInfo>], level: &str, meta: &object_store::ObjectMeta) {
+    let Some((level, files)) = i32::from_str_radix(level, 16)
+        .ok()
+        .and_then(|level| Some((level, levels.get_mut(usize::try_from(level).ok()?)?)))
+    else {
+        return;
+    };
+    let name = meta.location.filename().unwrap_or("");
+    if let Ok((min_txid, max_txid)) = ltx::parse_filename(name) {
+        files.push(file_info(level, min_txid, max_txid, meta));
+    }
+}
+
+fn in_order(mut levels: Levels) -> Levels {
+    for files in &mut levels {
+        files.sort_by_key(|file| (file.min_txid, file.max_txid));
+    }
+    levels
+}
+
+fn file_info(
+    level: i32,
+    min_txid: TXID,
+    max_txid: TXID,
+    meta: &object_store::ObjectMeta,
+) -> FileInfo {
+    FileInfo {
+        level,
+        min_txid,
+        max_txid,
+        size: meta.size as i64,
+        created_at: Some(std::time::SystemTime::from(meta.last_modified)),
+        ..Default::default()
+    }
+}
+
 #[async_trait::async_trait]
 impl ReplicaClient for ObjectStoreClient {
+    /// A fold arrives in a level above the files that it joins, and these go only after
+    /// that. The levels come in this order, so a later page has the fold.
+    async fn ltx_files_by_level(&self) -> Result<Levels> {
+        let store = self.store().await?;
+        let base = ObjPath::from(self.root_prefix());
+        let mut listed = store.list(Some(&base));
+        let mut levels = no_files();
+        while let Some(meta) = listed.try_next().await.map_err(map_os_error)? {
+            let mut below = meta.location.prefix_match(&base).into_iter().flatten();
+            if let Some(level) = below.next() {
+                add_file(&mut levels, level.as_ref(), &meta);
+            }
+        }
+        Ok(in_order(levels))
+    }
+
     async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>> {
         self.ltx_files_bounded(level, seek, usize::MAX).await
     }
@@ -877,14 +979,7 @@ impl ReplicaClient for ObjectStoreClient {
             if min_txid < seek {
                 continue;
             }
-            infos.push(FileInfo {
-                level,
-                min_txid,
-                max_txid,
-                size: meta.size as i64,
-                created_at: Some(std::time::SystemTime::from(meta.last_modified)),
-                ..Default::default()
-            });
+            infos.push(file_info(level, min_txid, max_txid, &meta));
             if infos.len() == limit {
                 break;
             }
