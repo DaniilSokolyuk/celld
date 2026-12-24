@@ -5549,9 +5549,10 @@ impl State {
                 );
                 self.finish_requests(&id, &mut cell, Ok(route), effects);
             }
-            // A drain has no future here, so its parked requests fail. A
-            // balancing move only released the record: the cell is unowned,
-            // and its requests re-read ownership like any cold request.
+            // The record is released: the cell is unowned, or a peer has it
+            // whose answer was lost. The parked requests did not run, so they
+            // read the record like any cold request. On a node that leaves,
+            // the lookup of a peer follows, and `NoPeer` lets the caller wait.
             _ if handoff => {
                 self.activity.handoff_failed = self.activity.handoff_failed.saturating_add(1);
                 self.activity.rebalance_failed = self.activity.rebalance_failed.saturating_add(1);
@@ -5563,7 +5564,9 @@ impl State {
             _ => {
                 self.activity.handoff_failed = self.activity.handoff_failed.saturating_add(1);
                 set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
-                self.finish_requests(&id, &mut cell, Err(RequestError::NodeUnavailable), effects);
+                if !cell.requests.is_empty() {
+                    self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                }
             }
         }
         self.cells.insert(id, cell);

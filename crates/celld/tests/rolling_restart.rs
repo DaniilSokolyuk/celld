@@ -3099,6 +3099,31 @@ fn a_request_for_a_new_cell_waits_for_the_next_pod() {
     });
 }
 
+/// The same for cells that the node owned. It has released them and found nobody to
+/// take them when the requests come to wait, and they have not run.
+#[test]
+fn a_request_for_a_released_cell_waits_for_the_next_pod() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let owner = Node::start_with(root.path(), "owner", &BODIES).await;
+        for cell in 0..24 {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
+        let sent = writes_after_the_stop(&owner, 24).await;
+        let next = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Node::start_with(root.path(), "next", &BODIES).await
+        };
+        let (log, next) = tokio::join!(owner.stop(), next);
+        for (value, reply) in sent.into_iter().enumerate() {
+            let reply = reply.await.unwrap();
+            assert_eq!(reply, (200, format!("v{value}")), "{log}");
+            next.assert_rows(value, &format!("v{value}")).await;
+        }
+    });
+}
+
 /// The only node stops, and no other one comes. The clients hear that nothing ran, in
 /// the time of the stop.
 #[test]
