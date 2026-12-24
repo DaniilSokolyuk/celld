@@ -891,6 +891,45 @@ fn transfer_body_stream(scope: &mut v8::PinScope, stream_id: u64) -> Option<Requ
         .or_else(|| claim_http_stream(stream_id).map(RequestBodyGuard::transferred))
 }
 
+/// Encode the answer to a call for the event that made the call.
+///
+/// A socket that a Durable Object accepted has a route of its own. One that
+/// a Worker made is only the channel into its isolate, so the calling event
+/// keeps that and JavaScript gets its id (denoland/celld#305).
+fn encode_subrequest_response(
+    mut response: HttpResponse,
+    caller: &std::sync::Weak<IoContext>,
+    stream_service: &Arc<HttpStreamService>,
+) -> Result<String, String> {
+    response.websocket = match response.websocket.take() {
+        Some(HttpResponseWebSocket::Worker(socket)) => {
+            let caller = caller
+                .upgrade()
+                .ok_or("the event that asked for the WebSocket has ended")?;
+            let id = socket.id();
+            caller.joined_sockets.lock().unwrap().insert(id, socket);
+            Some(HttpResponseWebSocket::Cell(WsTarget {
+                id,
+                scope: String::new(),
+                tunnel: None,
+                joined: true,
+            }))
+        }
+        other => other,
+    };
+    encode_http_response(response, true, stream_service)
+}
+
+fn take_joined_socket(scope: &mut v8::PinScope, id: u64) -> Result<WorkerWebSocket> {
+    let taken = event_context(scope)
+        .joined_sockets
+        .lock()
+        .unwrap()
+        .remove(&id);
+    taken
+        .ok_or_else(|| anyhow!("the WebSocket was accepted already, or belongs to another request"))
+}
+
 /// What one cell event's outbound effects gate against.
 #[derive(Clone)]
 struct EgressFrame {
@@ -7541,12 +7580,13 @@ fn op_svc_call_impl(
         headers,
         reply: tx,
     };
+    let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_subrequest_response(response, &caller, &stream_service),
             Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -8129,6 +8169,7 @@ fn op_loader_fetch(
         .get(&id)
         .map(|entry| entry.state.clone());
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
+    let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
@@ -8180,7 +8221,7 @@ fn op_loader_fetch(
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, false, &stream_service)
+        encode_subrequest_response(response, &caller, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -8842,6 +8883,7 @@ fn op_facet_fetch(
     let host = FacetHost::of(loader);
     let starting = StartingFacet::begin(&parent, &parent_scope, &owner, &name);
     let trace = current_trace_context(scope);
+    let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue_on_own_task(async move {
         let facet = prepare_facet(
@@ -8889,7 +8931,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, true, &stream_service)
+                encode_subrequest_response(response, &caller, &stream_service)
             }
             Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(_) => match driving.await {
@@ -9281,11 +9323,12 @@ fn op_do_call_impl(
         order,
         parent: current_trace_context(scope),
     };
+    let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_subrequest_response(response, &caller, &stream_service),
             Ok(Err(e)) => Err(crate::engine_api::call_error(&e)),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -9593,12 +9636,13 @@ fn op_fetch(
             headers,
             reply: tx,
         };
+        let caller = Arc::downgrade(&event_context(scope));
         let stream_service = http_stream_service();
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
-                Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+                Ok(Ok(response)) => encode_subrequest_response(response, &caller, &stream_service),
                 Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -11530,6 +11574,10 @@ pub struct IoContext {
     /// them as an op of this event, so the queues go in [`IoContext::drop`],
     /// when no op of the event can ask for another frame.
     socket_queues: Mutex<Vec<u64>>,
+    /// Sockets in the answers to calls of this event, which Workers in other
+    /// isolates made. `accept()` takes one, and so does an answer that passes
+    /// it on. One that nobody takes closes with the event.
+    joined_sockets: Mutex<HashMap<u64, WorkerWebSocket>>,
     /// HTMLRewriter instances this request created. Each holds a parked
     /// parser thread; freeing them at retirement is what reclaims the
     /// thread when a transform is abandoned unread — nothing else can,
@@ -11773,6 +11821,7 @@ impl IoContext {
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
             socket_queues: Mutex::new(Vec::new()),
+            joined_sockets: Mutex::new(HashMap::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
@@ -11818,6 +11867,7 @@ impl IoContext {
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
             socket_queues: Mutex::new(Vec::new()),
+            joined_sockets: Mutex::new(HashMap::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
@@ -13266,7 +13316,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .get(scope, wk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "null".into());
-    let ws = serde_json::from_str(&ws_json).ok();
+    let ws: Option<WsTarget> = serde_json::from_str(&ws_json).ok();
     let worker_id = out
         .get(scope, worker_wk.into())
         .and_then(|value| value.integer_value(scope))
@@ -13284,6 +13334,9 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         tracing::info!(%ws_json, has_target = ws.is_some(), "JS WebSocket response");
     }
     let websocket = match (ws, worker_ws) {
+        (Some(target), None) if target.joined => Some(HttpResponseWebSocket::Worker(
+            take_joined_socket(scope, target.id)?,
+        )),
         (Some(target), None) => Some(HttpResponseWebSocket::Cell(target)),
         (None, Some(worker)) => Some(HttpResponseWebSocket::Worker(worker)),
         (None, None) => None,

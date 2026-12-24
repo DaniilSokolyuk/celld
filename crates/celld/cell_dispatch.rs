@@ -353,6 +353,9 @@ async fn dispatch_local_fetch(
             // has installed its request context. That context now
             // owns an unread tail through its waitUntil work.
             body_guard.disarm();
+            if matches!(response.websocket, Some(HttpResponseWebSocket::Worker(_))) {
+                anyhow::ensure!(upgrade, "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}");
+            }
             if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
                 accepted = Some(target.clone());
                 // workerd applies this check in the object's own response
