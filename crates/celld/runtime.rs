@@ -3589,6 +3589,7 @@ async fn drive_cell_inner(
         notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
+    let mut background = crate::host_channels::BackgroundReport::new();
     loop {
         // The turn before reported the alarm to the host already.
         if entry.answered() && !entry.owes_alarm() {
@@ -3604,6 +3605,7 @@ async fn drive_cell_inner(
             }
             CellProgress::Wait => {}
         }
+        background.update(entry.background_since(), || entry.root_cell());
         let (started, moves) = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await
         {
             Wake::Op(op, result) => {

@@ -25,8 +25,8 @@ bucket.
 A cell has the same states as a Durable Object. A **resident** cell is in
 memory: it is **active** while it does work, and **idle** when it waits.
 celld removes an idle cell from memory after `CELLD_IDLE_EVICT_S` seconds
-without work, and earlier under memory pressure or at the residency cap.
-Without `CELLD_IDLE_EVICT_S`, only pressure or the cap removes an idle
+without a request, once the work that goes on after an answer has ended, and earlier
+under memory pressure or at the residency cap. Without `CELLD_IDLE_EVICT_S`, only pressure or the cap removes an idle
 cell. A cell that keeps its hibernatable WebSocket clients on its node is
 **hibernated**. A cell that no node holds is **inactive**: it is only an
 object in the bucket and costs almost zero. Every cell starts inactive.
@@ -799,6 +799,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
+| `CELLD_PENDING_IO_HOLD_S` | How long an operation that goes on after the answer (a timer, a `fetch()`, an RPC, `ctx.waitUntil()`) keeps its object from the idle eviction, in seconds from its start (default 900; 0: not at all) |
 | `CELLD_PLACEMENT_WEIGHT` | The ownership share of this node, relative to the other nodes (default: the CPU count) |
 | `CELLD_REBALANCE_INTERVAL_MS` | The fleet sample interval and maximum age (default: 5000; 0 disables balancing) |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the cgroup charge without file cache (default: 80% of the available memory; 0 disables the threshold and the absolute cap). File cache does not close a node: beside a database larger than its memory a pod of 256 MiB opens other objects, and large transactions at once can end it. A quarter of it is for the [messages of WebSockets](cloudflare-compat.md#websockets); 0 does not change this share |

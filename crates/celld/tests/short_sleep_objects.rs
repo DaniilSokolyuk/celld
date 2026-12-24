@@ -137,6 +137,8 @@ export class Room extends Base {
       case "slow": this.ctx.storage.kv.put("slow", ms); break;
       case "arm": await this.ctx.storage.setAlarm(Date.now() + ms); break;
       // It repeats until the instance ends.
+      // One timer after the other, each new.
+      case "chain": { const next = () => setTimeout(next, ms); next(); break; }
       case "interval": setInterval(() => console.log("tick of " + this.me), ms); break;
       case "interval-fetch":
         setInterval(() => fetch(`${url.origin}/worker?ms=0`).then((reply) => reply.text()), ms);
@@ -457,6 +459,9 @@ struct Heard {
 
 const ROUNDS: usize = 5;
 
+/// A sleep does not wait for the work that goes on after an answer, and cuts it.
+const CUT_WORK: (&str, &str) = ("CELLD_PENDING_IO_HOLD_S", "0");
+
 /// Start work of four seconds in many objects, ask them nothing until it is over, and
 /// give those whose work was cut.
 async fn cut_background_work(node: &Node) -> Vec<String> {
@@ -492,7 +497,6 @@ async fn cut_work_of_facets(node: &Node) -> Vec<String> {
 
 /// Work that the application starts and does not wait for, longer than the idle time.
 #[test]
-#[ignore = "defect: a sleep does not wait for work that goes on after the answer"]
 fn background_work_outlasts_the_idle_time() {
     run(async {
         let node = Node::start(&[]).await;
@@ -502,7 +506,6 @@ fn background_work_outlasts_the_idle_time() {
 }
 
 #[test]
-#[ignore = "defect: a sleep does not wait for work that goes on after the answer"]
 fn background_work_of_a_facet_outlasts_the_idle_time() {
     run(async {
         let node = Node::start(&[]).await;
@@ -522,12 +525,49 @@ fn background_work_ends_in_an_object_that_stays_awake() {
     });
 }
 
+/// Each operation keeps its object for a limited time from its own start. The rounds of
+/// a `setInterval` are one operation.
+#[test]
+fn background_work_keeps_an_object_only_for_its_limit() {
+    run(async {
+        let node = Node::start(&[("CELLD_PENDING_IO_HOLD_S", "4")]).await;
+        let node = &node;
+        let kinds = [
+            "timer?ms=30000",
+            "interval?ms=300",
+            "fetch?ms=30000",
+            "chain?ms=300",
+        ];
+        join_all((0..ROUNDS).flat_map(|round| {
+            kinds.map(|kind| async move {
+                node.json::<State>(&format!("{kind}-{round}/{kind}").replacen("?", "-", 1))
+                    .await;
+            })
+        }))
+        .await;
+        sleep(Duration::from_millis(3000)).await;
+        assert_eq!(node.awake().await, kinds.len() * ROUNDS, "after 3 s");
+        // Each link of the chain is an operation of its own.
+        let started = Instant::now();
+        while node.awake().await > ROUNDS {
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "{}",
+                node.awake().await
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+        sleep(Duration::from_millis(3000)).await;
+        assert_eq!(node.awake().await, ROUNDS, "the chains");
+    });
+}
+
 /// A timer that repeats ends with its instance, or keeps the instance awake.
 #[test]
 #[ignore = "defect: the JavaScript of an instance goes on after its sleep"]
 fn a_repeating_timer_does_not_outlive_its_instance() {
     run(async {
-        let node = Node::start(&[]).await;
+        let node = Node::start(&[CUT_WORK]).await;
         let node = &node;
         let mut ended = Vec::new();
         for _ in 0..ROUNDS {
@@ -555,7 +595,7 @@ fn a_repeating_timer_does_not_outlive_its_instance() {
 #[ignore = "defect: the JavaScript of an instance goes on after its sleep"]
 fn a_repeating_fetch_does_not_wake_an_object_that_sleeps() {
     run(async {
-        let node = Node::start(&[]).await;
+        let node = Node::start(&[CUT_WORK]).await;
         let node = &node;
         join_all((0..ROUNDS).map(|object| async move {
             node.json::<State>(&format!("beat-{object}/interval-fetch?ms=3000"))
@@ -609,7 +649,7 @@ fn background_work_of_a_loaded_worker_outlasts_the_sleep_of_its_object() {
 #[ignore = "defect: the JavaScript of an instance goes on after its sleep"]
 fn an_instance_that_slept_writes_nothing_more() {
     run(async {
-        let node = Node::start(&[]).await;
+        let node = Node::start(&[CUT_WORK]).await;
         let node = &node;
         let outcomes = (0..ROUNDS).map(|round| async move {
             let name = format!("old-{round}");
@@ -644,7 +684,7 @@ fn an_instance_that_slept_writes_nothing_more() {
 #[ignore = "defect: the JavaScript of an instance goes on after its sleep"]
 fn a_transaction_that_a_sleep_cuts_leaves_no_part() {
     run(async {
-        let node = Node::start(&[]).await;
+        let node = Node::start(&[CUT_WORK]).await;
         let node = &node;
         let outcomes = (0..ROUNDS).map(|round| async move {
             let name = format!("cut-{round}");

@@ -79,6 +79,7 @@ pub use crate::engine_api::{cut_by_stop, CutByStop};
 pub use crate::host_channels::install_outbound_ws_connector_for_test;
 pub(crate) use crate::host_channels::outbound_ws_tx;
 pub use crate::host_channels::set_asset_call_tx;
+pub use crate::host_channels::set_background_work;
 pub use crate::host_channels::set_broken_cell;
 pub use crate::host_channels::set_facet_tx;
 pub use crate::host_channels::set_gate_tx;
@@ -2553,6 +2554,9 @@ struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
+    /// When the interval began of each round that no event has taken yet, by the
+    /// operation of the round.
+    interval_starts: Mutex<HashMap<u64, u64>>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
@@ -3419,6 +3423,10 @@ pub struct InFlight {
     /// The subset of `ops` that can run while referenced work is live but
     /// cannot keep this event alive by themselves.
     unrefed_ops: std::collections::HashSet<u64>,
+    /// When each operation that keeps the event alive began.
+    op_starts: HashMap<u64, u64>,
+    /// When the `waitUntil` work was first seen to outlive the handler.
+    background_start: Option<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -3961,6 +3969,7 @@ impl InFlight {
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
+        self.op_starts.clear();
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -4018,9 +4027,37 @@ impl InFlight {
         if lifetime == asyncrt::OpLifetime::IoContext {
             self.io_context_ops.insert(id);
         }
+        let mut interval_starts = self.runtime_state.interval_starts.lock().unwrap();
+        let start = interval_starts.remove(&id);
+        drop(interval_starts);
         if lifetime == asyncrt::OpLifetime::Unrefed {
             self.unrefed_ops.insert(id);
+        } else {
+            let start = start.unwrap_or_else(asyncrt::mono_ms);
+            self.op_starts.insert(id, start);
         }
+    }
+
+    /// When the youngest work began that goes on after the answer of this event.
+    pub(crate) fn background_since(&mut self) -> Option<u64> {
+        if !self.answered() {
+            return None;
+        }
+        if self.background.is_none() {
+            self.background_start = None;
+        } else if self.background_start.is_none() {
+            self.background_start = Some(asyncrt::mono_ms());
+        }
+        let youngest = self.op_starts.values().copied().max();
+        youngest.max(self.background_start)
+    }
+
+    /// The object that this event keeps in memory: the root of a facet.
+    pub(crate) fn root_cell(&self) -> String {
+        let root = current_cell_event(&self.context).and_then(|frame| frame.root);
+        root.map(|root| root.cell)
+            .or_else(|| self.scope.clone())
+            .unwrap_or_default()
     }
 
     /// Take the ops another turn enqueued for this event, and record them as
@@ -4826,6 +4863,8 @@ fn begin<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -4933,6 +4972,8 @@ fn begin_entrypoint_rpc(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5178,6 +5219,8 @@ fn begin_queue(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5364,6 +5407,8 @@ fn start_cell_event<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5420,6 +5465,8 @@ fn start_cell_event<'s>(
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
+                    op_starts: HashMap::new(),
+                    background_start: None,
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -5801,6 +5848,7 @@ fn deliver(
     entry.ops.remove(&op);
     entry.io_context_ops.remove(&op);
     entry.unrefed_ops.remove(&op);
+    entry.op_starts.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();
@@ -9999,6 +10047,12 @@ fn op_timer(
     } else {
         asyncrt::enqueue(timer)
     };
+    // A round of `setInterval` is as old as the interval.
+    if let Some(age_ms) = args.get(3).number_value(scope).filter(|age| *age > 0.0) {
+        let start = asyncrt::mono_ms().saturating_sub(age_ms as u64);
+        let state = actor_runtime_state(scope);
+        state.interval_starts.lock().unwrap().insert(id, start);
+    }
     let p = promise_for(scope, id);
     rv.set(p);
 }

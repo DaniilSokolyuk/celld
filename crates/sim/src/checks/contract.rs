@@ -142,6 +142,7 @@ impl Core {
             | Event::RestoreCompleted { .. }
             | Event::GenerationChanged { .. }
             | Event::RuntimeBroken { .. }
+            | Event::BackgroundWork { .. }
             | Event::Published { .. }
             | Event::RuntimeStopped { .. }
             | Event::RuntimeStopFailed { .. }
