@@ -1739,6 +1739,10 @@ async fn request_payload(
 /// operations that read it in parts. The host also streams a body that
 /// declares no length, because the host cannot know the size of that body.
 const INGRESS_STREAM_THRESHOLD: u64 = 1 << 20;
+/// What the connection of a client reads ahead. Hyper lets this grow to 400 KiB with
+/// the bodies that come, and it stays while the request is in work: 256 clients that
+/// sent 64 KiB each held 40 MiB. The headers of a request must fit too.
+const CLIENT_BUFFER_BYTES: usize = 64 << 10;
 /// Peer fetches and RPC calls can carry the same application data as public
 /// ingress. The frame needs room for its bounded metadata in addition to the
 /// application body.
@@ -3593,7 +3597,11 @@ fn serve_http_connection(
                     }
                 }
             });
-            let connection = http1::Builder::new()
+            let mut builder = http1::Builder::new();
+            if matches!(surface, HttpSurface::Public) {
+                builder.max_buf_size(CLIENT_BUFFER_BYTES);
+            }
+            let connection = builder
                 // Reclaim a connection that never sends a complete request
                 // head. The timeout also bounds an idle keep-alive waiting
                 // for its next request.
