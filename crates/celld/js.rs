@@ -2594,8 +2594,6 @@ struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
-    /// Timers that were dropped before they fired, which `__timers` still names.
-    dropped_timers: Arc<Mutex<Vec<u64>>>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
@@ -2607,6 +2605,8 @@ struct ActorRuntimeState {
     resource_limits: Option<ResourceLimits>,
     tail_reporting: bool,
     script_name: String,
+    /// Timers that were dropped before they fired, which `__timers` still names.
+    dropped_timers: Arc<Mutex<Vec<u64>>>,
     event_hooks: OnceLock<EventHooks>,
     /// See [`internals`].
     internals: OnceLock<v8::Global<v8::Object>>,

@@ -1371,11 +1371,6 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
     return __r2Multipart(binding, bucketName, name, { value: id, host });
   },
 });
-// A host timer op resolves once, so an interval arms a new one after every
-// round. `__timers` maps the id the caller holds to the op that is armed
-// right now: for a timeout that is the same id, and for an interval it is a
-// fresh id each round. Clearing therefore cancels the armed op, not the id.
-const __timers = new Map();
 // A request that answers first drops its timers, and their entries would stay.
 const __newTimer = () => {
   const ids = __timers_dropped();
@@ -1386,6 +1381,11 @@ const __newTimer = () => {
   }
   return __timer_alloc();
 };
+// A host timer op resolves once, so an interval arms a new one after every
+// round. `__timers` maps the id the caller holds to the op that is armed
+// right now: for a timeout that is the same id, and for an interval it is a
+// fresh id each round. Clearing therefore cancels the armed op, not the id.
+const __timers = new Map();
 const __clearTimer = (id) => {
   const armed = __timers.get(id);
   if (armed === undefined) return;
