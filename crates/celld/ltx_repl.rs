@@ -1249,22 +1249,22 @@ pub struct EpochScan {
     pub more_below: bool,
 }
 
-/// The epochs of one stream that hold any object, ascending.
-pub(crate) async fn list_epochs(
+/// The restore view over the epochs of one stream that `wanted` accepts, and all the
+/// epochs that hold any object, ascending. The chain is `TxNotAvailable` without any.
+pub(crate) async fn list_chain(
     store: &dyn ObjectStore,
     prefix: &str,
     cell: &str,
-) -> anyhow::Result<Vec<u64>> {
-    let base = celld_ltx::object_store::path::Path::from(format!("{prefix}cells/{cell}/ltx"));
-    let mut listed: Vec<u64> = store
-        .list_with_delimiter(Some(&base))
-        .await?
-        .common_prefixes
-        .iter()
-        .filter_map(|p| p.filename()?.strip_prefix('e')?.parse().ok())
-        .collect();
-    listed.sort_unstable();
-    Ok(listed)
+    wanted: impl Fn(u64) -> bool,
+    client_for: impl Fn(u64) -> ObjectStoreClient,
+) -> anyhow::Result<(Vec<u64>, celld_ltx::Result<EpochChain<ObjectStoreClient>>)> {
+    let path = format!("{prefix}cells/{cell}/ltx");
+    let listed = celld_ltx::client::object_store::list_stream(store, &path).await?;
+    let epochs = listed.iter().map(|(epoch, _)| *epoch).collect();
+    let wanted = listed.into_iter().filter(|(epoch, _)| wanted(*epoch));
+    let clients = wanted.map(|(epoch, files)| (epoch, client_for(epoch), files));
+    let chain = EpochChain::build_listed(clients.collect(), TXID(u64::MAX)).await;
+    Ok((epochs, chain))
 }
 
 fn earlier(one: Option<u64>, other: Option<u64>) -> Option<u64> {
@@ -1310,12 +1310,11 @@ pub async fn scan_epochs(
     max_below: usize,
     client_for: impl Fn(u64) -> ObjectStoreClient,
 ) -> anyhow::Result<Option<EpochScan>> {
-    let listed = list_epochs(store, prefix, cell).await?;
+    let (listed, chain) = list_chain(store, prefix, cell, |_| true, client_for).await?;
     let Some(&newest) = listed.last() else {
         return Ok(None);
     };
-    let clients = listed.iter().map(|e| (*e, client_for(*e))).collect();
-    let chain = match EpochChain::build(clients).await {
+    let chain = match chain {
         Ok(chain) => chain,
         Err(celld_ltx::Error::TxNotAvailable) => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -2587,30 +2586,6 @@ impl LtxRepl {
         })
     }
 
-    /// Highest epoch under `cells/<cell>/ltx/` that holds any LTX — the newest
-    /// durable copy to restore on takeover.
-    /// Every epoch under `cells/<cell>/ltx/` that holds any LTX, ascending. A
-    /// restore composes them into one chain: a paged epoch continues the
-    /// chain it paged in instead of opening with a snapshot, so the objects a
-    /// restore needs can span epochs.
-    async fn nonempty_epochs(&self, cell: &str) -> anyhow::Result<Vec<u64>> {
-        use celld_ltx::object_store::path::Path as ObjPath;
-        let base = ObjPath::from(format!("{}cells/{cell}/ltx", self.prefix));
-        let listing = self.store.list_with_delimiter(Some(&base)).await?;
-        let mut epochs: Vec<u64> = listing
-            .common_prefixes
-            .iter()
-            .filter_map(|prefix| {
-                prefix
-                    .filename()
-                    .and_then(|name| name.strip_prefix('e'))
-                    .and_then(|value| value.parse::<u64>().ok())
-            })
-            .collect();
-        epochs.sort_unstable();
-        Ok(epochs)
-    }
-
     /// The restore view over a cell's epochs below `epoch`: the chain from the
     /// newest non-empty epoch down to the one that opens with a snapshot.
     async fn epoch_chain(
@@ -2618,7 +2593,9 @@ impl LtxRepl {
         cell: &str,
         epoch: u64,
     ) -> anyhow::Result<Option<EpochChain<ObjectStoreClient>>> {
-        let epochs = self.nonempty_epochs(cell).await?;
+        let (store, clients) = (self.store.as_ref(), self.clients_of(cell));
+        let (epochs, chain) =
+            list_chain(store, &self.prefix, cell, |e| e < epoch, |e| clients(e)).await?;
         let Some(&newest) = epochs.last() else {
             return Ok(None);
         };
@@ -2626,11 +2603,7 @@ impl LtxRepl {
             newest < epoch,
             "refusing to restore {cell} from used epoch {newest} into writer epoch {epoch}"
         );
-        let clients = epochs
-            .into_iter()
-            .map(|e| (e, self.client_for(cell, e)))
-            .collect();
-        Ok(Some(EpochChain::build(clients).await?))
+        Ok(Some(chain?))
     }
 
     /// Does the bucket hold any LTX for this cell at this epoch? The fail-closed

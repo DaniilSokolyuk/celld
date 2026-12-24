@@ -8,15 +8,25 @@
 //! byte buffers (`&[u8]` / `Vec<u8>`) for ordinary replication. Oversized
 //! compaction uses ranged reads and uploads a scratch file in bounded chunks.
 
+use crate::compaction_level::SNAPSHOT_LEVEL;
 use crate::error::Result;
 use crate::ltx::FileInfo;
 use crate::TXID;
 use async_trait::async_trait;
+use futures_util::stream;
+use futures_util::StreamExt;
+use futures_util::TryStreamExt;
 
 pub mod bundle;
 pub mod epochs;
 pub mod file;
 pub mod object_store;
+
+/// The LTX files of one epoch, by level.
+pub type Levels = Vec<Vec<FileInfo>>;
+
+/// Listings of one epoch in flight, for a client that lists each level.
+const LIST_CONCURRENCY: usize = 4;
 
 /// One bounded read from a scratch file, dispatched through its host.
 pub(crate) async fn read_upload_chunk(
@@ -59,6 +69,17 @@ pub trait ReplicaClient: Send + Sync {
         let mut files = self.ltx_files(level, seek).await?;
         files.truncate(limit);
         Ok(files)
+    }
+
+    /// Returns the LTX files of every level, from 0 to the snapshots, each level
+    /// sorted as [`Self::ltx_files`] sorts it. A remote client can answer with one
+    /// listing.
+    async fn ltx_files_by_level(&self) -> Result<Levels> {
+        stream::iter(0..=SNAPSHOT_LEVEL)
+            .map(|level| self.ltx_files(level, TXID(0)))
+            .buffered(LIST_CONCURRENCY)
+            .try_collect()
+            .await
     }
 
     /// Reads an LTX file. Returns an `io::ErrorKind::NotFound` error (wrapped)

@@ -42,8 +42,30 @@ struct Store {
     object_puts: AtomicU64,
     /// The object of a fold gets no answer.
     hang_folds: AtomicBool,
+    /// The listings of LTX objects.
+    listings: AtomicU64,
+    /// What another writer does right before the listing with this number.
+    meanwhile: Mutex<Option<(u64, Meanwhile)>>,
     held: Notify,
     release: Notify,
+}
+
+/// Objects that arrive, with their bytes, and objects that go.
+#[derive(Clone, Debug, Default)]
+struct Meanwhile {
+    put: Vec<(ObjPath, bytes::Bytes)>,
+    delete: Vec<ObjPath>,
+}
+
+impl Meanwhile {
+    async fn apply(self, store: &dyn ObjectStore) {
+        for (path, bytes) in self.put {
+            store.put(&path, bytes.into()).await.unwrap();
+        }
+        for path in self.delete {
+            store.delete(&path).await.unwrap();
+        }
+    }
 }
 
 impl std::fmt::Display for Store {
@@ -91,6 +113,8 @@ impl Default for Store {
             folded_bytes: Default::default(),
             object_puts: Default::default(),
             hang_folds: Default::default(),
+            listings: Default::default(),
+            meanwhile: Default::default(),
             held: Default::default(),
             release: Default::default(),
         }
@@ -107,9 +131,21 @@ fn test_credentials() -> StorageCredentials {
 
 impl Store {
     fn count_read(&self, key: &str) {
-        if key.contains("/ltx/e") {
+        if key.contains("/ltx") {
             self.object_reads.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    fn count_listing(&self, prefix: Option<&ObjPath>) -> Option<Meanwhile> {
+        let key = prefix.map_or("", |prefix| prefix.as_ref());
+        self.count_read(key);
+        if !key.contains("/ltx") {
+            return None;
+        }
+        let listing = self.listings.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut meanwhile = self.meanwhile.lock().unwrap();
+        let now = meanwhile.take_if(|(at, _)| *at == listing);
+        now.map(|(_, meanwhile)| meanwhile)
     }
 
     /// Count an L0 upload, and refuse it when the test asked for that.
@@ -195,14 +231,24 @@ impl ObjectStore for Store {
         &self,
         prefix: Option<&ObjPath>,
     ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.count_read(prefix.map_or("", |prefix| prefix.as_ref()));
-        self.inner.list(prefix)
+        let Some(meanwhile) = self.count_listing(prefix) else {
+            return self.inner.list(prefix);
+        };
+        let (inner, prefix) = (self.inner.clone(), prefix.cloned());
+        let listed = async move {
+            meanwhile.apply(inner.as_ref()).await;
+            Ok::<_, object_store::Error>(inner.list(prefix.as_ref()))
+        };
+        Box::pin(futures_util::stream::once(listed).try_flatten())
     }
 
     async fn list_with_delimiter(
         &self,
         prefix: Option<&ObjPath>,
     ) -> object_store::Result<object_store::ListResult> {
+        if let Some(meanwhile) = self.count_listing(prefix) {
+            meanwhile.apply(self.inner.as_ref()).await;
+        }
         self.inner.list_with_delimiter(prefix).await
     }
 

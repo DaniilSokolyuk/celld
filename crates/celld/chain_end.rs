@@ -245,9 +245,10 @@ impl Listed {
         (epoch, through): (u64, TXID),
         client: &EpochClient,
     ) -> anyhow::Result<Self> {
-        let epochs = crate::ltx_repl::list_epochs(store, prefix, cell).await?;
-        let below = epochs.into_iter().filter(|listed| *listed <= epoch);
-        let chain = EpochChain::build(below.map(|e| (e, client(e))).collect()).await?;
+        let wanted = |listed| listed <= epoch;
+        let (_, chain) =
+            crate::ltx_repl::list_chain(store, prefix, cell, wanted, |e| client(e)).await?;
+        let chain = chain?;
         let newest = chain.spans().last().map(|(newest, _)| *newest);
         ensure!(
             newest == Some(epoch) && chain.max_txid() == through,

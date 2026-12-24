@@ -132,11 +132,12 @@ pub async fn restore_with(
             store.store.clone(),
         )
     };
-    let epochs = crate::ltx_repl::list_epochs(store.store.as_ref(), &store.prefix, scope).await?;
+    let path = format!("{}cells/{scope}/ltx", store.prefix);
+    let epochs = celld_ltx::client::object_store::list_stream(store.store.as_ref(), &path).await?;
     let chain = |upto: u64, last: u64| {
-        let below = epochs.iter().filter(|e| **e <= upto);
-        let below = below.map(|e| (*e, client(*e))).collect();
-        EpochChain::build_until(below, TXID(last))
+        let below = epochs.iter().filter(|(epoch, _)| *epoch <= upto);
+        let below = below.map(|(epoch, files)| (*epoch, client(*epoch), files.clone()));
+        EpochChain::build_listed(below.collect(), TXID(last))
     };
     let whole = chain(u64::MAX, u64::MAX)
         .await
