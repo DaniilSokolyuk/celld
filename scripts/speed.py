@@ -28,7 +28,7 @@ Red: health silent for more than 1 s; a first answer after more than 5 s for a d
 200 MB; a warm p99 of a read by key above 50 ms; a kill; a lost row. `~` marks a run in which
 this script itself was held up for more than 100 ms: the machine was busy, so read it with care."""
 import argparse, atexit, collections, fnmatch, glob, hashlib, http.client, http.server, json, os, random, re
-import shutil, signal, statistics, subprocess, sys, threading, time, urllib.parse, uuid
+import shutil, signal, socket, statistics, subprocess, sys, threading, time, urllib.parse, uuid
 from email.utils import formatdate
 from xml.sax.saxutils import escape
 
@@ -299,6 +299,7 @@ class Node:
             except OSError: return
             time.sleep(0.05)
     def alive(self): return docker("inspect", "-f", "{{.State.Running}}", self.name, check=False) == "true"
+    def killed(self): return docker("inspect", "-f", "{{.State.OOMKilled}}", self.name, check=False) == "true"
     def log(self): r = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True); return re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr)
     def ready(self, limit=120):
         while time.time() - self.started < limit:
@@ -373,6 +374,9 @@ class User:
             while next < end and self.on:   # these waited behind the one that hung
                 self.took.append((next, end - next)); next += self.gap
             if not self.errors or end < next: time.sleep(max(0, next - time.time()))
+    def cut(self):
+        try: self.c.sock.shutdown(socket.SHUT_RDWR)
+        except (AttributeError, OSError): pass   # it waits for nothing
     def stop(self): self.on = False; self.thread.join(self.timeout + 5); return self
     def silence(self, a, b):   # the longest time without a good answer
         at = [a] + [t for t, _ in self.answers if a < t < b] + [b]; return max(y - x for x, y in zip(at, at[1:]))
@@ -442,6 +446,8 @@ def run(label, binary, cell, times):
             us = {op: User(n.ip, (lambda op=op: req.make(op)), rate, req.written) for op, rate in rates.items()}; end = time.time() + seconds
             while time.time() < end and n.alive(): time.sleep(min(0.5, max(0, end - time.time())))
             for u in us.values(): u.on = False
+            if not n.alive():   # no answer comes from a pod that is gone, and nothing says so to a request that waits for one
+                for u in us.values(): u.cut()
             for u in us.values(): u.stop()
             for op, u in us.items():
                 for e, k in u.errors.items(): r.setdefault("errors", {}); r["errors"][f"{op}: {e}"] = r["errors"].get(f"{op}: {e}", 0) + k
@@ -476,7 +482,7 @@ def run(label, binary, cell, times):
         for u in users: u.on = False
         for name, u in zip(("health", "other"), users):
             for e, k in u.errors.items(): r.setdefault("errors", {})[f"{name}: {e}"] = k
-        r["anon_mb"] = [round(x.peak / MB) for x in nodes]; r["kills"] = sum(x.kills for x in nodes); os.makedirs(f"{DIR}/logs", exist_ok=True)
+        r["anon_mb"] = [round(x.peak / MB) for x in nodes]; r["kills"] = sum(max(x.kills, x.killed()) for x in nodes); os.makedirs(f"{DIR}/logs", exist_ok=True)
         for x in nodes: open(f"{DIR}/logs/{cell.name}.{label}.{times}.{x.name}.log", "w").write(x.log())
         if nodes: docker("kill", *(x.name for x in nodes), check=False)
         for x in nodes: x.end()
