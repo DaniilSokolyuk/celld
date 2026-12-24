@@ -33,7 +33,6 @@ use celld_ltx::client::epochs::EpochChain;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
 use celld_ltx::replica_compactor::{CompactionResult, DestinationTail, ReplicaCompactor};
-use celld_ltx::Db;
 use celld_ltx::HostTaskError;
 use celld_ltx::LtxHost;
 use celld_ltx::ObjectStoreClient;
@@ -43,6 +42,7 @@ use celld_ltx::Replica;
 use celld_ltx::ReplicaClient;
 use celld_ltx::TimestampMetadataKey;
 use celld_ltx::TXID;
+use celld_ltx::{Db, HostFile};
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
@@ -4892,7 +4892,7 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
             }
             Some(Ok(files)) => files,
         };
-        let Some(last) = files.last().map(|(txid, _)| *txid) else {
+        let Some(last) = files.last() else {
             break;
         };
         if let Err(error) = upload_drain_window(&handle, captured, files).await {
@@ -4930,13 +4930,35 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
     Some(Ok(()))
 }
 
-/// Local L0 bytes that a direct drain holds at once. A window ends with the
-/// file that reaches this size, so one larger transaction is a window of its
-/// own.
+/// Local L0 bytes that a direct drain holds at once.
 const DRAIN_WINDOW_BYTES: usize = 16 << 20;
 
-/// Local L0 files, each with its transaction, in order.
-type DrainWindow = Vec<(u64, Vec<u8>)>;
+/// A file of this size goes to the bucket from the disk, part by part, and is a
+/// window of its own.
+const DRAIN_LARGE_BYTES: usize = 4 << 20;
+
+/// The next local L0 files of a direct drain.
+struct DrainWindow {
+    files: DrainFiles,
+    host: LtxHost,
+}
+
+enum DrainFiles {
+    /// Small files, each with its transaction, in order.
+    Small(Vec<(u64, Vec<u8>)>),
+    /// The open file of one large transaction.
+    Large(u64, HostFile),
+}
+
+impl DrainWindow {
+    /// The last transaction, or `None` when there is nothing left to upload.
+    fn last(&self) -> Option<u64> {
+        match &self.files {
+            DrainFiles::Small(files) => files.last().map(|(txid, _)| *txid),
+            DrainFiles::Large(txid, _) => Some(*txid),
+        }
+    }
+}
 
 /// The next local L0 files above the replica's position, up to `through` and
 /// to about `max_bytes`. `None` means that the replica lost its database.
@@ -4948,10 +4970,27 @@ fn read_drain_window(
     let mut replica = handle.replica.lock().unwrap();
     let from = replica.as_mut()?.pos().txid.0 + 1;
     let db = replica.as_mut()?.db_mut()?;
+    let window = |files| DrainWindow {
+        files,
+        host: db.host().clone(),
+    };
     let (mut files, mut bytes) = (Vec::new(), 0);
     for txid in from..=through {
-        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-            Ok(file) => {
+        let read = db
+            .open_ltx_file(0, TXID(txid), TXID(txid))
+            .and_then(|(mut file, length)| {
+                if length >= DRAIN_LARGE_BYTES as u64 {
+                    return Ok((Some(file), Vec::new()));
+                }
+                Ok((None, file.read_exact_at(0, length as usize)?))
+            });
+        match read {
+            Ok((Some(large), _)) if files.is_empty() => {
+                return Some(Ok(window(DrainFiles::Large(txid, large))));
+            }
+            // The next window has it.
+            Ok((Some(_), _)) => break,
+            Ok((None, file)) => {
                 bytes += file.len();
                 files.push((txid, file));
             }
@@ -4964,7 +5003,22 @@ fn read_drain_window(
             break;
         }
     }
-    Some(Ok(files))
+    Some(Ok(window(DrainFiles::Small(files))))
+}
+
+/// One object of a direct drain.
+enum DrainObject {
+    Bytes(Vec<u8>),
+    File(HostFile, u64),
+}
+
+impl DrainObject {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::File(_, length) => *length,
+        }
+    }
 }
 
 /// Upload one window of a direct drain.
@@ -4978,29 +5032,58 @@ fn read_drain_window(
 async fn upload_drain_window(
     handle: &CellHandle,
     captured: u64,
-    files: DrainWindow,
+    window: DrainWindow,
 ) -> celld_ltx::Result<()> {
     #[cfg(not(all(test, celld_internal_tests)))]
     let _ = captured;
-    let uploads: Vec<(u64, u64, Vec<u8>)> = match LtxRepl::merge_l0_rows(&files) {
-        Some(bytes) => vec![(files[0].0, files[files.len() - 1].0, bytes)],
-        None => files
-            .into_iter()
-            .map(|(txid, bytes)| (txid, txid, bytes))
-            .collect(),
+    let DrainWindow { files, host } = window;
+    let uploads: Vec<(u64, u64, DrainObject)> = match files {
+        DrainFiles::Large(txid, mut file) => {
+            let length = file.file_len()?;
+            vec![(txid, txid, DrainObject::File(file, length))]
+        }
+        DrainFiles::Small(files) => match LtxRepl::merge_l0_rows(&files) {
+            Some(merged) => {
+                let (first, last) = (files[0].0, files[files.len() - 1].0);
+                // An upload can take long, and needs only one copy.
+                let read = files.iter().map(|(_, bytes)| bytes.len()).sum();
+                drop(files);
+                crate::memory::large_buffers_freed(read);
+                vec![(first, last, DrainObject::Bytes(merged))]
+            }
+            None => files
+                .into_iter()
+                .map(|(txid, bytes)| (txid, txid, DrainObject::Bytes(bytes)))
+                .collect(),
+        },
     };
-    for (min_txid, max_txid, bytes) in &uploads {
+    let count = uploads.len() as u64;
+    let mut bytes = 0;
+    for (min_txid, max_txid, object) in uploads {
+        bytes += object.len();
         if let Some(compaction) = &handle.compaction {
             compaction
                 .pending_bytes
-                .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+                .fetch_add(object.len(), Ordering::SeqCst);
         }
         #[cfg(all(test, celld_internal_tests))]
-        let round_ordinal = handle.begin_upload_round_for_world(captured, *min_txid, *max_txid);
-        let written = handle
-            .client
-            .write_ltx_file(0, TXID(*min_txid), TXID(*max_txid), bytes)
-            .await;
+        let round_ordinal = handle.begin_upload_round_for_world(captured, min_txid, max_txid);
+        let (min, max) = (TXID(min_txid), TXID(max_txid));
+        let written = match object {
+            DrainObject::Bytes(bytes) => {
+                let written = handle.client.write_ltx_file(0, min, max, &bytes).await;
+                let length = bytes.len();
+                drop(bytes);
+                crate::memory::large_buffers_freed(length);
+                written
+            }
+            DrainObject::File(file, _) => {
+                let host = host.clone();
+                (handle.client)
+                    .write_ltx_file_from_file(0, min, max, file, host)
+                    .await
+            }
+        };
         #[cfg(all(test, celld_internal_tests))]
         handle.finish_upload_round_for_world(
             round_ordinal,
@@ -5014,13 +5097,7 @@ async fn upload_drain_window(
             return Err(error);
         }
     }
-    let bytes = uploads
-        .iter()
-        .map(|(_, _, bytes)| bytes.len())
-        .sum::<usize>();
-    count_uploads(handle, uploads.len() as u64, bytes as u64);
-    drop(uploads);
-    crate::memory::large_buffers_freed(2 * bytes);
+    count_uploads(handle, count, bytes);
     Ok(())
 }
 
