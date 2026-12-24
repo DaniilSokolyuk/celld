@@ -2803,6 +2803,20 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             .get("class_name")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("durable object binding {name} has no `class_name`"))?;
+        // A class is looked up in the script that is deployed, so the class of
+        // another script would be taken for one of this script.
+        match binding.get("script_name") {
+            None => {}
+            Some(Value::String(script)) if *script == script_name => {}
+            Some(Value::String(script)) => bail!(
+                "durable object binding {name} sets `script_name` {script:?}; celld binds a \
+                 Durable Object class only in the script that exports it"
+            ),
+            Some(_) => bail!("durable object binding {name} `script_name` must be a string"),
+        }
+        if binding.get("environment").is_some() {
+            bail!("durable object binding {name} sets `environment`, which celld does not model");
+        }
         do_classes.push(class_name.to_string());
         bindings.push(json!({
             "type": "durable_object_namespace",
