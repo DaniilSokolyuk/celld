@@ -35,6 +35,7 @@ use anyhow::anyhow;
 use anyhow::Context;
 use celld_logic::log_tier;
 use celld_logic::log_tier::LogState;
+use tracing::error;
 use tracing::info;
 use tracing::warn;
 
@@ -1882,7 +1883,7 @@ impl FollowerStore {
         // A damaged old batch has no readable epoch. If cleanup fails, its
         // range can poison the new fragment's completeness evidence. Refuse
         // adoption until cleanup succeeds; persist also syncs these deletions.
-        if let Err(error) = self.remove_entries_below(leader, u64::MAX) {
+        if let Err(error) = self.retire_rows(bucket, leader, state).await {
             warn!(leader, epoch, %error, "fragment adoption could not remove the old files");
             return false;
         }
@@ -1897,6 +1898,67 @@ impl FollowerStore {
             },
         )
         .is_ok()
+    }
+
+    /// Clear a fragment whose log epoch is closed. The bucket has its rows, or a
+    /// loss was recorded: then this can be their only copy, because the follower
+    /// was away while the others were asked, and the rows are set aside.
+    ///
+    /// The record of the loss is written before the epoch closes, so its absence
+    /// is final. One that cannot be read says nothing, and the files stay.
+    async fn retire_rows(
+        &self,
+        bucket: &Bucket,
+        leader: &str,
+        state: FollowerState,
+    ) -> anyhow::Result<()> {
+        let epoch = state.fragment_epoch;
+        let aside = self.dir(leader).join(format!("lost-e{epoch}"));
+        // A move that a crash cut leaves a gap, and the state can look empty.
+        if self.filesystem.read_dir(&aside).is_ok() {
+            return self.set_rows_aside(leader, state, &aside);
+        }
+        if state.base < state.end {
+            if let Some((loss, _)) = bucket.get(&epoch_loss_key(leader, epoch)).await? {
+                // The disk of the leader can have given every row since.
+                let made_good = serde_json::from_slice::<serde_json::Value>(&loss)
+                    .is_ok_and(|loss| loss["own_disk_complete"] == true);
+                if !made_good {
+                    return self.set_rows_aside(leader, state, &aside);
+                }
+            }
+        }
+        self.remove_entries_below(leader, u64::MAX)
+    }
+
+    /// Move the files of a fragment where neither a seal nor a GC looks for them.
+    fn set_rows_aside(
+        &self,
+        leader: &str,
+        state: FollowerState,
+        aside: &Path,
+    ) -> anyhow::Result<()> {
+        let dir = self.dir(leader);
+        self.filesystem.create_dir_all(aside)?;
+        for item in self.filesystem.read_dir(&dir)? {
+            let extension = item.path.extension().and_then(|suffix| suffix.to_str());
+            if matches!(extension, Some("batch" | "entry" | "entries")) {
+                self.filesystem
+                    .rename(&item.path, &aside.join(&item.file_name))?;
+            }
+        }
+        self.sync_directory(aside)?;
+        self.sync_directory(&dir)?;
+        error!(
+            leader,
+            epoch = state.fragment_epoch,
+            first_seq = state.base + 1,
+            last_seq = state.end,
+            path = %aside.display(),
+            "this follower came back after a loss was recorded, and has acknowledged \
+             writes of the lost log epoch; they are not restored, and their files are kept"
+        );
+        Ok(())
     }
 
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
@@ -2293,7 +2355,8 @@ impl FollowerStore {
     /// it (reconfiguration or a reopened incarnation force-tiered or
     /// recovered it away), or the record at its epoch is Sealed (recovery
     /// certified and uploaded the tail, so this copy is redundant by
-    /// write-all). The deletion runs under the per-leader guard, keeps the
+    /// write-all). After a recorded loss the files are set aside instead
+    /// (`retire_rows`). The deletion runs under the per-leader guard, keeps the
     /// state file, and extends the seal mark over the closed epoch, so a
     /// straggling append at it is refused rather than resurrected.
     pub async fn gc_fragments(&self) {
@@ -2339,7 +2402,10 @@ impl FollowerStore {
                 );
                 continue;
             }
-            let _ = self.remove_entries_below(&leader, u64::MAX);
+            if let Err(error) = self.retire_rows(bucket, &leader, state).await {
+                warn!(leader, %error, "fragment GC could not remove the files; trying again");
+                continue;
+            }
             if self
                 .persist(
                     &leader,

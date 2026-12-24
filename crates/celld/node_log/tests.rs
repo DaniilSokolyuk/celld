@@ -1125,6 +1125,155 @@ fn a_collected_log_is_not_an_open_session() {
     });
 }
 
+/// The files that `follower` set aside from log epoch 1, and those it still
+/// serves.
+fn lost_and_served(fleet: &Fleet, follower: &str) -> (usize, usize) {
+    let files = walkdir(&fleet.disk(follower));
+    let batches = files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "batch"));
+    let (lost, served): (Vec<_>, Vec<_>) =
+        batches.partition(|path| path.parent().unwrap().ends_with("n0/g1/lost-e1"));
+    (lost.len(), served.len())
+}
+
+/// The follower was away for longer than the grace, so the log was sealed with a
+/// loss. It comes back, and its disk has the only copy of the acknowledged rows
+/// (denoland/celld#245).
+#[test]
+fn a_follower_that_returns_after_the_loss_keeps_its_rows() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        acknowledge(&fleet.listen("f1", "f1", "f1:1"), &[1, 2]).await;
+        fleet.network.0.lock().unwrap().remove("f1:1");
+        fleet.manager("n2/g1").recover("n0/g1").await.unwrap();
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.losses().await, [FOLD_LOSS]);
+
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        follower.gc_fragments().await;
+        assert_eq!(lost_and_served(&fleet, "f1"), (1, 0));
+        // The rows hold back no stop of the node, and a later pass or process
+        // leaves them.
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        assert_eq!(follower.open_sessions().unwrap(), [""; 0]);
+        follower.gc_fragments().await;
+        assert_eq!(lost_and_served(&fleet, "f1"), (1, 0));
+    });
+}
+
+/// The leader lives, gave up on the follower for a fold, and recruits it again.
+#[test]
+fn a_follower_that_joins_again_after_a_loss_keeps_its_rows() {
+    run(async {
+        for lost in [true, false] {
+            let fleet = Fleet::new();
+            fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+            let follower = fleet.listen("f1", "f1", "f1:1");
+            acknowledge(&follower, &[1, 2]).await;
+            if lost {
+                fleet.bucket.put(FOLD_LOSS, b"{}".to_vec()).await.unwrap();
+            }
+            reopen_at(&fleet, 2).await;
+            assert!(append_at(&follower, 2, 1).await);
+            // Without a loss the bucket has the rows of the old log epoch.
+            assert_eq!(lost_and_served(&fleet, "f1"), (usize::from(lost), 1));
+        }
+    });
+}
+
+/// The process ended while it moved the files, and a recruitment comes before
+/// the next GC: the files that are left have a gap before them.
+#[test]
+fn a_cut_move_of_lost_rows_goes_on() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        for seq in 1..=3 {
+            append(&follower, seq, 0, 100).await;
+        }
+        fleet.bucket.put(FOLD_LOSS, b"{}".to_vec()).await.unwrap();
+        let mut files = walkdir(&fleet.disk("f1"));
+        files.retain(|path| path.extension().is_some_and(|ext| ext == "batch"));
+        files.sort();
+        assert_eq!(files.len(), 3);
+        move_aside(&files[0]);
+
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        reopen_at(&fleet, 2).await;
+        assert!(append_at(&follower, 2, 1).await);
+        assert_eq!(lost_and_served(&fleet, "f1"), (3, 1));
+    });
+}
+
+#[allow(clippy::disallowed_methods)] // Changes a follower's disk from outside.
+fn move_aside(file: &Path) {
+    let aside = file.parent().unwrap().join("lost-e1");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::rename(file, aside.join(file.file_name().unwrap())).unwrap();
+}
+
+/// The leader `n0/g1` opened a later log epoch with the same followers.
+async fn reopen_at(fleet: &Fleet, epoch: u64) {
+    let (bytes, _) = fleet.bucket.get(&lease_key("n0")).await.unwrap().unwrap();
+    let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+    lease.log.as_mut().unwrap().epoch = epoch;
+    let body = serde_json::to_vec(&lease).unwrap();
+    fleet.bucket.put(&lease_key("n0"), body).await.unwrap();
+}
+
+/// Append one row as `seq` of a log epoch, and say if the follower took it.
+async fn append_at(follower: &FollowerStore, epoch: u64, seq: u64) -> bool {
+    let request = AppendReq {
+        leader: "n0/g1".into(),
+        epoch,
+        truncate_to: 0,
+        entries: vec![Entry {
+            seq,
+            cell: "c".into(),
+            cell_epoch: 1,
+            txid: seq,
+            bytes: row(seq, seq),
+        }],
+    };
+    follower.append(request).await.ok
+}
+
+/// One follower is enough to serve, and a third node that comes later still
+/// becomes the second one (denoland/celld#245).
+#[test]
+fn a_log_with_one_follower_takes_a_second_one() {
+    run(async {
+        let outage = Outage::new().await;
+        let (fleet, manager) = (&outage.leader.fleet, &outage.leader.manager);
+        *manager.inner.lock().unwrap() = Some(outage.shipper.clone());
+        fleet.expire("n1", u64::MAX / 2).await;
+        manager.maintain().await.unwrap();
+        assert!(outage.shipper.is_active());
+
+        fleet.dead_lease("n2/g1", "n2:1", &[]).await;
+        fleet.expire("n2", u64::MAX / 2).await;
+        // No renewal carries the new record here, so the pass itself never ends.
+        let opened = async {
+            loop {
+                let log = manager.ownership.own_log().unwrap();
+                if log.epoch == 2 {
+                    break log.ensemble;
+                }
+                crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let ensemble = crate::asyncrt::select! {
+            pass = manager.maintain() => panic!("no second follower: {pass:?}"),
+            ensemble = opened => ensemble,
+        };
+        assert_eq!(ensemble, ["n1", "n2"]);
+    });
+}
+
 /// The leader was killed and its container runs again, at the same address and
 /// within the five seconds in which its last append still counts. It answers,
 /// but as another session, and it needs this disk to recover the first one.

@@ -272,6 +272,18 @@ Recovery has these limits:
   records a bounded loss (`log/<session>.e<epoch>.loss.json`), and recovers what
   the bucket holds. A follower whose lease record cannot be read is never given
   up.
+- Unless the disk of the dead node itself gives the rows, as described above, a
+  recorded loss is final: the cells go on from what recovery found, and new
+  writes can get the same transaction numbers, row ids, or counters of the
+  application as the lost ones. A client that kept such a value can later find
+  other data under it. A follower that comes back after the loss was recorded
+  does not restore its rows. Its fragment GC, or its next log epoch with the
+  same leader session, moves their files to
+  `peerlog/<node>/<generation>/lost-e<epoch>/` in its data directory and logs
+  one error with the path. celld never deletes them there, and a disk that goes
+  with its pod takes them along. If the dead node already runs again under its
+  name, the files stay in `peerlog/<node>/<generation>/` without a log line.
+  Some of these rows can also be in the bucket.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
 - A restore applies a cell's rows as one unbroken chain. If no bundle and no
