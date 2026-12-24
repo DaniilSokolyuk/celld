@@ -133,6 +133,9 @@ The `tail` and `email` handlers are unavailable.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
+- An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the
+  object in memory without a limit, because its end would close the socket. Cloudflare
+  evicts the object after 70 to 140 idle seconds, and after 15 minutes.
 - An outbound Worker socket closes when its event and `waitUntil` work end. A
   socket returned in the response stays open.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A

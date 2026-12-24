@@ -4969,6 +4969,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         let at_mono_ms = celld::asyncrt::mono_ms();
         let _ = broken_tx.send(Message::RuntimeBroken { cell, at_mono_ms });
     }));
+    let background_tx = app.tx.clone();
+    celld::js::set_background_work(Box::new(move |work| {
+        let _ = background_tx.send(Message::BackgroundWork(work));
+    }));
     let (facet_tx, mut facet_rx) = mpsc::unbounded_channel();
     celld::js::set_facet_tx(facet_tx);
     {

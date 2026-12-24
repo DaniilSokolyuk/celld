@@ -557,6 +557,9 @@ struct Cell {
     swap_urgent: bool,
     /// Since when the instance is of no use (`Event::RuntimeBroken`).
     broken_mono_ms: Option<u64>,
+    /// The events whose work goes on after their answer, and until when each keeps the
+    /// cell from falling asleep (`Event::BackgroundWork`).
+    background: BTreeMap<u64, u64>,
     /// When the runtime started, and when a broken one was last replaced.
     started_mono_ms: u64,
     replaced_mono_ms: Option<u64>,
@@ -741,6 +744,7 @@ impl Default for Cell {
             swap_cancelled: false,
             swap_urgent: false,
             broken_mono_ms: None,
+            background: BTreeMap::new(),
             started_mono_ms: 0,
             replaced_mono_ms: None,
             queued_generation: None,
@@ -6061,6 +6065,25 @@ impl State {
         }
     }
 
+    fn background_work(&mut self, id: &str, event: u64, until_mono_ms: Option<u64>) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        match until_mono_ms {
+            Some(until)
+                if matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                ) =>
+            {
+                cell.background.insert(event, until);
+            }
+            _ => {
+                cell.background.remove(&event);
+            }
+        }
+    }
+
     fn in_condemned_heap(&self, cell: &Cell) -> bool {
         cell.isolate
             .is_some_and(|heap| self.condemned_heaps.contains(&heap))
@@ -6955,6 +6978,7 @@ impl State {
         let mut candidates: BinaryHeap<_> = self
             .shed_candidates_where(|cell| {
                 now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
+                    && cell.background.values().all(|until| *until <= now_mono_ms)
                     && cell
                         .eviction_refused_mono_ms
                         .is_none_or(|refused| now_mono_ms.saturating_sub(refused) >= idle_ms)
@@ -7831,6 +7855,11 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             &mut effects,
         ),
         Event::RuntimeBroken { cell, at_mono_ms } => state.runtime_broken(&cell, at_mono_ms),
+        Event::BackgroundWork {
+            cell,
+            event,
+            until_mono_ms,
+        } => state.background_work(&cell, event, until_mono_ms),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
         Event::EvictRequested {
             request,
@@ -7985,6 +8014,8 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
         Phase::Resident { .. } | Phase::EnsuringDurability { .. } | Phase::Cleaning { .. }
     ) {
         cell.broken_mono_ms = None;
+        // The work belonged to the runtime that is gone.
+        cell.background.clear();
     }
     match (
         phase_occupies_capacity(&cell.phase),

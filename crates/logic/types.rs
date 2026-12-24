@@ -822,6 +822,14 @@ pub enum Event {
         /// When. A report can arrive after the instance is gone.
         at_mono_ms: u64,
     },
+    /// Work of `event` goes on in the cell after its answer: a `waitUntil`, a timer, a
+    /// `fetch`. The cell does not fall asleep before `until_mono_ms`, and `None` ends
+    /// that. Only the idle time asks: pressure, a deployment and a stop do not wait.
+    BackgroundWork {
+        cell: CellId,
+        event: u64,
+        until_mono_ms: Option<u64>,
+    },
     /// The node adopted a new application generation. Every resident cell on
     /// an older generation moves to it at a safe point, or by force once
     /// `max_age_ms` has passed since this event. A resident cell whose class

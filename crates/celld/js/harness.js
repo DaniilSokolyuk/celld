@@ -1376,6 +1376,7 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
 // right now: for a timeout that is the same id, and for an interval it is a
 // fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
+const __wallNow = Date.now;
 const __clearTimer = (id) => {
   const armed = __timers.get(id);
   if (armed === undefined) return;
@@ -1394,9 +1395,10 @@ globalThis.setTimeout = (cb, ms, ...a) => {
 globalThis.setInterval = (cb, ms, ...a) => {
   const id = __timer_alloc();
   const delay = ms | 0;
+  const began = __wallNow();
   const arm = (armed) => {
     __timers.set(id, armed);
-    __op_timer(armed, delay).then(() => {
+    __op_timer(armed, delay, false, __wallNow() - began).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test

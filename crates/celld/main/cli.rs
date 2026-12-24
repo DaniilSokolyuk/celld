@@ -370,6 +370,10 @@ TUNING:
   CELLD_PLACEMENT_WEIGHT          Relative ownership share (default: the
                                   CPU count)
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (disabled unless set)
+  CELLD_PENDING_IO_HOLD_S         How long work after an answer (a timer, fetch or
+                                  waitUntil) keeps its object from the idle
+                                  eviction, from the start of each operation
+                                  (default: 900; 0: not at all)
   CELLD_RECOVERY_RETRY_MS         Dead-owner recovery retry backoff (default: 1000)
   CELLD_RECOVERY_RETRIES          Recovery retries before a request fails (default: 240)
   CELLD_FOLLOWER_GRACE_S          Longer wait for a silent follower of a dead node
