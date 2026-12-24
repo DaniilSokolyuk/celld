@@ -1427,3 +1427,6 @@ fn a_copy_that_changed_is_dropped_at_any_size() {
         }
     });
 }
+
+#[path = "short_sleep_database_tests.rs"]
+mod short_sleep_database_tests;
