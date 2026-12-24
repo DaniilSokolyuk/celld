@@ -42,6 +42,19 @@ export default {
       const { code, reason, wasClean } = await ended;
       return Response.json({ heard, last, code, reason, wasClean });
     }
+    if (url.pathname === "/echo" || url.pathname === "/left") {
+      const answer = await told(env, name).fetch(request.url, { headers: { Upgrade: "websocket" } });
+      const socket = answer.webSocket;
+      if (url.pathname === "/left") return new Response("nobody accepts it");
+      const heard = new Promise((resolve) => socket.addEventListener("message", (event) =>
+        resolve(typeof event.data === "string" ? event.data : event.data.byteLength)));
+      socket.accept();
+      const bytes = Number(url.searchParams.get("bytes"));
+      socket.send(bytes ? new Uint8Array(bytes) : "word");
+      const said = await heard;
+      socket.close(4001, "heard");
+      return new Response(said);
+    }
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     let heard = 0, last = "";
@@ -88,6 +101,9 @@ export class Room {
     if (request.headers.get("upgrade") === "websocket") {
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
+      server.addEventListener("message", (event) => server.send(event.data));
+      server.addEventListener("close", (event) =>
+        this.state.storage.put("told", [event.code, event.reason].join()));
       const count = Number(url.searchParams.get("count"));
       for (let i = 0; i < count; i++) server.send(String(i));
       if (count) server.close(4002, "all");
@@ -100,6 +116,10 @@ export class Room {
 "#;
 
 async fn node(root: &Path) -> (Child, String) {
+    named_node(root, "node", "300").await
+}
+
+async fn named_node(root: &Path, name: &str, budget_s: &str) -> (Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
         .current_dir(root)
         .args([
@@ -111,8 +131,9 @@ async fn node(root: &Path) -> (Child, String) {
         ])
         .env_clear()
         .env("CELLD_INTERNAL_DEV_STORE", root.join("objects.sqlite3"))
-        .env("CELLD_WATCH", root.join("node"))
-        .env("CELLD_NODE", "node")
+        .env("CELLD_WATCH", root.join(name))
+        .env("CELLD_NODE", name)
+        .env("CELLD_HANDLER_BUDGET_S", budget_s)
         .env("RUST_LOG", "warn")
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -259,8 +280,53 @@ async fn what_an_object_said() {
     let root = tempfile::tempdir().unwrap();
     deploy(root.path()).await;
     let (_node, address) = node(root.path()).await;
+    hears_the_object(&address, &[10, 3000, 0]).await;
+}
+
+/// Two nodes. The first one has the object of each name.
+async fn pair(root: &Path, names: &[&str], budget_s: &str) -> [(Child, String); 2] {
+    deploy(root).await;
+    let owner = named_node(root, "owner", budget_s).await;
+    for name in names {
+        let url = format!("http://{}/heard?n={name}", owner.1);
+        assert_eq!(reqwest::get(url).await.unwrap().status(), 200);
+    }
+    [owner, named_node(root, "caller", budget_s).await]
+}
+
+/// The same for the socket of an object on another node.
+#[test]
+fn a_worker_accepts_the_socket_of_an_object_on_another_node() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["talk0", "talk10", "talk200", "echo"];
+        let [(_owner, owner), (_caller, caller)] = pair(root.path(), &names, "300").await;
+        for (more, said) in [("", "word"), ("&bytes=3000000", "3000000")] {
+            let url = format!("http://{caller}/echo?n=echo{more}");
+            let reply = reqwest::get(url).await.unwrap().text().await.unwrap();
+            assert_eq!(reply, said);
+        }
+        assert_eq!(heard(&owner, "echo").await, "4001,heard");
+        hears_the_object(&caller, &[0, 10, 200]).await;
+    });
+}
+
+/// A Worker drops the response with the socket. The object on the other node hears the
+/// end of it when no handler that got the response can still run.
+#[test]
+fn a_socket_that_no_worker_accepts_does_not_stay() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let [(_owner, owner), (_caller, caller)] = pair(root.path(), &["left"], "2").await;
+        let url = format!("http://{caller}/left?n=left");
+        assert_eq!(reqwest::get(url).await.unwrap().status(), 200);
+        assert_eq!(heard(&owner, "left").await, "1006,");
+    });
+}
+
+async fn hears_the_object(address: &str, counts: &[usize]) {
     let mut failures = Vec::new();
-    for count in [10, 3000, 0] {
+    for &count in counts {
         let url = format!("http://{address}/talk?n=talk{count}&count={count}");
         let told = reqwest::get(url).await.unwrap().text().await.unwrap();
         let (last, code, reason) = match count {

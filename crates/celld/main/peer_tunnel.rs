@@ -909,18 +909,33 @@ pub(crate) async fn rpc(
 
 /// The owner half of a tunneled WebSocket 101, parked until the caller's own
 /// client socket finishes upgrading.
-static TUNNEL_UPGRADES: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<u64, hyper::upgrade::OnUpgrade>>,
-> = std::sync::OnceLock::new();
+static TUNNEL_UPGRADES: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, ParkedUpgrade>>> =
+    std::sync::OnceLock::new();
 static NEXT_TUNNEL_UPGRADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+struct ParkedUpgrade {
+    upgrade: hyper::upgrade::OnUpgrade,
+    /// Ends the wait of [`park_upgrade`] when it drops.
+    _claimed: tokio::sync::oneshot::Sender<()>,
+}
+
+/// A Worker can drop the response with the socket, and nothing tells the host. The
+/// tunnel then closes when no handler that got the response can still run.
 pub(crate) fn park_upgrade(upgrade: hyper::upgrade::OnUpgrade) -> u64 {
+    let (_claimed, claimed) = tokio::sync::oneshot::channel();
+    let parked = ParkedUpgrade { upgrade, _claimed };
     let id = NEXT_TUNNEL_UPGRADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TUNNEL_UPGRADES
         .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .insert(id, upgrade);
+        .insert(id, parked);
+    tokio::spawn(async move {
+        let budget = celld::js::handler_budget();
+        if tokio::time::timeout(budget, claimed).await.is_err() {
+            drop(remove_upgrade(id));
+        }
+    });
     id
 }
 
@@ -930,6 +945,7 @@ fn remove_upgrade(parked: u64) -> Option<hyper::upgrade::OnUpgrade> {
         .lock()
         .unwrap()
         .remove(&parked)
+        .map(|parked| parked.upgrade)
 }
 
 /// Own one parked upgrade after its numeric id returns from JavaScript.
@@ -950,6 +966,15 @@ pub(crate) fn claim_upgrade(parked: u64) -> anyhow::Result<TunnelUpgradeClaim> {
 impl TunnelUpgradeClaim {
     fn into_upgrade(self) -> hyper::upgrade::OnUpgrade {
         self.upgrade
+    }
+
+    /// The end of a client, for a Worker that keeps the socket.
+    pub(crate) async fn into_socket(
+        self,
+    ) -> anyhow::Result<fastwebsockets::WebSocket<TokioIo<hyper::upgrade::Upgraded>>> {
+        let stream = TokioIo::new(self.upgrade.await?);
+        let role = fastwebsockets::Role::Client;
+        Ok(fastwebsockets::WebSocket::after_handshake(stream, role))
     }
 }
 
