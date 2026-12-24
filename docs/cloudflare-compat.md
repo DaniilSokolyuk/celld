@@ -115,6 +115,13 @@ The `tail` and `email` handlers are unavailable.
 
 - A `fetch()` waits 120 seconds (`CELLD_FETCH_TIMEOUT_S`) for the response, and as
   long for each next part of its body. A body that goes on has no limit.
+  A request body that still goes out, or whose stream gives nothing for a while,
+  does not count as silence.
+- A `fetch()` sends a stream as it is read. A Durable Object, a service binding,
+  a facet, and a loaded Worker get the body of a request, of a `fetch()` response,
+  or of an R2 object that way too, but any other stream is first collected in memory.
+- `fetch()` follows a 301 or a 302 with a stream as the body, and drops the body.
+  Cloudflare rejects as for a 307, because it cannot send the stream again.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
