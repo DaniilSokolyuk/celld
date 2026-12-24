@@ -1739,6 +1739,10 @@ async fn request_payload(
 /// operations that read it in parts. The host also streams a body that
 /// declares no length, because the host cannot know the size of that body.
 const INGRESS_STREAM_THRESHOLD: u64 = 1 << 20;
+/// What the connection of a client reads ahead. Hyper lets this grow to 400 KiB with
+/// the bodies that come, and it stays while the request is in work: 256 clients that
+/// sent 64 KiB each held 40 MiB. The headers of a request must fit too.
+const CLIENT_BUFFER_BYTES: usize = 64 << 10;
 /// Peer fetches and RPC calls can carry the same application data as public
 /// ingress. The frame needs room for its bounded metadata in addition to the
 /// application body.
@@ -2519,7 +2523,42 @@ mod peer_tunnel;
 mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};
 
+/// Wait for room for the body of a public request, before any of it is read, and
+/// then answer it. A node that stops refuses a request that still waits, as one
+/// that comes then.
 async fn handle_ingress(
+    request: Request<Incoming>,
+    app: AppHandle,
+    connection: ConnectionWorkerRequests,
+) -> HttpReply {
+    let bytes = match request.body().size_hint().exact() {
+        Some(length) if length < INGRESS_STREAM_THRESHOLD => length,
+        _ => celld::body_budget::STREAM_BYTES,
+    };
+    let bodies = app.request_bodies.clone();
+    let room = bodies.room(bytes);
+    tokio::pin!(room);
+    let room = loop {
+        let look = std::time::Duration::from_millis(250);
+        match tokio::time::timeout(look, &mut room).await {
+            Ok(room) => break room,
+            Err(_) if app.is_draining() => return draining_response(),
+            Err(_) => {}
+        }
+    };
+    let answer = answer_ingress(request, app, connection);
+    if room.is_none() {
+        return answer.await;
+    }
+    tokio::pin!(answer);
+    if let Ok(answer) = tokio::time::timeout(celld::body_budget::HOLD, &mut answer).await {
+        return answer;
+    }
+    drop(room);
+    answer.await
+}
+
+async fn answer_ingress(
     request: Request<Incoming>,
     app: AppHandle,
     connection: ConnectionWorkerRequests,
@@ -3031,6 +3070,22 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
     }
 }
 
+fn draining_response() -> HttpReply {
+    let mut refused = response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{\"ok\":false,\"draining\":true}",
+    );
+    refused.headers_mut().insert(
+        hyper::header::RETRY_AFTER,
+        hyper::header::HeaderValue::from_static("1"),
+    );
+    refused.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    refused
+}
+
 async fn handle_public(
     request: Request<Incoming>,
     app: AppHandle,
@@ -3042,19 +3097,7 @@ async fn handle_public(
         None
     } else {
         let Some(admission) = app.admit_public() else {
-            let mut refused = response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{\"ok\":false,\"draining\":true}",
-            );
-            refused.headers_mut().insert(
-                hyper::header::RETRY_AFTER,
-                hyper::header::HeaderValue::from_static("1"),
-            );
-            refused.headers_mut().insert(
-                hyper::header::CONNECTION,
-                hyper::header::HeaderValue::from_static("close"),
-            );
-            return Ok(refused);
+            return Ok(draining_response());
         };
         Some(admission)
     };
@@ -3593,7 +3636,11 @@ fn serve_http_connection(
                     }
                 }
             });
-            let connection = http1::Builder::new()
+            let mut builder = http1::Builder::new();
+            if matches!(surface, HttpSurface::Public) {
+                builder.max_buf_size(CLIENT_BUFFER_BYTES);
+            }
+            let connection = builder
                 // Reclaim a connection that never sends a complete request
                 // head. The timeout also bounds an idle keep-alive waiting
                 // for its next request.
@@ -4596,6 +4643,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
         )?,
         max_request_body_bytes,
+        request_bodies: Arc::new(celld::body_budget::BodyBudget::from_environment()?),
         operation_deadline_ms: celld::actor::operation_deadline_ms()?,
         follower: follower.clone(),
     };

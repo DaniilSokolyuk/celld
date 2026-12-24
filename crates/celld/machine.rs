@@ -273,6 +273,12 @@ pub(crate) fn recovery_window_bytes() -> u64 {
     (shed_bytes().unwrap_or(1 << 30) / 16).max(8 << 20)
 }
 
+/// What the bodies of the public requests in work may hold together. Each of them
+/// is copied several times: 4 MiB in a container of 256 MiB.
+pub(crate) fn request_body_bytes() -> u64 {
+    (shed_bytes().unwrap_or(1 << 30) / 48).max(1 << 20)
+}
+
 /// The memory at which this node begins to shed cells.
 fn shed_bytes() -> Option<u64> {
     let total = total_memory_bytes();

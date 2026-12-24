@@ -1405,6 +1405,8 @@ pub struct AppHandle {
     /// Object ingress. The same value must govern both entry points because a
     /// caller can choose either route for an ordinary Durable Object.
     pub max_request_body_bytes: usize,
+    /// What the bodies of all public requests in work may hold.
+    pub request_bodies: Arc<crate::body_budget::BodyBudget>,
     /// The complete retry budget for a contradicted remote ownership
     /// generation. This is the same operation deadline that bounds the
     /// decision core, so a shell retry cannot outlive its core operation.
