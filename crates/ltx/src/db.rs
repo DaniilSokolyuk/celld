@@ -313,6 +313,12 @@ pub struct Db {
     /// We track a flag rather than holding a borrowing `rusqlite::Transaction`.
     read_lock_held: bool,
 
+    /// A checkpoint could not take the read lock again, and no capture since has every
+    /// commit of that time. Another connection can have moved the WAL into the
+    /// database then and begun it anew. So a WAL with another header than the last
+    /// capture saw leads to a copy of every page.
+    unproved_gap: bool,
+
     /// The last `sync` call's per-phase wall time. Telemetry only: the
     /// closed-book capture ledger reads it; nothing branches on it.
     last_sync_timing: SyncTiming,
@@ -514,6 +520,7 @@ impl Db {
             rtx_conn,
             page_size: 0,
             read_lock_held: false,
+            unproved_gap: false,
             last_sync_timing: SyncTiming::default(),
             min_checkpoint_page_n: Self::DEFAULT_MIN_CHECKPOINT_PAGE_N,
             truncate_page_n: Self::DEFAULT_TRUNCATE_PAGE_N,
@@ -1120,6 +1127,12 @@ impl Db {
         let schema_done = crate::host::telemetry_us();
         self.last_sync_timing.schema_check_us = schema_done.saturating_sub(phase);
 
+        // A checkpoint could not take it again.
+        if !self.read_lock_held {
+            self.unproved_gap = true;
+            self.acquire_read_lock()?;
+        }
+
         // Ensure the WAL has at least one frame (db.go:1017-1020).
         self.ensure_wal_exists()?;
         self.last_sync_timing.wal_exists_us =
@@ -1238,7 +1251,7 @@ impl Db {
             // If we previously synced to the exact WAL end, this truncation is an
             // expected checkpoint: reset to the header and continue incrementally
             // rather than snapshotting (issue #927, db.go:1335-1355).
-            if self.synced_to_wal_end {
+            if self.synced_to_wal_end && !self.unproved_gap {
                 self.synced_to_wal_end = false;
 
                 let wal_hdr = self.wal_header_bytes()?;
@@ -1320,6 +1333,10 @@ impl Db {
             info.salt1 = salt1;
             info.salt2 = salt2;
 
+            if self.unproved_gap {
+                info.reason = "wal restarted while the read lock was away".to_string();
+                return Ok(info);
+            }
             let detected =
                 self.detect_full_checkpoint(&[(salt1, salt2), (hdr.wal_salt1, hdr.wal_salt2)])?;
             if detected {
@@ -1419,6 +1436,9 @@ impl Db {
     fn sync_inner(&mut self, mut info: SyncInfo) -> Result<bool> {
         for _ in 0..CAPTURE_ATTEMPTS {
             if let Some(written) = self.capture(&mut info)? {
+                // With the lock held, what comes now stays in the WAL until a capture
+                // has it.
+                self.unproved_gap &= !self.read_lock_held;
                 return Ok(written);
             }
             info.offset = WAL_HEADER_SIZE as i64;
@@ -1919,41 +1939,36 @@ impl Db {
 
     /// Seals and runs a passive checkpoint while holding SQLite's writer lock.
     ///
-    /// The long-lived read transaction uses `rtx_conn`, so this method releases
-    /// that read lock and temporarily reuses the same connection for the writer
-    /// barrier. The checkpoint itself runs through `conn`, as SQLite does not
-    /// permit a checkpoint on the connection that owns the write transaction.
+    /// The writer barrier is on `conn`, and the read lock stays until the barrier is
+    /// there and the WAL is sealed. Without it another connection can commit, move the
+    /// whole WAL into the database and begin it anew. When the barrier then does not
+    /// come, because the object has the lock for longer than the busy timeout, nothing
+    /// tells of the pages that were in the old WAL. Litestream has this order too
+    /// (`checkpointWithExecutor`, db.go). The checkpoint runs through `rtx_conn`, as
+    /// SQLite does not permit it on the connection that owns the write transaction.
     fn exec_passive_checkpoint_with_barrier(
         &mut self,
         pre_checkpoint_header: [u8; WAL_HEADER_SIZE],
         hook: Option<Box<dyn FnOnce() + Send>>,
-        unlocked_hook: Option<Box<dyn FnOnce() + Send>>,
+        before_the_barrier: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<CheckpointPragma> {
-        self.release_read_lock()?;
-        if let Some(hook) = unlocked_hook {
+        if let Some(hook) = before_the_barrier {
             hook();
         }
 
         let result = (|| -> Result<CheckpointPragma> {
-            self.rtx_conn
+            self.conn
                 .prepare_cached("BEGIN")
                 .and_then(|mut statement| statement.execute([]))
                 .map_err(sql_err)?;
-            self.rtx_conn
+            self.conn
                 .prepare_cached("INSERT INTO _litestream_lock (id) VALUES (1)")
                 .and_then(|mut statement| statement.execute([]))
                 .map_err(sql_err)?;
 
-            // Writers can cross their own autocheckpoint threshold after the
-            // read lock is released but before this barrier wins SQLite's
-            // writer lock. A changed WAL header means some of those commits
-            // can already live only in the database file. The normal
-            // synced-to-end shortcut cannot distinguish that race from our own
-            // completed checkpoint, so an incremental LTX can omit the
-            // checkpointed pages and produce a malformed restore. Seal the
-            // complete boundary while the writer lock makes the database file
-            // and the new WAL tail a stable pair. The cost is one database-size
-            // LTX file only when another checkpoint wins this narrow gap.
+            // The WAL can start over under a read lock that was taken when every frame
+            // was in the database. A complete image is right in every case, and this
+            // one is rare.
             let barrier_header = self.wal_header_bytes()?;
             if barrier_header != pre_checkpoint_header {
                 let info = SyncInfo {
@@ -1974,21 +1989,20 @@ impl Db {
             if let Some(hook) = hook {
                 hook();
             }
-            self.run_checkpoint_pragma(CheckpointMode::Passive)
+            // Nobody commits until the barrier goes, and the read lock is back by then.
+            self.release_read_lock()?;
+            let pragma = Self::checkpoint_pragma_on(&self.rtx_conn, CheckpointMode::Passive);
+            let reacquired = self.acquire_read_lock();
+            let pragma = pragma?;
+            reacquired?;
+            Ok(pragma)
         })();
 
-        // Release the writer barrier before restoring the long-lived read lock.
         // Preserve the operation error if both the operation and cleanup fail.
-        let rollback_result = rollback(&self.rtx_conn);
-        let reacquire_result = self.acquire_read_lock();
-        match result {
-            Err(error) => Err(error),
-            Ok(pragma) => {
-                rollback_result?;
-                reacquire_result?;
-                Ok(pragma)
-            }
-        }
+        let rollback_result = rollback(&self.conn);
+        let pragma = result?;
+        rollback_result?;
+        Ok(pragma)
     }
 
     /// Releases the read lock, runs `PRAGMA wal_checkpoint(<mode>)`, and
@@ -2016,9 +2030,12 @@ impl Db {
 
     /// Runs the raw `PRAGMA wal_checkpoint(<mode>)` and reads its 3-int result.
     fn run_checkpoint_pragma(&self, mode: CheckpointMode) -> Result<CheckpointPragma> {
+        Self::checkpoint_pragma_on(&self.conn, mode)
+    }
+
+    fn checkpoint_pragma_on(conn: &Connection, mode: CheckpointMode) -> Result<CheckpointPragma> {
         let sql = format!("PRAGMA wal_checkpoint({mode})");
-        self.conn
-            .prepare_cached(&sql)
+        conn.prepare_cached(&sql)
             .map_err(sql_err)?
             .query_row([], |row| {
                 Ok(CheckpointPragma {
