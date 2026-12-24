@@ -1287,3 +1287,19 @@ fn a_paged_database_that_shrank_stays_small() {
 
 #[path = "sleep_tests.rs"]
 mod sleep_tests;
+
+/// A limit of paging that is too low makes a request wait for thousands of single
+/// pages, and one that is too high makes the first request wait for minutes.
+#[test]
+fn a_database_of_a_few_hundred_megabytes_is_downloaded_whole() {
+    let config = LtxConfig::from_lookup(|_| Ok(None));
+    assert_eq!(config.paged_min_bytes, 512 << 20);
+}
+
+#[test]
+fn a_clone_leaves_the_disk_room() {
+    let mib = |count: u64| count << 20;
+    assert!(clone_fits(mib(1024), mib(500), mib(32)));
+    assert!(!clone_fits(mib(580), mib(500), mib(32)));
+    assert!(!clone_fits(u64::MAX - 1, u64::MAX, 1));
+}
