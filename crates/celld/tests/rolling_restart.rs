@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use celld::{deploy, ws_client};
 use fastwebsockets::Frame;
+use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
@@ -3340,6 +3341,67 @@ fn a_stop_finds_a_pod_that_is_younger_than_the_shared_sample() {
             let reply = reply.await.unwrap();
             assert_eq!(reply, (200, format!("v{value}")), "{log}");
             next.assert_rows(value, &format!("v{value}")).await;
+        }
+    });
+}
+
+/// A pod has handed its objects over and closes its log. Another one that still has the
+/// old routes calls it until the exit. Nothing runs there any more, so no client may
+/// hear that it is not known.
+#[test]
+fn calls_with_an_old_route_cross_the_exit_of_a_pod() {
+    run(async {
+        const CELLS: usize = 480;
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "40000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller, _next) = tokio::join!(start("owner"), start("caller"), start("next"));
+        let each = |node: &Node| {
+            let (client, address) = (node.client.clone(), node.address.clone());
+            futures_util::stream::iter(0..CELLS)
+                .map(move |cell| {
+                    let sent = client.get(format!("http://{address}/{cell}")).send();
+                    async move { assert_eq!(sent.await.unwrap().status(), 200) }
+                })
+                .buffer_unordered(16)
+                .collect::<Vec<_>>()
+        };
+        each(&owner).await;
+        each(&caller).await;
+        let released = async {
+            owner.wait_for("drain_token_released").await;
+            let calls = futures_util::stream::iter(0..CELLS).map(|cell| {
+                let url = format!("http://{}/{cell}?put=a", caller.address);
+                let sent = caller.client.get(url).send();
+                async move {
+                    let reply = sent.await.unwrap();
+                    let status = reply.status().as_u16();
+                    (cell, status, reply.text().await.unwrap())
+                }
+            });
+            calls.buffer_unordered(8).collect::<Vec<_>>().await
+        };
+        let pid = owner.child.id().unwrap().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(kill.unwrap().success());
+        let replies = released.await;
+        let log = owner.stop().await;
+        let wrong: Vec<_> = replies
+            .iter()
+            .filter(|(_, status, _)| *status != 200)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} of {CELLS}: {:?}\n{log}",
+            wrong.len(),
+            wrong[0]
+        );
+        for (cell, _, rows) in replies {
+            assert_eq!(rows, "a", "cell {cell}");
         }
     });
 }
