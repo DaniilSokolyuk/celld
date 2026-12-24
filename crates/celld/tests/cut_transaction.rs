@@ -98,11 +98,12 @@ async fn check(dev: &Dev, place: &str, kind: &str) -> Option<String> {
     let get = async |action: &str| dev.get(&format!("{base}/{action}")).await;
     let before = get("me").await;
     let cut = get(kind).await;
-    if ["budget", "resumed"].contains(&kind) {
-        // The caller can hear of the budget before the object does.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut put = get("put").await;
+    // The caller can hear of the budget before the object does. The object refuses
+    // then what waits behind the block that is cut.
+    while put.1.contains("critical section ended without releasing") {
+        put = get("put").await;
     }
-    let put = get("put").await;
     let transaction = get("transaction").await;
     let resumed = match kind {
         "resumed" => get("resume").await.1,
