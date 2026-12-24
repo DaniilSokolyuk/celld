@@ -15,7 +15,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -251,11 +251,11 @@ impl AssetResolver {
         };
         let mut selected = None;
         for rule in &self.inner.redirect_rules {
-            let Some(captures) = rule.pattern.matches(host, &path) else {
+            let Some(mut captures) = rule.pattern.matches(host, &path) else {
                 continue;
             };
-            let destination = substitute(&rule.destination, &captures);
             if rule.status == 200 {
+                let destination = redirect_target(&rule.destination, &captures);
                 let boundary = destination.find(['?', '#']).unwrap_or(destination.len());
                 let destination_path = &destination[..boundary];
                 if !destination_path.starts_with('/') {
@@ -265,6 +265,10 @@ impl AssetResolver {
             } else {
                 let status = StatusCode::from_u16(rule.status)
                     .context("invalid static asset redirect status")?;
+                for value in captures.values_mut() {
+                    *value = utf8_percent_encode(value, CAPTURE).to_string();
+                }
+                let destination = redirect_target(&rule.destination, &captures);
                 return Ok(Some(
                     Response::builder()
                         .status(status)
@@ -817,7 +821,7 @@ fn compile_rule_component(value: &str, delimiter: char) -> anyhow::Result<regex:
             if !captures.insert("splat".to_string()) {
                 return Err(anyhow!("asset rules may contain only one splat"));
             }
-            expression.push_str("(?P<splat>.*)");
+            expression.push_str("(?P<splat>(?s:.*))");
             continue;
         }
         if character == ':'
@@ -857,6 +861,47 @@ fn collect_captures(
             values.insert(name.to_string(), value.as_str().to_string());
         }
     }
+}
+
+/// What a part of a decoded path does not have as it is in a URL.
+const CAPTURE: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+/// The target of a redirect rule. Two slashes at the begin of a URL are followed
+/// by a host, and the visitor chooses what the rule captures. So slashes that come
+/// together become one, unless the rule itself names another site. This is what
+/// `normalizeRedirectTarget` of Cloudflare's asset Worker does.
+fn redirect_target(template: &str, captures: &HashMap<String, String>) -> String {
+    let target = substitute(template, captures);
+    let names_a_host = match template.strip_prefix("//") {
+        Some(host) => !host.starts_with(['/', '\\']),
+        None => !template.starts_with('/'),
+    };
+    if names_a_host {
+        return target;
+    }
+    let (path, rest) = target.split_at(target.find(['?', '#']).unwrap_or(target.len()));
+    let mut result = String::with_capacity(target.len());
+    for character in path.chars() {
+        let slash = matches!(character, '/' | '\\');
+        if !slash {
+            result.push(character);
+        } else if !result.ends_with('/') {
+            result.push('/');
+        }
+    }
+    result.push_str(rest);
+    result
 }
 
 fn substitute(template: &str, captures: &HashMap<String, String>) -> String {

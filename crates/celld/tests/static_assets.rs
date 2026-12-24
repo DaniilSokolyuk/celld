@@ -48,7 +48,11 @@ fn start(html_handling: &str) -> (Node, u16, tempfile::TempDir) {
         ("public/both/index.html", "the directory both"),
         ("public/404.html", "nothing here"),
         ("public/_headers", "/docs/\n  X-Page: docs\n"),
-        ("public/_redirects", "/old/ /docs/ 301\n"),
+        (
+            "public/_redirects",
+            "/old/ /docs/ 301\n/go/* /:splat\n/was* /:splat\n/two/:a/:b /:a/:b?of=:b\n\
+             /away/* https://example.com/:splat\n/at* //example.com/:splat\n/page* /:splat 200\n",
+        ),
     ] {
         let path = project.path().join(file);
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("create a directory");
@@ -155,4 +159,42 @@ fn a_page_without_an_address_keeps_its_name() {
     assert_eq!(answer(port, "/both"), page("the page both"));
     assert_eq!(answer(port, "/both/index.html"), page("the directory both"));
     assert_eq!(answer(port, "/both/"), moved("/both"));
+}
+
+/// A browser drops a tab from a URL and takes two slashes at the begin for a host.
+/// So a part of the path that a rule puts into its target must stay a part of a path.
+#[test]
+fn a_rule_does_not_send_a_visitor_to_another_site() {
+    let (_node, port, _project) = start("auto-trailing-slash");
+    let to = |path: &str| {
+        let (status, location, _) = answer(port, path);
+        assert_eq!(status, "302", "{path}");
+        location
+    };
+    let site = url::Url::parse("http://site.example/").expect("a URL");
+    for path in [
+        "/go/%09/evil.example",
+        "/go/%09%09/evil.example",
+        "/go/%0A/evil.example",
+        "/go/%0D/evil.example",
+        "/was/evil.example",
+        "/was/%09/evil.example",
+        "/two/%09/evil.example",
+    ] {
+        let location = to(path);
+        let target = site.join(&location).expect("a target");
+        assert_eq!(target.host_str(), site.host_str(), "{path} -> {location:?}");
+    }
+    assert_eq!(to("/was/evil.example"), "/evil.example");
+    // What a character means in a URL does not change on the way.
+    assert_eq!(
+        to("/go/a/b%3Fc%23d%25e%20%C5%99"),
+        "/a/b%3Fc%23d%25e%20%C5%99"
+    );
+    assert_eq!(to("/two/a/b"), "/a/b?of=b");
+    // The site of the rule stays, and its slashes too.
+    assert_eq!(to("/away/a%09b"), "https://example.com/a%09b");
+    assert_eq!(to("/at/a"), "//example.com//a");
+    let page = ("200".to_string(), String::new(), "about".to_string());
+    assert_eq!(answer(port, "/page/about"), page);
 }
