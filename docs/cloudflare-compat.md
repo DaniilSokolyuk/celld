@@ -83,6 +83,13 @@ An unsupported feature that does not cause an error is a defect.
 - A `DurableObjectRoutingError` has `retryable` set to `true`, also when the
   connection to the owner broke before the answer. That call may have run, and
   the message says so. Retry only what can run twice.
+- The stop of a node cuts the calls that have not ended by then. The error of such a
+  call to a Durable Object has `retryable` and `durableObjectReset` set to `true`, as
+  for an object that Cloudflare resets. The call has run in part.
+- An answer that the application did not write has the header `x-celld-error`. Its
+  value is `worker` when the application failed, and `stopped` when the stop of a node
+  cut the request. A proxy can send a request that only reads again after `stopped`.
+  celld removes this header from an answer of the application.
 
 ### [Bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/)
 

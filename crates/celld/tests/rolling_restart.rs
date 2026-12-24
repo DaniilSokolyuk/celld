@@ -58,6 +58,17 @@ export default {
       ctx.waitUntil(stub.fetch(request).catch(() => {}));
       return new Response("sent");
     }
+    if (url.searchParams.has("hold")) await new Promise(() => setTimeout(() => {}, 1e6));
+    const caught = url.searchParams.get("caught");
+    if (caught) {
+      const value = url.searchParams.get("put");
+      const call = url.searchParams.has("named") ? stub.add(value, true) : stub.fetch(request);
+      const error = await call.then(() => null, (error) => error);
+      if (caught === "again") throw error;
+      if (caught === "copy") throw new Error(error.message);
+      const said = [error.message, error.retryable, error.durableObjectReset];
+      return Response.json(said, { status: 500, headers: { "x-celld-error": "stopped" } });
+    }
     if (url.searchParams.has("headers")) {
       const answer = await stub.fetch(request);
       return new Response([...answer.headers.keys()].join());
@@ -3403,5 +3414,109 @@ fn calls_with_an_old_route_cross_the_exit_of_a_pod() {
         for (cell, _, rows) in replies {
             assert_eq!(rows, "a", "cell {cell}");
         }
+    });
+}
+
+/// A proxy before the nodes can tell an answer that a stop has cut from the failure of
+/// an application, and only celld can say so: not an application that caught the error
+/// and answered itself, or that threw the same words.
+#[test]
+fn an_answer_that_a_stop_has_cut_says_so() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "16000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        let ways = [
+            ("GET", "stay", Some("stopped")),
+            ("HEAD", "stay", Some("stopped")),
+            ("UPGRADE", "stay", Some("stopped")),
+            ("GET", "caught=again", Some("stopped")),
+            ("GET", "caught=again&named", Some("stopped")),
+            ("GET", "caught=copy", Some("worker")),
+            ("GET", "caught=answer", None),
+            ("GET", "caught=answer&named", None),
+        ];
+        // The object is on the node that stops, and the Worker on this one or the other.
+        let mut calls = Vec::new();
+        for (side, node) in [("owner", &owner), ("caller", &caller)] {
+            for (method, way, mark) in ways {
+                let cell = calls.len();
+                assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+                calls.push((
+                    side,
+                    node,
+                    method,
+                    format!("/{cell}?put=a&stay&{way}"),
+                    mark,
+                ));
+            }
+        }
+        let cells = calls.len();
+        for method in ["GET", "HEAD", "UPGRADE"] {
+            calls.push(("owner", &owner, method, "/0?hold".into(), Some("stopped")));
+        }
+        let calls: Vec<_> = calls
+            .into_iter()
+            .map(|(side, node, method, path, mark)| {
+                let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+                               Sec-WebSocket-Version: 13\r\n\
+                               Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+                let (verb, more) = match method {
+                    "UPGRADE" => ("GET", upgrade),
+                    verb => (verb, ""),
+                };
+                let request = format!("{verb} {path} HTTP/1.1\r\nHost: h\r\n{more}\r\n");
+                let address = node.address.clone();
+                let reply = tokio::spawn(async move {
+                    let mut socket = TcpStream::connect(&address).await.unwrap();
+                    socket.write_all(request.as_bytes()).await.unwrap();
+                    let mut reply = Vec::new();
+                    let mut some = [0; 4096];
+                    // The head, and the body that comes with it.
+                    while !reply.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match socket.read(&mut some).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => reply.extend(&some[..read]),
+                        }
+                    }
+                    let rest = Duration::from_millis(500);
+                    while let Ok(Ok(read @ 1..)) =
+                        tokio::time::timeout(rest, socket.read(&mut some)).await
+                    {
+                        reply.extend(&some[..read]);
+                    }
+                    String::from_utf8_lossy(&reply).into_owned()
+                });
+                (format!("{side} {method} {path}"), mark, reply)
+            })
+            .collect();
+        for cell in 0..cells {
+            owner.assert_rows_within(cell, "a").await;
+        }
+        let log = owner.stop().await;
+        let mut wrong = Vec::new();
+        for (call, mark, reply) in calls {
+            let reply = reply.await.unwrap();
+            let seen = reply
+                .lines()
+                .find_map(|line| line.strip_prefix("x-celld-error: "));
+            let mut right = reply.starts_with("HTTP/1.1 500") && seen == mark;
+            if call.contains("GET") && !call.contains("hold") {
+                right &= reply.contains("the call ran and did not finish");
+            }
+            if call.contains("caught=answer") {
+                // As on Cloudflare, for the code that called the object.
+                right &= reply.contains(",true,true]");
+            }
+            if !right {
+                wrong.push(format!("{call}: wanted {mark:?}\n{reply}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}\n{log}", wrong.join("\n\n"));
     });
 }

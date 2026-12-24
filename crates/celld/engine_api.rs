@@ -240,6 +240,51 @@ impl std::fmt::Display for CellOverloaded {
 
 impl std::error::Error for CellOverloaded {}
 
+/// The stop of a node ended a call before its handler did. The text is what the caller
+/// reads.
+///
+/// The type is lost where a call goes back into JavaScript, which gets a string. A mark
+/// before that string takes its place ([`call_error`]), and the error that JavaScript
+/// gets has a private one, which the application cannot see or set. A handler that
+/// lets that error through has the type again.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CutByStop(pub String);
+
+impl std::fmt::Display for CutByStop {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CutByStop {}
+
+#[doc(hidden)]
+pub fn cut_by_stop(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<CutByStop>()
+            || (cause.downcast_ref::<FailedInTurn>())
+                .is_some_and(|failed| cut_by_stop(&failed.source))
+    })
+}
+
+const CUT_BY_STOP_MARK: &str = "\0celld-cut-by-stop\0";
+
+/// The text of a failed call on its way into JavaScript.
+pub(crate) fn call_error(error: &anyhow::Error) -> String {
+    let text = error.to_string();
+    match cut_by_stop(error) {
+        true => format!("{CUT_BY_STOP_MARK}{text}"),
+        // Nobody else sets the mark.
+        false => text.trim_start_matches(CUT_BY_STOP_MARK).to_string(),
+    }
+}
+
+/// The text of [`call_error`] without its mark, if it has one.
+pub(crate) fn text_of_a_cut(error: &str) -> Option<&str> {
+    error.strip_prefix(CUT_BY_STOP_MARK)
+}
+
 /// Per-worker compatibility switches, derived from the manifest's
 /// compatibility date and flags (Workerd compatibility-date.capnp). `Default`
 /// is every switch off; production derives real values in `main`.
@@ -352,9 +397,8 @@ impl std::error::Error for FailedInTurn {
         // chain continues below it rather than repeating it. The wrapped
         // error's own type is therefore not in the chain: a `downcast_ref`
         // for it, or a `chain()` walk that looks for it, sees this wrapper
-        // instead. Every error that reaches `fail_in_turn_error` today is a
-        // plain message, so nothing looks; a typed handler failure would have
-        // to be matched through `failed_write_position` and its text.
+        // instead. The one typed failure that reaches `fail_in_turn_error` is
+        // [`CutByStop`], and `cut_by_stop` looks inside this wrapper.
         let source: &(dyn std::error::Error + 'static) = self.source.as_ref();
         source.source()
     }

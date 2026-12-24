@@ -74,6 +74,7 @@ pub use crate::engine_api::WorkflowBinding;
 pub use crate::engine_api::WsTarget;
 pub(crate) use crate::engine_api::BARE_NODE_BUILTINS;
 pub use crate::engine_api::CELL_OVERLOAD_ERROR_MARKER;
+pub use crate::engine_api::{cut_by_stop, CutByStop};
 #[cfg(celld_internal_tests)]
 pub use crate::host_channels::install_outbound_ws_connector_for_test;
 pub(crate) use crate::host_channels::outbound_ws_tx;
@@ -1462,11 +1463,42 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             r.resolve(tc, v);
         }
         Err(e) => {
-            let s = v8::String::new(tc, &e).unwrap();
+            let cut = crate::engine_api::text_of_a_cut(&e);
+            let s = v8::String::new(tc, cut.unwrap_or(&e)).unwrap();
             let ex = v8::Exception::error(tc, s);
+            if cut.is_some() {
+                mark_cut_by_stop(tc, ex);
+            }
             r.reject(tc, ex);
         }
     }
+}
+
+fn cut_by_stop_key<'s>(tc: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(tc, "celldCutByStop").unwrap();
+    v8::Private::for_api(tc, Some(name))
+}
+
+/// Tell the application what workerd says of an object that was reset under a call:
+/// the call can have run, and another one can succeed. The private mark is for celld,
+/// if the application lets the error through.
+fn mark_cut_by_stop(tc: &mut v8::PinScope, error: v8::Local<v8::Value>) {
+    let Some(error) = error.to_object(tc) else {
+        return;
+    };
+    let yes = v8::Boolean::new(tc, true).into();
+    for name in ["retryable", "durableObjectReset"] {
+        let name = v8::String::new(tc, name).unwrap();
+        error.set(tc, name.into(), yes);
+    }
+    let key = cut_by_stop_key(tc);
+    error.set_private(tc, key, yes);
+}
+
+fn is_cut_by_stop(tc: &mut v8::PinScope, error: v8::Local<v8::Value>) -> bool {
+    let key = cut_by_stop_key(tc);
+    let error: Result<v8::Local<v8::Object>, _> = error.try_into();
+    error.is_ok_and(|error| error.has_private(tc, key).unwrap_or(false))
 }
 
 /// Move `bytes` into a `Uint8Array` without copying.
@@ -5811,10 +5843,11 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     }
     drop(guard);
     entry.fail_cancelled(match shutdown {
-        true => anyhow!(
+        true => anyhow::Error::new(crate::engine_api::CutByStop(
             "the node stops the object; the call ran and did not finish, and what it wrote \
              can be kept"
-        ),
+                .into(),
+        )),
         false => anyhow!("The client has disconnected"),
     });
     if shutdown {
@@ -5863,7 +5896,12 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
             }
             v8::PromiseState::Rejected => {
                 let guard = CurrentGuard::enter(entry.context.clone());
-                let reason = reject_reason(tc, promise);
+                let reason = format!("rejected: {}", reject_reason(tc, promise));
+                let error = promise.result(tc);
+                let error = match is_cut_by_stop(tc, error) {
+                    true => anyhow::Error::new(crate::engine_api::CutByStop(reason)),
+                    false => anyhow!(reason),
+                };
                 // The handler is what failed, so an alarm's failure here
                 // counts against its retry limit — unlike a budget overrun
                 // or a disconnect, which `fail` records as not counting.
@@ -5885,7 +5923,7 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                     finish_incoming_request(tc, request_id);
                 }
                 drop(guard);
-                entry.fail_in_turn(anyhow!("rejected: {reason}"));
+                entry.fail_in_turn(error);
             }
         }
     }
@@ -7344,7 +7382,7 @@ fn op_svc_rpc(
         gated_channel_send(gate, &SVC_RPC_TX, request, "no service binding channel").await?;
         match rx.await {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(format!("{error}")),
+            Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(error) => Err(format!("service dropped: {error}")),
         }
     });
@@ -7462,7 +7500,7 @@ fn op_svc_call_impl(
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
             Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
-            Ok(Err(error)) => Err(format!("{error}")),
+            Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(error) => Err(format!("service dropped: {error}")),
         };
         if let Some(cancel_guard) = cancel_guard.as_mut() {
@@ -8166,7 +8204,7 @@ fn op_loader_rpc(
         let driving = tokio::spawn(crate::runtime::drive(slot, job, None));
         match receive.await {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(format!("{error}")),
+            Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(_) => match driving.await {
                 Err(error) => Err(format!("loaded worker task died: {error}")),
                 Ok(()) => Err("loaded worker dropped RPC result".to_string()),
@@ -8694,7 +8732,7 @@ fn op_facet_rpc(
                 }
                 RpcData::Json(_) => Err("facet RPC answered JSON".to_string()),
             },
-            Ok(Err(error)) => Err(format!("{error}")),
+            Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(_) => match driving.await {
                 Err(error) => Err(format!("facet RPC task died: {error}")),
                 Ok(()) => Err("facet dropped RPC result".to_string()),
@@ -8806,7 +8844,7 @@ fn op_facet_fetch(
                 facet.attach_websocket(&response);
                 encode_http_response(response, true, &stream_service)
             }
-            Ok(Err(error)) => Err(format!("{error}")),
+            Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(_) => match driving.await {
                 Err(error) => Err(format!("facet fetch task died: {error}")),
                 Ok(()) => Err("facet dropped fetch response".to_string()),
@@ -9201,7 +9239,7 @@ fn op_do_call_impl(
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
             Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
-            Ok(Err(e)) => Err(format!("{e}")),
+            Ok(Err(e)) => Err(crate::engine_api::call_error(&e)),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
         cancel_guard.disarm();
@@ -9395,7 +9433,7 @@ fn op_rpc_call(
         match rx.await {
             Ok(Ok(RpcData::V8(bytes))) => Ok(Vec::<u8>::from(bytes)),
             Ok(Ok(RpcData::Json(_))) => Err("RPC answered JSON to a structured-clone call".into()),
-            Ok(Err(e)) => Err(format!("{e}")),
+            Ok(Err(e)) => Err(crate::engine_api::call_error(&e)),
             Err(e) => Err(format!("RPC proxy dropped: {e}")),
         }
     });
@@ -9514,7 +9552,7 @@ fn op_fetch(
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
                 Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
-                Ok(Err(error)) => Err(format!("{error}")),
+                Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
             if let Some(cancel_guard) = cancel_guard.as_mut() {
