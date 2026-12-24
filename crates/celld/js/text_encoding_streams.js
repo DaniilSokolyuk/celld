@@ -1,6 +1,8 @@
 // TextEncoderStream / TextDecoderStream. TextDecoderStream keeps decoder
 // state across chunks so split
 // multi-byte sequences are decoded correctly, then flushes at end-of-stream.
+// Both take one chunk ahead of the reader. So does workerd before the
+// compatibility date 2026-03-24, and after it none.
 globalThis.TextEncoderStream = class TextEncoderStream
     extends TransformStream {
   constructor() {
@@ -23,7 +25,7 @@ globalThis.TextEncoderStream = class TextEncoderStream
       flush(controller) {
         if (pending) controller.enqueue(enc.encode(pending));
       },
-    });
+    }, undefined, { highWaterMark: 1 });
   }
   get encoding() { return 'utf-8'; }
 };
@@ -45,7 +47,7 @@ globalThis.TextDecoderStream = class TextDecoderStream
         const s = dec.decode();
         if (s) controller.enqueue(s);
       },
-    });
+    }, undefined, { highWaterMark: 1 });
     this.#dec = dec;
   }
   get encoding() { return this.#dec.encoding; }

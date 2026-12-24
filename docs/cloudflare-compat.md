@@ -122,6 +122,11 @@ The `tail` and `email` handlers are unavailable.
   or of an R2 object that way too, but any other stream is first collected in memory.
 - `fetch()` follows a 301 or a 302 with a stream as the body, and drops the body.
   Cloudflare rejects as for a 307, because it cannot send the stream again.
+- A write into a `TransformStream` waits until somebody reads, as in workerd.
+  `CompressionStream` and `DecompressionStream` do not wait there either, so
+  their output is in memory until it is read. `TextEncoderStream` and
+  `TextDecoderStream` take one chunk ahead of the reader. On Cloudflare they take
+  none from the compatibility date 2026-03-24 on.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.

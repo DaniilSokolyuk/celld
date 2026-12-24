@@ -368,8 +368,9 @@ class ReadableStream {
         this._errored || this._closeRequested)
       return;
     if (!this._pullFn) return;
+    // By weight: a strategy that counts bytes sets its mark in bytes.
     const desiredSize = this._hwm -
-      this._queue.length;
+      this._queueTotalSize;
     if (desiredSize <= 0 &&
         this._readRequests.length === 0)
       return;
