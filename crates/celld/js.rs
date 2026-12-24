@@ -6330,18 +6330,6 @@ impl Worker {
         })
     }
 
-    /// Restore an idFromName() actor's human-readable identity before its
-    /// constructor runs. The host calls this on activation and before a named
-    /// request is dispatched.
-    /// Take a cell into this isolate or give it back.
-    ///
-    /// Taking it opens the cell's SQLite -- which the isolate owns, not the
-    /// caller -- and restores the persisted id name. Giving it back releases
-    /// what the isolate holds for the residency and closes the database, so
-    /// state cannot span two epochs.
-    ///
-    /// Dispatch does not depend on this: every cell call goes out through the
-    /// host whichever isolate hosts the target.
     /// The last use and the page cache of each cell.
     pub(crate) fn page_caches(&self) -> Vec<(u64, u64)> {
         self.inner.as_ref().map_or_else(Vec::new, |inner| {
@@ -6358,6 +6346,18 @@ impl Worker {
         }
     }
 
+    /// Restore an idFromName() actor's human-readable identity before its
+    /// constructor runs. The host calls this on activation and before a named
+    /// request is dispatched.
+    /// Take a cell into this isolate or give it back.
+    ///
+    /// Taking it opens the cell's SQLite -- which the isolate owns, not the
+    /// caller -- and restores the persisted id name. Giving it back releases
+    /// what the isolate holds for the residency and closes the database, so
+    /// state cannot span two epochs.
+    ///
+    /// Dispatch does not depend on this: every cell call goes out through the
+    /// host whichever isolate hosts the target.
     pub fn own_cell(
         &mut self,
         cell: &str,

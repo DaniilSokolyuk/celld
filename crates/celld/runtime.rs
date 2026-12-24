@@ -858,7 +858,8 @@ impl RuntimeManager {
     }
 
     /// Give back `excess` bytes of the page caches of the cells, the ones that were
-    /// idle the longest first. Returns whether any could go. An isolate that is busy for longer than a moment is left out.
+    /// idle the longest first. Returns whether any could go. An isolate that is busy
+    /// for longer than a moment is left out.
     pub async fn release_page_caches(&self, excess: u64) -> bool {
         const WAIT: Duration = Duration::from_millis(200);
         let slots: Vec<_> = {
