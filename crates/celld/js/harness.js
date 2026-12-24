@@ -6949,14 +6949,19 @@ class __QueueCell {
         now,
       ).toArray()[0]?.visible_at ?? null
       : null;
-    const earliestLeaseExpiry = paused
+    // Only a consumer with a free place takes an expired lease over. Without one
+    // the lease has nothing to wake for, and its past deadline would ring the
+    // alarm again at once, for as long as the message is retained. A full one
+    // waits for the next lease that ends.
+    const earliestLeaseExpiry = paused || consumer === undefined
       ? null
       : sql.exec(
         `SELECT leased_until
            FROM ${__QUEUE_MESSAGES} INDEXED BY ${__QUEUE_MESSAGES}_lease
-          WHERE lease_id IS NOT NULL
+          WHERE lease_id IS NOT NULL AND leased_until > ?
           ORDER BY leased_until
           LIMIT 1`,
+        hasCapacity ? 0 : now,
       ).toArray()[0]?.leased_until ?? null;
     const nextSweep = sql.exec(
       `SELECT enqueued_at + ? AS next_sweep
@@ -6979,8 +6984,8 @@ class __QueueCell {
         LIMIT 1`,
     ).toArray()[0]?.next_sweep ?? null;
     // A queue without an attached consumer only wakes to reclaim retention.
-    // Consumer attachment will nudge the cell when the fleet catalog gains a
-    // registration; spinning on an already-visible row cannot make progress.
+    // A node that loads a deployment asks the brokers of its consumers to arm
+    // (`/__qArm`); spinning on an already-visible row cannot make progress.
     let batchDeadline = null;
     if (ready.length > 0) {
       batchDeadline = ready.length >= consumer.maxBatchSize
@@ -6988,7 +6993,8 @@ class __QueueCell {
         : ready[0].ready_at + consumer.maxBatchTimeoutMs;
     }
     if (dlqPending) {
-      batchDeadline = batchDeadline === null ? now : Math.min(batchDeadline, now);
+      const transferAt = this._transferRetryAt();
+      batchDeadline = Math.min(batchDeadline ?? transferAt, transferAt);
     }
     const sweepDeadlines = [nextSweep, receiptSweep]
       .filter((deadline) => deadline !== null && deadline !== undefined);
@@ -7420,8 +7426,30 @@ class __QueueCell {
     return this._metrics(now);
   }
 
-  async _driveDlq(limit = 100) {
+  _transferRetryAt() {
+    return Number(this._meta("transfer_retry_at") ?? 0);
+  }
+
+  // A transfer that fails waits longer each time, or a target that is down for an
+  // hour costs a turn of this cell after the other. An operator does not wait.
+  async _driveDlq(asked = false) {
     const now = Date.now();
+    if (!asked && this._transferRetryAt() > now) return;
+    const failed = Number(this._meta("transfer_failures") ?? 0);
+    try {
+      await this._transfer(now);
+    } catch (error) {
+      this._setMeta("transfer_failures", failed + 1);
+      this._setMeta("transfer_retry_at", __queuePolicy({ op: "transfer-retry", now: Date.now(), failed }));
+      throw error;
+    }
+    if (failed > 0) {
+      this._setMeta("transfer_failures", null);
+      this._setMeta("transfer_retry_at", null);
+    }
+  }
+
+  async _transfer(now) {
     const pending = this._open().exec(
       `SELECT seq, id, body, content_type, size, dlq_target, dlq_transfer_id,
               transfer_kind
@@ -7429,9 +7457,8 @@ class __QueueCell {
         WHERE dlq_target IS NOT NULL
           AND enqueued_at > ?
         ORDER BY seq
-        LIMIT ?`,
+        LIMIT 100`,
       now - __queueLimits().retentionMs,
-      limit,
     ).toArray();
     const groups = new Map();
     for (const row of pending) {
@@ -7476,7 +7503,6 @@ class __QueueCell {
         }
       });
     }
-    return pending.length;
   }
 
   async alarm() {
@@ -7484,8 +7510,8 @@ class __QueueCell {
     try {
       await this._driveDlq();
     } catch (error) {
-      // The durable source mark is the retry record. An alarm stays armed at
-      // `now`, and the target's transfer identity makes a replay idempotent.
+      // The durable source mark is the retry record. An alarm stays armed for
+      // it, and the target's transfer identity makes a replay idempotent.
       console.error("Queue DLQ transfer failed:", error);
     }
     const swept = this._sweep(now);
@@ -7566,8 +7592,9 @@ class __QueueCell {
   async _settle(body) {
     const rows = this._matchingLease(body);
     if (rows === null) return false;
-    const consumer = __cell.queueConsumers?.[this.queue];
-    if (consumer === undefined) return false;
+    // A deployment can take the consumer away while its handler runs. What that
+    // handler did counts, and what it gave back waits for another consumer.
+    const consumer = __cell.queueConsumers?.[this.queue] ?? { maxRetries: 0xffff };
     const explicitAcks = new Set(body.explicitAcks ?? []);
     const retryMessages = new Map(
       (body.retryMessages ?? []).map((retry) => [retry.msgId, retry.delaySeconds]),
@@ -7778,7 +7805,7 @@ class __QueueCell {
     // Finish an interrupted move before selecting more work. A transfer mark
     // is durable, so selecting it a second time would invent another identity
     // where replaying the existing identity is sufficient.
-    await this._driveDlq(100);
+    await this._driveDlq(true);
     const now = Date.now();
     const cutoff = now - __queueLimits().retentionMs;
     const candidates = this._open().exec(
@@ -7819,7 +7846,7 @@ class __QueueCell {
     // Arm before the cross-cell call. If the process stops after the durable
     // mark, the alarm replays the same transfer identity.
     await this._rearm(now);
-    await this._driveDlq(100);
+    await this._driveDlq(true);
     await this._rearm();
     return { redriven: transfers.length, metrics: this._metrics() };
   }
@@ -7828,6 +7855,10 @@ class __QueueCell {
     const path = new URL(request.url).pathname;
     if (request.method !== "POST") {
       return new Response("Queue route not found", { status: 404 });
+    }
+    if (path === "/__qArm") {
+      await this._rearm();
+      return new Response(null, { status: 204 });
     }
     let body;
     try {

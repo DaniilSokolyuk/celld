@@ -472,6 +472,14 @@ impl Generation {
             .map(|config| celld_logic::cron::reserved_cell(&config.script_name))
     }
 
+    /// The queues with a consumer in this generation.
+    pub fn consumed_queues(&self) -> Vec<String> {
+        (self.cell_configs.get(crate::deploy::QUEUE_CLASS).iter())
+            .flat_map(|config| &config.queue_consumers)
+            .map(|consumer| consumer.config.queue.clone())
+            .collect()
+    }
+
     pub(crate) fn cell_config(&self, class: &str) -> Option<Arc<WorkerConfig>> {
         self.cell_configs.get(class).cloned()
     }
