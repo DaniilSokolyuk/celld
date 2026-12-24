@@ -330,6 +330,15 @@ impl<'a> WalReader<'a> {
         self.page_size
     }
 
+    /// The checksum as it stands, to go on without this reader.
+    pub(crate) fn chain(&self) -> WalChain {
+        WalChain {
+            big_endian: self.big_endian,
+            salts: self.salt(),
+            sums: (self.chksum1, self.chksum2),
+        }
+    }
+
     /// Returns the header salt pair `(salt1, salt2)`.
     #[inline]
     pub fn salt(&self) -> (u32, u32) {
@@ -603,6 +612,50 @@ impl<'a> WalReader<'a> {
             offset += step;
         }
         m
+    }
+}
+
+/// The running checksum of a WAL, apart from the bytes: what [`WalReader`] checks a
+/// frame against, for a caller that reads the file in parts.
+#[derive(Clone, Copy)]
+pub(crate) struct WalChain {
+    big_endian: bool,
+    salts: (u32, u32),
+    sums: (u32, u32),
+}
+
+impl WalChain {
+    pub(crate) fn salts_of(frame_header: &[u8]) -> (u32, u32) {
+        (be_u32(&frame_header[8..]), be_u32(&frame_header[12..]))
+    }
+
+    pub(crate) fn salts(&self) -> (u32, u32) {
+        self.salts
+    }
+
+    pub(crate) fn sums(&self) -> (u32, u32) {
+        self.sums
+    }
+
+    /// The same WAL, after a frame that ended in `sums`.
+    pub(crate) fn from(&self, sums: (u32, u32)) -> Self {
+        Self { sums, ..*self }
+    }
+
+    /// The page number and the commit mark of `frame`, its header with its page, when
+    /// it continues the WAL. The chain then stands behind it.
+    pub(crate) fn next(&mut self, frame: &[u8]) -> Option<(u32, u32)> {
+        let (header, page) = frame.split_at(WAL_FRAME_HEADER_SIZE);
+        if Self::salts_of(header) != self.salts {
+            return None;
+        }
+        let (sum1, sum2) = wal_checksum(self.big_endian, self.sums.0, self.sums.1, &header[..8]);
+        let sums = wal_checksum(self.big_endian, sum1, sum2, page);
+        if (be_u32(&header[16..]), be_u32(&header[20..])) != sums {
+            return None;
+        }
+        self.sums = sums;
+        Some((be_u32(header), be_u32(&header[4..])))
     }
 }
 

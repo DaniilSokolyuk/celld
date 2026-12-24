@@ -13,6 +13,7 @@
 //! ltx@v0.5.2 ltx.go:66-145.
 
 pub mod bundle;
+mod capture;
 pub mod client;
 mod codec;
 pub mod compaction_level;
