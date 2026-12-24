@@ -1705,14 +1705,14 @@ pub(crate) struct HttpStreamClaim {
 }
 
 impl HttpStreamClaim {
-    fn take_source(mut self) -> Result<HttpChunkStream, String> {
+    fn take_source(mut self) -> Result<HttpTransferredStream, String> {
         let source = self
             .service
             .checkout_transfer(self.stream_id, Some(self.generation));
         if source.is_ok() {
             self.armed = false;
         }
-        source.map(|source| Box::pin(source) as HttpChunkStream)
+        source
     }
 }
 
@@ -1796,7 +1796,7 @@ impl RequestBodyGuard {
         drop(self.0.take());
     }
 
-    pub(crate) fn take_stream(&mut self, stream_id: u64) -> Result<HttpChunkStream, String> {
+    pub(crate) fn take_stream(&mut self, stream_id: u64) -> Result<HttpTransferredStream, String> {
         let Some(claim) = self.0.take() else {
             return Err(format!("body stream {stream_id} is not registered"));
         };
@@ -1977,6 +1977,59 @@ pub(crate) fn fetch_body_stream(
             }
         },
     ))
+}
+
+/// Tells the wait for a `fetch()` response how the request body goes. A long
+/// upload is not a server that does not answer, and neither is a source that
+/// gives nothing for a while.
+#[derive(Clone, Default)]
+pub(crate) struct UploadProgress(Arc<UploadProgressState>);
+
+#[derive(Default)]
+struct UploadProgressState {
+    waits_for_source: std::sync::atomic::AtomicBool,
+    moved: tokio::sync::Notify,
+}
+
+impl UploadProgress {
+    /// The body to send. A cancelled stream just ends, which would tell the
+    /// peer that a cut body is whole, so here it ends with an error.
+    pub(crate) fn watch(self, mut body: HttpTransferredStream) -> HttpChunkStream {
+        let termination = body.termination_handle();
+        Box::pin(futures_util::stream::poll_fn(move |context| {
+            let mut next = body.poll_next_unpin(context);
+            if matches!(next, std::task::Poll::Ready(None))
+                && termination.reason() == HttpStreamTerminationReason::Cancelled
+            {
+                next = std::task::Poll::Ready(Some(Err("the request body was cut".into())));
+            }
+            let waits = next.is_pending();
+            let waited = self.0.waits_for_source.swap(waits, Ordering::AcqRel);
+            if !waits || !waited {
+                self.0.moved.notify_one();
+            }
+            next
+        }))
+    }
+
+    /// The result of `send`, or `None` when the peer did nothing for `silence`.
+    pub(crate) async fn timeout<F: std::future::Future>(
+        &self,
+        silence: std::time::Duration,
+        send: F,
+    ) -> Option<F::Output> {
+        let mut send = std::pin::pin!(send);
+        loop {
+            let moved = std::pin::pin!(self.0.moved.notified());
+            let step = futures_util::future::select(send.as_mut(), moved);
+            match asyncrt::timeout(silence, step).await {
+                Ok(futures_util::future::Either::Left((output, _))) => return Some(output),
+                Ok(futures_util::future::Either::Right(_)) => {}
+                Err(_) if self.0.waits_for_source.load(Ordering::Acquire) => {}
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 /// Move a host response source into a directly-polled stream. No pump task is

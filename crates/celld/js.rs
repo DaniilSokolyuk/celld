@@ -879,6 +879,18 @@ fn event_context(scope: &mut v8::PinScope) -> Arc<IoContext> {
     current_reaction_io_context(scope).unwrap_or_else(current_context)
 }
 
+/// Move a body stream into the guard of a subrequest.
+///
+/// An event owns the streamed body of its own request. The body of a response
+/// or of an R2 object has no owner, and neither has one that `fetch()` pumps
+/// from JavaScript, so it is claimed here (denoland/celld#324). The harness
+/// names only a stream whose `CelldHttpBodyStream` the caller holds.
+fn transfer_body_stream(scope: &mut v8::PinScope, stream_id: u64) -> Option<RequestBodyGuard> {
+    event_context(scope)
+        .transfer_body_stream(stream_id)
+        .or_else(|| claim_http_stream(stream_id).map(RequestBodyGuard::transferred))
+}
+
 /// What one cell event's outbound effects gate against.
 #[derive(Clone)]
 struct EgressFrame {
@@ -7155,6 +7167,8 @@ ops! { OP_NAMES, install_op_functions,
         "__http_stream_tee" => op_http_stream_tee,
         "__response_stream_create" => op_response_stream_create,
         "__response_stream_write" => op_response_stream_write,
+        "__fetch_stream_create" => op_fetch_stream_create,
+        "__fetch_stream_write" => op_fetch_stream_write,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
@@ -7480,7 +7494,7 @@ fn op_svc_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "service binding: the body stream is not owned"),
         },
@@ -8096,7 +8110,7 @@ fn op_loader_fetch(
         (None, None)
     };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "worker loader: the body stream is not owned"),
         },
@@ -8802,7 +8816,7 @@ fn op_facet_fetch(
             Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
         };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "facet: the body stream is not owned"),
         },
@@ -9224,7 +9238,7 @@ fn op_do_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "durable object: the body stream is not owned"),
         },
@@ -9529,7 +9543,7 @@ fn op_fetch(
     // request it asked for.
     let cancellable = args.get(6).boolean_value(scope);
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "fetch: the body stream is not owned"),
         },
@@ -9692,6 +9706,8 @@ fn op_fetch(
             crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
                 .expect("validated CELLD_FETCH_TIMEOUT_S"),
         );
+        // A body that still goes out is progress, however long it takes.
+        let progress = crate::http_streams::UploadProgress::default();
         let mut rb = client.request(m, &url);
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
@@ -9711,7 +9727,9 @@ fn op_fetch(
             rb = match body {
                 RequestBody::Bytes(bytes) => rb.body(bytes),
                 RequestBody::Stream(stream_id) => match body_guard.take_stream(stream_id) {
-                    Ok(stream) => rb.body(reqwest::Body::wrap_stream(stream)),
+                    Ok(stream) => {
+                        rb.body(reqwest::Body::wrap_stream(progress.clone().watch(stream)))
+                    }
                     Err(error) => {
                         finish(false, None, Some(error.clone()));
                         return Err(error);
@@ -9728,9 +9746,9 @@ fn op_fetch(
         // this point the response body is a registered stream, and
         // `__http_stream_cancel` is what ends it.
         let send = async {
-            match crate::asyncrt::timeout(fetch_timeout, rb.send()).await {
-                Ok(sent) => sent.map_err(|error| fetch_request_error(&error)),
-                Err(_) => Err(format!(
+            match progress.timeout(fetch_timeout, rb.send()).await {
+                Some(sent) => sent.map_err(|error| fetch_request_error(&error)),
+                None => Err(format!(
                     "fetch: no response within {} s",
                     fetch_timeout.as_secs()
                 )),
@@ -9765,6 +9783,9 @@ fn op_fetch(
                         )
                     })
                     .collect::<Vec<_>>();
+                // What the body has, not what the header says: the two differ
+                // for HEAD.
+                let length = resp.content_length();
                 let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(
                     crate::http_streams::fetch_body_stream(resp, fetch_timeout),
                 )) else {
@@ -9775,6 +9796,7 @@ fn op_fetch(
                 finish(true, Some(status), None);
                 Ok(serde_json::json!({
                     "status": status, "streamId": stream_id, "headers": headers,
+                    "length": length,
                 })
                 .to_string())
             }
@@ -9886,7 +9908,7 @@ fn op_http_stream_tee(
             return;
         }
     };
-    current_context().replace_body_stream(stream_id, &service, ids);
+    event_context(scope).replace_body_stream(stream_id, &service, ids);
     let json = serde_json::to_string(&ids).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
 }
@@ -9900,11 +9922,32 @@ fn op_http_stream_cancel(
     http_stream_service().cancel_source(stream_id);
 }
 
+/// A stream for the body of a `fetch()`. It ends with the event that feeds it:
+/// the connection holds the other end, and would wait for ever.
+fn op_fetch_stream_create(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(stream_id) = create_response_stream(scope) else {
+        return;
+    };
+    event_context(scope).uploads.lock().unwrap().push(stream_id);
+    rv.set(v8::Number::new(scope, stream_id as f64).into());
+}
+
 fn op_response_stream_create(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    if let Some(stream_id) = create_response_stream(scope) {
+        rv.set(v8::Number::new(scope, stream_id as f64).into());
+    }
+}
+
+/// Throws and returns `None` when the stream service is closed.
+fn create_response_stream(scope: &mut v8::PinScope) -> Option<u64> {
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
     let (finished, _) = tokio::sync::watch::channel(false);
     let Some(stream_id) = http_stream_service()
@@ -9913,15 +9956,33 @@ fn op_response_stream_create(
         let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
-        return;
+        return None;
     };
-    rv.set(v8::Number::new(scope, stream_id as f64).into());
+    Some(stream_id)
 }
 
 fn op_response_stream_write(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    stream_write(scope, args, rv, celld_logic::Channel::Response);
+}
+
+/// Not the channel of a response: that one says that the handler has ended.
+fn op_fetch_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    stream_write(scope, args, rv, celld_logic::Channel::Fetch);
+}
+
+fn stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
+    channel: celld_logic::Channel,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let bytes = args
@@ -9939,7 +10000,7 @@ fn op_response_stream_write(
     // as surely as the response head did. So each chunk takes its own ticket,
     // sampled here while JS still runs, exactly as `fetch` does.
     //
-    // The pump in `__bridgeResponseStream` awaits each write before it asks
+    // The pumps in `__bridgeResponseStream` and `__uploadBody` await each write before it asks
     // the producer for the next chunk, so one chunk is in flight at a time and
     // a held chunk cannot overtake a released one. The ticket is taken before
     // `response_stream_write` reserves the stream's write activity, so a long
@@ -9947,7 +10008,7 @@ fn op_response_stream_write(
     // expiry still runs during the wait, so a proof that never lands ends the
     // body with an error rather than releasing the chunk, which is the
     // direction this gate exists to fail in.
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Response);
+    let gate = egress_gate_request(&event_context(scope), channel);
     let service = http_stream_service();
     let id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
@@ -11471,6 +11532,8 @@ pub struct IoContext {
     /// its event: retirement drops the registry entries, which closes
     /// the connections.
     tcp_sockets: Mutex<Vec<u64>>,
+    /// Bodies that this event sends with `fetch()` from a JavaScript stream.
+    uploads: Mutex<Vec<u64>>,
     /// Input-gate holds and pending acquisitions for this event.
     ///
     /// The event owns the cell and host id together, and retirement wakes a
@@ -11705,6 +11768,7 @@ impl IoContext {
             socket_queues: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11749,6 +11813,7 @@ impl IoContext {
             socket_queues: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -12025,6 +12090,10 @@ impl IoContext {
         let tcp: Vec<u64> = self.tcp_sockets.lock().unwrap().drain(..).collect();
         for id in tcp {
             tcp::free(id);
+        }
+        let uploads: Vec<u64> = self.uploads.lock().unwrap().drain(..).collect();
+        for id in uploads {
+            http_stream_service().cancel_source(id);
         }
     }
 
