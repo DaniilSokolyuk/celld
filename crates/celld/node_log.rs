@@ -5954,6 +5954,7 @@ impl NodeLogManager {
             // One of these was flushed whole by a leader of before the bounded
             // flush. It is read in ranges. A bundle of today is read at once, also
             // when it is a little larger than the window of a small node.
+            #[cfg_attr(test, allow(clippy::unnecessary_min_or_max))] // It is 0 there.
             let at_once = window_bytes.max(ORDINARY_BUNDLE_BYTES);
             let large: BTreeSet<String> = bundle_metas
                 .iter()
