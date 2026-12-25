@@ -22,15 +22,13 @@
 //! to need (`renew_due` is half of a 120 s lifetime), and the reserve
 //! before the deadline that production keeps for the release.
 
-use celld_logic::drain::{self, DrainToken, RestorationBaseline};
+use celld_logic::drain::{self, DrainToken, RestorationBaseline, TOKEN_TTL_MS};
 use celld_logic::{CapacityPeer, Event};
 
 use super::bucket::StoreReq;
 use super::{Time, Work, World};
 use crate::Mutation;
 
-/// How long one claim lives without a renewal (`TOKEN_TTL_MS`).
-pub(super) const TOKEN_TTL_MS: u64 = 120_000;
 /// Between claim attempts while another donor holds the token.
 const RETRY_MS: u64 = 1_000;
 /// Between readiness checks.
