@@ -288,7 +288,9 @@ fn a_string_in_a_stream_goes_out_as_utf8() {
                 let kind = kind.map(|kind| kind.trim_end_matches(" paused"));
                 let sent = SENT.iter().find(|(name, _)| Some(*name) == kind);
                 let right = match (cell.as_str(), sent) {
-                    ("fixed 12" | "length 12", _) => *got == format!("length 12 {TEXT}"),
+                    ("fixed 12", _) => *got == format!("length 12 {TEXT}"),
+                    // A header gives a stream no length.
+                    ("length 12", _) => got == TEXT,
                     ("fixed 6", _) => got.contains("Error: "),
                     ("cancelled", _) => got != "0",
                     (_, Some((_, sent))) if !cell.starts_with("whole") => got == sent,
