@@ -904,9 +904,11 @@ impl RuntimeManager {
             let all = std::iter::once(&generations.current).chain(&generations.draining);
             all.cloned().collect()
         };
-        generations.iter().fold(false, |freed, generation| {
-            generation.reap_cell_pools() || freed
-        })
+        let mut freed = false;
+        for generation in generations {
+            freed |= generation.reap_cell_pools();
+        }
+        freed
     }
 
     /// Spawn the maintenance loop for one generation's cell pools.

@@ -823,7 +823,7 @@ impl std::fmt::Display for NothingSent {
 
 impl std::error::Error for NothingSent {}
 
-type SendError = hyper::client::conn::TrySendError<Request<TunnelBody>>;
+type SendError = Box<hyper::client::conn::TrySendError<Request<TunnelBody>>>;
 
 fn answer_lost(error: SendError) -> anyhow::Error {
     anyhow::Error::new(error.into_error()).context(AnswerLost)
@@ -834,7 +834,7 @@ async fn send_on_tunnel(
     mut sender: TunnelSender,
     request: Request<TunnelBody>,
 ) -> Result<Response<PooledResponseBody>, SendError> {
-    let response = sender.try_send_request(request).await?;
+    let response = sender.try_send_request(request).await.map_err(Box::new)?;
     let reusable =
         (response.status() != StatusCode::SWITCHING_PROTOCOLS).then(|| (key.to_string(), sender));
     Ok(response.map(|body| PooledResponseBody { body, reusable }))
