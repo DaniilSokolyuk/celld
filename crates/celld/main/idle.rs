@@ -45,7 +45,7 @@ impl Work {
         let events = events(app);
         Self {
             // A request that another node answers has no event here.
-            requests: events.max(app.public_in_flight()),
+            requests: events.max(app.public_in_flight()) + Call::all(),
             sockets: celld::ws_registry::regular_websockets(),
             timers: celld::js::armed_timers(),
         }

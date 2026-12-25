@@ -204,3 +204,69 @@ async fn a_cron_is_a_next_wake() {
     let midnight = body["next_wake_ms"].as_i64().unwrap() % 86_400_000;
     assert_eq!(midnight, 0, "{body}");
 }
+
+/// An import whose file comes slowly and an export that is read slowly, through the node
+/// that has the cell and through another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_and_an_export_are_work_on_both_nodes() {
+    let fleet = Fleet::deployed().await;
+    let owner = fleet.node("owner").await;
+    let cell = fleet.database(&owner).await;
+    let other = fleet.node("other").await;
+    // More than the buffers between two nodes and their client hold.
+    let made = "CREATE TABLE big (body TEXT);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000)
+        INSERT INTO big SELECT hex(randomblob(500)) FROM n;";
+    let (_, end) = fleet.import(&owner, &cell, "id=big", made).await;
+    assert_eq!(end["done"], true, "{end}");
+    let works = |body: &Value| body["work"]["requests"].as_u64().unwrap() > 0;
+    let rest = async || {
+        fleet.idle_until(&owner, rests).await;
+        fleet.idle_until(&other, rests).await;
+    };
+    rest().await;
+
+    for (turn, (asked, breaks_off)) in [
+        (&owner, false),
+        (&owner, true),
+        (&other, false),
+        (&other, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let both = async || {
+            for node in [&owner, asked] {
+                fleet.idle_until(node, works).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let body = fleet.idle(node).await;
+                assert!(works(&body) && body["work"]["since_ms"].is_u64(), "{body}");
+            }
+        };
+        let (file, end) = fleet.slowly(asked, &cell, &format!("turn{turn}")).await;
+        let piece = b"CREATE TABLE IF NOT EXISTS slow (x);".to_vec();
+        file.send(Ok(piece)).await.unwrap();
+        both().await;
+        // A look at its state is none, and it does not end the work.
+        fleet
+            .get(asked, &format!("/data/{cell}"), Some("first"))
+            .await;
+        match breaks_off {
+            true => end.abort(),
+            false => {
+                drop(file);
+                assert_eq!(end.await.unwrap().1["done"], true);
+            }
+        }
+        rest().await;
+
+        let mut export = fleet.export(asked, &cell, "").await;
+        export.chunk().await.unwrap().unwrap();
+        both().await;
+        match breaks_off {
+            true => drop(export),
+            false => assert!(export.text().await.unwrap().contains("-- complete")),
+        }
+        rest().await;
+    }
+}
