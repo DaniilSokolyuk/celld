@@ -18,16 +18,21 @@ fn on_a_disk(ltx: &LtxRepl, total: u64, others: u64) {
     });
 }
 
+/// A file or a directory that goes meanwhile counts as nothing.
 fn bytes_below(directory: &Path) -> u64 {
-    let entries = std::fs::read_dir(directory).unwrap();
+    let gone = |error: &std::io::Error| assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    let Ok(entries) = std::fs::read_dir(directory).inspect_err(gone) else {
+        return 0;
+    };
+    let bytes = |entry: std::io::Result<std::fs::DirEntry>| {
+        let entry = entry?;
+        match entry.file_type()?.is_dir() {
+            true => Ok(bytes_below(&entry.path())),
+            false => Ok(entry.metadata()?.len()),
+        }
+    };
     entries
-        .map(|entry| {
-            let entry = entry.unwrap();
-            match entry.file_type().unwrap().is_dir() {
-                true => bytes_below(&entry.path()),
-                false => entry.metadata().unwrap().len(),
-            }
-        })
+        .map(|entry| bytes(entry).inspect_err(gone).unwrap_or(0))
         .sum()
 }
 
