@@ -588,6 +588,8 @@ pub struct World {
     goals: Vec<Goal>,
     /// When the probe began.
     probe_from: Time,
+    /// When a part of a large upload last got further than any before it.
+    upload_moved_at: Time,
     /// When the last fault, and the last restart one caused, is over.
     quiet_from: Time,
     /// Every log session that opened, by its lease generation.
@@ -684,6 +686,7 @@ impl World {
             halts: Vec::new(),
             goals: Vec::new(),
             probe_from: 0,
+            upload_moved_at: 0,
             quiet_from: 0,
             sessions: BTreeMap::new(),
             recoveries: BTreeMap::new(),

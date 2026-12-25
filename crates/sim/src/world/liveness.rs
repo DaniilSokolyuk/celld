@@ -7,7 +7,9 @@
 //!    restart it caused has happened, and every cell must take a write
 //!    within `PROBE_WINDOW_MS`. A process that slept through the end of its lease
 //!    can halt after the probe began. Its restart is part of the pause, and what is not
-//!    served yet has the whole window again from there.
+//!    served yet has the whole window again from there. While parts of large uploads get
+//!    further, it also goes on: a cell can wait for the place of another, and that one
+//!    for its upload. `MOST_UPLOADS` in a row are the most it waits for.
 //! 2. **Audit.** Every machine retires: its process dies and never comes
 //!    back, so nothing on its disk can help. One fresh node joins and must
 //!    serve every cell, restoring it from the bucket alone.
@@ -20,10 +22,17 @@
 
 use super::bucket::STORE_TIMEOUT_MS;
 use super::node_log::CLAIM_TTL_MS;
+use super::replicator::PART_MS;
 use super::{Item, Machine, Time, World};
 
 /// How long every cell has to take a write once the probe starts.
 pub(super) const PROBE_WINDOW_MS: u64 = 30_000;
+/// How many of the longest uploads, one after the other, the probe waits for beyond
+/// its window. A fleet that uploads for ever and serves nobody fails all the same.
+const MOST_UPLOADS: u64 = 3;
+/// How long after the last part the next upload, or the answer, must come: a part of
+/// its own, and as long for the restore and the retry between them.
+const STILL_MS: u64 = 2 * PART_MS;
 
 /// One thing the fleet must manage before a deadline.
 pub(super) struct Goal {
@@ -108,15 +117,18 @@ impl World {
         let window = self.probe_window();
         let due = self.probe_from + window;
         let open = self.goals.iter().any(|goal| !goal.served) || !self.alarms_late().is_empty();
-        match open {
-            true => due.max(self.quiet_from + window),
-            false => due,
+        if !open {
+            return due;
         }
+        let due = due.max(self.quiet_from + window);
+        let most = due + MOST_UPLOADS * self.longest_upload_ms();
+        due.max(self.upload_moved_at + STILL_MS).min(most)
     }
 
     /// The goals that are still open have until `deadline`.
     fn go_on(&mut self, deadline: Time) {
         self.note(|| format!("probe: goes on until {deadline}"));
+        self.stats.longer_probes += 1;
         for goal in 0..self.goals.len() {
             self.goals[goal].deadline = deadline;
             if std::mem::take(&mut self.goals[goal].given_up) {
