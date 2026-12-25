@@ -292,6 +292,20 @@ check of the keys off. Differences from Cloudflare:
   not take this pragma. So such a dump fails there until somebody sorts its tables.
 - A file is limited by its time and by the disk of the node, and not to 5 GiB.
 
+### [Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/)
+
+An operator reads and changes the data of a Durable Object or of D1 with
+[requests to a node](data-api.md#run-sql-in-a-cell). Cloudflare has the Data Studio for that,
+and `/query` and `/raw` for D1. The statements and pragmas that are allowed, and their limits,
+are those of the application. Differences from Cloudflare:
+
+- The code of the application does not run, so the data of an object with broken code can be
+  read. Cloudflare sends a request to the deployed object.
+- All statements of a request are one transaction. The Data Studio sends each on its own.
+- A request that did not ask to write cannot.
+- The KV of an object can be read and written too. The Data Studio has only its SQL.
+- An integer comes with all its digits. In JavaScript one above 2^53 loses some.
+
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
 - An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the
