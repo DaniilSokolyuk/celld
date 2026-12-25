@@ -347,6 +347,8 @@ ENVIRONMENT:
                                   (default: 3600)
   CELLD_DATA_READ_WAL_MB          How much a WAL may grow beside one read under
                                   /data/ (default: 512)
+  CELLD_LEAVE_HOLD_S              How long a node that has left (/leave) stays
+                                  closed when nobody stops it (default: 60)
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
                                   CELLD_ADVERTISE; it does not resolve hostnames
                                   or restrict CELLD_INTERNAL_ADDR

@@ -33,20 +33,24 @@ const SHUTDOWN_POLL_MS: u64 = 50;
 /// A shutdown under way, and when it gives up.
 #[derive(Clone, Copy)]
 pub(super) struct Shutdown {
-    phase: Phase,
-    deadline: Time,
+    pub(super) phase: Phase,
+    pub(super) deadline: Time,
+    /// The node was asked whether it can go, and the process does not end.
+    pub(super) asked: bool,
 }
 
 /// The shutdown an operator asks for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Drain,
+    /// `POST /leave`: a drain that ends with an answer.
+    Leave,
     Preserve,
 }
 
 /// Where a shutdown has got to.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(super) enum Phase {
     /// The alarm handlers that ran at the signal finish; no other starts
     /// (`HoldAlarms`). The claim of the drain token comes after them.
     HoldingAlarms,
@@ -55,6 +59,8 @@ enum Phase {
     Preserving,
     /// The preserve drained: final uploads before the marker.
     Closing,
+    /// It has answered that it can go.
+    Left,
 }
 
 /// A shutdown's work for its process.
@@ -63,6 +69,8 @@ pub(super) enum ShutdownWork {
     Begin(Mode),
     /// The operator takes it back.
     Stay,
+    /// The machine is taken away with its disk.
+    TakenAway,
     /// Has the shutdown finished?
     Poll,
 }
@@ -72,6 +80,7 @@ impl World {
         match work {
             ShutdownWork::Begin(mode) => self.shut_down(node, mode),
             ShutdownWork::Stay => self.stay(node),
+            ShutdownWork::TakenAway => self.crash(node, true),
             // The operator took it back.
             ShutdownWork::Poll if self.machines[node].proc().shutdown.is_none() => {}
             ShutdownWork::Poll => self.shutdown_poll(node),
@@ -91,28 +100,37 @@ impl World {
     pub(super) fn shutdown_phase(&self, node: usize) -> Option<&'static str> {
         let shutdown = self.machines[node].proc().shutdown?;
         Some(match shutdown.phase {
-            Phase::HoldingAlarms | Phase::Draining => "draining",
+            Phase::HoldingAlarms | Phase::Draining | Phase::Left => "draining",
             Phase::Preserving => "preserving",
             Phase::Closing => "closing",
         })
     }
 
     fn shut_down(&mut self, node: usize, mode: Mode) {
-        let p = self.machines[node].proc_mut();
-        if p.shutdown.is_some() {
-            return;
+        if let Some(shutdown) = self.machines[node].proc().shutdown {
+            if !shutdown.asked || mode != Mode::Drain {
+                return;
+            }
+            // The stop takes over, and claims the token itself.
+            self.release_token(node);
         }
+        let p = self.machines[node].proc_mut();
         let deadline = self.t + SHUTDOWN_DEADLINE_MS;
         let phase = match mode {
-            Mode::Drain => Phase::HoldingAlarms,
+            Mode::Drain | Mode::Leave => Phase::HoldingAlarms,
             Mode::Preserve => Phase::Preserving,
         };
-        p.shutdown = Some(Shutdown { phase, deadline });
+        let polled = p.shutdown.is_some();
+        p.shutdown = Some(Shutdown {
+            phase,
+            deadline,
+            asked: mode == Mode::Leave,
+        });
         // Until the restart that follows it is over, the fleet is disturbed.
         self.disturbed_until(deadline + 3 * self.config.ttl_ms);
         let who = self.who(node);
         match mode {
-            Mode::Drain => {
+            Mode::Drain | Mode::Leave => {
                 self.stats.drains += 1;
                 self.note(|| format!("drain {who}"));
                 let event = Event::HoldAlarms {
@@ -133,6 +151,9 @@ impl World {
                 self.note(|| format!("preserve {who}"));
                 self.drive(node, Event::BeginPreserve);
             }
+        }
+        if polled {
+            return;
         }
         self.work(node, SHUTDOWN_POLL_MS, Work::Shutdown(ShutdownWork::Poll));
     }
@@ -164,11 +185,14 @@ impl World {
 
     /// The node does not leave after all. It is too late once its log closes: from
     /// then on no follower acknowledges a write for it, and the seal is on its way.
-    fn stay(&mut self, node: usize) {
+    pub(super) fn stay(&mut self, node: usize) {
         let Some(shutdown) = self.machines[node].proc().shutdown else {
             return;
         };
-        let drains = matches!(shutdown.phase, Phase::HoldingAlarms | Phase::Draining);
+        let drains = matches!(
+            shutdown.phase,
+            Phase::HoldingAlarms | Phase::Draining | Phase::Left
+        );
         let closes = self.closes_log(node);
         if !drains || (closes && self.config.mutation != Some(Mutation::StayAfterClose)) {
             self.stats.late_stays += 1;
@@ -178,6 +202,7 @@ impl World {
         self.note(|| format!("n{node} stays"));
         self.machines[node].proc_mut().shutdown = None;
         self.release_token(node);
+        self.follow_again(node);
         if self.config.mutation != Some(Mutation::StayUntold) {
             self.drive(node, Event::Stay);
         }
@@ -195,12 +220,27 @@ impl World {
 
     fn shutdown_poll(&mut self, node: usize) {
         let shutdown = self.machines[node].proc().shutdown;
-        let Shutdown { phase, deadline } = shutdown.expect("shutting down");
+        let Shutdown {
+            phase,
+            deadline,
+            asked,
+        } = shutdown.expect("shutting down");
+        if self.t >= deadline && asked {
+            return self.leave_over(node);
+        }
         if self.t >= deadline {
             return self.exit(node, None);
         }
+        if asked && self.config.mutation == Some(Mutation::LeaveUnmarksEarly) {
+            self.needs_no_follower(node);
+        }
         // From the signal on (`keep_last_copies`).
-        let drains = matches!(phase, Phase::HoldingAlarms | Phase::Draining);
+        let drains = match phase {
+            // Its lease says that it drains, so no leader chooses it. Here it says so
+            // to each leader instead.
+            Phase::HoldingAlarms | Phase::Draining | Phase::Left => true,
+            Phase::Preserving | Phase::Closing => false,
+        };
         let kept = drains && self.last_copies_kept(node);
         let p = self.machines[node].proc();
         let s = &p.state;
@@ -213,6 +253,7 @@ impl World {
                     self.machines[node].proc_mut().shutdown = Some(Shutdown {
                         phase: Phase::Draining,
                         deadline,
+                        asked,
                     });
                     // Claim the drain token, for up to three quarters of the
                     // budget from the signal (`drain_token_wait_ms`).
@@ -228,10 +269,18 @@ impl World {
                     && s.evicting() == 0
                     && s.releasing() == 0
                     && s.adopting() == 0;
-                if drained && self.token_decided(node) && kept && self.close_log(node) {
-                    return self.exit(node, None);
+                if drained && self.token_decided(node) {
+                    if asked {
+                        // The look that counts comes when it follows nobody any more.
+                        if self.needs_no_follower(node) && kept {
+                            self.left(node);
+                        }
+                    } else if kept && self.close_log(node) {
+                        return self.exit(node, None);
+                    }
                 }
             }
+            Phase::Left => {}
             // A preserve waits for its requests and its cold work.
             Phase::Preserving => {
                 if !p.pending.values().any(|p| matches!(p, Pending::Client(_)))
@@ -244,6 +293,7 @@ impl World {
                     self.machines[node].proc_mut().shutdown = Some(Shutdown {
                         phase: Phase::Closing,
                         deadline,
+                        asked,
                     });
                     for (cell, epoch) in open {
                         self.upload(node, &cell, epoch);

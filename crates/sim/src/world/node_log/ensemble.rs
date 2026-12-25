@@ -120,7 +120,11 @@ impl World {
     pub(super) fn maintain(&mut self, node: usize, from_watch: bool) {
         let p = self.machines[node].proc();
         // A log that closes repairs nothing (`task_stop`).
-        let Some(log) = p.log.as_ref().filter(|_| !self.closing(node)) else {
+        let Some(log) = p
+            .log
+            .as_ref()
+            .filter(|log| !self.closing(node) && !log.left)
+        else {
             return;
         };
         let ensemble = &self.session(&log.session).ensemble;
@@ -190,7 +194,8 @@ impl World {
         let untiered = self.config.mutation == Some(Mutation::ReopenUntiered);
         let barrier = !self.outstanding(node) && (untiered || self.all_shipped_tiered(node));
         // The write needs a running log (`transition.is_running()`).
-        let stopping = self.closing(node);
+        let left = self.machines[node].proc().log.as_ref();
+        let stopping = self.closing(node) || left.is_some_and(|log| log.left);
         if members.is_empty() && !stopping {
             let untiered = self.config.mutation == Some(Mutation::UnmarkUntiered);
             return self.unmark(node, barrier || untiered);
@@ -223,6 +228,42 @@ impl World {
         log.activation = Activation::Idle;
         let (session, log_epoch) = (log.session.clone(), log.epoch);
         self.store_call(node, StoreReq::Unmark { session, log_epoch });
+    }
+
+    /// `needs_no_follower`: the bucket has every row, no follower acknowledges another
+    /// one, and then the record says so.
+    pub(in crate::world) fn needs_no_follower(&mut self, node: usize) -> bool {
+        let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
+            return true;
+        };
+        log.left = true;
+        // A reopen that is out ends first (the lock of the transitions).
+        if log.pass.is_some() {
+            return false;
+        }
+        self.degrade(node, "the node leaves");
+        let barrier = !self.outstanding(node) && self.all_shipped_tiered(node);
+        if !barrier && self.config.mutation != Some(Mutation::LeaveUnmarksEarly) {
+            return false;
+        }
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("checked");
+        log.activation = Activation::Idle;
+        let (session, log_epoch) = (log.session.clone(), log.epoch);
+        if !self.session(&session).proved {
+            return true;
+        }
+        self.store_call(node, StoreReq::Unmark { session, log_epoch });
+        false
+    }
+
+    pub(in crate::world) fn follow_again(&mut self, node: usize) {
+        if self.config.mutation == Some(Mutation::LeftForGood) {
+            return;
+        }
+        if let Some(log) = self.machines[node].proc_mut().log.as_mut() {
+            log.left = false;
+        }
     }
 
     /// The lease write of `unmark` applies, if the lease is still this

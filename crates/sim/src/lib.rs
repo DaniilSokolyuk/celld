@@ -435,10 +435,16 @@ pub enum Mutation {
     /// acknowledges a write for it any more, until it starts again. Caught by
     /// `reopen-stuck`.
     StayAfterClose,
+    /// A node that leaves takes the mark from its record first, and brings its rows to
+    /// the bucket after that. Caught by `lost-write`.
+    LeaveUnmarksEarly,
+    /// A node that has left and stays does not open its log again. Caught by
+    /// `reopen-stuck`.
+    LeftForGood,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 68] = [
+    pub const ALL: [Mutation; 70] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -507,6 +513,8 @@ impl Mutation {
         Mutation::StayUntold,
         Mutation::StayForgetsAlarms,
         Mutation::StayAfterClose,
+        Mutation::LeaveUnmarksEarly,
+        Mutation::LeftForGood,
     ];
 }
 
@@ -544,6 +552,10 @@ pub struct Operator {
     pub surge: bool,
     /// Share of the old pods that die at once instead of draining.
     pub killed: f64,
+    /// Share of the other ones that a control plane first asks to leave (`POST /leave`).
+    /// After the "yes" it kills the pod with its disk, or stops it, or forgets it
+    /// (`world/leave.rs`).
+    pub asked: f64,
     /// How long a new pod takes to start.
     pub pod_start_ms: (u64, u64),
     /// A pod is ready only once its readiness gate has opened
@@ -1046,6 +1058,9 @@ impl Operator {
             self.killed = *pods.pick(&[0.0, 0.3]).unwrap();
             self.pod_start_ms = *pods.pick(&[(500, 3_000), (5_000, 10_000)]).unwrap();
         }
+        if let Some(mut asking) = drawn(seed, 0x4c45_4156_4500_0000) {
+            self.asked = *asking.pick(&[0.5, 1.0]).unwrap();
+        }
         if let Some(mut staying) = drawn(seed, 0x5354_4159_0000_0000) {
             self.stays = *staying.pick(&[0.5, 1.0]).unwrap();
         }
@@ -1134,6 +1149,9 @@ pub struct Stats {
     /// Those that were taken back in time, and the ones that came too late.
     pub stays: u64,
     pub late_stays: u64,
+    /// Nodes that said that they can go, and those that opened again after it.
+    pub left: u64,
+    pub left_stays: u64,
     pub handed_off: u64,
     /// Pods replaced by one with a new name and an empty disk.
     pub replaced: u64,

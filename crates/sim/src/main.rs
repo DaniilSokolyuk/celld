@@ -31,6 +31,7 @@ fn main() {
     let (mut killed, mut pod_start) = (None::<f64>, None);
     let mut mutation = None;
     let mut stays = None;
+    let mut asked = None;
     let mut coverage = false;
     let mut memory = None;
     let (mut nodes, mut surge, mut page_cache) = (None, None, false);
@@ -82,6 +83,7 @@ fn main() {
             "--nodes" => nodes = args.next().and_then(|s| s.parse().ok()),
             "--surge" => surge = args.next().and_then(|s| s.parse().ok()),
             "--strict" => strict = true,
+            "--asked" => asked = args.next().and_then(|s| s.parse().ok()),
             "--stays" => stays = args.next().and_then(|s| s.parse().ok()),
             // Objects that sleep after 1 to 10 seconds; each seed draws the rest.
             "--short-sleep" => short_sleep = true,
@@ -115,6 +117,7 @@ fn main() {
         }
         operator.stays = stays.unwrap_or(operator.stays);
         operator.surge = surge.unwrap_or(operator.surge);
+        operator.asked = asked.unwrap_or(operator.asked);
         operator.killed = killed.unwrap_or(operator.killed);
         operator.pod_start_ms = pod_start.unwrap_or(operator.pod_start_ms);
         SimConfig {

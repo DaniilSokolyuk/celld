@@ -87,6 +87,10 @@ impl World {
             // Its peers take its cells over once its lease has expired.
             self.disturbed_until(self.t + 2 * self.config.ttl_ms);
             self.crash(node, true);
+        } else if self.asks_first() {
+            self.note(|| format!("pod n{node} is asked to leave"));
+            let work = Work::Shutdown(ShutdownWork::Begin(Mode::Leave));
+            self.work(node, 0, work);
         } else {
             self.note(|| format!("pod n{node} is told to stop"));
             let work = Work::Shutdown(ShutdownWork::Begin(Mode::Drain));

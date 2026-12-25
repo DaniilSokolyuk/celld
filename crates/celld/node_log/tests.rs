@@ -1581,6 +1581,80 @@ fn a_follower_that_leaves_waits_for_the_record_of_its_live_leader() {
     });
 }
 
+/// What a node that leaves hears of its log, or `None` while the record is on its way.
+async fn needs_nobody(manager: &NodeLogManager) -> Option<bool> {
+    let wait = std::time::Duration::from_millis(300);
+    let answer = crate::asyncrt::timeout(wait, manager.needs_no_follower()).await;
+    answer.ok().map(|answer| answer.unwrap())
+}
+
+/// The record says that no follower is needed only once the bucket has every row and no
+/// round is out, and the node can go only once the bucket has that record. Until the
+/// node stays, no epoch opens, although a follower is there.
+#[test]
+fn a_node_that_leaves_needs_its_followers_until_the_bucket_has_its_rows() {
+    run(async {
+        let quiet = Quiet::new().await;
+        let one = || vec!["n1".to_string()];
+        let manager = &quiet.0.leader.manager;
+        quiet.fleet().expire("n1", u64::MAX / 2).await;
+        manager.ownership.carry_own_log();
+        quiet.0.shipper.outstanding.store(1, Ordering::SeqCst);
+        assert_eq!(needs_nobody(manager).await, Some(false));
+        assert_eq!(quiet.after_a_pass().await, (1, one(), true));
+
+        quiet.0.shipper.outstanding.store(0, Ordering::SeqCst);
+        assert_eq!(needs_nobody(manager).await, None);
+        let known = manager.ownership.own_log().unwrap();
+        assert!(!known.may_have_fleet_acks, "this node knows it already");
+        assert_eq!(needs_nobody(manager).await, None, "and the bucket does not");
+        manager.ownership.carry_own_log();
+        assert_eq!(needs_nobody(manager).await, Some(true));
+        assert!(!quiet.0.resume(true).await, "a follower acknowledges again");
+        assert_eq!(quiet.after_a_pass().await, (1, one(), false));
+
+        manager.follow_again();
+        assert_eq!(quiet.after_a_pass().await, (2, one(), false));
+    });
+}
+
+/// A node that has left takes no rows, or it would go with the only copy of them.
+#[test]
+fn a_node_that_has_left_follows_nobody_until_it_stays() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        let store = fleet.listen("f1", "f1", "f1:1");
+        assert!(append_at(&store, 1, 1).await);
+        store.follow_nobody(true);
+        assert!(!append_at(&store, 1, 2).await);
+        reopen_at(&fleet, 2).await;
+        assert!(!append_at(&store, 2, 1).await, "nor another epoch");
+        store.follow_nobody(false);
+        assert!(append_at(&store, 2, 1).await);
+    });
+}
+
+/// The first rows of an epoch are on the follower before the record says so, and only
+/// the leader knows that it counts on them.
+#[test]
+fn a_leader_says_whom_it_counts_on() {
+    run(async {
+        let quiet = Quiet::new().await;
+        let store = quiet.fleet().listen("n0", "n0", "n0:1");
+        store.set_session("n0/g1".into());
+        let counts = |node: &str| {
+            let asks = format!("{{\"leaves\":\"{node}\"}}");
+            store.answer_session(asks.as_bytes()).unwrap().counts_on_you
+        };
+        assert!(!counts("n1"), "it leads no log yet");
+        let _ = store.shipper.set(quiet.0.leader.manager.inner.clone());
+        assert!(counts("n1") && !counts("n2"));
+        let _ = needs_nobody(&quiet.0.leader.manager).await;
+        assert!(!counts("n1"));
+    });
+}
+
 /// Another node takes the place of the one that leaves, whose lease is live and does
 /// not say yet that it drains.
 #[test]

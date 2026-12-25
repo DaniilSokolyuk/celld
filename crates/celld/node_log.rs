@@ -1516,6 +1516,10 @@ pub struct FollowerStore {
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
     /// The followers of this node that leave.
     leaving: Arc<last_copy::Leaving>,
+    /// The ensemble of this node, once it has one.
+    shipper: std::sync::OnceLock<LiveShipper>,
+    /// This node has left and follows nobody ([`Self::follow_nobody`]).
+    follows_nobody: std::sync::atomic::AtomicBool,
     /// The leaders whose files cannot be read, and since when.
     unreadable: Mutex<HashMap<(String, fragment::Part), u64>>,
     /// How long this node takes a failed read for a disk that will answer again.
@@ -1551,6 +1555,8 @@ impl FollowerStore {
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             leaving: Default::default(),
+            shipper: Default::default(),
+            follows_nobody: Default::default(),
             replaced: Default::default(),
             unreadable: Default::default(),
             disk_grace_ms: std::sync::atomic::AtomicU64::new(member_grace_ms(0)),
@@ -1989,6 +1995,10 @@ impl FollowerStore {
                 return refusals(frames.len(), FollowerState::default());
             }
         };
+        if total_entries > 0 && self.follows_nobody.load(Ordering::SeqCst) {
+            // The leader goes on with the bucket and finds another follower.
+            return refusals(frames.len(), state);
+        }
         if state.fragment_epoch != epoch {
             if total_entries == 0 {
                 // An idle probe at an epoch we do not hold: adopting here
@@ -4159,6 +4169,8 @@ struct EpochGcDue {
 
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
+type LiveShipper = Arc<Mutex<Option<Arc<FleetShipper>>>>;
+
 pub struct NodeLogManager {
     node: String,
     /// The single-writer path for our own folded log state: publishes to
@@ -4207,7 +4219,9 @@ pub struct NodeLogManager {
     transport: Arc<dyn LogTransport>,
     /// The current ensemble's shipper, swapped whole by the maintenance
     /// loop. The manager itself is the installed `Shipper`, delegating here.
-    inner: Mutex<Option<Arc<FleetShipper>>>,
+    inner: LiveShipper,
+    /// This node has left ([`Self::needs_no_follower`]), so no new epoch opens.
+    left: std::sync::atomic::AtomicBool,
     bundle_seq: std::sync::atomic::AtomicU64,
     /// The leader's own index of the bundles it wrote this run. Cell
     /// membership stays complete for the process session, while full row
@@ -4752,6 +4766,7 @@ impl NodeLogManager {
             session: session.to_string(),
             unanswered: Default::default(),
             leaving: Default::default(),
+            left: Default::default(),
             reported_open: Default::default(),
             resumed_ms: Default::default(),
             bundled_ms: Default::default(),
@@ -4772,7 +4787,7 @@ impl NodeLogManager {
             ownership,
             ltx,
             transport,
-            inner: Mutex::new(None),
+            inner: Default::default(),
             bundle_seq: std::sync::atomic::AtomicU64::new(0),
             bundle_index: Mutex::new(BundleIndex::default()),
             bundle_gc_cursor: tokio::sync::Mutex::new(None),
@@ -6412,6 +6427,7 @@ impl NodeLogManager {
     /// Hear of the followers that leave, which tell the store of this node.
     pub fn with_followers_of(mut self, store: &FollowerStore) -> Self {
         self.leaving = store.leaving.clone();
+        let _ = store.shipper.set(self.inner.clone());
         self
     }
 
@@ -6719,12 +6735,15 @@ impl NodeLogManager {
         let Some(shipper) = self.inner.lock().unwrap().clone() else {
             return Ok(());
         };
-        let Some(mut log) = transition.current().filter(|log| {
-            log.may_have_fleet_acks && log.epoch == shipper.epoch && log.state == "open"
-        }) else {
+        let current = transition.current();
+        let Some(mut log) = current.filter(|log| log.epoch == shipper.epoch && log.state == "open")
+        else {
             return Ok(());
         };
         shipper.retired.store(true, Ordering::SeqCst);
+        if !log.may_have_fleet_acks {
+            return Ok(());
+        }
         log.may_have_fleet_acks = false;
         transition.write(Some(log)).await?;
         info!(
@@ -6732,6 +6751,45 @@ impl NodeLogManager {
             "no follower is left, and the bucket has all that they acknowledged"
         );
         Ok(())
+    }
+
+    /// This node leaves, and nothing of it runs any more. Bring the log to where
+    /// nobody has to rescue anything of it: the bucket has every row, no follower
+    /// acknowledges another one, and the record says so, in this order. `false` if
+    /// the bucket does not have them yet: ask again. Until [`Self::follow_again`]
+    /// no epoch opens.
+    ///
+    /// The log stays open. A stop seals it, and a node that is killed leaves a
+    /// record in which a recovery finds nothing to do.
+    pub async fn needs_no_follower(&self) -> anyhow::Result<bool> {
+        self.left.store(true, Ordering::SeqCst);
+        let transition = self.live_log.lock().await;
+        let Some(current) = self.inner.lock().unwrap().clone() else {
+            return Ok(true);
+        };
+        if !transition.is_running() {
+            return Ok(false);
+        }
+        current.degraded.store(true, Ordering::SeqCst);
+        self.ltx.flush_soon.notify_one();
+        if !log_tier::may_reconfigure(
+            current.outstanding.load(Ordering::SeqCst) > 0,
+            self.ltx.all_fragment_rows_tiered(),
+        ) {
+            return Ok(false);
+        }
+        self.nothing_left_to_lose(&transition).await?;
+        if !self.ownership.own_log_applied() {
+            // The record is ahead of the bucket, after a write that failed.
+            transition.write(transition.current()).await?;
+        }
+        Ok(true)
+    }
+
+    /// The node stays. The posture watch opens the next epoch, as after any other
+    /// loss of the followers.
+    pub fn follow_again(&self) {
+        self.left.store(false, Ordering::SeqCst);
     }
 
     /// The first `RECRUIT_FOLLOWERS` of the candidates that answer.
@@ -6782,7 +6840,7 @@ impl NodeLogManager {
         // Avoid every remote read after local ownership has ended. Shutdown
         // can still race a pass after this check, so publication has a second
         // check under the lifecycle transition below.
-        if self.task_stop.is_stopped() {
+        if self.task_stop.is_stopped() || self.left.load(Ordering::SeqCst) {
             return Ok(());
         }
         // A healthy ensemble below the recruitment target still reads peers.
@@ -6864,7 +6922,7 @@ impl NodeLogManager {
         // Recheck the lifecycle after that await, then keep the snapshot,
         // publication, and successor installation in one critical section.
         let transition = self.live_log.lock().await;
-        if !transition.is_running() {
+        if !transition.is_running() || self.left.load(Ordering::SeqCst) {
             return Ok(());
         }
         {

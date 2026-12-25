@@ -18,6 +18,8 @@ mod s3;
 
 #[path = "data_api/idle.rs"]
 mod idle;
+#[path = "data_api/leave.rs"]
+mod leave;
 
 const CONFIG: &str = r#"{
   "name":"data", "main":"index.js", "no_bundle":true,

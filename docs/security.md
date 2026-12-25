@@ -49,7 +49,8 @@ trusted private network:
 - `/data/` gives a control plane [the data of cells](data-api.md), also of the
   runtime classes. It exists only on a node with `CELLD_DATA_TOKEN_FILE`, and
   each request carries the token of that file. The same token opens
-  [`/idle`](idle.md), which tells whether the node works.
+  [`/idle`](idle.md), which tells whether the node works, and
+  [`/leave`](leave.md), which closes the door of the node.
 
 Every path to a runtime class therefore demands the fleet secret or the token. The HMAC
 does not authenticate tunnel bytes after establishment and does not encrypt

@@ -13,7 +13,7 @@ use celld_logic::log_tier::LogState;
 
 use super::super::{Work, World};
 use super::recovery::{Runner, Waiter};
-use super::LogWork;
+use super::{Activation, LogWork, Posture};
 use crate::Mutation;
 
 /// For how long a leader believes a follower that said that it leaves (`LEAVES_MS`).
@@ -73,7 +73,12 @@ impl World {
                     })
             })
             .map(|(_, entry)| {
-                let needs = entry.proved && entry.ensemble.contains(&node);
+                // The leader knows it before its record says so (`counts_on_you`).
+                let log = self.machines[entry.node].proc().log.as_ref();
+                let counts = log.is_some_and(|log| {
+                    log.posture == Posture::Shipping || !matches!(log.activation, Activation::Idle)
+                });
+                let needs = (entry.proved || counts) && entry.ensemble.contains(&node);
                 (entry.node, needs)
             })
             .collect()

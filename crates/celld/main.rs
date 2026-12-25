@@ -3350,7 +3350,14 @@ fn draining_response() -> HttpReply {
         hyper::header::HeaderValue::from_static("close"),
     );
     refused
+        .headers_mut()
+        .insert(NOT_RUN_HEADER, hyper::header::HeaderValue::from_static("1"));
+    refused
 }
+
+/// Only celld says that a request has not run.
+const NOT_RUN_HEADER: hyper::header::HeaderName =
+    hyper::header::HeaderName::from_static("celld-not-run");
 
 /// Answer a public request. One that still runs when a stop has no more time gets an
 /// error: a connection that only breaks says less.
@@ -3383,6 +3390,12 @@ fn cut_response() -> HttpReply {
     cut
 }
 
+/// The answer of the application, without what only celld may say.
+fn of_application(mut answer: HttpReply) -> HttpReply {
+    answer.headers_mut().remove(NOT_RUN_HEADER);
+    answer
+}
+
 async fn answer_public(
     request: Request<Incoming>,
     app: AppHandle,
@@ -3402,7 +3415,9 @@ async fn answer_public(
         && app.runtime.is_some()
         && fastwebsockets::upgrade::is_upgrade_request(&request)
     {
-        return Ok(handle_ingress(request, app, connection).await);
+        return Ok(of_application(
+            handle_ingress(request, app, connection).await,
+        ));
     }
     let data_only = || {
         let runtime = app.runtime.as_ref();
@@ -3419,7 +3434,9 @@ async fn answer_public(
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/.well-known/celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
-        _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
+        _ if app.runtime.is_some() => {
+            of_application(handle_ingress(request, app, connection).await)
+        }
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
     if draining {
@@ -3662,6 +3679,7 @@ async fn handle_internal(
         }
         _ if path.starts_with("/data/") => data_api::handle(request, app).await,
         "/idle" => data_api::idle::handle(request, app).await,
+        "/leave" => data_api::leave::handle(request, app).await,
         _ if evict_scope.is_some() => {
             let cell = evict_scope.expect("checked prefix");
             if !celld_logic::cell::valid_cell_scope(cell) {
@@ -5675,15 +5693,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // hint for a cell this node already serves is ignored, and one for a
         // cell with a live owner elsewhere resolves to that owner rather
         // than stealing it.
-        let scans = celld::asyncrt::spawn(celld::wake::run_scans(
-            client,
-            ownership.clone(),
-            node.clone(),
-            app.tx.clone(),
-            tick_ms,
-            app.wake_scans.clone(),
-            app.draining.clone(),
-        ));
+        let scans = {
+            let (app, ownership, node) = (app.clone(), ownership.clone(), node.clone());
+            let draining = app.draining.clone();
+            data_api::leave::scans(draining, move || {
+                celld::wake::run_scans(
+                    client.clone(),
+                    ownership.clone(),
+                    node.clone(),
+                    app.tx.clone(),
+                    tick_ms,
+                    app.wake_scans.clone(),
+                    app.draining.clone(),
+                )
+            })
+        };
+        let scans = celld::asyncrt::spawn(scans);
         wake_scans = Some((scans, ownership));
     }
 
@@ -5747,6 +5772,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let drain_ms = shutdown_timing.drain_no_progress_ms;
     let shutdown_total_ms = shutdown_timing.total_ms;
     let drain_token_wait_ms = shutdown_timing.drain_token_wait_ms;
+    data_api::leave::install(data_api::leave::Node {
+        app: app.clone(),
+        name: clean_reload_node.clone(),
+        log: log_manager.clone(),
+        follower: follower.clone(),
+        token_wait: std::time::Duration::from_millis(drain_token_wait_ms),
+        within: std::time::Duration::from_millis(shutdown_total_ms),
+    })?;
     // A hung connection must not consume the whole preserve budget: the
     // semantic drain and the clean-reload certificate come out of the same
     // deadline.
@@ -5974,6 +6007,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
+    // A leave that is under way ends here, and this takes over where it stands.
+    data_api::leave::stop().await;
     // The handoff can need the descriptors that this kept back.
     drop(public_accept);
     // This deadline starts at the stop signal, which can have come before the
@@ -5999,6 +6034,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
     let handoff_deadline =
         process_deadline - std::time::Duration::from_millis(token_release_reserve_ms);
+    // `/leave` takes the same steps up to the seal while the node goes on
+    // (`steps` in `main/leave.rs`). A step that changes here changes there.
+    //
     // Stop public admission immediately. The requests that crossed the old
     // admission gate go on beside the handoff. A call of theirs to a cell of
     // this node keeps that cell here until it ends, and one to a cell that has
@@ -6134,49 +6172,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 let baseline_ownership = ready_ownership.clone();
                 let wait = token_deadline.saturating_duration_since(tokio::time::Instant::now());
                 tokio::spawn(async move {
-                    let now_ms = celld::ownership_store::now_ms();
-                    let restoration_baseline = match baseline_ownership {
-                        Some(ownership) => match ownership.read_capacity_peers().await {
-                            Ok(peers) => {
-                                let mut baseline = peers
-                                    .into_iter()
-                                    .filter(|peer| peer.expires_ms > now_ms)
-                                    .map(|peer| celld_logic::drain::RestorationBaseline {
-                                        node: peer.node,
-                                        restoring: peer.restoring,
-                                    })
-                                    .collect::<Vec<_>>();
-                                baseline.sort_by(|left, right| left.node.cmp(&right.node));
-                                baseline
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    event = "drain_restoration_baseline_unavailable",
-                                    %error,
-                                    "the donor could not snapshot the pre-drain restore baseline"
-                                );
-                                Vec::new()
-                            }
-                        },
-                        None => Vec::new(),
-                    };
-                    tracing::info!(
-                        event = "drain_restoration_baseline",
-                        nodes = restoration_baseline.len(),
-                        maximum = restoration_baseline
-                            .iter()
-                            .map(|baseline| baseline.restoring)
-                            .max()
-                            .unwrap_or(0),
-                        "captured the pre-drain restore baseline"
-                    );
-                    let outcome = celld::drain_token::acquire(
-                        &bucket,
-                        &token_node,
-                        wait,
-                        restoration_baseline,
-                    )
-                    .await;
+                    let outcome =
+                        data_api::leave::claim(&bucket, baseline_ownership, &token_node, wait)
+                            .await;
                     *slot.lock().expect("drain token slot") = Some(outcome);
                 });
             }
@@ -6413,14 +6411,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 }
             }
             let core_drained = status.is_some_and(|status| match shutdown_mode {
-                ShutdownMode::Handoff => {
-                    status.occupied == 0
-                        && status.activating == 0
-                        && status.quiescing == 0
-                        && status.evicting == 0
-                        && status.releasing == 0
-                        && status.adopting == 0
-                }
+                ShutdownMode::Handoff => data_api::leave::no_cell_is_left(&status),
                 ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
             });
             if shutdown_mode == ShutdownMode::Handoff && now >= answers_deadline {
