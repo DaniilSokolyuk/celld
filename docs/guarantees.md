@@ -210,6 +210,10 @@ A node without an ensemble stays correct. It acknowledges each write on a bucket
 proof instead, at the cost of latency: an object store round trip is much slower
 than a follower fsync.
 
+A write that a follower does not confirm in time goes to the bucket at once, and is
+answered when the bucket has it, while the follower keeps its place
+(`CELLD_LOG_EARLY_FLUSH_MS`).
+
 A slow or failed append takes the ensemble out of service, and a new one opens
 once the bucket holds every row of the old one. If the bucket does not take rows
 for three seconds, for example in an outage, the node goes on with the same

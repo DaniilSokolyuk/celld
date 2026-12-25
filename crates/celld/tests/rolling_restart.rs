@@ -3852,3 +3852,139 @@ fn a_call_that_meets_a_full_node_goes_on() {
         }
     });
 }
+
+/// A follower that hangs has the write and says nothing. The next flush to the bucket
+/// is a minute away here, and the backstop too, so a write that is answered went to the
+/// bucket because of the silence.
+#[test]
+fn a_write_beside_a_silent_follower_goes_to_the_bucket_at_once() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [
+            ("CELLD_LOG_FLUSH_MS", "60000"),
+            ("CELLD_LOG_EVICT_BACKSTOP_MS", "60000"),
+            ("CELLD_LOG_HEDGE_MS", "0"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        assert_eq!(first.get("/0?put=a").await.unwrap(), (200, "a".into()));
+
+        second.freeze(&store).await;
+        let sent = Instant::now();
+        assert_eq!(first.get("/0?put=b").await.unwrap(), (200, "a,b".into()));
+        assert_eq!(first.get("/0?put=c").await.unwrap(), (200, "a,b,c".into()));
+        assert!(
+            sent.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            sent.elapsed()
+        );
+        // It is slow and not gone.
+        assert!(!first.logged("log ensemble degraded"));
+        first.wait_for("flushed a bundle").await;
+    });
+}
+
+/// Pass the connections of a node on, and hold back each piece of what it answers for
+/// as many milliseconds as `delay` says at that moment.
+fn slow_answers(to: String, delay: impl Fn() -> u64 + Clone + Send + 'static) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        while let Ok((peer, _)) = listener.accept().await {
+            let (to, delay) = (to.clone(), delay.clone());
+            tokio::spawn(async move {
+                let Ok(node) = TcpStream::connect(to).await else {
+                    return;
+                };
+                let (mut asks, mut hears) = peer.into_split();
+                let (mut answers, mut takes) = node.into_split();
+                tokio::spawn(async move { tokio::io::copy(&mut asks, &mut takes).await });
+                let mut piece = vec![0; 1 << 16];
+                while let Ok(length @ 1..) = answers.read(&mut piece).await {
+                    tokio::time::sleep(Duration::from_millis(delay())).await;
+                    if hears.write_all(&piece[..length]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+/// A follower that is always slower than the wait would cost an upload for each write,
+/// for good. After a few such writes the node takes it for slow and not for silent.
+#[test]
+fn a_follower_that_is_always_slow_costs_few_uploads() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let inner = free_address();
+        let behind = slow_answers(inner.clone(), || 300);
+        let env = [
+            ("CELLD_LOG_EARLY_FLUSH_MS", "100"),
+            ("CELLD_LOG_FLUSH_MS", "60000"),
+            ("CELLD_LOG_EVICT_BACKSTOP_MS", "60000"),
+            ("CELLD_LOG_HEDGE_MS", "0"),
+        ];
+        // Only a node of a real bucket may say where the others reach it.
+        let front = SlowS3::serve(&store, |_, _, _| false);
+        let env = [&env[..], &front.env()].concat();
+        let at = [
+            ("CELLD_INTERNAL_ADDR", &*inner),
+            ("CELLD_ADVERTISE", &*behind),
+        ];
+        let slow = [&env[..], &at].concat();
+        let (first, _second) = tokio::join!(
+            Node::start_with(root.path(), "first", &env),
+            Node::start_with(root.path(), "second", &slow)
+        );
+        first.wait_for("fleet acks enabled").await;
+        let writes = 40;
+        for _ in 0..writes {
+            assert_eq!(first.get("/0?put=a").await.unwrap().0, 200);
+        }
+        let bundles = store.count("%log/first/%.ltxb");
+        // Each of the first few asks up to three times while it is out.
+        assert!((1..=20).contains(&bundles), "{bundles} for {writes} writes");
+        assert!(!first.logged("log ensemble degraded"));
+    });
+}
+
+/// Neither the follower nor the bucket has the write. The node asks the bucket at its
+/// ordinary pace and not at that of the early uploads, and the write is answered when
+/// the bucket takes it.
+#[test]
+fn a_bucket_that_refuses_is_not_asked_early() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [
+            ("CELLD_LOG_EARLY_FLUSH_MS", "50"),
+            ("CELLD_LOG_EVICT_BACKSTOP_MS", "60000"),
+            ("CELLD_LOG_HEDGE_MS", "0"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        assert_eq!(first.get("/0?put=a").await.unwrap().0, 200);
+
+        second.freeze(&store).await;
+        store.refuse_rows();
+        let write = first
+            .client
+            .get(format!("http://{}/0?put=b", first.address));
+        let write = tokio::spawn(write.send());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let log = first.log.lock().unwrap().clone();
+        let tries = log.matches("bundle put failed").count();
+        // A tick each two seconds, and the one that the write asked for.
+        assert!((1..=5).contains(&tries), "{tries} in 6 seconds\n{log}");
+        store.accept_rows();
+        assert_eq!(write.await.unwrap().unwrap().status(), 200);
+    });
+}
