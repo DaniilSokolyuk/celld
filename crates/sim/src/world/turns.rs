@@ -113,25 +113,6 @@ impl World {
         })
     }
 
-    /// `cell` is reset while the opening of a socket of it lies in the mailbox. The host
-    /// closes that socket too, and says so.
-    pub(super) fn close_unread_sockets(&mut self, node: usize, cell: &str) {
-        let mail = &mut self.machines[node].proc_mut().turns.mailbox;
-        let opened = mail.iter().filter_map(|event| match event {
-            Event::WebSocketOpened {
-                cell: of,
-                websocket,
-                ..
-            } if of == cell => Some(*websocket),
-            _ => None,
-        });
-        let opened: Vec<_> = opened.collect();
-        mail.extend(opened.into_iter().map(|websocket| Event::WebSocketClosed {
-            cell: cell.to_string(),
-            websocket,
-        }));
-    }
-
     /// How long the isolate of `cell` is still busy with a turn of a neighbour.
     pub(super) fn turn_wait(&self, node: usize, cell: &str) -> u64 {
         if self.config.long_turns == 0.0 {

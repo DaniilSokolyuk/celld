@@ -1805,9 +1805,9 @@ impl AppHandle {
             .context("core stopped while opening WebSocket")?;
         anyhow::ensure!(
             held,
-            "outbound WebSocket refused: the cell is leaving this node, or a cell \
+            "WebSocket refused: the cell is leaving this node or its memory, or a cell \
              may hold at most {} and a node may pin at most {}% of its residency \
-             ceiling",
+             ceiling for outbound ones",
             self.max_outbound_websockets,
             celld_logic::pressure::MAX_OUTBOUND_PIN_PERCENT,
         );
@@ -3264,10 +3264,13 @@ impl Actor {
                 // than acknowledging an open and closing the socket a moment
                 // later: an application that hit a ceiling deserves to be
                 // told which one, not left watching a socket disappear.
-                // Only an outbound socket can be declined, and only for a
-                // cell the core knows: an inbound transport is never refused,
-                // and reporting one as refused fails opens that succeeded.
-                let refused = kind == WebSocketKind::Outbound
+                // An inbound one is declined only when its cell has left
+                // memory. The refusal must reach the request then: the close
+                // that the reset queued for the client went with the socket,
+                // and an upgrade would leave the client on a silent one. A
+                // cell that the core does not know declines nothing inbound.
+                let known = self.state.phase(&cell).is_some();
+                let refused = (known || kind == WebSocketKind::Outbound)
                     && !self.state.holds_websocket(&cell, websocket);
                 let _ = reply.send(!refused);
             }
@@ -4594,8 +4597,8 @@ impl Actor {
                 // the core it is gone, so the cell is not left believing it
                 // has a socket the node already closed.
                 eprintln!(
-                    "celld refused an outbound WebSocket for {cell}: the cell is \
-                     leaving this node or the node's outbound pin budget is spent"
+                    "celld refused a WebSocket for {cell}: the cell is leaving this node \
+                     or its memory, or the node's outbound pin budget is spent"
                 );
                 crate::js::ws_unregister(websocket);
                 immediate.push_back(Event::WebSocketClosed { cell, websocket });

@@ -7515,7 +7515,15 @@ impl State {
         // cell pinned that way waited out the whole handoff window on the
         // fleet, until the successor took it after the lease expired.
         let leaving = self.cells.get(id).is_some_and(|cell| cell.quiescing);
-        if kind == WebSocketKind::Outbound && leaving {
+        // The actor can read of a socket after it has reset the cell. The instance that
+        // took the socket is gone, and the next one never sees it.
+        let gone = self.cells.get(id).is_some_and(|cell| {
+            !matches!(
+                cell.phase,
+                Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+            )
+        });
+        if gone || kind == WebSocketKind::Outbound && leaving {
             effects.push(Effect::CloseWebSocket {
                 cell: id.to_string(),
                 websocket,

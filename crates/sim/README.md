@@ -49,9 +49,6 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
   with fleet durability: the replacement claims nothing, and a peer can already
   own the cell.
 
-- A panic with "has a live transport while not resident": the core registers a socket that
-  opened on a cell which it has reset since (`crates/logic/tests/late_socket.rs`).
-
 ## What it cannot see
 
 The code between the core and the outside: real SQLite and LTX files, HTTP,
