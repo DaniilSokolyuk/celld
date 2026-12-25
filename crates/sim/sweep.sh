@@ -36,15 +36,21 @@ echo "seeds from $first"
 worker() {
   seed=$(($1 + $2 * 100000))
   short=$seed
+  turn=0
   while [ "$(date +%s)" -lt "$end" ]; do
     range=$seed..$((seed + 50))
     sweep target/celld-sim-validated --swarm
     sweep target/sim-unvalidated/celld-sim --swarm
     sweep target/sim-unvalidated/celld-sim --rollout
     seed=$((seed + 50))
-    # Its runs are longer. A part of a turn leaves the others their seeds.
+    # Its runs are longer, above all with the invariants. A part of a turn leaves the
+    # others their seeds.
     range=$short..$((short + 20))
-    sweep target/celld-sim-validated --short-sleep
+    case $((turn % 4)) in
+    0) sweep target/celld-sim-validated --short-sleep ;;
+    *) sweep target/sim-unvalidated/celld-sim --short-sleep ;;
+    esac
+    turn=$((turn + 1))
     short=$((short + 20))
   done
 }

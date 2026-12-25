@@ -43,6 +43,12 @@ impl Pool {
     }
 }
 
+impl Pool {
+    pub(super) fn heap_of(&self, cell: &str) -> Option<HeapId> {
+        self.placed.get(cell).copied()
+    }
+}
+
 impl World {
     /// Place `cell`'s realm on a heap of the process's current generation.
     pub(super) fn place_cell(&mut self, node: usize, cell: &str) -> HeapId {

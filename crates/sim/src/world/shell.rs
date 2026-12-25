@@ -187,8 +187,9 @@ impl World {
                 self.alarm_gates_closed(node, &cell, epoch);
                 let evict = matches!(cause, StopCause::Evict { .. });
                 if evict {
-                    self.judge_eviction(node, &cell);
+                    self.judge_eviction(node, &cell, epoch);
                 }
+                let wait = self.stop_wait(node, &cell, evict);
                 // Production drops the runtime from its registry in the
                 // same step. The planted bug leaves an evicted one there.
                 if !(evict && self.config.mutation == Some(Mutation::StaleRegistry)) {
@@ -212,11 +213,12 @@ impl World {
                     }));
                 }
                 if cause != StopCause::Swap {
-                    self.end_tasks(node, &cell);
+                    self.end_bodies(node, &cell);
                 }
+                self.orphan_tasks(node, &cell);
                 // The realm leaves its heap as the runtime closes.
                 self.machines[node].proc_mut().isolates.unplace(&cell);
-                self.stop_runtime(node, op, cell, epoch, cause, bounded);
+                self.stop_runtime(node, op, cell, epoch, cause, bounded, wait);
             }
             Effect::StartRuntime { op, cell, epoch } => {
                 let (name, who) = (self.machines[node].name.clone(), self.who(node));
@@ -252,7 +254,7 @@ impl World {
                     delay += self.chances.slow_start.rng.range(1, max);
                     self.disturbed_until(self.t + delay);
                 }
-                delay += self.slow_wake_ms().unwrap_or(0);
+                delay += self.slow_wake_ms().unwrap_or(0) + self.turn_wait(node, &cell);
                 // The registry reports the alarm of each runtime that it takes, also
                 // that there is none (`alarm_observer` in `start_cell`): the core
                 // retires what is left of an alarm that is gone.
