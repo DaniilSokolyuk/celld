@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2630,8 +2631,8 @@ fn a_stop_of_a_pair_answers_the_writes_that_it_keeps() {
     run(stop_under_writes("fleet", 50));
 }
 
-/// Write every `every_ms` while the pair stops, and compare the answers with
-/// the rows.
+/// Write every `every_ms` while the pair stops, and for three seconds to the new node, and
+/// compare the answers with the rows.
 async fn stop_under_writes(durability: &str, every_ms: u64) {
     let root = tempfile::tempdir().unwrap();
     let store = deploy(root.path()).await;
@@ -2653,11 +2654,15 @@ async fn stop_under_writes(durability: &str, every_ms: u64) {
     // and the owner of the cell does not know how many are on their way.
     let address = Arc::new(Mutex::new(caller.address.clone()));
     let client = caller.client.clone();
+    let enough = Arc::new(AtomicBool::new(false));
     let writes = tokio::spawn({
-        let address = address.clone();
+        let (address, enough) = (address.clone(), enough.clone());
         async move {
             let mut writes = Vec::new();
-            for value in 0..8000 / every_ms {
+            for value in 0.. {
+                if enough.load(Ordering::SeqCst) {
+                    break;
+                }
                 let node = address.lock().unwrap().clone();
                 let url = format!("http://{node}/{}?put={value}", value % 4);
                 let sent = client.get(url).send();
@@ -2687,6 +2692,9 @@ async fn stop_under_writes(durability: &str, every_ms: u64) {
         new
     };
     let (_, new) = tokio::join!(stops, new);
+    // A new node can need seconds for its start on a busy machine.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    enough.store(true, Ordering::SeqCst);
 
     // The writes go on to the new node, so the rows are read after the last.
     let writes = writes.await.unwrap();
