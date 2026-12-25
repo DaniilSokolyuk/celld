@@ -170,6 +170,17 @@ impl Limits {
             .is_ok_and(|disk| disk.free < self.spare.saturating_add(more))
     }
 
+    /// These limits, with a shorter time.
+    pub fn within(mut self, longest: Duration) -> Self {
+        self.longest = self.longest.min(longest);
+        self
+    }
+
+    /// Why the work has to end now, if it has to.
+    pub fn over(&self) -> Option<String> {
+        self.reached()
+    }
+
     fn check(&self) -> Result<(), Error> {
         self.reached().map_or(Ok(()), |why| Err(Error::Ended(why)))
     }

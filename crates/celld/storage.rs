@@ -217,9 +217,9 @@ static SQL_PREPARES: AtomicU64 = AtomicU64::new(0);
 /// the fleet profile put ~7% of a node's CPU in `sqlite3Prepare` for these
 /// three texts alone.
 const KV_GET_SQL: &str = "SELECT v FROM _cf_KV WHERE scope=?1 AND k=?2";
-const KV_PUT_SQL: &str = "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
+pub(crate) const KV_PUT_SQL: &str = "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
      ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v";
-const KV_DELETE_SQL: &str = "DELETE FROM _cf_KV WHERE scope=?1 AND k=?2";
+pub(crate) const KV_DELETE_SQL: &str = "DELETE FROM _cf_KV WHERE scope=?1 AND k=?2";
 
 /// The number of SQL compilations so far, for a test assertion: a
 /// warm cell's gets and puts must not move it.
@@ -1223,6 +1223,46 @@ pub(crate) fn guard_sql(c: &mut Connection) -> anyhow::Result<()> {
     }
     install_sql_authorizer(c)?;
     Ok(())
+}
+
+/// As [`guard_sql`], for a connection that only reads.
+///
+/// SQLite says what a statement does while it prepares it, and a PRAGMA can act already
+/// then, also behind EXPLAIN. So only what is known to read is allowed.
+pub(crate) fn guard_reads(c: &mut Connection) -> anyhow::Result<()> {
+    guard_sql(c)?;
+    c.authorizer(Some(authorize_read))?;
+    Ok(())
+}
+
+fn authorize_read(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    let reads = match context.action {
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Recursive
+        | AuthAction::Function { .. } => true,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => match pragma_name.to_ascii_lowercase().as_str() {
+            "optimize" => false,
+            // Without a value these say how the connection is set.
+            "case_sensitive_like"
+            | "foreign_keys"
+            | "defer_foreign_keys"
+            | "ignore_check_constraints"
+            | "legacy_alter_table"
+            | "recursive_triggers"
+            | "reverse_unordered_selects" => pragma_value.is_none(),
+            _ => true,
+        },
+        _ => false,
+    };
+    match reads {
+        true => authorize_sql(context),
+        false => Authorization::Deny,
+    }
 }
 
 fn finish_open(
@@ -4333,7 +4373,7 @@ pub fn list_stored_with_options(
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-fn list_query(
+pub(crate) fn list_query(
     scope: &str,
     begin: Option<&str>,
     end: Option<&str>,

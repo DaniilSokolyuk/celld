@@ -1042,7 +1042,12 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
         return Ok(None);
     }
     let name = storage::get_actor_name(cell).context("read actor name")?;
-    register_actor_name(tc, cell, name.as_deref())?;
+    // The data API opens the database of a class that is gone. No event needs the name there.
+    let class = cell.split(':').next().unwrap_or_default();
+    let gone = crate::data_api::is_asked(cell) && namespace_key_here(tc, class)?.is_none();
+    if !gone {
+        register_actor_name(tc, cell, name.as_deref())?;
+    }
     Ok(storage::get_alarm(cell))
 }
 
