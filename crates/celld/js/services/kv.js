@@ -929,6 +929,10 @@ function kvService(host) {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        // `__streamChunkBytes` of the V8 harness, which workerd does not have.
+        if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
+          throw new TypeError("This ReadableStream did not return bytes.");
+        }
         const chunk = ArrayBuffer.isView(value)
           ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
           : new Uint8Array(value);
@@ -936,7 +940,8 @@ function kvService(host) {
         if (size > limit) {
           throw __kvError(`a value is at most ${limit} bytes, and the stream is larger`);
         }
-        chunks.push(chunk);
+        // The source can fill its buffer again for the next chunk.
+        chunks.push(chunk.slice());
       }
     } catch (error) {
       await reader.cancel(error).catch(() => {});
@@ -944,9 +949,6 @@ function kvService(host) {
     } finally {
       reader.releaseLock();
     }
-    // The chunk wrappers can alias the buffers yielded by the stream. `set()`
-    // copies their current bytes into one owned result, so later mutation of a
-    // yielded buffer cannot change the stored value.
     const value = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) {
