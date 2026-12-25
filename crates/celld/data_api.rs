@@ -205,6 +205,10 @@ impl Limit {
     }
 
     fn reached(&self) -> Option<String> {
+        // Its cell cannot go to another node before the read ends.
+        if crate::statement_limit::stops() {
+            return Some("the node stops".to_owned());
+        }
         if crate::asyncrt::mono_ms() >= self.until_ms {
             return Some("it took longer than CELLD_DATA_READ_TIMEOUT_S".to_owned());
         }
