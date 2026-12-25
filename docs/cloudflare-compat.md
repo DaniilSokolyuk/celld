@@ -180,6 +180,10 @@ the next request gets a new isolate:
   D1 the text begins with `D1 DB's isolate`. A call has run in part: what it committed
   stays, and an open transaction is undone. An alarm runs again. Hibernatable WebSockets
   stay open, and other ones end with code 1006.
+- An event that comes again by itself does so as after an exception. An alarm that fills
+  the heap counts against its six retries, a queue batch against `max_retries`, and a
+  Workflow step against `retries.limit`. A Workflow that fills it outside of a step ends
+  with an error. A cron runs three times for one `scheduledTime` at most.
 - A Worker that needs that much at its start does not load:
   `Script startup exceeded memory limits.`
 
@@ -187,6 +191,8 @@ Differences from Cloudflare:
 
 - Cloudflare's limit is 128 MB for the heap and all buffers together. celld limits the
   heap alone. Between one and two times the limit a turn can still end well.
+- An alarm that ends because another object filled the heap comes again and does not count
+  against its retries. workerd counts it.
 - V8 cannot end a single call, such as one `JSON.parse()` or a very large array. Such a
   call can take up to 1 GiB more before its isolate ends. The kernel kills a node in a
   container that does not have this memory. A loop never comes near it.

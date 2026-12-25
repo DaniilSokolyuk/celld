@@ -1356,23 +1356,6 @@ impl RuntimeManager {
         let isolates = generation
             .cell_isolates(&config.script_name)
             .ok_or_else(|| anyhow!("no cell isolates for script {}", config.script_name))?;
-        // Building an isolate compiles the script, so it runs on a blocking
-        // thread: the pool builds before taking its lock, but the caller is a
-        // tokio worker either way.
-        let placed = {
-            let isolates = isolates.clone();
-            tokio::task::spawn_blocking(move || isolates.place_cell())
-                .await
-                .context("cell placement panicked")?
-        };
-        let residency = match placed {
-            Ok(residency) => residency,
-            Err(error) => {
-                startup_timing.emit("error", "worker_load");
-                return Err(error);
-            }
-        };
-        let placed_in = residency.slot().heap_id();
 
         // Everything the cell needs that the isolate must do: open its
         // SQLite — which the isolate owns, not the caller — and restore its
@@ -1399,25 +1382,49 @@ impl RuntimeManager {
             Some(replication) => replication.ltx().reopens_unproven(&cell, epoch).await,
             None => false,
         };
-        let adopted = residency
-            .adopt(
-                &cell,
-                CellStorage {
-                    path: path_text(&db_path),
-                    epoch,
-                    replicated_wake: self.wake.is_some(),
-                    vfs: paged_vfs.as_deref(),
-                    unproven,
-                    commits: (self.replication.as_ref())
-                        .and_then(|replication| replication.ltx().commit_signal(&cell, epoch)),
-                },
-            )
-            .await;
-        let (residency, alarm) = match adopted {
-            Ok(adopted) => adopted,
-            Err(error) => {
-                startup_timing.emit("error", "storage_open");
-                return Err(error);
+        const MOST_FULL: usize = 4;
+        let mut full = 0;
+        let (residency, alarm, placed_in) = loop {
+            // Building an isolate compiles the script, so it runs on a blocking
+            // thread: the pool builds before taking its lock, but the caller is a
+            // tokio worker either way.
+            let placed = {
+                let isolates = isolates.clone();
+                tokio::task::spawn_blocking(move || isolates.place_cell())
+                    .await
+                    .context("cell placement panicked")?
+            };
+            let residency = match placed {
+                Ok(residency) => residency,
+                Err(error) => {
+                    startup_timing.emit("error", "worker_load");
+                    return Err(error);
+                }
+            };
+            let placed_in = residency.slot().heap_id();
+            let adopted = residency
+                .adopt(
+                    &cell,
+                    CellStorage {
+                        path: path_text(&db_path),
+                        epoch,
+                        replicated_wake: self.wake.is_some(),
+                        vfs: paged_vfs.as_deref(),
+                        unproven,
+                        commits: (self.replication.as_ref())
+                            .and_then(|replication| replication.ltx().commit_signal(&cell, epoch)),
+                    },
+                )
+                .await;
+            match adopted {
+                Ok((residency, alarm)) => break (residency, alarm, placed_in),
+                // Another object filled the heap before this one had its turn. The isolate
+                // takes no cell any more, so the next place is in another one.
+                Err(error) if js::heap_full(&error) && full < MOST_FULL => full += 1,
+                Err(error) => {
+                    startup_timing.emit("error", "storage_open");
+                    return Err(error);
+                }
             }
         };
         let startup_us = startup_timing.emit("ready", "");

@@ -4946,6 +4946,14 @@ fn end_full_heap(tc: &mut v8::PinScope, entry: &mut InFlight) -> bool {
         return false;
     }
     let _ = take_execution_termination_in_context(tc, Some(&entry.context));
+    if let (Some(scope), Some(_)) = (&entry.scope, &entry.alarm) {
+        filled_the_heap(scope);
+    }
+    // It counts against the retry limit, as in workerd (`alarmRetryCountsAgainstLimit` with
+    // `resourceLimitExceeded`), or it would fill one isolate after another for ever. The
+    // alarm of another object that ends with this isolate does not count: it can do nothing
+    // about it.
+    entry.settle_alarm(false, true);
     entry.end_with_full_heap();
     ws_capture_flush_touched(tc, &entry.runtime_state);
     true
@@ -6169,6 +6177,17 @@ fn begin_alarm(
     )
 }
 
+/// The Workflow instances whose last run filled the heap, until their next one. A node that
+/// ends meanwhile forgets it, and that run then counts as little as one that a stop has cut.
+static FILLED_THE_HEAP: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+fn filled_the_heap(scope: &str) {
+    if scope.starts_with(crate::deploy::WORKFLOW_CLASS) {
+        FILLED_THE_HEAP.lock().unwrap().insert(scope.to_string());
+    }
+}
+
 /// Call `alarm()`, carrying whatever claim its outcome must close.
 fn fire_alarm_handler(
     tc: &mut v8::PinScope,
@@ -6192,6 +6211,7 @@ fn fire_alarm_handler(
                 v8::String::new(tc, scope).unwrap().into(),
                 v8::Number::new(tc, scheduled_at as f64).into(),
                 v8::Number::new(tc, retry as f64).into(),
+                v8::Boolean::new(tc, FILLED_THE_HEAP.lock().unwrap().remove(scope)).into(),
             ];
             let recv = v8::undefined(tc).into();
             f.call(tc, recv, &arguments)
@@ -6205,10 +6225,14 @@ fn fire_alarm_handler(
         }
         // The dispatcher never ran, so nothing can have changed the alarm.
         // Give the claim back as a failure that does not count against the
-        // retry limit: the handler is not what failed.
+        // retry limit: the handler is not what failed. It is when it filled the heap.
         begun => {
+            let filled = heap_is_full(tc);
+            if filled {
+                filled_the_heap(scope);
+            }
             if let Some(claim) = claim {
-                storage::finish_alarm_handler_with_retry_policy(scope, false, claim.now_ms, false);
+                storage::finish_alarm_handler_with_retry_policy(scope, false, claim.now_ms, filled);
             }
             begun
         }
