@@ -547,7 +547,11 @@ async fn paged_wakes(idle_s: &str, mib_a_second: &str, wakes: usize) -> Vec<(u64
     let root = root.path();
     let s3 = deploy(root).await;
     let first = Node::start(root, &s3, "first", &SLEEPY).await;
-    let object = first.ask("/room?put=1&fill=40").await;
+    let object = first.ask("/room?put=1").await;
+    // One write of 40 MB can outlast the time of its proof on a busy machine.
+    for _ in 0..8 {
+        first.ask("/room?fill=5").await;
+    }
     first.all_sleep().await;
     first.stop().await;
 
@@ -587,13 +591,11 @@ fn database_a_paged_object_that_stays_awake_long_enough_is_filled_once() {
     run(async {
         let wakes = paged_wakes("9", "8", 3).await;
         assert!(wakes[0].1, "{wakes:?}");
-        // The second one is not cheap yet: the fold of the chain read it once more.
-        assert!(wakes[2].0 < 100_000, "{wakes:?}");
+        assert!(wakes[1].0 < 100_000 && wakes[2].0 < 100_000, "{wakes:?}");
     });
 }
 
 #[test]
-#[ignore = "a defect: a fill that is longer than the idle time begins anew at each wake"]
 fn database_a_paged_object_that_sleeps_before_it_is_filled_is_filled_in_the_end() {
     run(async {
         // `CELLD_SLEEP_REAL=1` takes the idle time of production.
@@ -603,7 +605,8 @@ fn database_a_paged_object_that_sleeps_before_it_is_filled_is_filled_in_the_end(
         };
         assert!(wakes.last().unwrap().1, "never filled: {wakes:?}");
         let down: u64 = wakes.iter().map(|(down, _)| down).sum();
-        assert!(down < 80_000_000, "{down} bytes for 40 MB: {wakes:?}");
+        // Every page once, and the index of each object.
+        assert!(down < 46_000_000, "{down} bytes for 40 MB: {wakes:?}");
     });
 }
 

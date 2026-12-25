@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
-use celld_ltx::paged_vfs::{self, Hydrator, PageReader};
+use celld_ltx::paged_vfs::{self, Cut, Hydrator, PageReader};
 use rusqlite::{Connection, OpenFlags};
 
 const PAGE: usize = 4096;
@@ -60,7 +60,7 @@ fn the_fill_outlives_the_registration() {
         paged_vfs::next_registration_name(),
         root.path().join("cell"),
     );
-    paged_vfs::register_paged_vfs(&name, None, &path, reader.clone()).unwrap();
+    paged_vfs::register_paged_vfs(&name, None, &path, Cut::new(reader.clone())).unwrap();
     let cell = open(&name, &path);
     let mut fill = Hydrator::open(&name, &path).unwrap();
     std::thread::scope(|scope| {
@@ -86,7 +86,7 @@ fn the_registration_ends_beside_an_open_and_a_close() {
         let path = root.path().join(format!("cell-{at}"));
         for _ in 0..1_500 {
             let name = paged_vfs::next_registration_name();
-            paged_vfs::register_paged_vfs(&name, None, &path, reader.clone()).unwrap();
+            paged_vfs::register_paged_vfs(&name, None, &path, Cut::new(reader.clone())).unwrap();
             let cell = open(&name, &path);
             let start = Barrier::new(3);
             std::thread::scope(|scope| {

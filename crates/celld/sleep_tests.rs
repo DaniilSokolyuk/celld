@@ -1354,31 +1354,101 @@ fn a_paged_database_that_is_filled_is_kept_at_a_sleep() {
     });
 }
 
-/// Without all pages the file is a part of the database, and holes read as zeros.
-#[test]
-fn a_paged_database_with_holes_is_not_kept() {
-    run(async {
+impl Node {
+    /// The cell on a node that pages it in and fills nothing by itself, with more rows
+    /// than one read ahead brings.
+    async fn with_holes() -> Self {
         let first = Node::start_for_sleep().await;
-        // More than one read ahead brings.
         first.sql(
             "WITH RECURSIVE n(id) AS (SELECT 1000 UNION ALL SELECT id + 1 FROM n WHERE id < 2500)
              INSERT INTO base SELECT id, 0, randomblob(3000) FROM n;",
         );
         first.capture();
-        let image = first.image();
         first.evict().await;
         let directory = tempfile::tempdir().unwrap();
         let ltx = start_paged(&directory.path().join("node"), first.store.clone(), "0");
         let mut node = first.of(directory, ltx);
         node.wake_as(true).await;
-        node.write(10..=10);
-        assert!(!node.hydration().complete());
+        node
+    }
+
+    fn part(&self) -> PathBuf {
+        self.evicted_file().with_extension("part")
+    }
+}
+
+/// Without all pages the file is a part of the database. The next epoch goes on with it:
+/// it asks the bucket for nothing that is there, and for the holes when it needs them.
+#[test]
+fn a_paged_database_with_holes_goes_on_after_a_sleep() {
+    run(async {
+        for seed in 1..=4_u64 {
+            let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed));
+            let mut node = Node::with_holes().await;
+            let mut next = 10;
+            for cycle in 0..14 {
+                for _ in 0..dice.roll(5) {
+                    let row = 1000 + dice.roll(1500);
+                    let size = dice.roll(9000);
+                    node.sql(&match dice.roll(6) {
+                        0 | 1 => format!("INSERT INTO t VALUES ({next});"),
+                        2 | 3 => format!(
+                            "UPDATE base SET written = {next}, fill = randomblob({size}) WHERE id = {row};"
+                        ),
+                        4 => format!("DELETE FROM base WHERE id BETWEEN {row} AND {row} + 20;"),
+                        _ => format!("INSERT OR REPLACE INTO base VALUES ({row}, {next}, zeroblob({size}));"),
+                    });
+                    next += 1;
+                    if dice.roll(2) == 0 {
+                        node.capture();
+                    }
+                }
+                let had = node.hydration();
+                assert!(!had.complete(), "seed {seed}, cycle {cycle}");
+                node.sleep().await;
+                assert!(node.part().exists() && !node.evicted_file().exists());
+                node.folded().await;
+                assert!(
+                    node.wake().await,
+                    "seed {seed}, cycle {cycle}: the part is used"
+                );
+                // The close brought no page, and the wake lost none.
+                assert_eq!(node.hydration().hydrated, had.hydrated);
+            }
+            // The pages of the file and those that come now are one database.
+            node.sleep().await;
+            let restored = node.restored().await;
+            node.wake().await;
+            assert_eq!(node.image(), restored, "seed {seed}");
+            node.sleep().await;
+            assert_eq!(node.restored().await, restored, "seed {seed}");
+        }
+    });
+}
+
+/// Only the process that left a part knows its holes, and only for as long as it has the
+/// memory for that.
+#[test]
+fn a_part_that_nobody_knows_is_removed() {
+    run(async {
+        let node = Node::with_holes().await;
         node.sleep().await;
-        assert!(!node.evicted_file().exists());
+        let (part, image) = (node.part(), node.restored().await);
+        let name = part.strip_prefix(node.directory.path()).unwrap().to_owned();
+        let mut node = node.restarted();
+        let part = node.directory.path().join(name);
+        assert!(part.exists());
         assert!(!node.wake().await);
-        let mut wanted = image;
-        wanted.values.push(10);
-        assert_eq!(node.image(), wanted);
+        assert!(!part.exists());
+        assert_eq!(node.image(), image);
+
+        let mut node = Node::with_holes().await;
+        let image = node.restored().await;
+        node.ltx.preserved.lock().unwrap().parts_memory = 1_000;
+        node.sleep().await;
+        assert!(!node.part().exists());
+        assert!(!node.wake().await);
+        assert_eq!(node.image(), image);
     });
 }
 
