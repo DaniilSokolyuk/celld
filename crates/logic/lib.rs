@@ -160,6 +160,15 @@ impl SwapReason {
     }
 }
 
+/// An alarm whose row stayed as it was after its handler, because a write failed,
+/// as on a full disk. The row still says that the alarm is due.
+#[derive(Clone, Copy, Debug)]
+struct UnrecordedAlarm {
+    at_ms: i64,
+    runs: i64,
+    not_before_mono_ms: u64,
+}
+
 /// How long the alarm of a cell waits after its runtime has failed to start:
 /// about as long as a scan of the wake entries takes to come round.
 const FAILED_START_ALARM_MS: u64 = 60_000;
@@ -507,6 +516,8 @@ struct Cell {
     alarm_wake: bool,
     /// How often the due alarm has claimed the cell since it last ran here.
     alarm_wakes: u8,
+    /// The alarm ran, and the database did not record it.
+    unrecorded_alarm: Option<UnrecordedAlarm>,
     /// Startup, rather than a request or alarm, demands this activation.
     resume_demand: bool,
     /// The cell's last restore here failed, and none has succeeded since.
@@ -731,6 +742,7 @@ impl Default for Cell {
             alarm_source: None,
             alarm_wake: false,
             alarm_wakes: 0,
+            unrecorded_alarm: None,
             resume_demand: false,
             restore_failed: false,
             unrestored_claim: false,
@@ -3408,17 +3420,22 @@ impl State {
         cell: &str,
         generation: u64,
         at_ms: i64,
-        now_ms: u64,
-        now_mono_ms: u64,
+        (now_ms, now_mono_ms): (u64, u64),
+        unrecorded: Option<UnrecordedAlarm>,
         effects: &mut Vec<Effect>,
     ) {
+        let not_before_mono_ms = unrecorded
+            .filter(|alarm| alarm.at_ms == at_ms)
+            .map_or(0, |alarm| alarm.not_before_mono_ms);
         let at_ms = u64::try_from(at_ms).unwrap_or(0);
         effects.push(Effect::ScheduleTimer {
             timer: Timer::CellAlarm {
                 cell: cell.to_string(),
                 generation,
             },
-            at_mono_ms: now_mono_ms.saturating_add(at_ms.saturating_sub(now_ms)),
+            at_mono_ms: now_mono_ms
+                .saturating_add(at_ms.saturating_sub(now_ms))
+                .max(not_before_mono_ms),
         });
     }
 
@@ -3565,7 +3582,14 @@ impl State {
                 .next_timer_generation
                 .checked_add(1)
                 .expect("timer generation exhausted");
-            self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
+            self.schedule_alarm_timer(
+                id,
+                generation,
+                at_ms,
+                (now_ms, now_mono_ms),
+                cell.unrecorded_alarm,
+                effects,
+            );
             AlarmState::Armed {
                 at_ms,
                 generation,
@@ -3633,7 +3657,14 @@ impl State {
             return;
         }
         if i64::try_from(now_ms).unwrap_or(i64::MAX) < at_ms {
-            self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
+            self.schedule_alarm_timer(
+                id,
+                generation,
+                at_ms,
+                (now_ms, now_mono_ms),
+                cell.unrecorded_alarm,
+                effects,
+            );
             self.cells.insert(id.to_string(), cell);
             return;
         }
@@ -3867,6 +3898,27 @@ impl State {
         };
         match result {
             Ok((alarm, covered)) => {
+                // A handler that ended has either deleted its row or moved it to
+                // the next attempt. A row that is still the one that fired
+                // failed to change, and would fire again at once, for as long as
+                // the disk is full. It waits as a retry does.
+                let rewritten = cell
+                    .alarm_source
+                    .zip(alarm.source())
+                    .is_some_and(|(fired, now)| fired != now.id);
+                cell.unrecorded_alarm = (alarm.at_ms() == Some(at_ms) && !rewritten).then(|| {
+                    let runs = cell
+                        .unrecorded_alarm
+                        .filter(|before| before.at_ms == at_ms)
+                        .map_or(0, |before| before.runs);
+                    let wait_ms = alarm::alarm_retry(0, runs, 0, false).unwrap_or(0);
+                    UnrecordedAlarm {
+                        at_ms,
+                        runs: runs.saturating_add(1),
+                        not_before_mono_ms: now_mono_ms
+                            .saturating_add(u64::try_from(wait_ms).unwrap_or(0)),
+                    }
+                });
                 // Leave the fired alarm in place for `alarm_observed` to
                 // replace: it assigns unconditionally, and it compares against
                 // what was there to decide whether the bucket entry has to
@@ -5222,8 +5274,8 @@ impl State {
                         &id,
                         generation,
                         alarm.at_ms,
-                        now_ms,
-                        now_mono_ms,
+                        (now_ms, now_mono_ms),
+                        cell.unrecorded_alarm,
                         effects,
                     );
                     cell.alarm = Some(AlarmState::Armed {
