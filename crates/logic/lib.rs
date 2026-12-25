@@ -6427,8 +6427,16 @@ impl State {
                 // settled absence; only pending lifecycle work prevents it.
                 Ok(None)
             }
+            // The operator who works on the bucket needs the record, and cannot
+            // wait for an object whose next alarm is always near. The alarm is
+            // covered, or this is refused. This node keeps its timer and opens the
+            // cell again when it ends, if no other node has it then.
+            Some(Phase::Resident { .. }) if release => self
+                .begin_eviction_near_alarm(id, true, effects)
+                .map(Some)
+                .map_err(EvictError::Refused),
             Some(Phase::Resident { .. }) => self
-                .begin_eviction(id, release, effects)
+                .begin_eviction(id, false, effects)
                 .map(Some)
                 .map_err(EvictError::Refused),
             _ => refuse(EvictRefusal::CellTransitioning),
@@ -6853,6 +6861,7 @@ impl State {
         let Some(cell) = self.cells.get(id) else {
             return Err(EvictRefusal::CellTransitioning);
         };
+        // Not when an operator asks for the record: see `evict_requested`.
         // Only while there is room to spare. Holding a cell to save a wake is
         // worth it on an idle node and indefensible on a full one: the window
         // defaults to an hour, so on an alarm-driven workload this would hold
@@ -6863,6 +6872,19 @@ impl State {
         if self.alarm_is_imminent(cell) && room {
             return Err(EvictRefusal::AlarmImminent);
         }
+        self.begin_eviction_near_alarm(id, rebalance, effects)
+    }
+
+    /// [`Self::begin_eviction`], also of a cell whose alarm is about to fire.
+    fn begin_eviction_near_alarm(
+        &mut self,
+        id: &str,
+        rebalance: bool,
+        effects: &mut Vec<Effect>,
+    ) -> Result<OpId, EvictRefusal> {
+        let Some(cell) = self.cells.get(id) else {
+            return Err(EvictRefusal::CellTransitioning);
+        };
         if self.is_active(id) {
             return Err(EvictRefusal::CellActive);
         }

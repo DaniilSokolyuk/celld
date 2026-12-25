@@ -91,7 +91,11 @@ fn nothing(_: &Effect) -> bool {
 
 /// A node with one resident cell.
 fn node() -> State {
-    let mut state = State::new("node", config());
+    node_with(config())
+}
+
+fn node_with(config: Config) -> State {
+    let mut state = State::new("node", config);
     settle(
         &mut state,
         Event::RequestAt {
@@ -1006,5 +1010,84 @@ fn an_alarm_whose_end_is_not_recorded_waits_like_a_retry() {
         let mut state = node();
         let runs = unrecorded_runs(&mut state, source, 40_000);
         assert_eq!(runs, [0, 2_000, 6_000, 14_000, 30_000], "{source:?}");
+    }
+}
+
+/// An operator needs the record of a cell whose next alarm is always near. The cell
+/// leaves, and its alarm rings once: whether it comes due while the runtime stops, while
+/// the record is written, or later.
+#[test]
+fn a_release_that_is_asked_for_does_not_wait_for_a_near_alarm() {
+    let evict = |release| Event::EvictRequested {
+        request: 9,
+        cell: CELL.into(),
+        release,
+        now_mono_ms: 20,
+    };
+    let near = |covered| {
+        let mut state = node_with(Config {
+            alarm_resident_ms: HOUR_MS,
+            ..config()
+        });
+        let armed = settle(&mut state, observed(5_000, covered), nothing);
+        (state, alarm_timer(&armed))
+    };
+    // Nothing else changes: an ordinary eviction, and an alarm that only this node knows.
+    for (covered, release) in [(true, false), (false, true), (false, false)] {
+        let (mut state, _) = near(covered);
+        settle(&mut state, evict(release), nothing);
+        let phase = state.phase(CELL);
+        assert!(matches!(phase, Some(Phase::Resident { .. })), "{phase:?}");
+    }
+
+    for due_during in ["stop", "release", "nothing"] {
+        let (mut state, timer) = near(true);
+        let effects = settle(&mut state, evict(true), |effect| {
+            matches!(effect, Effect::StopRuntime { .. })
+        });
+        let stop = effects.iter().find_map(|effect| match effect {
+            Effect::StopRuntime { op, .. } => Some(*op),
+            _ => None,
+        });
+        let op = stop.expect("the cell leaves");
+        let mut opened = 0;
+        let mut later = Some(timer);
+        let mut ring = |state: &mut State, in_ms| {
+            let timer = later.take().expect("the alarm has a timer");
+            let effects = settle(state, due(timer, in_ms), nothing);
+            opened += usize::from(starts_activation(&effects));
+            let again = effects.iter().rev().find_map(|effect| match effect {
+                Effect::ScheduleTimer {
+                    timer: timer @ Timer::CellAlarm { .. },
+                    ..
+                } => Some(timer.clone()),
+                _ => None,
+            });
+            later = again;
+            effects
+        };
+        if due_during == "stop" {
+            assert!(!starts_activation(&ring(&mut state, 5_000)));
+        }
+        let effects = settle(&mut state, Event::RuntimeStopped { op }, nothing);
+        let release = effects.iter().find_map(|effect| match effect {
+            Effect::ReleaseOwner { op, .. } => Some(*op),
+            _ => None,
+        });
+        let op = release.expect("the record names nobody");
+        if due_during == "release" {
+            ring(&mut state, 5_000);
+        }
+        let result = Ok(CasOutcome::Applied);
+        settle(&mut state, Event::OwnerReleased { op, result }, nothing);
+        if due_during != "release" {
+            ring(&mut state, 5_100);
+        }
+        assert_eq!(opened, 1, "due during {due_during}");
+        let phase = state.phase(CELL);
+        assert!(
+            matches!(phase, Some(Phase::Resident { .. })),
+            "due during {due_during}: {phase:?}"
+        );
     }
 }
