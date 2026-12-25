@@ -483,6 +483,35 @@ async fn a_slow_reader_ends_at_the_limits() {
     }
 }
 
+/// The caller of an export does not read on. The node gives it the time of its handlers,
+/// and does not wait for it until the whole time of the stop is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_stops_ends_an_export() {
+    let fleet = Fleet::deployed().await;
+    // The handlers have five eighths of this.
+    let env = [("CELLD_SHUTDOWN_TOTAL_MS", "16000")];
+    let mut node = fleet.node_with("a", &env).await;
+    let (scope, _) = fleet.visit(&node).await;
+    fleet.fill(&node, MANY).await;
+    let answer = fleet.export(&node, &scope, "").await;
+    let pid = node.process.id().unwrap().to_string();
+    let begun = std::time::Instant::now();
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status();
+    assert!(sent.unwrap().success());
+    let ended = tokio::time::timeout(Duration::from_secs(14), node.process.wait()).await;
+    assert!(ended.expect("it waits for the export").unwrap().success());
+    eprintln!("the node stopped after {:?}", begun.elapsed());
+    // What the caller has is not taken for the whole database.
+    if let Ok(sql) = answer.text().await {
+        assert!(
+            !sql.contains("\n-- complete: "),
+            "it says that it is complete"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_that_is_killed_leaves_no_complete_answer() {
     let fleet = Fleet::deployed().await;
@@ -672,7 +701,8 @@ async fn a_node_without_its_application_serves_data_only() {
         (503, r#"{"ok":false,"reason":"data_only"}"#.to_owned())
     );
     let path = format!("/data/{scope}");
-    assert_eq!(fleet.get(&node, &path, Some("first")).await.0, 200);
+    let (status, answer) = fleet.get(&node, &path, Some("first")).await;
+    assert_eq!(status, 200, "{answer}");
     let queues = fleet.s3.keys("cells/__Queue:");
     let queue = queues[0].split('/').nth(1).unwrap();
     let path = format!("/data/{queue}");

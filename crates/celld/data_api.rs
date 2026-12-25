@@ -643,6 +643,10 @@ impl Limit {
     }
 
     fn late(&self) -> Option<String> {
+        // Its cell cannot go to another node before the read ends.
+        if crate::statement_limit::stops() {
+            return Some("the node stops".to_owned());
+        }
         let error = "it took longer than CELLD_DATA_READ_TIMEOUT_S, or than the caller allows";
         (crate::asyncrt::mono_ms() >= self.until_ms).then(|| error.to_owned())
     }
