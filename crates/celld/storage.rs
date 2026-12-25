@@ -1163,14 +1163,9 @@ mod real_text_tests {
     }
 }
 
-fn finish_open(
-    scope: &str,
-    mut c: Connection,
-    epoch: u64,
-    replicated_wake: bool,
-    sqlite_vec: bool,
-    backing: StorageBacking,
-) -> anyhow::Result<()> {
+/// What a connection needs before its first statement. Each one that runs the SQL of an
+/// application goes through this and [`guard_sql`].
+pub(crate) fn guard_engine(c: &Connection, sqlite_vec: bool) -> anyhow::Result<()> {
     // SQLite's default lookaside arena reserves 48 KiB for every connection.
     // A worker keeps one connection for every resident cell, so the arenas
     // consume 48 MiB per 1,024 cells even when the application does no SQL.
@@ -1193,14 +1188,16 @@ fn finish_open(
         "failed to disable SQLite lookaside"
     );
     celld_ltx::sql_stack::guard();
-    keep_real_text(&c)?;
+    keep_real_text(c)?;
     if sqlite_vec {
-        register_vec0_extension(&c)?;
+        register_vec0_extension(c)?;
     }
-    schema(&c)?;
-    if replicated_wake {
-        wake_record::initialize(&c, scope, epoch)?;
-    }
+    Ok(())
+}
+
+/// The limits and the authorizer of the SQL of an application. The statements of celld
+/// on this connection come before it, or take the authorizer away.
+pub(crate) fn guard_sql(c: &mut Connection) -> anyhow::Result<()> {
     // Match Workerd's SQLite security budgets. Applying native connection
     // limits once here avoids request-path parsing and keeps rejected queries
     // from consuming unbounded parser, VDBE, or expression resources.
@@ -1224,7 +1221,24 @@ fn finish_open(
             rusqlite::ffi::sqlite3_limit(database, category, limit);
         }
     }
-    install_sql_authorizer(&mut c)?;
+    install_sql_authorizer(c)?;
+    Ok(())
+}
+
+fn finish_open(
+    scope: &str,
+    mut c: Connection,
+    epoch: u64,
+    replicated_wake: bool,
+    sqlite_vec: bool,
+    backing: StorageBacking,
+) -> anyhow::Result<()> {
+    guard_engine(&c, sqlite_vec)?;
+    schema(&c)?;
+    if replicated_wake {
+        wake_record::initialize(&c, scope, epoch)?;
+    }
+    guard_sql(&mut c)?;
     statement_limit::install(&mut c)?;
     // rusqlite's default holds 16 statements; the KV texts plus a cell's
     // few hot user statements fit in 64 without evicting each other.

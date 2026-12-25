@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use crate::runtime::RuntimeManager;
 
 pub mod export;
+pub mod import;
 pub mod statements;
 
 /// One state of a database. The writes that come after it do not change it.
