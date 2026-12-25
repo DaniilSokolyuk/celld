@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use super::*;
 
-const CLOSED: &str = "an import into this database is running";
+const CLOSED: &str = "Currently processing a long-running import.";
 
 type File = tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>;
 

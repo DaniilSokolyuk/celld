@@ -274,10 +274,23 @@ Differences from Cloudflare:
   table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
   too many statements inside each other and was undone`. The error is celld's own. In a
   transaction of a Durable Object the object then starts again. The same holds in D1.
-- An SQL file that is [imported into D1](data-api.md#import-an-sql-file-into-d1) can begin
-  with `PRAGMA foreign_keys=OFF`, as the dumps of `sqlite3` do. celld then enforces no key
-  while the file runs, and checks the database at its end. Cloudflare enforces them all the
-  same, because each query runs in a transaction, where SQLite does not take this pragma.
+
+### [D1 import and export](https://developers.cloudflare.com/d1/best-practices/import-export-data/)
+
+An operator [loads and saves a database](data-api.md) as SQL text, as `wrangler d1 execute
+--file` and `wrangler d1 export` do. The requests are celld's own: wrangler's go through a
+bucket of Cloudflare's. As there, a query fails while an import runs, a statement has at most
+100,000 bytes, `BEGIN` and `COMMIT` are errors, and `PRAGMA defer_foreign_keys` puts the
+check of the keys off. Differences from Cloudflare:
+
+- An export holds nothing up. Cloudflare blocks the database while it runs.
+- An export has the virtual tables too. Cloudflare refuses a database with an `fts5` table.
+- An export has rows of any size. One that needs a longer statement comes in parts.
+- An SQL file can begin with `PRAGMA foreign_keys=OFF`, as the dumps of `sqlite3` do. celld
+  then enforces no key while the file runs, and checks the database at its end. Cloudflare
+  enforces them all the same, because each query runs in a transaction, where SQLite does
+  not take this pragma. So such a dump fails there until somebody sorts its tables.
+- A file is limited by its time and by the disk of the node, and not to 5 GiB.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
