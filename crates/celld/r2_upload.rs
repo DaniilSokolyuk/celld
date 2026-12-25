@@ -113,11 +113,16 @@ const TOO_SMALL: &str =
     "Your proposed upload is smaller than the minimum allowed object size. (10011)";
 
 /// What the store says about an upload, in the words of R2 where R2 has some.
-fn refusal(error: &anyhow::Error) -> String {
+fn refusal(upload: &UploadName, error: object_store::Error) -> String {
+    let error = anyhow::Error::from(error);
     let text = format!("{error:#}");
     let says = |code: &str| text.contains(&format!("<Code>{code}</Code>"));
     let missing = matches!(error.downcast_ref(), Some(Error::NotFound { .. }));
-    if says("NoSuchUpload") || (missing && !says("NoSuchBucket")) {
+    // RustFS and MinIO keep an upload in a directory with its name. One that no file
+    // system takes was never there, and they have errors of their own for it.
+    let unnamable =
+        upload.store.len() > 255 && (says("InvalidArgument") || says("XMinioInvalidObjectName"));
+    if says("NoSuchUpload") || unnamable || (missing && !says("NoSuchBucket")) {
         NO_SUCH_UPLOAD.to_owned()
     } else if says("InvalidPart") {
         INVALID_PART.to_owned()
@@ -218,7 +223,7 @@ impl Bucket {
         let part = store
             .put_part(&self.blob_path(key), &upload.store, number - 1, bytes)
             .await
-            .map_err(|error| refusal(&error.into()))?;
+            .map_err(|error| refusal(upload, error))?;
         let etag = part.content_id;
         let bare = etag.strip_prefix('"').and_then(|e| e.strip_suffix('"'));
         Ok(bare.map_or_else(|| etag.clone(), str::to_owned))
@@ -235,7 +240,7 @@ impl Bucket {
             .complete_multipart(&self.blob_path(key), &upload.store, parts)
             .await
             .map(drop)
-            .map_err(|error| refusal(&error.into()))
+            .map_err(|error| refusal(upload, error))
     }
 
     /// End an upload. One that has ended already is what the caller wants.
@@ -248,7 +253,7 @@ impl Bucket {
         let ended = store
             .abort_multipart(&self.blob_path(key), &upload.store)
             .await;
-        match ended.map_err(|error| refusal(&error.into())) {
+        match ended.map_err(|error| refusal(upload, error)) {
             Err(error) if error != NO_SUCH_UPLOAD => Err(error),
             _ => Ok(()),
         }

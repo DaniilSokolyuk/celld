@@ -327,9 +327,14 @@ fn a_foreign_id_reaches_nothing() {
             let abort = format!("/abort/{key}?id={id}{others}");
             assert_eq!(a.get(&abort).await.0, 200);
         }
-        s3.take_calls();
         let mark = id.split_once('.').unwrap().0;
         let long = "x".repeat(3000);
+        // The store has to refuse this one.
+        let unnamable = format!("{mark}.{}", "x".repeat(300));
+        gone(&a.part(&unnamable, 1, b'x').await);
+        gone(&a.complete(&unnamable, &list(&[&one])).await);
+        assert_eq!(a.get(&format!("/abort/one?id={unnamable}")).await.0, 200);
+        s3.take_calls();
         for bad in [
             "1",
             "",
@@ -393,6 +398,27 @@ fn a_completion_whose_answer_was_lost_is_a_success() {
         assert_eq!(b.post("/put/one", vec![b'z'; 9]).await.0, 200);
         gone(&b.complete(&id, &list(&[&one])).await);
         assert_eq!(b.get("/get/one").await.1, "z".repeat(9));
+    });
+}
+
+/// Only the last part can be below 5 MiB. The upload stays open for a better one.
+#[test]
+fn a_small_part_in_the_middle_is_refused() {
+    run(async {
+        let (_root, s3, a, b) = two_nodes().await;
+        let (_, id) = a.get("/begin/one").await;
+        let small = a
+            .post(&format!("/part/one?id={id}&n=1"), vec![b'x'; 9])
+            .await;
+        let last = b
+            .post(&format!("/part/one?id={id}&n=2"), vec![b'b'; 1 << 20])
+            .await;
+        let refused = b.complete(&id, &list(&[&small, &last])).await;
+        let text = "Your proposed upload is smaller than the minimum allowed object size. (10011)";
+        assert_eq!(refused, (409, text.to_owned()));
+        assert!(s3.keys("r2/").is_empty());
+        let one = b.part(&id, 1, b'a').await;
+        assert_eq!(a.complete(&id, &list(&[&one, &last])).await, whole(6));
     });
 }
 
