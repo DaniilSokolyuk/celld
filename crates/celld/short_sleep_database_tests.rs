@@ -320,9 +320,7 @@ fn epoch_gc_of_a_facet_that_is_deleted_meanwhile_does_nothing() {
                 }
                 Ok(true)
             };
-            let pass = node
-                .ltx
-                .gc_superseded_epochs(FACET, node.epoch, 0, || deleted());
+            let pass = node.ltx.gc_superseded_epochs(FACET, node.epoch, 0, deleted);
             assert!(pass.await.unwrap().is_none());
             let left: Vec<_> = node.store.inner.list(None).try_collect().await.unwrap();
             assert_eq!(left.len(), 0, "{left:?}");
