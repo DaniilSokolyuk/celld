@@ -622,9 +622,24 @@ mod tests {
             let second = fill();
             free(&second, 0);
             assert_eq!(trim_c_heap_if_retained(), None);
-            let before = resident_bytes();
+            // Not the memory of the process: other tests allocate and free meanwhile.
+            let resident = || -> usize {
+                let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let freed = second.iter().step_by(2);
+                freed
+                    .map(|buffer| {
+                        let from = (*buffer as usize).next_multiple_of(page);
+                        let pages = (*buffer as usize + BYTES - from) / page;
+                        let mut resident = vec![0_u8; pages];
+                        // An error says that the pages are not even mapped any more.
+                        libc::mincore(from as *mut _, pages * page, resident.as_mut_ptr());
+                        resident.iter().filter(|page| **page & 1 == 1).count() * page
+                    })
+                    .sum()
+            };
+            let before = resident();
             assert!(give_back_free_pages().is_some());
-            let after = resident_bytes();
+            let after = resident();
             assert!(after + (32 << 20) < before, "{before} {after}");
             free(&first, 1);
             free(&second, 1);
