@@ -581,6 +581,47 @@ fn database_a_facet_that_sleeps_keeps_its_copy() {
     });
 }
 
+/// The only node of a fleet stops, with a bucket that needs its time for each release. It
+/// gives up on a handoff that gets no further for 15 seconds, and this one does get on.
+#[test]
+fn a_stop_without_another_node_releases_every_object() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let s3 = deploy(root).await;
+        let env = [
+            ("CELLD_RELEASES", "1"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "24000"),
+        ];
+        let node = Node::start(root, &s3, "node", &env).await;
+        let mut objects = Vec::new();
+        for n in 0..28 {
+            objects.push(node.ask(&format!("/room{n}?put={n}")).await);
+        }
+        s3.misbehave(
+            |call| match call.op == "CAS" && call.key.ends_with("own.json") {
+                true => Fault::Slow(Duration::from_millis(600)),
+                false => Fault::None,
+            },
+        );
+        let started = Instant::now();
+        node.stop().await;
+        let took = started.elapsed();
+        s3.behave();
+        let bucket = s3.open();
+        for (n, object) in objects.iter().enumerate() {
+            let key = format!("{}own.json", object.cell());
+            let (record, _) = bucket.get(&key).await.unwrap().unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+            assert_eq!(record["node"], "", "object {n} after {took:?}");
+        }
+        assert!(
+            took > Duration::from_secs(16),
+            "{took:?} is no test of the limit"
+        );
+    });
+}
+
 /// To compare with.
 #[test]
 #[ignore = "a measurement"]

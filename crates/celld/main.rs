@@ -6202,7 +6202,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // with it.
     let mut given_up = !handoff_started;
     let mut stall_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
-    let mut handed_off = 0;
+    let mut handoffs_ended = 0;
     let mut process_deadline_fired = false;
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
     let mut containers_reaped = false;
@@ -6234,9 +6234,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 stall_deadline = (now + stall_window).min(handoff_deadline);
             }
             if shutdown_mode == ShutdownMode::Handoff
-                && status.is_some_and(|status| status.handed_off > handed_off)
+                && status.is_some_and(|status| status.handoffs_ended > handoffs_ended)
             {
-                handed_off = status.expect("checked drain status").handed_off;
+                handoffs_ended = status.expect("checked drain status").handoffs_ended;
                 stall_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
             }
             // A drain that makes progress can outlive the token TTL, so the
@@ -6532,8 +6532,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 releasing = status.releasing,
                 adopting = status.adopting,
                 handed_off = status.handed_off,
+                handoffs_ended = status.handoffs_ended,
                 drain_state,
-                "the shutdown handoff made no progress"
+                "the shutdown handoff ended before it had given every cell away"
             ),
             None => tracing::error!(
                 event = "shutdown_handoff_stalled",
