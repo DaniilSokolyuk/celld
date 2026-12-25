@@ -2631,7 +2631,7 @@ fn a_node_whose_descriptors_are_all_taken_goes_on() {
 
         // Longer than a lease. The client has its connection from before.
         let new = node.get("/new?put=a").await.unwrap();
-        assert_eq!(new, (200, "a".into()));
+        assert_eq!(new, (200, "a".into()), "{}", node.log.lock().unwrap());
         let mut rows = Vec::new();
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(15) {
