@@ -1817,7 +1817,7 @@ impl Db {
                 .max(MIN_TRUNCATE_PAGES)
                 .max(self.last_db_pages);
             if orig_wal_size >= calc_wal_size(self.page_size, threshold) {
-                return self.checkpoint(CheckpointMode::Truncate);
+                return self.checkpoint_unless_busy(CheckpointMode::Truncate);
             }
         }
 
@@ -1833,7 +1833,7 @@ impl Db {
         let threshold =
             calc_wal_size(self.page_size, self.min_checkpoint_page_n) - WAL_HEADER_SIZE as i64;
         if new_wal_size - backfilled_through >= threshold {
-            return self.checkpoint_passive_swallowing_busy();
+            return self.checkpoint_unless_busy(CheckpointMode::Passive);
         }
 
         // Priority 3: time-based PASSIVE, gated on data synced since last
@@ -1843,17 +1843,19 @@ impl Db {
             let elapsed = self.host.file_age(&self.path)?;
             if elapsed > self.checkpoint_interval && new_wal_size > calc_wal_size(self.page_size, 1)
             {
-                return self.checkpoint_passive_swallowing_busy();
+                return self.checkpoint_unless_busy(CheckpointMode::Passive);
             }
         }
 
         Ok(())
     }
 
-    /// PASSIVE checkpoint that swallows SQLITE_BUSY (log-and-continue, the one
-    /// sanctioned best-effort case, db.go:1118-1124).
-    fn checkpoint_passive_swallowing_busy(&mut self) -> Result<()> {
-        match self.checkpoint(CheckpointMode::Passive) {
+    /// A checkpoint that the policy wants, and that can wait for the next capture when a
+    /// long transaction has the write lock (db.go:1118-1124). The capture before it is
+    /// complete, and its rows must not wait for the lock. Litestream gives the error of
+    /// a TRUNCATE to its caller, whose capture then counts as failed.
+    fn checkpoint_unless_busy(&mut self, mode: CheckpointMode) -> Result<()> {
+        match self.checkpoint(mode) {
             Ok(()) => Ok(()),
             Err(e) if is_sqlite_busy_error(&e) => {
                 self.last_sync_timing.checkpoint_runs = 1;
