@@ -118,6 +118,43 @@ async fn a_client_that_goes_away_holds_no_place() {
     assert!(took < Duration::from_secs(3), "{took:?}");
 }
 
+/// A Worker can answer without a look at the body, as for a wrong key. The client still
+/// sends then, and gets the answer and no reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_gets_the_answer_to_an_upload_that_nobody_reads() {
+    use futures_util::StreamExt;
+    let dev = Dev::start(CONFIG, WORKER, &[]).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for mib in [1, 2, 16] {
+        let calls = futures_util::stream::iter(0..300).map(|_| {
+            let call = client.post(format!("{}/?unread", dev.url));
+            let call = call.body(vec![7; mib << 20]);
+            async move { call.send().await?.text().await }
+        });
+        let failed: Vec<_> = calls
+            .buffer_unordered(4)
+            .filter_map(|said| std::future::ready(said.err()))
+            .collect()
+            .await;
+        assert!(
+            failed.is_empty(),
+            "{mib} MiB: {} of 300, {:?}",
+            failed.len(),
+            failed[0]
+        );
+    }
+    // One that never ends does not keep its connection.
+    let address = dev.url.trim_start_matches("http://");
+    let mut endless = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = "POST /?unread HTTP/1.1\r\nhost: x\r\ncontent-length: 900000000\r\n\r\n";
+    endless.write_all(head.as_bytes()).await.unwrap();
+    let started = Instant::now();
+    while endless.write_all(&[7; 1000]).await.is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// What the node answers to these bytes, while the client keeps the rest to itself.
 async fn first_line(address: &str, sent: Vec<u8>) -> String {
     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();

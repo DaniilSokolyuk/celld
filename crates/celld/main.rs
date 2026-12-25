@@ -3833,6 +3833,99 @@ fn spawn_shutdown_acceptor(
     })
 }
 
+/// How long the node reads on after its last answer on a connection. The default is the
+/// one of workerd (`canceledUploadGracePeriod` of its HTTP server).
+static UPLOAD_GRACE: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+    let ms = celld::env_vars::optional::<u64>("CELLD_UPLOAD_GRACE_MS")
+        .expect("validated CELLD_UPLOAD_GRACE_MS");
+    std::time::Duration::from_millis(ms.unwrap_or(1000))
+});
+
+/// The connection of a client, which can still send a body that nobody reads.
+///
+/// A close with bytes that were not read is a reset in TCP, and it can take the answer
+/// from the client. So the node says that it is done, and then throws away what still
+/// comes until the client closes as well, for a bounded time.
+struct ClientStream {
+    stream: tokio::net::TcpStream,
+    /// Not for a node: it reads the answers of its calls, and a tunnel has less time in
+    /// a stop.
+    public: bool,
+    /// Set when the write side is closed.
+    grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl tokio::io::AsyncRead for ClientStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buffer)
+    }
+}
+
+impl tokio::io::AsyncWrite for ClientStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        parts: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, parts)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::{ready, Poll};
+        use tokio::io::AsyncRead;
+
+        let this = &mut *self;
+        if this.grace.is_none() {
+            ready!(std::pin::Pin::new(&mut this.stream).poll_shutdown(cx))?;
+        }
+        if !this.public {
+            return Poll::Ready(Ok(()));
+        }
+        let grace = this
+            .grace
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(*UPLOAD_GRACE)));
+        let mut unread = [std::mem::MaybeUninit::uninit(); 16 << 10];
+        loop {
+            // The time first: a fast client could keep this loop busy.
+            if grace.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            let mut buffer = tokio::io::ReadBuf::uninit(&mut unread);
+            let read = std::pin::Pin::new(&mut this.stream).poll_read(cx, &mut buffer);
+            if ready!(read).is_err() || buffer.filled().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+
 fn serve_http_connection(
     stream: tokio::net::TcpStream,
     surface: HttpSurface,
@@ -3879,7 +3972,13 @@ fn serve_http_connection(
                 }
             });
             let mut builder = http1::Builder::new();
-            if matches!(surface, HttpSurface::Public) {
+            let public = matches!(surface, HttpSurface::Public);
+            let stream = ClientStream {
+                stream,
+                public,
+                grace: None,
+            };
+            if public {
                 builder.max_buf_size(CLIENT_BUFFER_BYTES);
             }
             let connection = builder
