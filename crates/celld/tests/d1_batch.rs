@@ -215,13 +215,13 @@ async fn a_batch_of_an_array_answers_with_objects() {
     ]);
     assert_eq!(array["rows"], rows);
     let meta = json!({
-        "changed_db": true, "changes": 1, "last_row_id": 1, "rows_read": 1, "rows_written": 1,
+        "changed_db": true, "changes": 1, "last_row_id": 1, "rows_read": 0, "rows_written": 1,
         "served_by": "celld", "served_by_primary": true, "served_by_region": "local",
     });
     assert_eq!(array["meta"], meta);
     assert_eq!(array["times"], json!(["number", true]));
     // The error of the second write undoes the first one.
-    let error = "no such table: none: SQLITE_ERROR";
+    let error = "no such table: none";
     assert_eq!(
         array["refused"],
         json!([format!("D1_ERROR: {error}"), error])
