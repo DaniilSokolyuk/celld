@@ -25,6 +25,7 @@ use s3::{Call, Fault, S3};
 const CONFIG: &str = r#"{
   "name":"sleepers", "main":"index.js", "no_bundle":true,
   "compatibility_date":"2026-01-01",
+  "worker_loaders":[{"binding":"LOADER"}],
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
   "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
 }"#;
@@ -42,6 +43,13 @@ const use = (sql, url) => {
   if (put) sql.exec("INSERT INTO kept VALUES (?)", Number(put));
   return sql.exec("SELECT value FROM kept ORDER BY rowid").toArray().map((row) => row.value);
 };
+const LOADED = `
+  import { DurableObject } from "cloudflare:workers";
+  const use = ${use};
+  export class Loaded extends DurableObject {
+    use(url) { return use(this.ctx.storage.sql, new URL(url)); }
+  }
+`;
 export class Child extends DurableObject {
   use(url) { return use(this.ctx.storage.sql, new URL(url)); }
 }
@@ -49,8 +57,17 @@ export class Room extends DurableObject {
   born = crypto.randomUUID();
   async fetch(request) {
     let kept;
-    if (new URL(request.url).pathname.startsWith("/facet")) {
-      const child = this.ctx.facets.get("child", () => ({ class: this.ctx.exports.Child }));
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/facet") && !url.searchParams.has("root")) {
+      if (url.searchParams.has("delete")) this.ctx.facets.delete("child");
+      const loaded = () => this.env.LOADER.get("loaded", () => ({
+        compatibilityDate: "2026-01-01",
+        mainModule: "loaded.js",
+        modules: { "loaded.js": LOADED },
+      })).getDurableObjectClass("Loaded");
+      const child = this.ctx.facets.get("child", () => ({
+        class: url.pathname.startsWith("/facet-loaded") ? loaded() : this.ctx.exports.Child,
+      }));
       kept = await child.use(request.url);
     } else {
       kept = use(this.ctx.storage.sql, new URL(request.url));
@@ -505,8 +522,7 @@ fn database_the_requests_of_a_sleep_and_a_wake_stay_few() {
         within(&costs, "small", 5.5, 2.5, 10_000, 1_000);
         within(&costs, "middle", 6.0, 6.0, 10_000, 10_000);
         within(&costs, "facet", 11.0, 3.0, 20_000, 10_000);
-        // A facet keeps no copy, so each wake reads its whole chain.
-        within(&costs, "facet-middle", 11.0, 25.0, 20_000, 20_000_000);
+        within(&costs, "facet-middle", 11.0, 6.0, 20_000, 20_000);
     });
 }
 
@@ -517,7 +533,51 @@ fn database_the_requests_of_a_sleep_and_a_wake_stay_few_in_a_pair() {
         within(&costs, "small", 3.5, 2.5, 10_000, 1_000);
         within(&costs, "middle", 5.0, 6.0, 10_000, 10_000);
         within(&costs, "facet", 7.0, 3.0, 20_000, 10_000);
-        within(&costs, "facet-middle", 8.0, 25.0, 20_000, 20_000_000);
+        within(&costs, "facet-middle", 8.0, 6.0, 20_000, 20_000);
+    });
+}
+
+/// A facet of the class of its object and one of a loaded Worker, which has an isolate of
+/// its own, go on from their copies. One that is deleted and made again does not.
+#[test]
+fn database_a_facet_that_sleeps_keeps_its_copy() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let s3 = deploy(root).await;
+        let node = Node::start(root, &s3, "node", &[]).await;
+        let reused = |object: &Reply| {
+            let of = format!("{}/facets/", object.id);
+            let log = node.log();
+            let lines = log.lines().filter(|line| line.contains(&of));
+            let lines: Vec<_> = lines.collect();
+            let told = |text| lines.iter().filter(|line| line.contains(text)).count();
+            (
+                told("reused local"),
+                told("restored remote") + told("outlived"),
+            )
+        };
+        for room in ["facet", "facet-loaded"] {
+            let object = node.ask(&format!("/{room}?put=0&fill=6")).await;
+            for value in 1..=10 {
+                node.evict(&object).await;
+                s3.take_calls();
+                let reply = node.ask(&format!("/{room}?put={value}")).await;
+                assert_eq!(reply.kept, (0..=value).collect::<Vec<_>>());
+                let calls = s3.take_calls();
+                let down = calls.iter().filter(|call| call.is_read());
+                let down: u64 = down.map(|call| call.bytes).sum();
+                assert!(down < 200_000, "{room} {value}: {down} bytes");
+            }
+            assert_eq!(reused(&object), (10, 0), "{room}: {}", node.log());
+
+            // It is not open when it is deleted.
+            node.evict(&object).await;
+            let reply = node.ask(&format!("/{room}?delete=1&put=77")).await;
+            assert_eq!(reply.kept, [77], "{room}");
+            node.evict(&object).await;
+            assert_eq!(node.ask(&format!("/{room}")).await.kept, [77], "{room}");
+        }
     });
 }
 

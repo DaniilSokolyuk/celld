@@ -209,6 +209,10 @@ impl FacetStreams {
                 for stream in &doomed {
                     replication.ltx().delete_local(stream, epoch);
                 }
+                // Also of those that are not open in this epoch, and before the
+                // first request: a facet that gets the name again must not begin
+                // with the old rows.
+                replication.ltx().forget_copies(&facet, None);
                 replication.ltx().delete_streams(&facet).await
             }
             None => {
