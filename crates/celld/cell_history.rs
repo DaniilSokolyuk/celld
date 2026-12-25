@@ -54,7 +54,7 @@ impl std::str::FromStr for Point {
 pub(crate) struct History<'a> {
     store: &'a Bucket,
     scope: &'a str,
-    epochs: BTreeMap<u64, Levels>,
+    pub(crate) epochs: BTreeMap<u64, Levels>,
 }
 
 impl<'a> History<'a> {

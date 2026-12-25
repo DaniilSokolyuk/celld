@@ -12,10 +12,10 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use tracing::{error, warn};
 
-use super::history::History;
 use super::{bookmark, point_of, read, setting, Stored, PREFIX};
 use super::{Certainty, Event, Kind, Look, Reason, Row, CLOCKS_MS, PAGE, TOGETHER};
 use crate::asyncrt::mono_ms;
+use crate::cell_history::History;
 use crate::ownership_store::{now_ms, BucketOwnership};
 
 /// How many cells that do not open a node keeps an eye on.
