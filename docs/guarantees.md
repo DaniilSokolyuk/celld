@@ -230,9 +230,11 @@ than a follower fsync.
 A follower that answers no probe and has no lease at its address any more is gone,
 also while the leader writes nothing. The leader then opens a new ensemble with
 another node, or with the same one at its new address, within about 40 seconds: the
-lease has to end, and the leader looks every 30 seconds. If there is no other node,
-it notes in its log record that no follower holds a row that the bucket lacks. So the
-recovery of a leader that goes later waits for no lost follower and records no loss.
+lease of the follower has to end, and the leader looks every 30 seconds. The change costs
+two writes of the leader's own lease. If there is no other node, it costs one: the leader
+notes in its log record that no follower holds a row that the bucket lacks, and then looks
+for another node every second. So the recovery of a leader that goes later waits for no
+lost follower and records no loss.
 This needs every row in the bucket. If the leader goes before, the recovery still
 waits for the follower, as described below.
 

@@ -269,7 +269,11 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
 }
 
 pub(crate) fn print_help() -> anyhow::Result<()> {
-    let help = format!(
+    celld::cli_output::Output::new(celld::cli_output::Format::Text).help(&help_text())
+}
+
+fn help_text() -> String {
+    format!(
         r#"celld — self-hosted, distributed Durable Objects
 
 USAGE:
@@ -353,6 +357,10 @@ ENVIRONMENT:
   CELLD_WATCH                     Local SQLite/replication working directory
   CELLD_ESBUILD                   Override esbuild executable path
   CELLD_ACTIVATIONS               Concurrent cold activations
+  CELLD_RELEASES                  Concurrent handoffs of a stopping node (default: 128)
+  CELLD_DEPLOY_POLL_S             How often a node looks for a deployment (default: 30)
+  CELLD_DEPLOY_MAX_AGE_S          Seconds before a resident object has to take a new
+                                  deployment (default: 60; 0: at once)
   CELLD_ASSET_CACHE_DIR           Downloaded static-asset cache directory
   CELLD_ASSET_CACHE_BYTES         Asset cache limit
 
@@ -384,28 +392,39 @@ TUNING:
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0: no limit)
   CELLD_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
   CELLD_MAX_CELL_REQUESTS         Concurrent fetches per cell (default: 64)
+  CELLD_MAX_REQUESTS              Events per script outside Durable Objects
+                                  (default: no limit)
+  CELLD_ADMISSION_WAIT_MS         Wait for a place under CELLD_MAX_REQUESTS
+                                  (default: 1000; 0 refuses at once)
+  CELLD_MAX_STATELESS_ISOLATES    Isolates per script for these events (default: the
+                                  CPU count)
+  CELLD_MAX_OUTBOUND_WEBSOCKETS   Open outbound WebSockets per object (default: 32)
   CELLD_REQUEST_BODY_BUDGET_MB    What the bodies of all requests in work may hold
                                   (default: 1/64 of the memory; 0 for no limit)
   CELLD_MAX_REQUEST_BODY_BYTES    Ingress request body limit (default: 1 GiB)
+  CELLD_UPLOAD_GRACE_MS           Read an upload that nobody reads for so long after
+                                  the answer (default: 1000; 0 closes at once)
   CELLD_MAX_ASSET_FILE_BYTES      Per-file asset limit (default: 25 MiB)
   CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES  Loaded module total (default: 64 MiB)
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
   CELLD_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
   CELLD_SQLITE_CACHE_MAX_MB       Page caches of all databases together
                                   (default: what is free; 0: no limit)
-  CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
+  CELLD_ALARM_RESIDENT_MS         An alarm within this time keeps its object in
+                                  memory (default: 3600000; 0: it can sleep)
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
   CELLD_FETCH_TIMEOUT_S           Outbound fetch: the wait for the response, and
                                   for more of its body (default: 120)
   CELLD_FETCH_WRITE_TIMEOUT_S     Outbound fetch on Linux: how long the server may
                                   take no data (default: 30; 0 for no limit)
-  CELLD_HANDLER_BUDGET_S          JavaScript handler budget
+  CELLD_HANDLER_BUDGET_S          Time for an answer, and for JavaScript without a
+                                  pause (default: 300)
   CELLD_SQL_STATEMENT_TIMEOUT_MS  Time limit of one SQL statement of an application
                                   (default and maximum: the handler budget)
-  CELLD_SQL_LAST_STATEMENT_MS     How long a statement can run at least that begins
-                                  when the handlers of a stopping node have had
-                                  their time (default: 1000)
+  CELLD_SQL_LAST_STATEMENT_MS     When the handlers of a stopping node have had their
+                                  time: that of a statement that begins then, and of
+                                  JavaScript without a pause (default: 1000)
   CELLD_TOKIO_THREADS             Tokio runtime worker threads
   CELLD_DURABILITY                `fleet` acks when every follower holds the
                                   write on disk, or when the bucket upload
@@ -417,13 +436,58 @@ TUNING:
   CELLD_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
   CELLD_LOG_DIRECT_MB             Transactions that only the bucket proves, from this size
                                   on (default: 4; 0: none beside a follower)
+  CELLD_LOG_EARLY_FLUSH_MS        Wait for a silent follower before a write also goes
+                                  to the bucket (default: adaptive; 0 disables)
+  CELLD_LOG_EARLY_FLUSH_MAX_KB    Log appends above this do not do so (default: 1024)
+  CELLD_LOG_FLUSH_MS              Fleet durability: how often a node uploads the new
+                                  rows of its objects together (default: 2000; 0:
+                                  each object by itself, without a pause)
   CELLD_LTX_TRUNCATE_PAGES        WAL pages before a checkpoint (default: 128; 0: 1000 pages and no truncation, as for Queues)
   CELLD_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
+  CELLD_LTX_BACKGROUND_SYNC_MS    How long a write that no answer waits for may be on
+                                  one node alone (default: 1000)
+  CELLD_LTX_DURABILITY_TIMEOUT_SECS  How long a durability proof may stand still
+                                  (default: 10)
+  CELLD_LTX_COMPACTION            Merge small uploads for a faster takeover
+                                  (default: 1; 0: off)
+  CELLD_LTX_COMPACTION_MIN_TXIDS  Transactions that queue such a merge (default: 256)
+  CELLD_LTX_COMPACTION_MIN_MB     MiB that queue such a merge (default: 32, at most 64)
+  CELLD_LTX_COMPACTIONS           Concurrent merges per node (default: 2)
+  CELLD_LTX_PAGED                 Open a large database before it is downloaded
+                                  (default: 1; 0: off)
+  CELLD_LTX_PAGED_MIN_MB          Size from which this is done (default: 512; 0: always)
+  CELLD_LTX_HYDRATE_MBPS          Rate of its download meanwhile, in MiB/s (default:
+                                  16; 0: none)
+  CELLD_LTX_PAGED_MEMORY_MB       Memory for its pages while the disk is almost full
+                                  (default: 16; 0: none)
   CELLD_CONSOLE_JSON              Worker console as JSON lines (1) or text (0, default)
   RUST_LOG                        Runtime log filter (default: info)
 
 Documentation: https://celld.dev/docs"#,
         shutdown_total_ms = celld::env_vars::DEFAULT_SHUTDOWN_TOTAL_MS,
-    );
-    celld::cli_output::Output::new(celld::cli_output::Format::Text).help(&help)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    /// docs/README.md sends its reader to `celld -h` for the full list.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // A file of the repository, not of a node.
+    fn the_help_has_each_setting_of_the_readme() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/README.md");
+        let readme = std::fs::read_to_string(path).unwrap();
+        let (settings, _) = readme.split_once("These settings are removed").unwrap();
+        let help = super::help_text();
+        let in_help: Vec<&str> = help.split_whitespace().collect();
+        let rows = settings
+            .lines()
+            .filter(|line| line.starts_with("| `CELLD_"));
+        let names: Vec<&str> = rows.filter_map(|row| row.split('`').nth(1)).collect();
+        assert!(names.len() > 50, "{names:?}");
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|name| !in_help.contains(name))
+            .collect();
+        assert!(missing.is_empty(), "add these to `help_text`: {missing:?}");
+    }
 }

@@ -58,6 +58,12 @@ each stub call to the owner node.
 
 Inside the cell, one synchronous turn runs at a time. An event that awaits can
 overlap another event unless `blockConcurrencyWhile()` closes the input gate.
+
+Several cells of a script share one isolate, and only one of them runs at a time. A
+long SQL statement, or JavaScript that does not wait, therefore holds up the others in
+its isolate. A cell that starts meanwhile gets another isolate within about a second,
+which takes memory of its own.
+
 celld holds a response until a durability proof covers every write that the
 response can reveal, as the Cloudflare
 [output gate](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)

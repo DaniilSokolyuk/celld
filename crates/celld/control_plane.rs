@@ -2496,6 +2496,8 @@ async fn wait_for_approval(
     ))
 }
 
+/// `CELLD_CONTROL_URL` and `CELLD_ENV` select another managed control plane, for tests of
+/// it. It is not part of celld (see `CELLD_CLOUD` in `env_vars`), so no document names them.
 fn options_from_env() -> anyhow::Result<ConnectOptions> {
     Ok(ConnectOptions {
         control_url: std::env::var("CELLD_CONTROL_URL")

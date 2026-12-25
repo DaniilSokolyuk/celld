@@ -29,6 +29,9 @@ APIs, and Wrangler configuration.
 
 - The credential methods differ by provider. See
   [Configure object storage](README.md#configure-object-storage).
+- On Azure an R2 multipart upload stays on the node that opened it, and ends with that
+  node. On S3 and Google Cloud Storage any node can go on with it. See
+  [R2](services/r2.md#multipart-uploads).
 - Azure identity works only in the public Azure cloud. A managed identity from
   Azure App Service or Azure Container Apps does not work. Use a workload
   identity or a storage account key there.

@@ -24,9 +24,9 @@ An unsupported feature that does not cause an error is a defect.
 | [Dynamic Workers](services/dynamic-workers.md) | **Yes** |
 | [KV](services/kv.md) | **Yes** |
 | [Queues](services/queues.md) | **Yes** |
-| [D1](services/d1.md) | **Yes** |
+| [D1](services/d1.md) | **Yes** — other [limits](services/d1.md#differences-from-cloudflare) of a result, of a `batch()`, and of the time of a statement |
 | [Workflows](services/workflows.md) | **Yes** |
-| [R2](services/r2.md) | **Yes** — `complete()` of a multipart upload takes no list with gaps; on Azure an upload stays on its node |
+| [R2](services/r2.md) | **Yes** — `complete()` of a multipart upload takes no list with gaps; on Azure an upload stays on its node; your bucket needs [a rule that ends abandoned uploads](services/r2.md#uploads-that-nobody-completes) |
 | Workers AI | **No** |
 | Vectorize | **No** |
 | Hyperdrive | **No** |
@@ -73,6 +73,12 @@ An unsupported feature that does not cause an error is a defect.
   plain `http:` URL on another host reaches the proxy without credentials, so a
   proxy that requires them refuses it.
 - The `statusText` of a `Response` does not reach an HTTP client. Workers sends it.
+- `clone()` of a `Response` whose body is a stream throws `Cannot clone a streaming
+  response before consumption`. The answer of a `fetch()` is one. Use the two streams
+  of `response.body.tee()`: `new Response(stream, response)` keeps the status and the
+  headers. `clone()` of a `Request` works.
+- A `Request` and a `Response` have no `bytes()`. Use
+  `new Uint8Array(await response.arrayBuffer())`.
 - `request.signal` does not fire when the client leaves during a streamed answer.
   The stream gets its `cancel()`; Workers does both.
 - `fetch()` with `redirect: "follow"` repeats a small body that came in with a
@@ -101,6 +107,9 @@ An unsupported feature that does not cause an error is a defect.
   was rolled back. An error that ends in `the call did not run` leaves no doubt.
 - An SQL statement that such a stop interrupts fails with the same two properties, also
   in D1. Its writes are undone. On Cloudflare the process ends with the statement.
+  JavaScript that runs without a pause ends a second later
+  (`CELLD_SQL_LAST_STATEMENT_MS`) with these properties too, and what it wrote can be
+  kept.
 - An answer that the application did not write has the header `x-celld-error`. Its
   value is `worker` when the application failed, `stopped` when the stop of a node
   cut the request, and `memory` when the heap of its isolate was full. A proxy can send
@@ -161,6 +170,11 @@ The `tail` and `email` handlers are unavailable.
   their output is in memory until it is read. `TextEncoderStream` and
   `TextDecoderStream` take one chunk ahead of the reader. On Cloudflare they take
   none from the compatibility date 2026-03-24 on.
+- Each chunk of a JavaScript stream has to be an `ArrayBuffer` or a view of one, where
+  the stream is a body or goes to KV, R2, or `HTMLRewriter`. Any other chunk fails with
+  `This ReadableStream did not return bytes.` Workers sends a string on as UTF-8, and
+  refuses it only in a body that is read whole, for example by `text()`. Use a
+  `TextEncoderStream`.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
@@ -224,8 +238,8 @@ Differences from Cloudflare:
 ### [Storage limits of a Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/)
 
 - On Cloudflare a write fails with `SQLITE_FULL` when the object has 10 GB. celld has no
-  such limit. There a write fails when the disk of the node is full, and so do the writes
-  of its other objects.
+  such limit. On celld a write fails when the disk of the node is full, and so do the
+  writes of its other objects.
 - Reads go on in both. A database that is larger than the disk, or came to a node without
   room for it, is read from the bucket, each time again.
 

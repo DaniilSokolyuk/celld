@@ -288,6 +288,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_LOG_EARLY_FLUSH_MAX_KB",
         "CELLD_LOG_EARLY_FLUSH_MS",
         "CELLD_LOG_DIRECT_MB",
+        "CELLD_LOG_FLUSH_MS",
         "CELLD_LOG_HEDGE_MS",
         "CELLD_LOG_WINDOW",
         "CELLD_LOG_WINDOW_BYTES",
