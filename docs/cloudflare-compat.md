@@ -174,6 +174,8 @@ the next request gets a new isolate:
 - A Worker answers with status 503 and `Worker exceeded resource limits`, as Cloudflare's
   error 1102 says. The caller of a service binding or a loaded Worker gets
   `Worker has exceeded memory limit.` with `overloaded` set to `true`.
+- A loaded Worker starts again with its next call, and its facets with it. The object that
+  loaded it goes on. One that fills the heap at its start does not load again.
 - All objects of the isolate are reset, which can be up to 32. Their running calls fail
   with `Durable Object's isolate exceeded its memory limit and was reset.`, and
   `overloaded`, `durableObjectReset` and `remote` are `true`. `retryable` is not set. For
