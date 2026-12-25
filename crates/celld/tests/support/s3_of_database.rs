@@ -1,0 +1,390 @@
+// Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
+
+//! A bucket in memory that speaks S3, writes down every request, and can be slow or
+//! refuse some of them. Real nodes use it through `S3_ENDPOINT`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::Response;
+
+pub const BUCKET: &str = "test-bucket";
+
+/// One request: `PUT` for a plain write, `CAS` for a conditional one, `PART`, `BEGIN`,
+/// `COMPLETE` and `ABORT` for an upload in parts, and `LIST` for each page.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub op: &'static str,
+    /// The key, or the prefix of a listing.
+    pub key: String,
+    /// The bytes of the body, sent or received.
+    pub bytes: u64,
+}
+
+impl Call {
+    /// S3 bills these like an upload, a `GET` at a twelfth of it, and a delete not.
+    pub fn is_class_a(&self) -> bool {
+        !matches!(self.op, "GET" | "HEAD" | "DELETE" | "ABORT")
+    }
+
+    pub fn is_read(&self) -> bool {
+        matches!(self.op, "GET" | "HEAD")
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Fault {
+    None,
+    /// Carry the request out, and answer after this time.
+    Slow(Duration),
+    /// Answer 503 and do nothing.
+    Refuse,
+}
+
+type Rule = Box<dyn Fn(&Call) -> Fault + Send>;
+
+#[derive(Clone)]
+struct Object {
+    body: Bytes,
+    etag: u64,
+    modified: SystemTime,
+    metadata: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct Inner {
+    objects: BTreeMap<String, Object>,
+    uploads: BTreeMap<String, BTreeMap<u32, Bytes>>,
+    next: u64,
+    calls: Vec<Call>,
+}
+
+#[derive(Clone)]
+pub struct S3 {
+    inner: Arc<Mutex<Inner>>,
+    rule: Arc<Mutex<Option<Rule>>>,
+    pub endpoint: String,
+}
+
+impl S3 {
+    pub async fn serve() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3 = Self {
+            inner: Arc::default(),
+            rule: Arc::default(),
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let app = axum::Router::new()
+            .fallback(answer)
+            .layer(DefaultBodyLimit::disable())
+            .with_state(s3.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        s3
+    }
+
+    pub fn env(&self) -> [(&str, &str); 4] {
+        [
+            ("S3_ENDPOINT", &self.endpoint),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", "id"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+        ]
+    }
+
+    pub fn open(&self) -> celld::bucket::Bucket {
+        let credentials = celld::bucket::StaticCredentials {
+            access_key_id: "id".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        let endpoint = Some(self.endpoint.as_str());
+        celld::bucket::Bucket::open(BUCKET, endpoint, "us-east-1", Some(credentials), None).unwrap()
+    }
+
+    /// The requests since the last call of this.
+    pub fn take_calls(&self) -> Vec<Call> {
+        std::mem::take(&mut self.inner.lock().unwrap().calls)
+    }
+
+    pub fn keys(&self, prefix: &str) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        let keys = inner.objects.keys().filter(|key| key.starts_with(prefix));
+        keys.cloned().collect()
+    }
+
+    pub fn misbehave(&self, rule: impl Fn(&Call) -> Fault + Send + 'static) {
+        *self.rule.lock().unwrap() = Some(Box::new(rule));
+    }
+
+    pub fn behave(&self) {
+        *self.rule.lock().unwrap() = None;
+    }
+}
+
+struct Request {
+    call: Call,
+    query: BTreeMap<String, String>,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+async fn answer(
+    State(s3): State<S3>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let url = reqwest::Url::parse(&format!("http://s3{uri}")).unwrap();
+    let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+    let path = percent_encoding::percent_decode_str(url.path())
+        .decode_utf8()
+        .unwrap();
+    let mut key = path
+        .trim_start_matches('/')
+        .trim_start_matches(BUCKET)
+        .trim_start_matches('/')
+        .to_owned();
+    let conditional = headers.contains_key("if-match") || headers.contains_key("if-none-match");
+    let op = match method.as_str() {
+        "GET" if query.contains_key("list-type") => {
+            key = query.get("prefix").cloned().unwrap_or_default();
+            "LIST"
+        }
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "PUT" if query.contains_key("partNumber") => "PART",
+        "PUT" if conditional => "CAS",
+        "PUT" => "PUT",
+        "POST" if query.contains_key("uploads") => "BEGIN",
+        "POST" if query.contains_key("uploadId") => "COMPLETE",
+        // A list of keys. One request, which costs nothing.
+        "POST" | "DELETE" if !query.contains_key("uploadId") => "DELETE",
+        _ => "ABORT",
+    };
+    let call = Call {
+        op,
+        key,
+        bytes: body.len() as u64,
+    };
+    let fault = {
+        let rule = s3.rule.lock().unwrap();
+        rule.as_ref().map_or(Fault::None, |rule| rule(&call))
+    };
+    let request = Request {
+        call,
+        query,
+        headers,
+        body,
+    };
+    let refused = matches!(fault, Fault::Refuse);
+    let (status, extra, answer) = {
+        let mut inner = s3.inner.lock().unwrap();
+        let answered = match refused {
+            true => plain(StatusCode::SERVICE_UNAVAILABLE),
+            false => inner.carry_out(&request),
+        };
+        let mut call = request.call;
+        call.bytes = call.bytes.max(answered.2.len() as u64);
+        inner.calls.push(call);
+        answered
+    };
+    if let Fault::Slow(time) = fault {
+        tokio::time::sleep(time).await;
+    }
+    let mut response = Response::builder().status(status);
+    for (name, value) in extra {
+        response = response.header(name, value);
+    }
+    response.body(answer.into()).unwrap()
+}
+
+type Answer = (StatusCode, Vec<(String, String)>, Bytes);
+
+fn plain(status: StatusCode) -> Answer {
+    (status, Vec::new(), Bytes::new())
+}
+
+fn xml(text: String) -> Answer {
+    (StatusCode::OK, Vec::new(), text.into())
+}
+
+fn etag(object: u64) -> (String, String) {
+    ("ETag".into(), format!("\"{object}\""))
+}
+
+impl Inner {
+    fn carry_out(&mut self, request: &Request) -> Answer {
+        let key = &request.call.key;
+        match request.call.op {
+            "LIST" => self.list(&request.query),
+            "GET" | "HEAD" => self.read(key, &request.headers),
+            "PUT" | "CAS" => {
+                let current = self.objects.get(key).map(|object| object.etag);
+                let header = |name| request.headers.get(name).and_then(|v| v.to_str().ok());
+                let wanted = header("if-match").map(|etag| etag.trim_matches('"').parse().ok());
+                if (header("if-none-match").is_some() && current.is_some())
+                    || wanted.is_some_and(|wanted| wanted != current)
+                {
+                    return plain(StatusCode::PRECONDITION_FAILED);
+                }
+                let etag = self.put(key, request.body.clone(), &request.headers);
+                (StatusCode::OK, vec![etag], Bytes::new())
+            }
+            "BEGIN" => {
+                self.next += 1;
+                let id = self.next.to_string();
+                self.uploads.insert(id.clone(), BTreeMap::new());
+                xml(format!(
+                    "<InitiateMultipartUploadResult><UploadId>{id}</UploadId>\
+                     </InitiateMultipartUploadResult>"
+                ))
+            }
+            "PART" => {
+                let part: u32 = request.query["partNumber"].parse().unwrap();
+                let Some(upload) = self.uploads.get_mut(&request.query["uploadId"]) else {
+                    return plain(StatusCode::NOT_FOUND);
+                };
+                upload.insert(part, request.body.clone());
+                (StatusCode::OK, vec![etag(part.into())], Bytes::new())
+            }
+            "COMPLETE" => {
+                let Some(parts) = self.uploads.remove(&request.query["uploadId"]) else {
+                    return plain(StatusCode::NOT_FOUND);
+                };
+                let body: Vec<u8> = parts.into_values().flatten().collect();
+                let (_, etag) = self.put(key, body.into(), &request.headers);
+                xml(format!(
+                    "<CompleteMultipartUploadResult><ETag>{etag}</ETag>\
+                     </CompleteMultipartUploadResult>"
+                ))
+            }
+            "ABORT" => {
+                self.uploads.remove(&request.query["uploadId"]);
+                plain(StatusCode::NO_CONTENT)
+            }
+            "DELETE" if request.query.contains_key("delete") => {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let mut gone = String::new();
+                for part in body.split("<Key>").skip(1) {
+                    let key = part.split("</Key>").next().unwrap();
+                    self.objects.remove(key);
+                    gone += &format!("<Deleted><Key>{key}</Key></Deleted>");
+                }
+                xml(format!("<DeleteResult>{gone}</DeleteResult>"))
+            }
+            _ => {
+                self.objects.remove(key);
+                plain(StatusCode::NO_CONTENT)
+            }
+        }
+    }
+
+    fn put(&mut self, key: &str, body: Bytes, headers: &HeaderMap) -> (String, String) {
+        self.next += 1;
+        let metadata = headers
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with("x-amz-meta-"))
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+            .collect();
+        let object = Object {
+            body,
+            etag: self.next,
+            modified: SystemTime::now(),
+            metadata,
+        };
+        self.objects.insert(key.to_owned(), object);
+        etag(self.next)
+    }
+
+    fn read(&self, key: &str, headers: &HeaderMap) -> Answer {
+        let Some(object) = self.objects.get(key) else {
+            return plain(StatusCode::NOT_FOUND);
+        };
+        let mut head = object.metadata.clone();
+        head.push(etag(object.etag));
+        let modified = httpdate::fmt_http_date(object.modified);
+        head.push(("Last-Modified".into(), modified));
+        let body = &object.body;
+        let Some(range) = headers.get("range") else {
+            return (StatusCode::OK, head, body.clone());
+        };
+        let range = range.to_str().unwrap().trim_start_matches("bytes=");
+        let (from, to) = range.split_once('-').unwrap();
+        let size = body.len();
+        let (from, end) = match (from.parse::<usize>(), to.parse::<usize>()) {
+            (Ok(from), Ok(to)) => (from, size.min(to + 1)),
+            (Ok(from), Err(_)) => (from, size),
+            (Err(_), last) => (size.saturating_sub(last.unwrap()), size),
+        };
+        if from >= end {
+            return plain(StatusCode::RANGE_NOT_SATISFIABLE);
+        }
+        let range = format!("bytes {from}-{}/{size}", end - 1);
+        head.push(("Content-Range".into(), range));
+        (StatusCode::PARTIAL_CONTENT, head, body.slice(from..end))
+    }
+
+    /// At most 1000 keys and common prefixes, as S3 answers.
+    fn list(&self, query: &BTreeMap<String, String>) -> Answer {
+        let get = |name: &str| query.get(name).cloned().unwrap_or_default();
+        let prefix = get("prefix");
+        let after = get("continuation-token").max(get("start-after"));
+        let most = query.get("max-keys").map_or(1000, |n| n.parse().unwrap());
+        let mut parents = BTreeSet::new();
+        let (mut listed, mut count, mut last) = (String::new(), 0, String::new());
+        let mut more = false;
+        for (key, object) in self.objects.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let child = key[prefix.len()..].split_once('/');
+            let parent = child.filter(|_| query.contains_key("delimiter"));
+            let parent = parent.map(|(child, _)| format!("{prefix}{child}/"));
+            if *key <= after
+                || parent
+                    .as_ref()
+                    .is_some_and(|parent| after.starts_with(parent))
+            {
+                continue;
+            }
+            if parent
+                .as_ref()
+                .is_some_and(|parent| parents.contains(parent))
+            {
+                last.clone_from(key);
+                continue;
+            }
+            if count == most {
+                more = true;
+                break;
+            }
+            count += 1;
+            last.clone_from(key);
+            if let Some(parent) = parent {
+                parents.insert(parent);
+                continue;
+            }
+            let modified = chrono::DateTime::<chrono::Utc>::from(object.modified).to_rfc3339();
+            let (etag, size) = (object.etag, object.body.len());
+            listed += &format!(
+                "<Contents><Key>{key}</Key><LastModified>{modified}</LastModified>\
+                 <ETag>\"{etag}\"</ETag><Size>{size}</Size></Contents>"
+            );
+        }
+        for parent in parents {
+            listed += &format!("<CommonPrefixes><Prefix>{parent}</Prefix></CommonPrefixes>");
+        }
+        let next = match more {
+            true => format!("<NextContinuationToken>{last}</NextContinuationToken>"),
+            false => String::new(),
+        };
+        xml(format!(
+            "<ListBucketResult><IsTruncated>{more}</IsTruncated>{next}{listed}</ListBucketResult>"
+        ))
+    }
+}
