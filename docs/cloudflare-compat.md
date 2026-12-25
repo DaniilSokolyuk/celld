@@ -108,8 +108,9 @@ An unsupported feature that does not cause an error is a defect.
 - The stop of a node cuts the calls that have not ended by then. The error of such a
   call to a Durable Object has `retryable` and `durableObjectReset` set to `true`, as
   for an object that Cloudflare resets. The call has run in part.
-- A call whose write is not proven durable in time fails with `durability unproven`, and
-  the message says that the call ran and that nobody knows whether its writes are kept.
+- A call whose write is not proven durable in time fails with
+  `route failed: durability unproven`, and the message says that the call ran and that
+  nobody knows whether its writes are kept.
   In D1 the same words follow `D1_ERROR`. The object begins again from what is proven,
   and the error has `durableObjectReset` set to `true` and no `retryable`: look before
   you write again. Cloudflare also tells you not to assume that a D1 write that timed out
@@ -160,6 +161,10 @@ The `tail` and `email` handlers are unavailable.
   long for each next part of its body. A body that goes on has no limit.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
+- celld closes an HTTP/2 connection whose host floods it with small frames, and every
+  `fetch()` on it fails. That takes about 10,000 unread DATA frames of 12 bytes on one
+  connection. Small frames that still arrive for an aborted `fetch()` count until larger
+  frames make up for them.
 - On Linux a `fetch()` fails with `Connection timed out` when the server takes no data
   of the request for 30 seconds (`CELLD_FETCH_WRITE_TIMEOUT_S`). Cloudflare documents
   the same time for the traffic that it proxies to an origin, and does not say whether
@@ -172,18 +177,18 @@ The `tail` and `email` handlers are unavailable.
 - A `fetch()` sends a stream as it is read, and so does a call to a Durable Object,
   a service binding, a facet, or a loaded Worker, also when the object is on another
   node.
-- `fetch()` follows a 301 or a 302 with a stream as the body, and drops the body.
+- `fetch()` follows a 301 or a 302 of a `POST` with a stream as the body, and drops the body.
   Cloudflare rejects as for a 307, because it cannot send the stream again.
 - A write into a `TransformStream` waits until somebody reads, as in workerd.
   `CompressionStream` and `DecompressionStream` do not wait there either, so
   their output is in memory until it is read. `TextEncoderStream` and
   `TextDecoderStream` take one chunk ahead of the reader. On Cloudflare they take
   none from the compatibility date 2026-03-24 on.
-- Each chunk of a JavaScript stream has to be an `ArrayBuffer` or a view of one, where
-  the stream is a body or goes to KV, R2, or `HTMLRewriter`. Any other chunk fails with
-  `This ReadableStream did not return bytes.` Workers sends a string on as UTF-8, and
-  refuses it only in a body that is read whole, for example by `text()`. Use a
-  `TextEncoderStream`.
+- A chunk of a JavaScript stream that is a string goes out as its UTF-8 in the body of an
+  answer, a `fetch()`, or a call, as in workerd. KV, R2, `HTMLRewriter`, and whoever reads a
+  body whole, for example `text()`, take only an `ArrayBuffer` or a view of one. A number
+  or an object fails everywhere with `This ReadableStream did not return bytes.` In a body
+  that goes out, workerd can drop such a chunk without an error.
 - After `clone()` or `tee()` of a body from the network, what one half has not read waits
   in memory for it, up to `CELLD_TEE_BUFFER_MB`. In workerd both halves fail above its
   limit. Here the faster half waits for the slower one, and only a half that nobody has
