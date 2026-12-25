@@ -2475,10 +2475,10 @@ mod abortable_tests {
     fn an_abort_ends_a_read_that_waits_and_both_halves_of_a_tee() {
         run(async {
             let (source, service, id) = abortable();
-            let read = tokio::spawn(http_stream_read(service.clone(), id));
-            tokio::task::yield_now().await;
-            service.abort_body(id);
-            assert_eq!(read.await.unwrap(), Err(BODY_ABORTED.into()));
+            // The read is polled first, so it waits when the abort comes.
+            let read = http_stream_read(service.clone(), id);
+            let (read, ()) = tokio::join!(read, async { service.abort_body(id) });
+            assert_eq!(read, Err(BODY_ABORTED.into()));
             assert!(source.is_closed());
 
             let (source, service, id) = abortable();

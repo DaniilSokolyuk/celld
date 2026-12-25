@@ -137,10 +137,8 @@ async fn upstream() -> (String, Arc<AtomicUsize>) {
                         while path == "/flood" && to.write_all(&[b'x'; 65536]).await.is_ok() {}
                         std::future::pending::<()>().await
                     };
-                    tokio::select! {
-                        _ = from.read_u8() => {}
-                        () = flood => {}
-                    }
+                    let gone = std::pin::pin!(from.read_u8());
+                    futures_util::future::select(gone, std::pin::pin!(flood)).await;
                     open.fetch_sub(1, Ordering::SeqCst);
                     break;
                 }
