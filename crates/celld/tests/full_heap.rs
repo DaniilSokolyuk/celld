@@ -53,10 +53,23 @@ const here = () => (isolate.id ??= crypto.randomUUID());
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
 const child = `import { DurableObject } from "cloudflare:workers"; ${CODE}
-export class Child extends DurableObject { fill(kind) { return fill(kind); } }
-export default { fetch(request) { return new Response(fill(new URL(request.url).pathname.slice(1))); } };`;
-const load = (env) => env.LOADER.get("child", () => ({
-  compatibilityDate: "2026-01-01", mainModule: "child.js", modules: { "child.js": child },
+let id;
+const here = () => (id ??= crypto.randomUUID());
+export class Child extends DurableObject {
+  sql = this.ctx.storage.sql;
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS kept (value TEXT)");
+  }
+  fill(kind) { this.sql.exec("INSERT INTO kept VALUES ('before')"); return fill(kind); }
+  look() { return { isolate: here(), rows: this.sql.exec("SELECT value FROM kept").toArray().length }; }
+}
+export default { fetch(request) {
+  const kind = new URL(request.url).pathname.slice(1);
+  return new Response(kind === "look" ? here() : fill(kind));
+} };`;
+const load = (env, name = "child", start = "") => env.LOADER.get(name, () => ({
+  compatibilityDate: "2026-01-01", mainModule: "child.js", modules: { "child.js": child + start },
 }));
 
 export class Room extends DurableObject {
@@ -78,9 +91,13 @@ export class Room extends DurableObject {
   async later(kind) { this.add("before"); await wait(5); fill(kind); }
   arm() { return this.ctx.storage.setAlarm(Date.now()); }
   alarm({ retryCount }) { this.add(`alarm ${retryCount}`); if (retryCount === 0) fill("array"); }
-  child(kind) {
-    this.add("before");
-    return this.ctx.facets.get("child", () => ({ class: load(this.env).getDurableObjectClass("Child") })).fill(kind);
+  // Each isolate of the Worker has a loaded one of its own, and an object has one isolate.
+  async loaded(what) {
+    return await (await load(this.env).getEntrypoint().fetch(`http://child/${what}`)).text();
+  }
+  child(call, kind) {
+    const start = () => ({ class: load(this.env).getDurableObjectClass("Child") });
+    return this.ctx.facets.get("child", start)[call](kind);
   }
   fetch(request) {
     const [client, server] = Object.values(new WebSocketPair());
@@ -105,6 +122,10 @@ export default {
       if (where === "loaded") {
         const answer = await load(env).getEntrypoint().fetch(`http://child/${what}`);
         return Response.json(await answer.text());
+      }
+      if (where === "greedy") {
+        const greedy = load(env, "greedy", '; fill("array");').getEntrypoint();
+        return Response.json(await (await greedy.fetch("http://child/look")).text());
       }
       if (where === "d1") {
         await env.DB.exec("CREATE TABLE IF NOT EXISTS t (a)");
@@ -280,19 +301,76 @@ async fn an_answer_of_d1_ends_and_the_database_goes_on() {
     assert_eq!(ask(&dev, "/d1/3").await, 60_003);
 }
 
+/// How often a call has loaded a Worker again.
+fn loads(dev: &Dev) -> usize {
+    dev.log().matches("loaded_worker_loads_again").count()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_loaded_worker_and_a_facet_in_it_do_not_take_their_parent_along() {
+async fn a_loaded_worker_starts_again_with_the_next_call() {
     let dev = start().await;
-    let isolate = ask(&dev, "/room/look").await["isolate"].clone();
-    let error = ask(&dev, "/loaded/array").await;
-    assert_eq!(error["message"], "Worker has exceeded memory limit.");
-    assert_eq!(ask(&dev, "/room/look").await["isolate"], isolate);
+    // To the Worker itself the error is no reset of an object.
+    assert_eq!(
+        ask(&dev, "/loaded/array").await,
+        json!({ "message": "Worker has exceeded memory limit.", "overloaded": true })
+    );
+    let parent = ask(&dev, "/room/look").await;
+    let mut isolates = vec![ask(&dev, "/room/loaded/look").await];
+    for (round, kind) in KINDS[..4].iter().enumerate() {
+        assert_eq!(
+            ask(&dev, &format!("/room/loaded/{kind}")).await,
+            json!({ "message": "Worker has exceeded memory limit.", "overloaded": true, "remote": true })
+        );
+        // Nothing loads it before a call needs it, and one load is enough for ten.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(loads(&dev), round, "{kind}");
+        let calls = (0..10).map(|_| ask(&dev, "/room/loaded/look"));
+        let answers = futures_util::future::join_all(calls).await;
+        assert!(answers.iter().all(|id| *id == answers[0]), "{answers:?}");
+        assert!(!isolates.contains(&answers[0]), "{answers:?}");
+        isolates.push(answers[0].clone());
+        assert_eq!(loads(&dev), round + 1, "{kind}");
+    }
+    assert_eq!(ask(&dev, "/room/look").await, parent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_facet_of_a_loaded_worker_is_reset_alone() {
     let dev = start().await;
-    let isolate = ask(&dev, "/room/look").await["isolate"].clone();
-    let error = ask(&dev, "/room/child/array").await;
-    assert_eq!(error["message"], reset("Durable Object")["message"]);
-    let look = ask(&dev, "/room/look").await;
-    assert_eq!(look, json!({ "isolate": isolate, "rows": ["before"] }));
+    let parent = ask(&dev, "/room/look").await;
+    let mut before = ask(&dev, "/room/child/look").await;
+    for rows in 1..=3 {
+        assert_eq!(
+            ask(&dev, "/room/child/fill/array").await,
+            reset("Durable Object")
+        );
+        let after = ask(&dev, "/room/child/look").await;
+        assert_ne!(after["isolate"], before["isolate"]);
+        assert_eq!(after["rows"], rows, "{after}");
+        before = after;
+    }
+    assert_eq!(ask(&dev, "/room/look").await, parent, "the parent goes on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loaded_worker_that_fills_the_heap_does_not_load_in_a_loop() {
+    let dev = start().await;
+    // At its start: it fails once, and then each call without another load.
+    for _ in 0..5 {
+        let error = ask(&dev, "/greedy").await;
+        assert_eq!(error["message"], "Script startup exceeded memory limits.");
+    }
+    assert_eq!(loads(&dev), 0);
+    // In each call: a load for each, and no memory that stays.
+    let mut held = Vec::new();
+    for _ in 0..20 {
+        let error = ask(&dev, "/loaded/array").await;
+        assert_eq!(error["message"], "Worker has exceeded memory limit.");
+        held.push(dev.memory());
+    }
+    eprintln!("MiB after each: {held:?}");
+    assert_eq!(loads(&dev), 19);
+    assert!(held[19] < held[5] + 150, "{held:?}");
 }
 
 async fn connect(dev: &Dev, path: &str) -> ws_client::Connection {

@@ -8177,6 +8177,8 @@ fn loader_props_bytes(value: v8::Local<v8::Value>) -> Result<Vec<u8>, String> {
 
 #[derive(Clone)]
 enum LoaderState {
+    /// The heap of its isolate was full. The next call loads it again.
+    Unloaded,
     Loading,
     Ready(Arc<crate::pool::Slot>),
     Failed(Arc<str>),
@@ -8209,7 +8211,7 @@ impl LoaderOwner {
 #[doc(hidden)]
 pub struct LoaderEntry {
     owner: LoaderOwner,
-    state: tokio::sync::watch::Receiver<LoaderState>,
+    loaded: Arc<LoadedWorker>,
 }
 
 type LoaderRegistry = HashMap<u64, LoaderEntry>;
@@ -8225,14 +8227,14 @@ pub fn loader_registry() -> &'static std::sync::Mutex<LoaderRegistry> {
 /// Remove the registry references for every child of `owner`. The caller
 /// chooses when to drop the returned states, because they can own V8 isolates
 /// and no other isolate can be entered on that thread at destruction time.
-fn take_loader_owner(owner: &LoaderOwner) -> Vec<tokio::sync::watch::Receiver<LoaderState>> {
+fn take_loader_owner(owner: &LoaderOwner) -> Vec<Arc<LoadedWorker>> {
     let mut registry = loader_registry().lock().unwrap();
     let ids: Vec<u64> = registry
         .iter()
         .filter_map(|(id, entry)| (&entry.owner == owner).then_some(*id))
         .collect();
     ids.into_iter()
-        .filter_map(|id| registry.remove(&id).map(|entry| entry.state))
+        .filter_map(|id| registry.remove(&id).map(|entry| entry.loaded))
         .collect()
 }
 
@@ -8248,8 +8250,9 @@ const MAX_LOADED_WORKERS_PER_PRINCIPAL: usize = MAX_LOADED_WORKERS - 1;
 /// separate check and insert lets concurrent isolates exceed either limit.
 fn admit_loaded_worker(
     owner: LoaderOwner,
-    state: tokio::sync::watch::Receiver<LoaderState>,
-) -> Result<u64, String> {
+    id: u64,
+    loaded: Arc<LoadedWorker>,
+) -> Result<(), String> {
     let mut registry = loader_registry().lock().unwrap();
     let principal_limit = MAX_LOADED_WORKERS_PER_PRINCIPAL;
     let principal_count = registry
@@ -8268,9 +8271,8 @@ fn admit_loaded_worker(
         ));
     }
 
-    let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    registry.insert(id, LoaderEntry { owner, state });
-    Ok(id)
+    registry.insert(id, LoaderEntry { owner, loaded });
+    Ok(())
 }
 
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
@@ -8288,19 +8290,90 @@ fn loader_invocation_limits(
         .map_err(|error| format!("worker loader: invalid invocation limits: {error}"))
 }
 
-async fn loaded_worker_slot(
-    mut state: tokio::sync::watch::Receiver<LoaderState>,
-) -> Result<Arc<crate::pool::Slot>, String> {
-    loop {
-        match state.borrow().clone() {
-            LoaderState::Ready(slot) => return Ok(slot),
-            LoaderState::Failed(error) => return Err(error.to_string()),
-            LoaderState::Loading => {}
+/// A Worker that a loader started, and what it takes to start it again.
+struct LoadedWorker {
+    state: tokio::sync::watch::Sender<LoaderState>,
+    config: Arc<WorkerConfig>,
+}
+
+impl LoadedWorker {
+    /// Compile the Worker on Tokio's blocking pool. A load that fails would fail again, also
+    /// one that fills its heap at the start, so the Worker stays as it is then.
+    fn load(self: Arc<Self>, handle: &tokio::runtime::Handle) {
+        handle.spawn(async move {
+            let config = self.config.clone();
+            let worker = tokio::task::spawn_blocking(move || Worker::load_config(config)).await;
+            let state = match worker {
+                Ok(Ok(worker)) => {
+                    let slot = crate::pool::Slot::loaded_worker(worker);
+                    let loaded = Arc::downgrade(&self);
+                    slot.when_its_heap_is_full(Box::new(move |slot| {
+                        if let Some(loaded) = loaded.upgrade() {
+                            asyncrt::op_handle().spawn(loaded.let_go(slot));
+                        }
+                    }));
+                    LoaderState::Ready(slot)
+                }
+                Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
+                Err(error) => LoaderState::Failed(Arc::from(format!(
+                    "worker loader: load task failed: {error}"
+                ))),
+            };
+            self.state.send_replace(state);
+        });
+    }
+
+    /// Drop the isolate `full`, if the Worker still has it, and close the facets there. It is
+    /// a task of its own: nothing else sets the state after `Loading`.
+    async fn let_go(self: Arc<Self>, full: Arc<crate::pool::Slot>) {
+        let left = self.state.send_if_modified(|state| {
+            let has = matches!(state, LoaderState::Ready(slot) if Arc::ptr_eq(slot, &full));
+            if has {
+                *state = LoaderState::Loading;
+            }
+            has
+        });
+        if left {
+            release_facets_in(&full).await;
+            self.state.send_replace(LoaderState::Unloaded);
         }
-        state
-            .changed()
-            .await
-            .map_err(|_| "worker loader: load task dropped".to_string())?;
+    }
+
+    async fn slot(self: &Arc<Self>) -> Result<Arc<crate::pool::Slot>, String> {
+        let mut state = self.state.subscribe();
+        loop {
+            let now = state.borrow_and_update().clone();
+            match now {
+                LoaderState::Ready(slot) if slot.heap_full() => {
+                    asyncrt::op_handle().spawn(self.clone().let_go(slot));
+                }
+                LoaderState::Ready(slot) => return Ok(slot),
+                LoaderState::Failed(error) => return Err(error.to_string()),
+                LoaderState::Loading => {}
+                // Of the calls that wait here, one loads the Worker for all.
+                LoaderState::Unloaded => {
+                    let mine = self.state.send_if_modified(|state| {
+                        let unloaded = matches!(state, LoaderState::Unloaded);
+                        if unloaded {
+                            *state = LoaderState::Loading;
+                        }
+                        unloaded
+                    });
+                    if mine {
+                        tracing::info!(
+                            event = "loaded_worker_loads_again",
+                            script = %self.config.script_name,
+                            "a call loads a Worker again whose heap was full"
+                        );
+                        self.clone().load(&asyncrt::op_handle());
+                    }
+                }
+            }
+            state
+                .changed()
+                .await
+                .map_err(|_| "worker loader: load task dropped".to_string())?;
+        }
     }
 }
 
@@ -8551,11 +8624,7 @@ fn op_loader_load(
         Ok(handle) => handle,
         Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
     };
-    let (loaded, state) = tokio::sync::watch::channel(LoaderState::Loading);
-    let id = match admit_loaded_worker(owner, state) {
-        Ok(id) => id,
-        Err(error) => return loader_throw(scope, &error),
-    };
+    let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let config = Arc::new(
         WorkerConfig::new(WorkerConfigOptions {
             src,
@@ -8583,16 +8652,14 @@ fn op_loader_load(
         .with_tail_reporting(tail_reporting)
         .with_loader_env(loader_env),
     );
-    handle.spawn(async move {
-        let state = match tokio::task::spawn_blocking(move || Worker::load_config(config)).await {
-            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker)),
-            Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
-            Err(error) => LoaderState::Failed(Arc::from(format!(
-                "worker loader: load task failed: {error}"
-            ))),
-        };
-        loaded.send_replace(state);
+    let loaded = Arc::new(LoadedWorker {
+        state: tokio::sync::watch::Sender::new(LoaderState::Loading),
+        config,
     });
+    if let Err(error) = admit_loaded_worker(owner, id, loaded.clone()) {
+        return loader_throw(scope, &error);
+    }
+    loaded.load(&handle);
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -8693,7 +8760,7 @@ fn op_loader_fetch(
         .lock()
         .unwrap()
         .get(&id)
-        .map(|entry| entry.state.clone());
+        .map(|entry| entry.loaded.clone());
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
@@ -8704,8 +8771,8 @@ fn op_loader_fetch(
         // caller's writes are proven makes every effect of the loaded worker
         // trail that proof, as a service-binding call already does.
         await_egress_gate(gate).await?;
-        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
-        let slot = loaded_worker_slot(state).await?;
+        let loaded = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
+        let slot = loaded.slot().await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Fetch {
             queued_at: Instant::now(),
@@ -8742,7 +8809,7 @@ fn op_loader_fetch(
         if let Some(cancel_guard) = cancel_guard.as_mut() {
             cancel_guard.disarm();
         }
-        let response = response.map_err(|error| format!("{error}"))?;
+        let response = response.map_err(|error| crate::engine_api::call_error(&error))?;
         // The response proves that the loaded Worker installed its request
         // context. That context owns an unread body tail through its
         // waitUntil work.
@@ -8797,13 +8864,13 @@ fn op_loader_rpc(
         .lock()
         .unwrap()
         .get(&id)
-        .map(|entry| entry.state.clone());
+        .map(|entry| entry.loaded.clone());
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let async_id = asyncrt::enqueue(async move {
         // The same rule as `op_loader_fetch`: the call carries cell state.
         await_egress_gate(gate).await?;
-        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
-        let slot = loaded_worker_slot(state).await?;
+        let loaded = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
+        let slot = loaded.slot().await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Rpc {
             entrypoint,
@@ -8965,7 +9032,7 @@ const OWN_SCRIPT_LOADER: u64 = 0;
 /// The isolate a facet's class runs in: a loaded Worker's, or, for a class
 /// of the root's own script, the root's own, as workerd runs it.
 enum FacetHost {
-    Loaded(tokio::sync::watch::Receiver<LoaderState>),
+    Loaded(Arc<LoadedWorker>),
     /// Work on the facet can outlive the event that started it, and the root can
     /// leave the isolate meanwhile. The affiliation keeps the isolate until then.
     Own(crate::pool::Affiliation),
@@ -8983,14 +9050,14 @@ impl FacetHost {
             .lock()
             .unwrap()
             .get(&loader)
-            .map(|entry| Self::Loaded(entry.state.clone()))
+            .map(|entry| Self::Loaded(entry.loaded.clone()))
             .ok_or_else(|| "worker loader: unknown worker".to_string())
     }
 
     /// The slot is good for a turn only while `self` lives.
     async fn slot(&self) -> Result<Arc<crate::pool::Slot>, String> {
         match self {
-            Self::Loaded(loaded) => loaded_worker_slot(loaded.clone()).await,
+            Self::Loaded(loaded) => loaded.slot().await,
             Self::Own(affiliation) => Ok(affiliation.slot().clone()),
         }
     }
@@ -9161,6 +9228,27 @@ pub(crate) async fn release_root_facets(root: &str, epoch: u64, release: RootRel
     }
 }
 
+/// Close the facets that roots run in the isolate `full`. The root of each goes on, and its
+/// next call opens the facet in the next isolate.
+async fn release_facets_in(full: &Arc<crate::pool::Slot>) {
+    let mut gone = Vec::new();
+    root_facets().retain(|_, entry| {
+        let (there, kept) = std::mem::take(&mut entry.open)
+            .into_iter()
+            .partition::<Vec<_>, _>(|open| Arc::ptr_eq(&open.slot, full));
+        gone.extend(there);
+        entry.open = kept;
+        entry.pending > 0 || entry.stopped || !entry.open.is_empty()
+    });
+    // A nested facet records after its parent, so it closes first.
+    for RecordedFacet { slot, scope, .. } in gone.into_iter().rev() {
+        if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
+            tracing::warn!(facet = %scope, %error, "a facet did not close with its full isolate");
+        }
+        ws_close_facet(&scope, "the heap of the isolate was full");
+    }
+}
+
 /// Take the records of the facets below the facet at `path`, deepest first.
 /// Their isolates can differ from the aborted facet's: a child of a loaded
 /// class runs in its own loaded Worker.
@@ -9246,6 +9334,10 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
             // An abort marks the start first and closes in a later turn, so it
             // either refuses this run or finds it.
             start.starting.check()?;
+            // A record would keep the isolate.
+            if worker.heap_gauge().is_some_and(|heap| heap.full()) {
+                return Err(crate::engine_api::call_error(&HeapFull::of(Some(&scope))));
+            }
             if let Some(pending) = &pending {
                 pending.record(&slot, &scope, &names)?;
             }
@@ -9261,7 +9353,12 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
                 .map_err(|error| format!("{error}"))
         })
         .await
-        .map_err(|error| format!("worker loader facet: {error}"))?;
+        .map_err(
+            |error| match crate::engine_api::text_of_a_full_heap(&error) {
+                Some(_) => error,
+                None => format!("worker loader facet: {error}"),
+            },
+        )?;
     Ok(LoadedFacet {
         slot,
         _host: host,
@@ -9755,7 +9852,7 @@ fn op_loader_drop(
         // different isolate is entered on the same thread. Hand the final
         // reference to the host scheduler so destruction happens after this
         // turn has left V8.
-        asyncrt::op_handle().spawn(async move { drop(entry.state) });
+        asyncrt::op_handle().spawn(async move { drop(entry.loaded) });
     }
 }
 
