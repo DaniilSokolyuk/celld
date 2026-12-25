@@ -4,7 +4,9 @@
 //! its neighbours must not hold it back, nor a neighbour that only its own
 //! replacement relieves.
 
-use celld_logic::drain::{fleet_status, FleetUnsettled};
+use celld_logic::drain::{
+    baseline_of_claim, fleet_status, may_claim, DrainToken, FleetUnsettled, RestorationBaseline,
+};
 use celld_logic::pressure::{Load, PressureConfig};
 use celld_logic::CapacityPeer;
 
@@ -148,4 +150,102 @@ fn in_a_larger_fleet_only_file_cache_does_not_hold_a_new_node_back() {
     // The new node has as many cells as the others, so it is no better place.
     let busy = [peer("new", 10), cached("old"), peer("third", 10)];
     assert_eq!(gate(&busy), waits_for("old"));
+}
+
+/// The token of a donor that was killed outlives its lease by far. It holds nobody
+/// back once that lease is over, or once another process has the name of the donor.
+#[test]
+fn the_token_of_a_dead_donor_does_not_hold_a_new_node_back() {
+    let token = DrainToken {
+        node: "donor".into(),
+        expires_ms: 120_000,
+        restoration_baseline: Vec::new(),
+    };
+    let new = CapacityPeer {
+        expires_ms: 20_000,
+        ..peer("new", 0)
+    };
+    let donor = |expires_ms, draining| CapacityPeer {
+        expires_ms,
+        draining,
+        ..peer("donor", 10)
+    };
+    let at = |peers: &[CapacityPeer]| fleet_status(Some(&token), "new", 11_000, peers, 1);
+    let drains = [new.clone(), donor(12_000, true)];
+    assert_eq!(at(&drains), Err(FleetUnsettled::Drain));
+    assert_eq!(at(&[new.clone(), donor(11_000, true)]), Ok(()));
+    assert_eq!(at(&[new.clone(), donor(12_000, false)]), Ok(()));
+    assert_eq!(at(&[new]), Ok(()));
+}
+
+/// The next donor takes the token of a dead one while the fleet still recovers its
+/// cells. What it measures then is no healthy level, and it would stay in the token.
+#[test]
+fn the_next_donor_keeps_the_baseline_from_before_the_death() {
+    let level = |restoring| {
+        vec![RestorationBaseline {
+            node: "busy".into(),
+            restoring,
+        }]
+    };
+    let claim = |expires_ms, restoring| DrainToken {
+        node: "donor".into(),
+        expires_ms,
+        restoration_baseline: level(restoring),
+    };
+    let next = |existing: Option<&DrainToken>| baseline_of_claim(existing, 11_000, level(500));
+    let dead = claim(120_000, 3);
+    assert_eq!(next(Some(&dead)), level(3));
+    // A donor that released it had handed its cells over, and a claim that ran out
+    // is two minutes old.
+    assert_eq!(next(Some(&claim(0, 3))), level(500));
+    assert_eq!(next(Some(&claim(11_000, 3))), level(500));
+    assert_eq!(next(None), level(500));
+    // The dead one could not measure.
+    let blind = DrainToken {
+        restoration_baseline: Vec::new(),
+        ..dead.clone()
+    };
+    assert_eq!(next(Some(&blind)), level(500));
+
+    // So the replacement of the next donor waits for the end of the recovery.
+    let released = DrainToken {
+        node: "next".into(),
+        expires_ms: 0,
+        restoration_baseline: next(Some(&dead)),
+    };
+    let gate = |restoring| {
+        let busy = CapacityPeer {
+            restoring,
+            ..peer("busy", 10)
+        };
+        fleet_status(Some(&released), "new", 1, &[peer("new", 0), busy], 128)
+    };
+    let waits = FleetUnsettled::Restoration {
+        current: 500,
+        maximum: 131,
+    };
+    assert_eq!(gate(500), Err(waits));
+    assert_eq!(gate(131), Ok(()));
+}
+
+/// A donor asks the same of the token as the gate of a new node.
+#[test]
+fn a_donor_takes_the_token_of_a_dead_one_and_waits_for_a_live_one() {
+    let token = DrainToken {
+        node: "donor".into(),
+        expires_ms: 120_000,
+        restoration_baseline: Vec::new(),
+    };
+    let donor = |expires_ms, draining| CapacityPeer {
+        expires_ms,
+        draining,
+        ..peer("donor", 10)
+    };
+    let may = |node: &str, lease: &[CapacityPeer]| may_claim(Some(&token), node, 11_000, lease);
+    assert!(!may("next", &[donor(12_000, true)]));
+    assert!(may("next", &[donor(11_000, true)]));
+    assert!(may("next", &[donor(12_000, false)]));
+    assert!(may("next", &[]));
+    assert!(may("donor", &[donor(12_000, true)]));
 }

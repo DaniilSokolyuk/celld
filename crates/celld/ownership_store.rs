@@ -1279,6 +1279,15 @@ fn log_lease_request(
     );
 }
 
+/// One node's lease with its load.
+pub(crate) async fn load_capacity_peer(
+    bucket: &Bucket,
+    node: &str,
+) -> anyhow::Result<Option<CapacityPeer>> {
+    let lease = load_json::<NodeLeaseWire>(bucket, &format!("nodes/{node}.json")).await?;
+    Ok(lease.map(|(lease, _)| lease.into_capacity_peer()))
+}
+
 pub(crate) async fn load_node_lease(
     bucket: &Bucket,
     owner: &str,

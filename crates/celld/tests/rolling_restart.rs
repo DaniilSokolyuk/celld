@@ -3901,3 +3901,76 @@ fn a_follower_that_was_replaced_is_no_loss_when_the_bucket_has_its_rows() {
         assert_eq!(store.count("%.loss.json"), 0);
     });
 }
+
+/// Let a node stop until it has the drain token. A request that never ends keeps its
+/// cell, and so the token, for as long as a handler gets.
+async fn stop_with_the_token(node: &Node) {
+    let hanging = format!("http://{}/hanging?hang", node.address);
+    let client = node.client.clone();
+    tokio::spawn(async move { client.get(hanging).send().await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pid = node.child.id().unwrap().to_string();
+    let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+    assert!(kill.unwrap().success());
+    node.wait_for("drain_token_acquired").await;
+    assert!(!node.logged("drain_token_released"));
+}
+
+/// The lease of the dead donor ends after 10 seconds, its token after 120. Readiness
+/// is what the fleet waits for, so an application of two nodes is away meanwhile.
+#[test]
+fn a_new_pod_does_not_wait_for_the_token_of_a_dead_donor() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, &POD);
+        let (first, _second) = tokio::join!(start("first"), start("second"));
+        stop_with_the_token(&first).await;
+        first.kill().await;
+        let started = Instant::now();
+        let _third = start("third").await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(60), "{took:?}");
+    });
+}
+
+/// The next node that stops has 40 seconds for all, and spent 30 of them on the token.
+#[test]
+fn a_stop_does_not_wait_for_the_token_of_a_dead_donor() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let ungated = [&POD[..], &[("CELLD_READY_FLEET_GATE_MS", "0")]].concat();
+        let start = |name| Node::start_with(root.path(), name, &ungated);
+        let (first, second, _third) = tokio::join!(start("first"), start("second"), start("third"));
+        stop_with_the_token(&first).await;
+        first.kill().await;
+        store.end_lease("first", 0);
+        let log = second.stop().await;
+        assert!(log.contains("drain_token_acquired"), "{log}");
+        assert!(!log.contains("drain_token_bypassed"), "{log}");
+    });
+}
+
+/// A donor that lives holds a new pod back for as long as it drains, also for longer than
+/// a lease, and the log of the new one says so.
+#[test]
+fn a_new_pod_waits_for_a_donor_that_lives() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, &POD);
+        let (mut first, _second) = tokio::join!(start("first"), start("second"));
+        stop_with_the_token(&first).await;
+        let third = start("third").await;
+        assert!(first.logged("drain_token_released"));
+        first.child.wait().await.unwrap();
+        let log = third.log.lock().unwrap().clone();
+        let closed: Vec<_> = (log.lines())
+            .filter(|line| line.contains("ready_gate_closed"))
+            .collect();
+        assert_eq!(closed.len(), 1, "{log}");
+        assert!(closed[0].contains("holder=\"first\""), "{log}");
+        assert!(closed[0].contains("Drain"), "{log}");
+    });
+}

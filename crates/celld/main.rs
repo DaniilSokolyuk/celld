@@ -5322,6 +5322,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
                 let mut deadline_reported = false;
+                let mut told = None;
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
@@ -5389,15 +5390,29 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         );
                         return;
                     }
+                    let holder = current
+                        .as_ref()
+                        .ok()
+                        .and_then(|current| current.as_ref())
+                        .and_then(|current| current.token.as_ref())
+                        .map(|token| token.node.as_str())
+                        .unwrap_or_default();
+                    // A dead node holds the gate for one lease. What holds it
+                    // for longer is worth a line, and so is each other reason.
+                    // A count that moves is the same one.
+                    let reason = status.as_ref().err().map(std::mem::discriminant);
+                    if waited_ms >= ownership.lease_ttl_ms() && told != reason {
+                        told = reason;
+                        tracing::info!(
+                            event = "ready_gate_closed",
+                            holder,
+                            reason = ?status.as_ref().err(),
+                            waited_ms,
+                            "the new node is not ready yet"
+                        );
+                    }
                     if waited_ms >= gate_ms && !deadline_reported {
                         deadline_reported = true;
-                        let holder = current
-                            .as_ref()
-                            .ok()
-                            .and_then(|current| current.as_ref())
-                            .and_then(|current| current.token.as_ref())
-                            .map(|token| token.node.as_str())
-                            .unwrap_or_default();
                         tracing::warn!(
                             event = "ready_gate_expired",
                             holder,

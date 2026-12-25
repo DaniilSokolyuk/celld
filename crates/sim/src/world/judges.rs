@@ -483,16 +483,24 @@ impl World {
 
     /// Watched: **one donor at a time.** A process that starts handing
     /// cells off under a claim on the drain token of its own finds no other
-    /// process doing the same.
+    /// process doing the same. One whose lease is over by the clock of the
+    /// first has lost its claim, and learns that at its next write.
     pub(super) fn judge_donors(&mut self, node: usize) {
         if !self.donor_under_claim(node) {
             return;
         }
-        let other =
-            (0..self.machines.len()).find(|&other| other != node && self.donor_under_claim(other));
-        if let Some(other) = other {
-            let (me, other) = (self.who(node), self.who(other));
-            self.checker.donors_overlap(self.t, &me, &other);
+        let now_ms = self.wall(node);
+        for other in 0..self.machines.len() {
+            if other == node || !self.donor_under_claim(other) {
+                continue;
+            }
+            let lease = self.store.read_lease(&self.machines[other].name);
+            if lease.is_some_and(|lease| lease.expires_ms > now_ms) {
+                let (me, other) = (self.who(node), self.who(other));
+                self.checker.donors_overlap(self.t, &me, &other);
+                return;
+            }
+            self.lose_claim(other);
         }
     }
 

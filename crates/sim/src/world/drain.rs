@@ -10,7 +10,7 @@
 //! off unserialized. The core hears nothing while it waits; the process
 //! already refuses new requests and handoffs. It releases its claim on the
 //! way out, deadline or not, by writing an expired record under its ETag; a
-//! crashed holder's claim lapses only after the token's lifetime.
+//! crashed holder's claim ends with its node lease.
 //!
 //! A fresh process opens its readiness once `fleet_status` finds the fleet
 //! settled, reading the token and the node leases every second. Readiness
@@ -82,7 +82,8 @@ pub(super) enum DrainReq {
 pub(super) enum DrainWork {
     Baselined(Vec<CapacityPeer>),
     /// The token, with its ETag; `None` when absent or unreadable.
-    Read(Option<(DrainToken, u64)>),
+    /// And the node leases, for that of its holder.
+    Read(Option<(DrainToken, u64)>, Vec<CapacityPeer>),
     /// The claim landed with this ETag, or did not.
     Claimed(Option<u64>),
     Retry,
@@ -194,13 +195,13 @@ impl World {
                 }
                 self.read_token(node);
             }
-            DrainWork::Read(current) => {
+            DrainWork::Read(current, peers) => {
                 let Some(now_ms) = self.read_ms(node) else {
                     return;
                 };
                 let held = current.as_ref().map(|(token, _)| token);
                 let may = self.config.mutation == Some(Mutation::IgnoreDrainToken)
-                    || drain::may_claim(held, &me, now_ms);
+                    || drain::may_claim(held, &me, now_ms, &peers);
                 let donor = self.machines[node].proc().drain.donor.as_ref();
                 let donor = donor.expect("read_ms found the donor");
                 if !may {
@@ -209,7 +210,11 @@ impl World {
                 let token = DrainToken {
                     node: me,
                     expires_ms: now_ms + TOKEN_TTL_MS,
-                    restoration_baseline: donor.baseline.clone(),
+                    restoration_baseline: drain::baseline_of_claim(
+                        held,
+                        now_ms,
+                        donor.baseline.clone(),
+                    ),
                 };
                 let guard = current.map(|(_, etag)| etag);
                 self.store_call(node, StoreReq::Drain(DrainReq::Claim { guard, token }));
@@ -294,14 +299,24 @@ impl World {
         let status = match &read {
             Some((token, peers)) => {
                 let mut token = token.clone();
-                if self.config.mutation == Some(Mutation::GateReadsReleasedClaim) {
+                let mut peers = peers.clone();
+                let mutation = self.config.mutation;
+                if let Some(token) = token.as_mut().filter(|token| token.node != me) {
+                    let released = mutation == Some(Mutation::GateReadsReleasedClaim);
                     // The planted bug reads another node's released claim
                     // as live.
-                    if let Some(token) = token.as_mut().filter(|token| token.node != me) {
+                    if released {
                         token.expires_ms = u64::MAX;
                     }
+                    // Both take its holder for a donor that lives.
+                    if released || mutation == Some(Mutation::GateForgetsTheLease) {
+                        for peer in peers.iter_mut().filter(|peer| peer.node == token.node) {
+                            peer.expires_ms = u64::MAX;
+                            peer.draining = true;
+                        }
+                    }
                 }
-                drain::fleet_status(token.as_ref(), &me, now_ms, peers, max_restoring)
+                drain::fleet_status(token.as_ref(), &me, now_ms, &peers, max_restoring)
                     .map_err(|why| format!("{why:?}"))
             }
             None => Err("Unreadable".to_string()),
@@ -334,11 +349,22 @@ impl World {
             .is_some_and(|donor| donor.handing_off && donor.hold.is_some())
     }
 
+    /// Another donor took the token over, so a release under the old ETag
+    /// would change nothing.
+    pub(super) fn lose_claim(&mut self, node: usize) {
+        if let Some(donor) = self.machines[node].proc_mut().drain.donor.as_mut() {
+            donor.hold = None;
+        }
+    }
+
     /// The call reaches the bucket. Returns the work its answer does.
     pub(super) fn drain_apply(&mut self, req: DrainReq) -> Work {
         let work = match req {
             DrainReq::Baseline => DrainWork::Baselined(self.store.capacity_peers()),
-            DrainReq::Read => DrainWork::Read(self.store.drain_token().cloned()),
+            DrainReq::Read => DrainWork::Read(
+                self.store.drain_token().cloned(),
+                self.store.capacity_peers(),
+            ),
             DrainReq::Claim { guard, token } => {
                 DrainWork::Claimed(self.store.cas_drain_token(guard, token))
             }
@@ -359,7 +385,7 @@ impl World {
     pub(super) fn drain_failed(req: &DrainReq) -> Work {
         let work = match req {
             DrainReq::Baseline => DrainWork::Baselined(Vec::new()),
-            DrainReq::Read => DrainWork::Read(None),
+            DrainReq::Read => DrainWork::Read(None, Vec::new()),
             DrainReq::Claim { .. } => DrainWork::Claimed(None),
             DrainReq::Release { .. } => DrainWork::Released,
             DrainReq::Gate => DrainWork::GateRead(None),

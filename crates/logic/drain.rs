@@ -12,7 +12,7 @@
 //!
 //! The token is advisory for donor serialization. A donor that cannot claim it
 //! within a bounded wait proceeds unserialized, and a dead holder's claim
-//! lapses by TTL. Readiness stays fail-closed when the token or fleet capacity
+//! lapses with its node lease. Readiness stays fail-closed when the token or fleet capacity
 //! is unsettled, so the orchestrator's rollout deadline bounds that wait.
 
 /// The fleet drain token as stored at its well-known bucket key.
@@ -31,16 +31,47 @@ pub struct RestorationBaseline {
     pub restoring: u64,
 }
 
-/// Whether another node holds a live claim. A claim is live while
-/// `expires_ms > now_ms`, matching the node-lease liveness rule.
-pub fn held_by_another(existing: Option<&DrainToken>, node: &str, now_ms: u64) -> bool {
-    existing.is_some_and(|token| token.node != node && token.expires_ms > now_ms)
+/// Whether another node holds a live claim: it has not expired, and by its lease
+/// in `peers` the holder lives and still drains. One that was killed releases
+/// nothing, and a new process of the same name knows nothing of the claim.
+pub fn held_by_another(
+    existing: Option<&DrainToken>,
+    node: &str,
+    now_ms: u64,
+    peers: &[crate::CapacityPeer],
+) -> bool {
+    existing.is_some_and(|token| {
+        let drains = |peer: &crate::CapacityPeer| {
+            peer.node == token.node && peer.expires_ms > now_ms && peer.draining
+        };
+        token.node != node && token.expires_ms > now_ms && peers.iter().any(drains)
+    })
 }
 
 /// Whether a draining node may claim the token: it is absent, expired, or
-/// already its own, so a restarted logical node resumes its earlier claim.
-pub fn may_claim(existing: Option<&DrainToken>, node: &str, now_ms: u64) -> bool {
-    !held_by_another(existing, node, now_ms)
+/// already its own, so a restarted logical node resumes its earlier claim. Or
+/// the lease of its holder in `peers` is over or says that it does not drain.
+pub fn may_claim(
+    existing: Option<&DrainToken>,
+    node: &str,
+    now_ms: u64,
+    peers: &[crate::CapacityPeer],
+) -> bool {
+    !held_by_another(existing, node, now_ms, peers)
+}
+
+/// The restoration baseline of a new claim, from what the donor `measured`. A
+/// claim that is still there at `now_ms` ended without a release. The fleet then
+/// recovers the cells of its holder, and a level measured meanwhile would stay
+/// in the token as the healthy one long after. The older one is from before.
+pub fn baseline_of_claim(
+    existing: Option<&DrainToken>,
+    now_ms: u64,
+    measured: Vec<RestorationBaseline>,
+) -> Vec<RestorationBaseline> {
+    existing
+        .filter(|token| token.expires_ms > now_ms && !token.restoration_baseline.is_empty())
+        .map_or(measured, |token| token.restoration_baseline.clone())
 }
 
 /// Why the first-readiness gate cannot open yet.
@@ -132,7 +163,7 @@ pub fn fleet_status(
     peers: &[crate::CapacityPeer],
     max_restoring: u64,
 ) -> Result<(), FleetUnsettled> {
-    if held_by_another(existing, node, now_ms) {
+    if held_by_another(existing, node, now_ms, peers) {
         return Err(FleetUnsettled::Drain);
     }
 

@@ -319,6 +319,10 @@ pub enum Mutation {
     /// The readiness gate reads another node's released claim as live.
     /// Caught by `ready-stuck`.
     GateReadsReleasedClaim,
+    /// The readiness gate looks at the claim alone and not at the lease of its
+    /// holder, so a donor that crashed holds new nodes back for the lifetime of
+    /// the token. Caught by `ready-stuck`.
+    GateForgetsTheLease,
     /// The readiness gate stops asking after one unsettled read. Caught by
     /// `ready-stuck`.
     GateStopsAsking,
@@ -410,7 +414,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 61] = [
+    pub const ALL: [Mutation; 62] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -445,6 +449,7 @@ impl Mutation {
         Mutation::GcChainHead,
         Mutation::IgnoreDrainToken,
         Mutation::GateReadsReleasedClaim,
+        Mutation::GateForgetsTheLease,
         Mutation::GateStopsAsking,
         Mutation::DropLeaseRetry,
         Mutation::AlarmClockAhead,

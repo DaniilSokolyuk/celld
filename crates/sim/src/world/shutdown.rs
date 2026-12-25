@@ -20,7 +20,7 @@
 
 use celld_logic::{Event, RequestId};
 
-use super::{Pending, Time, Work, World};
+use super::{OperatorWork, Pending, Time, Work, World};
 use crate::Mutation;
 
 /// How long a shutdown may take before the process exits anyway.
@@ -121,6 +121,7 @@ impl World {
                 if !self.machines[node].up() {
                     return;
                 }
+                self.work(node, 0, Work::Operator(OperatorWork::Nudge));
             }
             Mode::Preserve => {
                 self.stats.preserves += 1;
