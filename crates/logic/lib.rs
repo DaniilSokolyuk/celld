@@ -7089,13 +7089,6 @@ impl State {
         }
     }
 
-    /// Fold a resource sample into the shedding latch, then act on it.
-    ///
-    /// The latch is the whole point. Shedding on the instantaneous crossing
-    /// alone flaps: the eviction relieves the pressure, admission resumes, the
-    /// ceiling is crossed again. `PressureConfig` holds the node in shedding
-    /// until every configured low watermark clears, so the node walks down to
-    /// its target instead of oscillating around its ceiling.
     /// Without a wake entry for its alarm a cell never leaves memory, and nobody finds the
     /// alarm if the node dies. The shell writes the entry when the alarm changes, and that
     /// can fail, or its answer can get lost with the runtime. So a cell that still has no
@@ -7129,6 +7122,13 @@ impl State {
         effects.extend(without.take(AT_ONCE));
     }
 
+    /// Fold a resource sample into the shedding latch, then act on it.
+    ///
+    /// The latch is the whole point. Shedding on the instantaneous crossing
+    /// alone flaps: the eviction relieves the pressure, admission resumes, the
+    /// ceiling is crossed again. `PressureConfig` holds the node in shedding
+    /// until every configured low watermark clears, so the node walks down to
+    /// its target instead of oscillating around its ceiling.
     fn load_sampled(&mut self, load: pressure::Load, now_mono_ms: u64, effects: &mut Vec<Effect>) {
         self.memory_headroom = self.config.pressure.has_headroom(load);
         let load = load.since(self.last_load);
