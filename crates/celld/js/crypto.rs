@@ -1531,6 +1531,115 @@ pub(super) fn op_webcrypto_digest(
     webcrypto_return_bytes(scope, rv, &digest);
 }
 
+/// The hash of a `DigestStream` that is still being written.
+enum RunningDigest {
+    Hash(Box<dyn sha2::digest::DynDigest>),
+    Crc32(crc::Digest<'static, u32>),
+    Crc64(crc::Digest<'static, u64>),
+}
+
+impl RunningDigest {
+    fn new(algorithm: &str) -> Option<Self> {
+        Some(match algorithm {
+            "MD5" => Self::Hash(Box::<md5::Md5>::default()),
+            "CRC32" => Self::Crc32(CRC32.digest()),
+            "CRC32C" => Self::Crc32(CRC32C.digest()),
+            "CRC64NVME" => Self::Crc64(CRC64NVME.digest()),
+            "SHA-1" => Self::Hash(Box::<sha1::Sha1>::default()),
+            "SHA-224" => Self::Hash(Box::<sha2::Sha224>::default()),
+            "SHA-256" => Self::Hash(Box::<sha2::Sha256>::default()),
+            "SHA-384" => Self::Hash(Box::<sha2::Sha384>::default()),
+            "SHA-512" => Self::Hash(Box::<sha2::Sha512>::default()),
+            _ => return None,
+        })
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Hash(hash) => hash.update(bytes),
+            Self::Crc32(crc) => crc.update(bytes),
+            Self::Crc64(crc) => crc.update(bytes),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        match self {
+            Self::Hash(hash) => hash.finalize().into_vec(),
+            Self::Crc32(crc) => crc.finalize().to_be_bytes().to_vec(),
+            Self::Crc64(crc) => crc.finalize().to_be_bytes().to_vec(),
+        }
+    }
+}
+
+/// The running digests of one isolate, by an id that JavaScript holds. An isolate slot
+/// for the reasons that [`TextDecoders`] has.
+#[derive(Default)]
+struct RunningDigests {
+    last: u64,
+    open: HashMap<u64, RunningDigest>,
+}
+
+fn running_digests<'a>(scope: &'a mut v8::PinScope) -> &'a mut RunningDigests {
+    if scope.get_slot::<RunningDigests>().is_none() {
+        scope.set_slot(RunningDigests::default());
+    }
+    scope.get_slot_mut().expect("just set")
+}
+
+/// `$$digestNew(algorithm)` -> id.
+pub(super) fn op_digest_new(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let algorithm = args.get(0).to_rust_string_lossy(scope);
+    let Some(digest) = RunningDigest::new(&algorithm) else {
+        return;
+    };
+    let digests = running_digests(scope);
+    digests.last += 1;
+    let id = digests.last;
+    digests.open.insert(id, digest);
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `$$digestUpdate(id, view)`.
+pub(super) fn op_digest_update(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let Some(bytes) = view_bytes(args.get(1)) else {
+        return;
+    };
+    if let Some(digest) = running_digests(scope).open.get_mut(&id) {
+        digest.update(&bytes);
+    }
+}
+
+/// `$$digestFinish(id)` -> Uint8Array.
+pub(super) fn op_digest_finish(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    if let Some(digest) = running_digests(scope).open.remove(&id) {
+        webcrypto_return_bytes(scope, rv, &digest.finish());
+    }
+}
+
+/// `$$digestFree(id)`: the stream ended without a digest, or nobody has it any more.
+pub(super) fn op_digest_free(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    running_digests(scope).open.remove(&id);
+}
+
 // Signing and verification must accept the same HMAC hashes. Separate match
 // tables let MD5 and SHA-224 reach signing while verification returned no JS
 // value, so keep the set in one dispatcher and supply only the operation.
