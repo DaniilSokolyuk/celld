@@ -4,8 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 
 //! A chunk of a stream can be an `ArrayBuffer` or any view, and whoever reads the stream
-//! gets exactly its bytes. A chunk that is none of these is an error, and never other
-//! bytes with a good answer.
+//! gets exactly its bytes. KV and `HTMLRewriter` take a string too. A chunk that is none of
+//! these is an error, and never other bytes with a good answer.
 
 mod support;
 use support::Dev;
@@ -145,7 +145,7 @@ export default {
         Promise.resolve().then(work).catch((error) => `${error.name}: ${error.message}`), late,
       ]);
       clearTimeout(timer);
-      if (String(got) !== String(wanted)) faults.push(`${name}: ${got}`);
+      if (String(got) !== String(wanted)) faults.push(`${name}: ${String(got).slice(0, 200)}`);
       after();
     };
     for (const [kind, chunk] of Object.entries(KINDS)) {
@@ -158,11 +158,28 @@ export default {
     }
     for (const [name, read] of Object.entries(BODIES))
       expect(`${name} of one buffer`, () => read(again(DATA), env), DATA);
+    // Each chunk for itself, so a half of a surrogate pair is U+FFFD. Measured with
+    // workerd 1.20261216.1.
+    const strings = {
+      text: [["\u043f\u0440\u0438", "\u0432\u0435\u0442"], text("\u043f\u0440\u0438\u0432\u0435\u0442")],
+      mixed: [["a", new Uint8Array([98]), "", "\u0436"], text("ab\u0436")],
+      pair: [["\ud83d", "\ude00"], text("\ufffd\ufffd")],
+      empty: [[""], []],
+      large: [["\u0436".repeat(70000), "end"], text("\u0436".repeat(70000) + "end")],
+    };
+    for (const [kind, [chunks, wanted]] of Object.entries(strings))
+      for (const name of ["kv", "rewriter"])
+        expect(`${name} of strings: ${kind}`, () => BODIES[name](new ReadableStream({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+            controller.close();
+          },
+        }), env), wanted);
     const refused = "TypeError: This ReadableStream did not return bytes.";
     for (const [kind, chunk] of Object.entries(WRONG)) {
       for (const [name, read] of Object.entries(BODIES)) {
-        // A call sends it as its UTF-8, see string_chunks.rs.
-        if (kind === "text" && name === "call") continue;
+        // These three take it as its UTF-8. For calls see string_chunks.rs.
+        if (kind === "text" && ["call", "kv", "rewriter"].includes(name)) continue;
         let cancelled = false;
         const stream = new ReadableStream({
           start(controller) { controller.enqueue(chunk()); },

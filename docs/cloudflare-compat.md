@@ -185,10 +185,10 @@ The `tail` and `email` handlers are unavailable.
   `TextDecoderStream` take one chunk ahead of the reader. On Cloudflare they take
   none from the compatibility date 2026-03-24 on.
 - A chunk of a JavaScript stream that is a string goes out as its UTF-8 in the body of an
-  answer, a `fetch()`, or a call, as in workerd. KV, R2, `HTMLRewriter`, and whoever reads a
-  body whole, for example `text()`, take only an `ArrayBuffer` or a view of one. A number
-  or an object fails everywhere with `This ReadableStream did not return bytes.` In a body
-  that goes out, workerd can drop such a chunk without an error.
+  answer, a `fetch()`, or a call, and into KV and `HTMLRewriter`, as in workerd. R2, and
+  whoever reads a body whole, for example `text()`, take only an `ArrayBuffer` or a view of
+  one. A number or an object fails everywhere with `This ReadableStream did not return
+  bytes.` In a body that goes out, workerd can drop such a chunk without an error.
 - After `clone()` or `tee()` of a body from the network, what one half has not read waits
   in memory for it, up to `CELLD_TEE_BUFFER_MB`. In workerd both halves fail above its
   limit. Here the faster half waits for the slower one, and only a half that nobody has
