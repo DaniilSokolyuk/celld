@@ -41,28 +41,39 @@ const IDLE: Duration = Duration::from_secs(12);
 const CONFIG: &str = r#"{
   "name":"fetched", "main":"index.js", "no_bundle":true,
   "compatibility_date":"2026-01-01",
+  "worker_loaders":[{"binding":"LOADER"}],
+  "services":[{"binding":"PASS","service":"fetched","entrypoint":"Pass"}],
   "durable_objects":{"bindings":[{"name":"CELL","class_name":"Cell"}]},
   "migrations":[{"tag":"v1","new_sqlite_classes":["Cell"]}]
 }"#;
 
 const WORKER: &str = r#"
+import { WorkerEntrypoint } from "cloudflare:workers";
 const pass = (request) => {
   const url = new URL(request.url);
   return fetch(`http://${url.searchParams.get("at")}${url.searchParams.get("path")}`, request);
 };
-const act = async (request) => {
+export class Pass extends WorkerEntrypoint {
+  fetch(request) { return pass(request); }
+}
+const act = async (request, env) => {
   const { pathname } = new URL(request.url);
+  if (pathname.endsWith("service")) return env.PASS.fetch(request);
+  if (pathname.endsWith("loaded")) return env.LOADER.get("pass", () => ({
+    compatibilityDate: "2026-01-01", mainModule: "m.js",
+    modules: { "m.js": `const pass = ${pass}; export default { fetch: (request) => pass(request) };` },
+  })).getEntrypoint().fetch(request);
   if (!pathname.endsWith("made") && !pathname.endsWith("used")) return pass(request);
   const { webSocket } = await pass(request);
   if (pathname.endsWith("used")) webSocket.accept();
   return new Response(null, { status: 101, webSocket, headers: { "x-made": "yes" } });
 };
 export class Cell {
-  constructor(state) { this.state = state; }
+  constructor(state, env) { this.state = state; this.env = env; }
   fetch(request) {
     // The messages of the socket wait for the proof of this write.
     if (request.url.includes("/object-writes")) this.state.storage.put("a", crypto.randomUUID());
-    return act(request);
+    return act(request, this.env);
   }
 }
 export default {
@@ -70,7 +81,7 @@ export default {
     if (request.url.endsWith("/version")) return new Response("VERSION");
     return new URL(request.url).pathname.startsWith("/object")
       ? env.CELL.getByName("one").fetch(request)
-      : act(request);
+      : act(request, env);
   },
 };"#;
 
@@ -725,7 +736,8 @@ fn each_end_reaches_the_other_side() {
 }
 
 /// The object is on another node than the client, or passes the socket on with a response
-/// of its own, or another Worker does between them.
+/// of its own or from a service binding or a loaded Worker, or another Worker does between
+/// them.
 #[test]
 fn a_socket_passes_through_everything_between() {
     run(async {
@@ -742,6 +754,8 @@ fn a_socket_passes_through_everything_between() {
             ("object", at, &direct),
             ("made", at, &direct),
             ("object-made", at, &direct),
+            ("object-service", at, &direct),
+            ("object-loaded", at, &direct),
             ("worker", &second.address, &again("object")),
             ("object", &second.address, &again("worker")),
         ] {
