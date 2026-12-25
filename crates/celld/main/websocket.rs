@@ -468,7 +468,7 @@ impl OutboundWebSocketSink {
 /// The end of a socket pair that is not the caller's.
 enum FarEnd {
     Cell {
-        app: AppHandle,
+        app: Box<AppHandle>,
         route: SocketRoute,
         id: u64,
     },
@@ -554,7 +554,7 @@ async fn local_websocket_pipe(
     let far = match joined {
         Some(worker) => FarEnd::Worker(worker),
         None => FarEnd::Cell {
-            app,
+            app: Box::new(app),
             route: SocketRoute::of(&target),
             id: target.id,
         },

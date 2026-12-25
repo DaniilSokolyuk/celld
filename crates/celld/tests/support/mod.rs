@@ -23,6 +23,7 @@ pub struct Dev {
     /// For a test with a client of its own.
     #[allow(dead_code)]
     pub port: u16,
+    #[allow(dead_code)]
     pub project: tempfile::TempDir,
 }
 
@@ -114,6 +115,7 @@ impl Dev {
         })
     }
 
+    #[allow(dead_code)]
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.project.path().join("dev.log")).unwrap_or_default()
     }

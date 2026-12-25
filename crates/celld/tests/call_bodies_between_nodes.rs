@@ -145,7 +145,7 @@ async fn a_body_crosses_nodes_in_parts() {
             }
         }
     };
-    println!("300 MiB to another node: [caller, owner] {before:?} -> {most:?} MiB");
+    eprintln!("300 MiB to another node: [caller, owner] {before:?} -> {most:?} MiB");
     assert_eq!(answer, "got 314572800");
     for (before, most) in before.into_iter().zip(most) {
         assert!(most < before + 150, "{before} -> {most} MiB");

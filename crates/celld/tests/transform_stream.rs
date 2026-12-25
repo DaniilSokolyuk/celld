@@ -51,7 +51,7 @@ async fn a_client_that_does_not_read_holds_the_producer() {
     let mut response = client.get(&url).send().await.unwrap();
     let stands = plateau(&dev).await;
     let after = dev.memory();
-    println!("300 MiB, unread: {stands}, node {before} -> {after} MiB");
+    eprintln!("300 MiB, unread: {stands}, node {before} -> {after} MiB");
     let writes: usize = stands.split(' ').next().unwrap().parse().unwrap();
     assert!(writes < 40, "{stands}");
     assert!(after < before + 100, "{before} -> {after} MiB");

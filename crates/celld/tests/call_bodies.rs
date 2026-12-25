@@ -218,7 +218,7 @@ async fn a_large_body_is_never_whole_in_memory() {
                 }
             }
         };
-        println!("300 MiB to {to}: node {before} -> {most} MiB");
+        eprintln!("300 MiB to {to}: node {before} -> {most} MiB");
         assert_eq!(answer, (200, "got 314572800".into()), "{to}");
         assert!(most < before + 150, "{to}: {before} -> {most} MiB");
     }
