@@ -777,7 +777,8 @@ A cell that leaves its node uploads a snapshot in both cases. The price is 0.005
 1000 uploads; see [the prices of S3](https://aws.amazon.com/s3/pricing/) for your region.
 
 The objects also count when another node opens the cell, because it reads all of them since
-the last snapshot.
+the last snapshot. After a day without a snapshot, a cell with one write each second has the
+1,440 or 5,400 objects of the table, against 338 with the defaults.
 
 `celld cell restore` puts the database of one cell back to an earlier
 transaction. A point is an epoch and a transaction, as they stand in the names
