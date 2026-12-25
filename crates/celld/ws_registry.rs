@@ -692,6 +692,10 @@ pub(crate) fn decrement_regular_ws(scope: &str) {
         counts.remove(scope);
     }
 }
+/// The open sockets of the cells that do not hibernate.
+pub fn regular_websockets() -> usize {
+    regular_ws_counts().lock().unwrap().values().sum()
+}
 pub fn has_regular_websocket(scope: &str) -> bool {
     regular_ws_counts()
         .lock()

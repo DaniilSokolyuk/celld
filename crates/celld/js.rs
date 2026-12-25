@@ -569,6 +569,11 @@ fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::onesho
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// The timers of all isolates that have neither fired nor ended.
+pub fn armed_timers() -> usize {
+    timer_cancels().lock().unwrap().len()
+}
+
 /// Which alarm a dispatch runs, and who owns its bookkeeping.
 pub enum AlarmDispatch {
     /// Claim whatever is due now, and record the outcome.
