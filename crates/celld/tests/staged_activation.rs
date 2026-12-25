@@ -2227,3 +2227,33 @@ fn unrelated_plain_deploy_does_not_heal_cross_script_residue() {
         .expect("attached after heal");
     assert_eq!(attachment.version, consumer_v3.version);
 }
+
+/// A schedule belongs to its version, so to stage another one leaves the
+/// version that serves as it is.
+#[test]
+fn a_staged_schedule_does_not_touch_the_serving_version() {
+    let fleet = Fleet::new();
+    let project = fleet.project("helper");
+    let schedule = |cron: &str| {
+        let path = project.join("wrangler.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["triggers"] = serde_json::json!({ "crons": [cron] });
+        std::fs::write(&path, config.to_string()).unwrap();
+        Fleet::build(&project)
+    };
+    let serving = schedule("0 1 * * *");
+    fleet
+        .block(celld::deploy::write(&fleet.bucket, &serving))
+        .unwrap();
+    let manifest = || fleet.version_of(&serving.script_name, &serving.version);
+    let before = manifest().unwrap();
+
+    let staged = schedule("0 2 * * *");
+    fleet
+        .block(celld::deploy::write_staged(&fleet.bucket, &staged))
+        .unwrap();
+    assert!(manifest().unwrap() == before, "the live manifest changed");
+    assert_ne!(staged.version, serving.version);
+    assert_eq!(schedule("0 1 * * *").version, serving.version);
+}

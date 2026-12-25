@@ -510,11 +510,9 @@ pub fn valid_deployment_version(version: &str) -> bool {
 ///
 /// `metadata_json` is the exact byte serialization the sender stores as
 /// `Manifest::raw_metadata`; callers pass the same bytes to both.
-/// Cron trigger expressions are deliberately NOT an input. A version names
-/// the code and its bindings; a schedule is configuration layered on top,
-/// which is also how Cloudflare models it — schedules are their own resource,
-/// set by their own API call after the script upload. Hashing them would make
-/// the native and managed paths disagree about what a version is.
+/// The cron expressions are a part of that metadata. Cloudflare sets a schedule
+/// beside the version, with a call of its own. Here the manifest of the version
+/// carries it, and a node looks at nothing else to see that something changed.
 pub fn deployment_version(
     modules: &[(String, Vec<u8>)],
     metadata_json: &[u8],
