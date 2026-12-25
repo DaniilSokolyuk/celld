@@ -5924,7 +5924,9 @@ __celld.__dispatchEntrypointQueue = async (name, incoming) => {
     if (value === undefined) return undefined;
     if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff)
       throw new TypeError("delaySeconds must be a 32-bit integer");
-    return value;
+    // workerd passes a negative delay on, and the timer of Miniflare takes it for
+    // none. The broker would refuse the settlement of the whole batch.
+    return Math.max(0, value);
   };
   const decode = (message) => {
     switch (message.contentType) {
