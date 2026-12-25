@@ -421,8 +421,11 @@ async fn stop_inside(
             Node::start(root.path(), "second", &env).await
         }
         Work::Alarm => {
+            // First the node, whose start can take longer than the handler on a busy
+            // machine. The stop would then find nothing to wait for.
+            let second = Node::start(root.path(), "second", &env).await;
             assert_eq!(first.get("/arm").await.unwrap().0, 200);
-            Node::start(root.path(), "second", &env).await
+            second
         }
     };
     let at = time(&second.lines(1, 90).await[0]);
