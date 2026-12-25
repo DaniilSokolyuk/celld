@@ -256,13 +256,22 @@ pub async fn write_sql(
     let longest = Duration::from_millis(options.timeout_ms.unwrap_or(WRITE_MS));
     let limits = import::Limits::start(&path, Arc::default())?.within(longest);
     let limits = Arc::new(limits);
+    let begun = Instant::now();
     let directory = path.parent().context("a database has a directory")?;
     let answer = tempfile::tempfile_in(directory)?;
     let (gate, db) = loop {
-        let gate = crate::js::hold_cell_gate(cell).await;
-        runtime.turns_over(cell, epoch).await;
+        let free = async {
+            let gate = crate::js::hold_cell_gate(cell).await;
+            runtime.turns_over(cell, epoch).await;
+            gate
+        };
+        let left = longest.saturating_sub(begun.elapsed());
+        let Ok(gate) = crate::asyncrt::timeout(left, free).await else {
+            let error = "the object was at work for longer than timeout_ms allows";
+            return Ok(Written::Failed(sql::Error::Request(error.into())));
+        };
         let (path, vfs) = (path.clone(), vfs.clone());
-        let begun = crate::asyncrt::blocking(move || {
+        let opened = crate::asyncrt::blocking(move || {
             let db = connect(&path, vfs.as_deref())?;
             db.busy_timeout(Duration::ZERO)?;
             crate::storage::guard_engine(&db, true)?;
@@ -274,7 +283,7 @@ pub async fn write_sql(
                 begun => anyhow::Ok(begun.map(|()| Some(db))?),
             }
         });
-        if let Some(db) = begun.await.context("the write was given up")?? {
+        if let Some(db) = opened.await.context("the write was given up")?? {
             break (gate, db);
         }
         // A transaction of the application goes over several of its events, or a
@@ -436,10 +445,7 @@ impl Snapshot {
         mut statements: mpsc::Receiver<Piece>,
         place: Place,
     ) -> Text {
-        if let Some(longest) = options.timeout_ms {
-            let until = crate::asyncrt::mono_ms().saturating_add(longest);
-            self.limit.until_ms = self.limit.until_ms.min(until);
-        }
+        self.limit.allow(options.timeout_ms);
         let scope = cell.to_owned();
         let limit = self.limit.clone();
         let (chunks, mut taken) = mpsc::channel(CHUNKS);
@@ -451,16 +457,18 @@ impl Snapshot {
                 limit: self.limit.clone(),
             };
             let (to, limit) = (chunks.to.clone(), chunks.limit.clone());
-            let over = move || to.is_closed() || limit.reached().is_some();
+            let over = move || match to.is_closed() {
+                true => Some("nobody reads the answer".to_owned()),
+                false => limit.reached(),
+            };
+            let waits = over.clone();
+            let over = move || over().is_some();
             let guard = crate::storage::guard_reads(&mut self.connection);
             guard.map_err(|error| sql::Error::Request(format!("{error:#}")))?;
             let handler = self.connection.progress_handler(10_000, Some(over));
             handler.map_err(sql::Error::Database)?;
             let db = &self.connection;
-            let pieces = std::iter::from_fn(move || match statements.blocking_recv() {
-                Some(piece) => piece,
-                None => Some(Err("the request did not arrive to its end".to_owned())),
-            });
+            let pieces = std::iter::from_fn(move || next_piece(&mut statements, &waits));
             let mut lines = sql::Lines::new(pieces);
             let total = sql::run(db, &scope, &mut lines, options.summary, &mut chunks)?;
             chunks.send()?;
@@ -488,22 +496,42 @@ impl Snapshot {
     }
 }
 
-/// Keep a request on the disk until it is here as a whole.
+/// Wait for a piece of a request, and not longer than the request may take: a caller can
+/// send a byte now and then for ever.
+fn next_piece(pieces: &mut mpsc::Receiver<Piece>, over: &impl Fn() -> Option<String>) -> Piece {
+    loop {
+        if let Some(why) = over() {
+            return Some(Err(why));
+        }
+        match pieces.try_recv() {
+            Ok(piece) => return piece,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                return Some(Err("the request did not arrive to its end".to_owned()));
+            }
+            Err(mpsc::error::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
+/// Keep a request on the disk until it is here as a whole. It has the time of a read for
+/// that, or what the caller allows.
 pub async fn keep(
     runtime: &RuntimeManager,
     cell: &str,
     epoch: u64,
     mut pieces: mpsc::Receiver<Piece>,
+    timeout_ms: Option<u64>,
 ) -> anyhow::Result<std::fs::File> {
     let path = runtime.db_path(cell, epoch);
+    let mut limit = Limit::start(&path)?;
+    limit.allow(timeout_ms);
     let directory = path.parent().context("a database has a directory")?;
     let directory = directory.to_owned();
     let kept = crate::asyncrt::blocking(move || {
         let mut file = tempfile::tempfile_in(&directory)?;
         loop {
-            let piece = pieces.blocking_recv();
-            let piece = piece.context("the request did not arrive to its end")?;
-            let Some(piece) = piece else {
+            // It has no snapshot, so the size of the WAL does not matter.
+            let Some(piece) = next_piece(&mut pieces, &|| limit.late()) else {
                 return anyhow::Ok(file);
             };
             let piece = piece.map_err(|error| anyhow::anyhow!(error))?;
@@ -605,12 +633,20 @@ impl Limit {
         std::fs::metadata(&*self.wal).map_or(0, |file| file.len())
     }
 
+    /// The time that the caller allows, if that is shorter.
+    fn allow(&mut self, timeout_ms: Option<u64>) {
+        let until = timeout_ms.map(|longest| crate::asyncrt::mono_ms().saturating_add(longest));
+        self.until_ms = until.map_or(self.until_ms, |until| until.min(self.until_ms));
+    }
+
+    fn late(&self) -> Option<String> {
+        let error = "it took longer than CELLD_DATA_READ_TIMEOUT_S, or than the caller allows";
+        (crate::asyncrt::mono_ms() >= self.until_ms).then(|| error.to_owned())
+    }
+
     fn reached(&self) -> Option<String> {
-        if crate::asyncrt::mono_ms() >= self.until_ms {
-            return Some(
-                "it took longer than CELLD_DATA_READ_TIMEOUT_S, or than the caller allows"
-                    .to_owned(),
-            );
+        if let Some(late) = self.late() {
+            return Some(late);
         }
         (self.wal_now() >= self.wal_bytes)
             .then(|| "the application wrote more than CELLD_DATA_READ_WAL_MB meanwhile".to_owned())

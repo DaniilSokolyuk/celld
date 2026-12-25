@@ -158,7 +158,7 @@ END
 |---|---|
 | `write=1` | The statements can write. Without it SQLite refuses each one that would change the database or the connection |
 | `summary=1` | Only the numbers of each statement, without its columns and rows |
-| `timeout_ms=<n>` | How long it may take. A write takes 30 seconds at most if this is not given |
+| `timeout_ms=<n>` | How long it may take. A write takes 30 seconds at most if this is not given, with its wait for the object. The request of a write has that time to arrive too, or `CELLD_DATA_READ_TIMEOUT_S` if this is not given |
 
 The answer has JSON on each line. For each statement come its columns, its rows, and its
 numbers:

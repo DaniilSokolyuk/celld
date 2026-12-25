@@ -123,6 +123,74 @@ async fn a_write_waits_for_a_critical_section() {
     assert!(fleet.room(&node, "/").await.ends_with(" 2"));
 }
 
+/// The time of a write counts while the object is at work, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_does_not_wait_longer_than_its_caller_allows() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("a").await;
+    let (scope, _) = fleet.visit(&node).await;
+    let blocked = fleet.room(&node, "/block?ms=4000");
+    let write = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let begun = Instant::now();
+        let sql = lines(&["INSERT INTO built VALUES (9)"]);
+        let query = "?write=1&timeout_ms=500";
+        let (_, answer) = fleet.sql(&node, &scope, query, sql).await;
+        let last = answer.last().unwrap();
+        assert_eq!(last["state"], "failed", "{answer:?}");
+        assert!(last["error"].as_str().unwrap().contains("timeout_ms"));
+        begun.elapsed()
+    };
+    let (_, waited) = tokio::join!(blocked, write);
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    assert!(fleet.room(&node, "/").await.ends_with(" 1"));
+    // A statement that runs for too long names the same limit.
+    let numbers =
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n";
+    let query = "?write=1&timeout_ms=500";
+    let (_, answer) = fleet.sql(&node, &scope, query, lines(&[numbers])).await;
+    let error = answer.last().unwrap()["error"].as_str().unwrap();
+    assert!(error.contains("timeout_ms"), "{error}");
+}
+
+/// A caller that sends a byte now and then keeps neither a place nor a snapshot. All the
+/// places of the node are taken this way, and are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_drips_has_an_end() {
+    let fleet = Fleet::deployed().await;
+    let env = [("CELLD_DATA_READ_TIMEOUT_S", "2")];
+    let node = fleet.node_with("a", &env).await;
+    let (scope, _) = fleet.visit(&node).await;
+    for query in ["", "?write=1"] {
+        let begun = Instant::now();
+        let drips = (0..4).map(|_| {
+            let drops = futures_util::stream::unfold((), |()| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Some((Ok::<_, std::io::Error>("\n"), ()))
+            });
+            let url = format!("{}/data/{scope}/sql{query}", node.internal);
+            let request = fleet.http.post(url).bearer_auth("first");
+            let request = request.body(reqwest::Body::wrap_stream(drops)).send();
+            async {
+                // The caller hears of it before it has ended its request.
+                let mut answer = request.await.unwrap();
+                let line = answer.chunk().await.unwrap().unwrap();
+                serde_json::from_slice::<Value>(&line).unwrap()
+            }
+        });
+        let ends = futures_util::future::join_all(drips);
+        let ends = tokio::time::timeout(Duration::from_secs(10), ends).await;
+        for end in ends.expect("the requests have no end") {
+            assert_ne!(end["done"], true, "{query}: {end}");
+            let error = end["error"].as_str().unwrap();
+            assert!(error.contains("CELLD_DATA_READ_TIMEOUT_S"), "{error}");
+        }
+        assert!(begun.elapsed() >= Duration::from_secs(2));
+        let (status, answer) = fleet.sql(&node, &scope, "", lines(&["SELECT 1"])).await;
+        assert_eq!((status, &answer[1]), (200, &json!([1])), "{answer:?}");
+    }
+}
+
 /// A slow caller that reads much does not hold the object up, and sees one state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_read_does_not_hold_the_object() {

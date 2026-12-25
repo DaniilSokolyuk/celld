@@ -812,7 +812,8 @@ async fn run_sql(
             Err(error) => return not_run(error),
         },
         true => {
-            let kept = match data::keep(runtime, cell, epoch, statements, options.timeout_ms).await {
+            let kept = match data::keep(runtime, cell, epoch, statements, options.timeout_ms).await
+            {
                 Ok(kept) => kept,
                 Err(error) => return not_run(error),
             };

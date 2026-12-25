@@ -125,6 +125,8 @@ pub struct Limits {
     wal_before: u64,
     began: Instant,
     longest: Duration,
+    /// What it says when that is over.
+    late: &'static str,
     /// Free bytes that stay for the other cells.
     spare: u64,
     disk_seen_ms: AtomicU64,
@@ -142,6 +144,7 @@ impl Limits {
             wal,
             began: Instant::now(),
             longest: longest()?,
+            late: "it took longer than CELLD_DATA_IMPORT_TIMEOUT_S",
             spare: crate::node_log::scratch::FREE_BYTES,
             disk_seen_ms: AtomicU64::new(0),
         })
@@ -153,7 +156,7 @@ impl Limits {
             return Some("the node gave the import up, because it stops or the cell leaves".into());
         }
         if took >= self.longest {
-            return Some("it took longer than CELLD_DATA_IMPORT_TIMEOUT_S".into());
+            return Some(self.late.into());
         }
         let now = took.as_millis() as u64 + 100;
         if now - self.disk_seen_ms.load(Ordering::Relaxed) < 100 {
@@ -173,9 +176,10 @@ impl Limits {
             .is_ok_and(|disk| disk.free < self.spare.saturating_add(more))
     }
 
-    /// These limits, with a shorter time.
+    /// These limits for SQL that writes, with a time of its own.
     pub fn within(mut self, longest: Duration) -> Self {
-        self.longest = self.longest.min(longest);
+        self.longest = longest;
+        self.late = "it took longer than timeout_ms, which is 30000 if it is not given";
         self
     }
 
