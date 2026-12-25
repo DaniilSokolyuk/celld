@@ -4,25 +4,33 @@
 //! had not brought to the bucket. A pod takes its disk with it, so nobody may
 //! remove a follower before the log of the dead session is sealed:
 //!
-//! - a node that stops recovers the logs that its own disk is needed for
+//! - a node that stops waits until no log needs its disk
 //!   ([`NodeLogManager::keep_last_copies`]), also when it is stopped before it
-//!   serves ([`NodeLogManager::last_copies_are_safe`]);
+//!   serves ([`NodeLogManager::last_copies_are_safe`]). It recovers the logs of
+//!   the dead leaders. It tells the live ones that it leaves, and each of them
+//!   brings its rows to the bucket and goes on without this node;
 //! - a node that starts is not ready while another node is needed for one
 //!   ([`NodeLogManager::log_on_a_live_follower`]), because its readiness is
 //!   the signal to stop that other node.
 //!
-//! Both have a bound of the caller. A log that its live leader still ships
-//! needs nobody's help: the leader has the rows.
+//! Both have a bound of the caller.
+//!
+//! A live leader has its rows itself, but it can die right after its follower,
+//! while the bucket is slow. So its record decides and not its life: it no longer
+//! names the follower, or it says that no follower holds what the bucket lacks.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use anyhow::Context as _;
 use futures_util::StreamExt;
 use tracing::info;
 use tracing::warn;
 
+use super::log_from_wire;
 use super::read_record;
 use super::FoldedRead;
 use super::FollowerStore;
@@ -32,14 +40,15 @@ use super::Speaker;
 use crate::asyncrt::mono_ms;
 use celld_logic::log_tier::LogState;
 
-/// A leader sends something to every follower at least every two seconds, and
-/// gives each request less than two (`probe_followers`). A session that was
-/// silent for longer has ended or is cut off.
-const LEADER_SILENCE_MS: u64 = 5_000;
+/// For how long a leader believes a follower that said that it leaves. One that
+/// waits says it again with each look, and one that stays after all does not.
+const LEAVES_MS: u64 = 5_000;
 /// How long one question to a leader may take.
 const LEADER_ANSWER: std::time::Duration = std::time::Duration::from_secs(2);
-/// The pause between two looks at the logs.
+/// The pause between two looks at the logs, and what it grows to while they all
+/// stay as they are.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(200);
+const LOOK_AGAIN_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 /// The question which session a node runs. Only a process that has started
 /// answers it.
 pub const SESSION_PATH: &str = "/peer/log/session";
@@ -49,44 +58,64 @@ const READ_CONCURRENCY: usize = 16;
 /// looked once.
 pub type LastCopies = Arc<Mutex<Option<Vec<String>>>>;
 
-/// When each session last sent something to this follower.
+/// The followers that leave, and when each of them said so last.
 #[derive(Default)]
-pub(super) struct Heard(Mutex<BTreeMap<String, u64>>);
+pub struct Leaving(pub(super) Mutex<BTreeMap<String, u64>>);
 
-impl Heard {
-    pub(super) fn note(&self, session: &str) {
-        let mut heard = self.0.lock().unwrap();
-        match heard.get_mut(session) {
-            Some(at) => *at = mono_ms(),
-            None => {
-                heard.insert(session.to_string(), mono_ms());
-            }
-        }
+impl Leaving {
+    fn note(&self, node: String) {
+        self.0.lock().unwrap().insert(node, mono_ms());
     }
 
-    /// When this process heard the session last, if that is not long ago.
-    fn lately(&self, session: &str) -> Option<u64> {
-        let heard = self.0.lock().unwrap();
-        let at = *heard.get(session)?;
-        (mono_ms().saturating_sub(at) < LEADER_SILENCE_MS).then_some(at)
+    pub(super) fn has(&self, node: &str) -> bool {
+        let at = self.0.lock().unwrap().get(node).copied();
+        at.is_some_and(|at| mono_ms().saturating_sub(at) < LEAVES_MS)
     }
 }
 
-/// The last question that the leader of a session did not answer.
-#[derive(Clone, Copy)]
-struct Silence {
-    at_mono_ms: u64,
-    /// The expiry of its lease after that. A later one proves that the leader
-    /// lived after the question, so it is only this node that cannot reach it.
-    expires_ms: u64,
-}
-
+/// The expiry of the lease of a leader after the last question that it did not
+/// answer. A later one proves that the leader lived after the question, so it is
+/// only this node that cannot reach it.
 #[derive(Default)]
-pub(super) struct Unanswered(Mutex<BTreeMap<String, Silence>>);
+pub(super) struct Unanswered(Mutex<BTreeMap<String, u64>>);
+
+/// The question which session a node runs.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SessionReq {
+    /// The follower that asks, if it leaves.
+    #[serde(default)]
+    leaves: Option<String>,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SessionResp {
     pub session: String,
+}
+
+impl FollowerStore {
+    /// Each session with the number of its rows here, if this process knows it. It
+    /// reads no disk: a node asks this at the end of the time that it has.
+    pub fn with_rows(&self, sessions: &[String]) -> Vec<(String, Option<u64>)> {
+        let logs = self.logs.lock().unwrap();
+        let rows = |session: &String| {
+            let state = logs.get(session).map(|log| log.state);
+            let rows = state.map(|state| state.end.saturating_sub(state.base));
+            (session.clone(), rows)
+        };
+        sessions.iter().map(rows).collect()
+    }
+
+    /// Answer [`SESSION_PATH`].
+    pub fn answer_session(&self, body: &[u8]) -> anyhow::Result<SessionResp> {
+        let asked: SessionReq = serde_json::from_slice(body)?;
+        let session = self.session().context("this node runs no session")?;
+        if let Some(node) = asked.leaves {
+            self.leaving.note(node);
+        }
+        Ok(SessionResp {
+            session: session.to_owned(),
+        })
+    }
 }
 
 /// Who answers at the address of a leader.
@@ -109,21 +138,45 @@ impl NodeLogManager {
     /// Until the caller drops the returned future, keep `open` up to date and
     /// recover each of these logs as soon as the lease of its node is over.
     pub async fn keep_last_copies(self: Arc<Self>, store: Arc<FollowerStore>, open: LastCopies) {
-        // The questions of the readiness gate were long ago.
-        self.unanswered.0.lock().unwrap().clear();
+        let mut pause = LOOK_AGAIN;
         loop {
-            let sessions = self.last_copies(&store).await;
-            *open.lock().unwrap() = sessions
+            let sessions = (self.last_copies(&store).await)
                 .inspect_err(|error| warn!(%error, "cannot look for the logs on this disk"))
                 .ok();
-            crate::asyncrt::sleep(LOOK_AGAIN).await;
+            let before = std::mem::replace(&mut *open.lock().unwrap(), sessions.clone());
+            pause = match before == sessions {
+                true => (pause * 2).min(LOOK_AGAIN_MAX),
+                false => LOOK_AGAIN,
+            };
+            crate::asyncrt::sleep(pause).await;
         }
     }
 
     /// Recover the logs that need this node, and return when none does.
     pub async fn last_copies_are_safe(self: Arc<Self>, store: Arc<FollowerStore>) {
+        let mut pause = LOOK_AGAIN;
         while !matches!(self.last_copies(&store).await, Ok(open) if open.is_empty()) {
-            crate::asyncrt::sleep(LOOK_AGAIN).await;
+            crate::asyncrt::sleep(pause).await;
+            pause = (pause * 2).min(LOOK_AGAIN_MAX);
+        }
+    }
+
+    /// The log of this node stays open although it stops, and the bucket lacks rows
+    /// that a follower acknowledged: from now on only the followers have them.
+    pub(super) fn report_open_log(&self) {
+        let open = self.ownership.own_log().is_some_and(|log| {
+            log.may_have_fleet_acks
+                && log_from_wire(&log).is_ok_and(|log| log.state != LogState::Sealed)
+        });
+        let rows = self.ltx.rows_not_tiered();
+        if open && rows > 0 && !self.reported_open.swap(true, Ordering::SeqCst) {
+            tracing::error!(
+                event = "shutdown_leaves_the_last_copy",
+                sessions = ?[(&self.session, Some(rows))],
+                own = true,
+                "this node stops with an open log, and only its followers and its disk have \
+                 these rows; acknowledged writes are lost if both go before a node recovers it"
+            );
         }
     }
 
@@ -132,7 +185,7 @@ impl NodeLogManager {
     pub(super) async fn last_copies(&self, store: &FollowerStore) -> std::io::Result<Vec<String>> {
         let open = futures_util::stream::iter(store.followed_sessions()?)
             .map(|session| async move {
-                let needed = self.last_copy(store, &session).await;
+                let needed = self.last_copy(&session).await;
                 needed.then_some(session)
             })
             .buffer_unordered(READ_CONCURRENCY)
@@ -142,7 +195,7 @@ impl NodeLogManager {
         Ok(open)
     }
 
-    async fn last_copy(&self, store: &FollowerStore, session: &str) -> bool {
+    async fn last_copy(&self, session: &str) -> bool {
         // A record that cannot be read proves nothing. An absent one, or one
         // of a later session, means that this log is complete.
         let folded = match read_record(&self.bucket, session).await {
@@ -150,14 +203,18 @@ impl NodeLogManager {
             Ok(None) => return false,
             Err(_) => return true,
         };
-        if !needs_followers(&folded) || !folded.record.ensemble.contains(&self.node) {
-            return false;
+        let needed = needs_followers(&folded) && folded.record.ensemble.contains(&self.node);
+        let lives = folded.wire.expires_ms > crate::ownership_store::now_ms();
+        if lives && folded.record.state == LogState::Open {
+            // Also when it does not need this node, or it would choose it again.
+            let leaves = SessionReq {
+                leaves: Some(self.node.clone()),
+            };
+            self.ask_for_session(&folded, leaves).await;
         }
-        let heard = || store.heard.lately(session);
-        if self.leader_lives(session, &folded, heard).await {
-            return false;
-        }
-        !self.recovered(session, &folded).await
+        // Whether the leader hears it or not, the log needs this disk until the
+        // record or the end of the lease says otherwise.
+        needed && (lives || !self.recovered(session, &folded).await)
     }
 
     /// A session that is dead, or whose leader does not answer, with an open
@@ -185,10 +242,7 @@ impl NodeLogManager {
                     return None;
                 }
                 let session = format!("{node}/{}", folded.wire.generation);
-                // This node follows nobody yet, so it takes the word of a node
-                // that cannot name its session.
-                let heard = || Some(mono_ms().saturating_add(1));
-                if self.leader_lives(&session, &folded, heard).await {
+                if self.leader_lives(&session, &folded).await {
                     return None;
                 }
                 (!self.recovered(&session, &folded).await).then_some(session)
@@ -201,29 +255,21 @@ impl NodeLogManager {
     /// Whether the leader of `session` lives now.
     ///
     /// A process that was restarted answers for its node, but it is another
-    /// session, and its boot needs the followers of this one. A node that
-    /// cannot name its session counts only if this one was `heard` after the
-    /// last question that nobody answered.
+    /// session, and its boot needs the followers of this one. This node takes the
+    /// word of one that cannot name its session.
     ///
     /// Each look decides anew. A renewal that this node saw once says nothing
     /// about a leader that was killed since, and its lease stays live for long.
-    async fn leader_lives(
-        &self,
-        session: &str,
-        folded: &FoldedRead,
-        heard: impl Fn() -> Option<u64>,
-    ) -> bool {
+    async fn leader_lives(&self, session: &str, folded: &FoldedRead) -> bool {
         let expires_ms = folded.wire.expires_ms;
         // A leader without a lease acknowledges nothing and fences itself.
         if expires_ms <= crate::ownership_store::now_ms() {
             return false;
         }
         let silence = self.unanswered.0.lock().unwrap().get(session).copied();
-        let answers = match self.ask_for_session(folded).await {
+        let answers = match self.ask_for_session(folded, SessionReq::default()).await {
             Answer::Session(speaker) => speaker == session,
-            Answer::Unnamed => {
-                heard().is_some_and(|at| silence.is_none_or(|silence| at > silence.at_mono_ms))
-            }
+            Answer::Unnamed => true,
             Answer::Nobody => false,
         };
         if answers {
@@ -234,24 +280,17 @@ impl NodeLogManager {
             Ok(Some(after)) => after.wire.expires_ms,
             _ => expires_ms,
         };
-        let now = Silence {
-            at_mono_ms: mono_ms(),
-            expires_ms: after,
-        };
-        self.unanswered
-            .0
-            .lock()
-            .unwrap()
-            .insert(session.to_string(), now);
-        silence.is_some_and(|silence| silence.expires_ms < expires_ms)
+        (self.unanswered.0.lock().unwrap()).insert(session.to_string(), after);
+        silence.is_some_and(|before| before < expires_ms)
     }
 
-    async fn ask_for_session(&self, folded: &FoldedRead) -> Answer {
+    async fn ask_for_session(&self, folded: &FoldedRead, asked: SessionReq) -> Answer {
         let (node, addr) = (&folded.wire.node, &folded.wire.addr);
+        let body = serde_json::to_vec(&asked).expect("a question serializes");
         let deadline = Some(LEADER_ANSWER);
         let question = self
             .transport
-            .post(node, addr, SESSION_PATH, b"{}".to_vec(), deadline);
+            .post(node, addr, SESSION_PATH, body, deadline);
         match crate::asyncrt::timeout(LEADER_ANSWER, question).await {
             Ok(Ok(answer)) => match serde_json::from_slice(&answer) {
                 Ok(SessionResp { session }) => Answer::Session(session),

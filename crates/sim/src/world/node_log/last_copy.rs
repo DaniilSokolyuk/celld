@@ -2,14 +2,22 @@
 //!
 //! A follower that stops first recovers every open log that it follows and
 //! whose leader is dead, and a new pod is not ready while such a log needs
-//! another live node. Production learns that a leader is dead from its silence
-//! and from a request; here the world knows it at once.
+//! another live node. Production learns that a leader is dead from the end of its
+//! lease or from a request; here the world knows it at once.
+//!
+//! It tells the leaders that live that it leaves, and waits until their record goes
+//! on without it. The world has no epoch that goes on with it while the bucket takes
+//! nothing (`resume_blocked_epoch`): then its deadline ends the wait.
 
 use celld_logic::log_tier::LogState;
 
-use super::super::World;
+use super::super::{Work, World};
 use super::recovery::{Runner, Waiter};
+use super::LogWork;
 use crate::Mutation;
+
+/// For how long a leader believes a follower that said that it leaves (`LEAVES_MS`).
+const LEAVES_MS: u64 = 5_000;
 
 impl World {
     /// The nodes with an open log that may have fleet acks, whose session has
@@ -38,7 +46,59 @@ impl World {
     /// disk. It recovers those that do.
     pub(in crate::world) fn last_copies_kept(&mut self, node: usize) -> bool {
         let dead = self.dead_logs(|member| member == node);
-        self.recover_dead(node, dead)
+        // It tells also those that do not need it, or they would choose it again.
+        let live = self.live_leaders(node);
+        for &(leader, _) in &live {
+            let work = Work::Log(LogWork::Leaves { follower: node });
+            self.peer_send(node, leader, None, work);
+        }
+        self.recover_dead(node, dead) && !live.iter().any(|&(_, needs)| needs)
+    }
+
+    /// The nodes that live and whose log `node` holds, and whether their record still
+    /// needs it.
+    fn live_leaders(&self, node: usize) -> Vec<(usize, bool)> {
+        if self.config.mutation == Some(Mutation::LeaveLiveLeader) {
+            return Vec::new();
+        }
+        (self.sessions.iter())
+            .filter(|(session, _)| self.machines[node].disk.log.joined.contains_key(*session))
+            .filter(|(session, entry)| {
+                let m = &self.machines[entry.node];
+                let lease = self.store.read_lease(&m.name);
+                m.inc == entry.inc
+                    && m.up()
+                    && lease.is_some_and(|lease| {
+                        lease.generation == **session && lease.log_state == Some(LogState::Open)
+                    })
+            })
+            .map(|(_, entry)| {
+                let needs = entry.proved && entry.ensemble.contains(&node);
+                (entry.node, needs)
+            })
+            .collect()
+    }
+
+    pub(super) fn hear_leaving(&mut self, node: usize, follower: usize) {
+        let t = self.t;
+        if let Some(log) = self.machines[node].proc_mut().log.as_mut() {
+            log.leaving.insert(follower, t);
+        }
+    }
+
+    /// Whether `follower` told the leader `node` that it leaves.
+    pub(super) fn leaves(&self, node: usize, follower: usize) -> bool {
+        let log = self.machines[node].proc().log.as_ref();
+        let at = log.and_then(|log| log.leaving.get(&follower));
+        at.is_some_and(|at| self.t - at < LEAVES_MS)
+    }
+
+    pub(super) fn a_member_leaves(&self, node: usize) -> bool {
+        let log = self.machines[node].proc().log.as_ref();
+        log.is_some_and(|log| {
+            let members = &self.session(&log.session).ensemble;
+            members.iter().any(|&member| self.leaves(node, member))
+        })
     }
 
     /// Whether the readiness of the new pod `node` may tell the rollout to

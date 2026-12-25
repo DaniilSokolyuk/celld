@@ -61,6 +61,8 @@ enum Phase {
 pub(super) enum ShutdownWork {
     /// The operator starts a graceful shutdown.
     Begin(Mode),
+    /// The operator takes it back.
+    Stay,
     /// Has the shutdown finished?
     Poll,
 }
@@ -69,6 +71,9 @@ impl World {
     pub(super) fn shutdown_work(&mut self, node: usize, work: ShutdownWork) {
         match work {
             ShutdownWork::Begin(mode) => self.shut_down(node, mode),
+            ShutdownWork::Stay => self.stay(node),
+            // The operator took it back.
+            ShutdownWork::Poll if self.machines[node].proc().shutdown.is_none() => {}
             ShutdownWork::Poll => self.shutdown_poll(node),
         }
     }
@@ -157,13 +162,48 @@ impl World {
         }
     }
 
+    /// The node does not leave after all. It is too late once its log closes: from
+    /// then on no follower acknowledges a write for it, and the seal is on its way.
+    fn stay(&mut self, node: usize) {
+        let Some(shutdown) = self.machines[node].proc().shutdown else {
+            return;
+        };
+        let drains = matches!(shutdown.phase, Phase::HoldingAlarms | Phase::Draining);
+        let closes = self.closes_log(node);
+        if !drains || (closes && self.config.mutation != Some(Mutation::StayAfterClose)) {
+            self.stats.late_stays += 1;
+            return;
+        }
+        self.stats.stays += 1;
+        self.note(|| format!("n{node} stays"));
+        self.machines[node].proc_mut().shutdown = None;
+        self.release_token(node);
+        if self.config.mutation != Some(Mutation::StayUntold) {
+            self.drive(node, Event::Stay);
+        }
+        if self.config.mutation == Some(Mutation::StayForgetsAlarms) {
+            let held = Event::HoldAlarms {
+                unwaited_classes: Vec::new(),
+                handlers_until_mono_ms: 0,
+            };
+            self.drive(node, held);
+        }
+        if self.machines[node].up() {
+            self.work(node, 0, Work::Operator(OperatorWork::Nudge));
+        }
+    }
+
     fn shutdown_poll(&mut self, node: usize) {
-        let p = self.machines[node].proc();
-        let Shutdown { phase, deadline } = p.shutdown.expect("shutting down");
-        let s = &p.state;
+        let shutdown = self.machines[node].proc().shutdown;
+        let Shutdown { phase, deadline } = shutdown.expect("shutting down");
         if self.t >= deadline {
             return self.exit(node, None);
         }
+        // From the signal on (`keep_last_copies`).
+        let drains = matches!(phase, Phase::HoldingAlarms | Phase::Draining);
+        let kept = drains && self.last_copies_kept(node);
+        let p = self.machines[node].proc();
+        let s = &p.state;
         match phase {
             Phase::HoldingAlarms => {
                 let began = deadline - SHUTDOWN_DEADLINE_MS;
@@ -188,11 +228,7 @@ impl World {
                     && s.evicting() == 0
                     && s.releasing() == 0
                     && s.adopting() == 0;
-                if drained
-                    && self.token_decided(node)
-                    && self.last_copies_kept(node)
-                    && self.close_log(node)
-                {
+                if drained && self.token_decided(node) && kept && self.close_log(node) {
                     return self.exit(node, None);
                 }
             }

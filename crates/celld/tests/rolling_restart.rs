@@ -2372,10 +2372,10 @@ fn a_pod_that_stops_while_its_first_lease_hangs_recovers_the_dead_log() {
     run(stopped_behind_a_slow_store(holds));
 }
 
-/// The leader lives and has its rows, so a pod that starts again beside it can
-/// leave at once.
+/// The leader lives and the bucket works, so a pod that starts again beside it can
+/// leave as soon as the leader has recorded that it goes on without this pod.
 #[test]
-fn a_pod_that_stops_during_its_start_does_not_wait_for_a_leader_that_lives() {
+fn a_pod_that_stops_during_its_start_leaves_a_leader_that_lives_soon() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
@@ -2414,13 +2414,70 @@ fn a_stop_that_leaves_the_last_copy_behind_says_so() {
         let (log, took) = stop_pod(root.path(), "second", second).await;
         assert!(took < Duration::from_secs(8), "{took:?}");
         let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
-        assert!(line.is_some_and(|line| line.contains("first/")), "{log}");
+        let names = |line: &str| line.contains("first/") && line.contains("Some(");
+        assert!(line.is_some_and(names), "{log}");
     });
 }
 
-/// A stop beside a leader that lives does not wait: the leader has its rows.
+/// The same for the log of the node itself: the bucket takes no rows until the end,
+/// so only its follower has them.
 #[test]
-fn a_pod_that_stops_does_not_wait_for_a_leader_that_lives() {
+fn a_stop_that_leaves_its_own_log_open_says_so() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [POD[0], ("CELLD_SHUTDOWN_TOTAL_MS", "5000")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, _second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        promise_through_the_log(&store, &first).await;
+        let log = first.stop().await;
+        let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
+        let names = |line: &str| line.contains("first/") && line.contains("Some(");
+        assert!(line.is_some_and(names), "{log}");
+    });
+}
+
+/// A leader that lives has its rows only as long as it lives. While the bucket takes
+/// none, a pod that stops stays and follows on, and the leader goes on to answer.
+/// It leaves once the bucket has the rows, and then the leader can die too.
+#[test]
+fn a_pod_that_stops_waits_for_the_rows_of_a_leader_that_lives() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, &POD);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        let promised = promise_through_the_log(&store, &first).await;
+        let stop = tokio::spawn(second.stop());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(!stop.is_finished(), "the last copy went with the pod");
+        first.wait_for("log_ensemble_resumed").await;
+        let reply = first.get("/0?put=b").await.unwrap();
+        assert_eq!((reply.0, &*reply.1), (200, "a,b"));
+        assert_eq!(store.count("%.ltx%"), 0);
+
+        store.accept_rows();
+        let log = stop.await.unwrap();
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+        first.kill().await;
+        for name in ["first", "second"] {
+            std::fs::remove_dir_all(root.path().join(name)).unwrap();
+        }
+        let third = start("third").await;
+        for cell in promised {
+            let rows = if cell == 0 { "a,b" } else { "a" };
+            third.assert_rows(cell, rows).await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0);
+    });
+}
+
+/// With a bucket that works, a stop beside a leader that lives takes no longer than
+/// one upload of the leader and one write of its record.
+#[test]
+fn a_pod_that_stops_beside_a_leader_that_lives_is_soon_gone() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let _store = deploy(root.path()).await;

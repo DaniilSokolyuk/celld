@@ -474,6 +474,8 @@ pub enum Message {
     /// The process has been told to stop. Its lease says so from now on, also
     /// while it still waits for its turn to hand its cells away.
     Leaving,
+    /// The node does not leave after all.
+    Stay,
     /// The handoff has given up on the cells that are left. Their answers that
     /// still wait for a proof are told so, or the caller sees the connection
     /// break and cannot know that its request ran.
@@ -2126,7 +2128,7 @@ pub struct Actor {
     /// Debug builds keep it. Release builds rely on the deterministic model,
     /// because this full-table scan is too expensive for production traffic.
     validate_invariants: bool,
-    /// Set for good by `Message::Leaving`.
+    /// Set by `Message::Leaving`, and taken back by `Message::Stay`.
     leaving: bool,
     /// Keep a sample for `/state` even without a bucket to publish it to.
     live_load: Arc<crate::ownership_store::LiveLoad>,
@@ -3305,6 +3307,18 @@ impl Actor {
             Message::Leaving => {
                 self.leaving = true;
                 self.live_load.draining.store(true, Ordering::Relaxed);
+                self.drive(
+                    Event::NudgeNodeLease {
+                        now_ms: now_ms(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    },
+                    out,
+                );
+            }
+            Message::Stay => {
+                self.leaving = false;
+                self.drive(Event::Stay, out);
+                self.live_load.draining.store(false, Ordering::Relaxed);
                 self.drive(
                     Event::NudgeNodeLease {
                         now_ms: now_ms(),

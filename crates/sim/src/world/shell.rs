@@ -553,6 +553,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::NodeFenced
         | Event::ReleaseAll
         | Event::HoldAlarms { .. }
+        | Event::Stay
         | Event::HeapsCondemned { .. }
         | Event::Rebalance { .. } => {}
     }

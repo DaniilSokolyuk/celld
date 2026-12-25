@@ -14,6 +14,8 @@ use super::judges::DEPLOY_SLACK_MS;
 use super::shutdown::{Mode, ShutdownWork};
 use super::{Item, Pending, Work, World};
 
+/// How long after the shutdown began the operator takes it back at the latest.
+const STAY_WITHIN_MS: u64 = 6_000;
 /// How long after an eviction the write that releases the record may take.
 const RELEASE_MS: u64 = 100;
 
@@ -147,6 +149,11 @@ impl World {
                     max_age_ms: *self.op_rng.pick(&[0, 1_000, 10_000]).unwrap(),
                 }),
             };
+            let share = self.config.operator.stays;
+            if matches!(act, Act::Drain) && share > 0.0 && self.op_rng.chance(share) {
+                let after = self.op_rng.range(1, STAY_WITHIN_MS);
+                self.work(node, after, Work::Shutdown(ShutdownWork::Stay));
+            }
             // Through the process's queue, so a pause holds it back.
             self.work(node, 0, work);
         }

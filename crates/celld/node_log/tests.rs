@@ -39,12 +39,10 @@ impl LogTransport for Network {
                     serde_json::to_vec(&store.append(decode_append(&body)?).await)?
                 }
                 "/peer/log/tail" => store.answer_tail(&serde_json::from_slice(&body)?).await?,
-                SESSION_PATH => match store.session() {
-                    Some(session) => serde_json::to_vec(&SessionResp {
-                        session: session.into(),
-                    })?,
+                SESSION_PATH => match store.answer_session(&body) {
+                    Ok(answer) => serde_json::to_vec(&answer)?,
                     // The answer of a node from before this path.
-                    None => {
+                    Err(_) => {
                         return Err(PeerHttpError {
                             status: reqwest::StatusCode::BAD_REQUEST,
                             speaker: Speaker::Member,
@@ -1076,32 +1074,37 @@ fn a_node_that_counts_a_silence_keeps_its_claim() {
     });
 }
 
-/// A leader that this follower cannot reach renews its lease, so it lives at
-/// that moment. When it does not renew again, it can have been killed, and its
-/// log needs this disk, although its lease is live for a while.
+/// A leader that a new pod cannot reach renews its lease, so it lives at that
+/// moment. When it does not renew again, it can have been killed, and its log
+/// needs the disk of its follower, although its lease is live for a while.
 #[test]
 fn a_renewal_proves_for_one_look_that_a_leader_lives() {
     run(async {
         let leader = Leader::new(&["f1"]).await;
         let fleet = &leader.fleet;
-        let store = fleet.listen("f1", "f1", "f1:1");
-        acknowledge(&store, &[1]).await;
-        let follower = fleet.manager("f1/g1");
-        let needed = || async { follower.last_copies(&store).await.unwrap() };
+        let pod = fleet.manager("n9/g1");
+        let live = BTreeSet::from(["f1".to_string()]);
+        let open = || async { pod.log_on_a_live_follower(&live).await };
         let hour = |hours: u64| crate::ownership_store::now_ms() + hours * 3_600_000;
+        let needed = Some("n0/g1".to_string());
 
         // Nobody answers at the address of the leader.
         fleet.expire("n0", hour(1)).await;
-        assert_eq!(needed().await, ["n0/g1"]);
+        assert_eq!(open().await, needed);
         fleet.expire("n0", hour(2)).await;
-        assert_eq!(needed().await, [""; 0]);
-        assert_eq!(needed().await, ["n0/g1"]);
-        assert_eq!(needed().await, ["n0/g1"]);
+        assert_eq!(open().await, None);
+        assert_eq!(open().await, needed);
+        assert_eq!(open().await, needed);
 
         // It answers as this session, so it needs no renewal.
         fleet.listen("n0", "n0", "n0:1").set_session("n0/g1".into());
-        assert_eq!(needed().await, [""; 0]);
-        assert_eq!(needed().await, [""; 0]);
+        assert_eq!(open().await, None);
+        assert_eq!(open().await, None);
+
+        // A later session at this address needs the follower for this one.
+        fleet.listen("n0", "n0", "n0:1").set_session("n0/g2".into());
+        let pod = fleet.manager("n9/g2");
+        assert_eq!(pod.log_on_a_live_follower(&live).await, needed);
     });
 }
 
@@ -1535,35 +1538,103 @@ fn one_of_two_followers_is_replaced_while_the_leader_is_idle() {
     });
 }
 
-/// The leader was killed and its container runs again, at the same address and
-/// within the five seconds in which its last append still counts. It answers,
-/// but as another session, and it needs this disk to recover the first one.
+/// Give the log of the leader the record that its next renewal would carry.
+async fn renewed(leader: &Leader) {
+    let key = lease_key("n0");
+    let (bytes, _) = leader.fleet.bucket.get(&key).await.unwrap().unwrap();
+    let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+    lease.log = leader.manager.ownership.own_log();
+    let body = serde_json::to_vec(&lease).unwrap();
+    leader.fleet.bucket.put(&key, body).await.unwrap();
+}
+
+/// A live leader answers, and its last rows can be on this disk alone all the same if
+/// it dies next. It hears that the follower leaves, and the wait ends with its record:
+/// here because the bucket has all rows and nobody else follows.
 #[test]
-fn a_leader_that_was_restarted_does_not_answer_for_its_old_session() {
+fn a_follower_that_leaves_waits_for_the_record_of_its_live_leader() {
     run(async {
-        let leader = Leader::new(&["f1"]).await;
-        let fleet = &leader.fleet;
-        let store = fleet.listen("f1", "f1", "f1:1");
-        let follower = fleet.manager("f1/g1");
-        acknowledge(&store, &[1]).await;
+        let mut quiet = Quiet::new().await;
+        let store = quiet.fleet().listen("n0", "n0", "n0:1");
+        store.set_session("n0/g1".into());
+        quiet.0.leader.manager.leaving = store.leaving.clone();
+        let one = || vec!["n1".to_string()];
+        quiet.fleet().expire("n1", u64::MAX / 2).await;
+        assert_eq!(quiet.after_a_pass().await, (1, one(), true));
 
-        // A node from before the question for the session answers without a
-        // name. It counts while its appends come after the last silence.
-        fleet.listen("n0", "n0", "n0:1");
-        assert_eq!(follower.last_copies(&store).await.unwrap(), [""; 0]);
-        fleet.network.0.lock().unwrap().remove("n0:1");
-        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
-        fleet.listen("n0", "n0", "n0:1");
-        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
+        let follower = quiet.fleet().manager("n1/g1");
+        let needed = || async { follower.last_copies(&quiet.0.follower).await.unwrap() };
+        assert_eq!(needed().await, ["n0/g1"]);
+        assert!(quiet.0.leader.manager.a_member_leaves());
+        assert_eq!(needed().await, ["n0/g1"], "a word is no record");
+
+        // A round is out, so the bucket can lack rows.
+        quiet.0.shipper.outstanding.store(1, Ordering::SeqCst);
+        assert_eq!(quiet.after_a_pass().await, (1, one(), true));
+        assert_eq!(needed().await, ["n0/g1"]);
+
+        quiet.0.shipper.outstanding.store(0, Ordering::SeqCst);
+        assert_eq!(quiet.after_a_pass().await, (1, one(), false));
+        renewed(&quiet.0.leader).await;
+        assert_eq!(needed().await, [""; 0]);
+        assert!(!quiet.0.resume(true).await, "it follows no more rows");
+    });
+}
+
+/// Another node takes the place of the one that leaves, whose lease is live and does
+/// not say yet that it drains.
+#[test]
+fn the_log_goes_on_with_another_node_than_the_one_that_leaves() {
+    run(async {
+        let mut quiet = Quiet::new().await;
+        let store = quiet.fleet().listen("n0", "n0", "n0:1");
+        store.set_session("n0/g1".into());
+        quiet.0.leader.manager.leaving = store.leaving.clone();
+        quiet.fleet().expire("n1", u64::MAX / 2).await;
+        quiet.fleet().joins("n2", "g1", "n2:1").await;
+        let follower = quiet.fleet().manager("n1/g1");
+        let needed = || async { follower.last_copies(&quiet.0.follower).await.unwrap() };
+        assert_eq!(needed().await, ["n0/g1"]);
+        assert_eq!(quiet.after_a_pass().await, (2, vec!["n2".into()], false));
+        renewed(&quiet.0.leader).await;
+
+        // It says so until it is gone, or the leader would choose it again.
+        store.leaving.0.lock().unwrap().clear();
+        assert_eq!(needed().await, [""; 0]);
+        assert!(store.leaving.has("n1"));
+    });
+}
+
+/// The bucket takes nothing, so the log goes on with the follower that leaves. The
+/// next try stops the fleet acks again, so it waits for a bundle that lands.
+#[test]
+fn a_blocked_log_leaves_its_follower_alone_until_the_bucket_is_back() {
+    run(async {
+        let outage = Outage::new().await;
+        let manager = &outage.leader.manager;
+        *manager.inner.lock().unwrap() = Some(outage.shipper.clone());
+        let leaves = br#"{"leaves":"n1"}"#;
+        let store = outage.leader.fleet.listen("n0", "n0", "n0:1");
+        store.set_session("n0/g1".into());
+        store.answer_session(leaves).unwrap();
+        assert!(store.leaving.has("n1") && !store.leaving.has("n2"));
+        assert!(!manager.a_member_leaves(), "this store is not the leader's");
+        manager
+            .leaving
+            .0
+            .lock()
+            .unwrap()
+            .insert("n1".into(), mono_ms());
+        assert!(manager.a_member_leaves());
+
+        outage.shipper.degrade("the test");
+        assert!(!manager.waits_for_a_bundle());
+        assert!(outage.resume(true).await);
+        assert!(manager.waits_for_a_bundle());
+        assert!(manager.a_member_leaves(), "the bucket lacks nothing here");
         crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
-        acknowledge(&store, &[2]).await;
-        assert_eq!(follower.last_copies(&store).await.unwrap(), [""; 0]);
-
-        // This one says that it is a later session, before any silence.
-        let follower = fleet.manager("f1/g2");
-        let restarted = fleet.listen("n0", "n0", "n0:1");
-        restarted.set_session("n0/g2".into());
-        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
+        manager.bundled_ms.store(mono_ms(), Ordering::SeqCst);
+        assert!(!manager.waits_for_a_bundle());
     });
 }
 

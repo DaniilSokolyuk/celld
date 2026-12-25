@@ -154,6 +154,8 @@ pub(super) struct Log {
     suspect_self: bool,
     /// The followers whose last probe failed.
     silent: BTreeSet<usize>,
+    /// The followers that leave, and when each of them said so last (`Leaving`).
+    leaving: BTreeMap<usize, super::Time>,
     /// When a fold may give up on a follower without a lease record, by log
     /// epoch and follower, on the monotonic clock (`absent_followers`).
     absent: BTreeMap<(u64, usize), u64>,
@@ -302,6 +304,10 @@ pub(super) enum LogWork {
         follower: usize,
         started: u64,
     },
+    /// A follower says that it leaves.
+    Leaves {
+        follower: usize,
+    },
     /// An activation at `log_epoch` ran out of time.
     ActivationTimeout {
         log_epoch: u64,
@@ -393,6 +399,7 @@ impl World {
             | LogWork::ProbeRefused { follower, started } => {
                 self.probe_failed(node, follower, started);
             }
+            LogWork::Leaves { follower } => self.hear_leaving(node, follower),
             LogWork::Tick => self.tick(node),
             LogWork::PeersRead(peers) => self.peers_read(node, peers),
             LogWork::Reopened(record) => self.reopened(node, record),
@@ -542,6 +549,7 @@ impl World {
             sent: BTreeMap::new(),
             suspect_self: false,
             silent: BTreeSet::new(),
+            leaving: BTreeMap::new(),
             absent: BTreeMap::new(),
             pass: None,
             repair_tried: 0,
@@ -568,6 +576,10 @@ impl World {
     }
 
     /// The process stops and closes its log.
+    pub(super) fn closes_log(&self, node: usize) -> bool {
+        self.closing(node)
+    }
+
     fn closing(&self, node: usize) -> bool {
         (self.machines[node].proc().log.as_ref()).is_some_and(|log| log.closing.is_some())
     }

@@ -2396,6 +2396,27 @@ impl LtxRepl {
             })
     }
 
+    /// How many rows a follower acknowledged and the bucket lacks, of open cells and
+    /// of stopped ones.
+    pub(crate) fn rows_not_tiered(&self) -> u64 {
+        let of = |shipped: u64, durable: &AtomicU64| {
+            shipped.saturating_sub(durable.load(Ordering::SeqCst))
+        };
+        let cells = self.cells.lock().unwrap();
+        let open = (cells.values())
+            .map(|cell| of(cell.shipped_txid.load(Ordering::SeqCst), &cell.durable_txid));
+        let tails = self.dirty_tails.lock().unwrap();
+        // The tail of a cell that is open too shares its marks.
+        let stopped = (tails.iter())
+            .flat_map(|(cell, epochs)| epochs.iter().map(move |(epoch, tail)| (cell, epoch, tail)))
+            .filter(|(cell, epoch, _)| !cells.contains_key(&((*cell).clone(), **epoch)))
+            .map(|(_, _, tail)| {
+                let shipped = tail.shipped_txid.load(Ordering::SeqCst);
+                of(tail.acked_txid.max(shipped), &tail.durable_txid)
+            });
+        open.chain(stopped).sum()
+    }
+
     /// The final process-seal barrier. A cell that leaves the active map can
     /// still have fleet-acked rows outside the per-cell layout. Ending a cell
     /// installs that fact in `dirty_tails` before it removes the active handle,
