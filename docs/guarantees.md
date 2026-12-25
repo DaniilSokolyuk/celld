@@ -496,6 +496,9 @@ waits five minutes, also over its sleeps, or an hour when nothing is left to del
 stays awake. In fleet mode the rows of a cell can be in bundles only; the pass then writes
 the first object of the epoch, one PUT, and uses it at once.
 
+The facets of an object have chains of their own, and their old epochs go in the same way
+while they are open. The record of the object stands for them.
+
 The order matters: otherwise a fenced owner could delete its successor's base.
 A late delete is safe because an epoch that the chain passes over never rejoins it.
 This relies on list-after-write consistency.

@@ -242,3 +242,90 @@ fn a_pass_of_epoch_gc_lists_a_stream_once() {
         assert_eq!(deleted.len(), EPOCH_GC_EPOCHS_PER_PASS);
     });
 }
+
+/// The epochs of a facet go as those of its object do. A facet is not open at each epoch,
+/// so the one before its own is any earlier one, and that stays.
+#[test]
+fn epoch_gc_deletes_the_old_epochs_of_a_facet() {
+    run(async {
+        for whole in [true, false] {
+            let mut node = Node::start_for_sleep_as(FACET).await;
+            if whole {
+                let limit = &node.ltx.whole_image_bytes;
+                limit.store(1 << 30, Ordering::Relaxed);
+            }
+            let mut previous = 0;
+            for value in 4..40 {
+                node.write(value..=value);
+                node.sleep().await;
+                previous = node.epoch;
+                // Its object woke twice without it.
+                node.epoch += 2;
+                node.wake().await;
+            }
+            node.write(40..=40);
+            node.synced().await;
+            let image = node.image();
+            let before = node.epochs_in_the_bucket().await;
+            let stranger = node
+                .ltx
+                .gc_superseded_epochs(FACET, node.epoch, 0, || async { Ok(false) });
+            assert!(
+                stranger.await.unwrap().is_none(),
+                "another node has its object"
+            );
+            assert_eq!(node.epochs_in_the_bucket().await, before);
+
+            node.collect().await.unwrap();
+            let clients = node.ltx.clients_of(FACET);
+            let listed = list_chain(node.store.as_ref(), "", FACET, |_| true, |e| clients(e));
+            let (left, chain) = listed.await.unwrap();
+            let chain: Vec<u64> = chain.unwrap().spans().iter().map(|(e, _)| *e).collect();
+            assert!(left.contains(&previous) && left.contains(&node.epoch));
+            let extra = left.iter().filter(|epoch| !chain.contains(epoch));
+            assert!(
+                extra.clone().all(|epoch| *epoch == previous),
+                "{left:?} {chain:?}"
+            );
+            assert!(left.len() <= 10 && before == 37, "{before} {left:?}");
+            assert_eq!(node.restored().await, image);
+            node.sleep().await;
+            let mut other = node.elsewhere(false);
+            other.wake_as(true).await;
+            assert_eq!(other.image(), image);
+        }
+    });
+}
+
+/// `ctx.facets.delete()` while a pass looks at the facet, and a facet that gets the name
+/// again. The pass was about the old one, and leaves the new one nothing.
+#[test]
+fn epoch_gc_of_a_facet_that_is_deleted_meanwhile_does_nothing() {
+    run(async {
+        for again in [false, true] {
+            let mut node = Node::start_for_sleep_as(FACET).await;
+            for value in 4..20 {
+                node.write(value..=value);
+                node.sleep().await;
+                node.wake().await;
+            }
+            node.write(20..=20);
+            node.synced().await;
+            let deleted = async || {
+                node.ltx.delete_local(FACET, node.epoch);
+                node.ltx.forget_copies(FACET, None);
+                node.ltx.delete_streams(FACET).await?;
+                if again {
+                    activate(&node.ltx, FACET, node.epoch, false, false).await;
+                }
+                Ok(true)
+            };
+            let pass = node
+                .ltx
+                .gc_superseded_epochs(FACET, node.epoch, 0, || deleted());
+            assert!(pass.await.unwrap().is_none());
+            let left: Vec<_> = node.store.inner.list(None).try_collect().await.unwrap();
+            assert_eq!(left.len(), 0, "{left:?}");
+        }
+    });
+}

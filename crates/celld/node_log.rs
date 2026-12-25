@@ -7150,19 +7150,22 @@ impl NodeLogManager {
     /// reads it only after the owner's own opener is listed; see
     /// [`crate::ltx_repl::LtxRepl::gc_superseded_epochs`] for why that order
     /// is the fence.
+    ///
+    /// A facet has no record of its own. It runs only inside its root and at the
+    /// epoch of that, so whoever opens it next has changed the record of the root.
     async fn owns_epoch(&self, cell: &str, epoch: u64) -> anyhow::Result<bool> {
+        let root = cell.split_once("/facets/").map_or(cell, |(root, _)| root);
         Ok(matches!(
-            self.ownership.read_owner(cell).await?,
+            self.ownership.read_owner(root).await?,
             Some(record)
                 if record.node.as_deref() == Some(self.node.as_str()) && record.epoch == epoch
         ))
     }
 
-    /// The maintenance pass of epoch GC (denoland/celld#240): for each root
-    /// cell this node holds, delete the epochs below its restore chain's
-    /// base. Off unless `CELLD_LTX_RETENTION_SECS` is positive. A facet stream is
-    /// skipped: it has no ownership record, its epochs are a sparse subset of
-    /// its root's, and its own chain base is usually far below the root's.
+    /// The maintenance pass of epoch GC (denoland/celld#240): for each cell this
+    /// node holds, and each facet that is open, delete the epochs that no restore
+    /// reads. Off unless `CELLD_LTX_RETENTION_SECS` is positive. A facet has a
+    /// chain and a turn of its own, so an object without facets costs nothing more.
     /// A per-cell failure does not stop the pass.
     pub async fn gc_superseded_epochs(&self) -> anyhow::Result<()> {
         let Some(grace_ms) = self.ltx.epoch_gc_grace_ms() else {
@@ -7186,7 +7189,6 @@ impl NodeLogManager {
             let mut schedule = self.epoch_gc_due.lock().unwrap();
             let mut due: Vec<(u64, (String, u64), u32)> = resident
                 .into_iter()
-                .filter(|(cell, _)| !crate::engine_api::is_facet_cell(cell))
                 .map(|(cell, epoch)| {
                     let due = schedule.entry(cell.clone()).or_insert(EpochGcDue {
                         at_ms: now,
