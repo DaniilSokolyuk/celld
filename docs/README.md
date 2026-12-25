@@ -772,14 +772,22 @@ celld cell history "$SCOPE" --timestamp 2026-01-31T12:00:00Z --json --bucket "$C
 
 A point is the end of an object under `cells/SCOPE/ltx/`. A node that proves its
 writes in the bucket has about one for each write. Nodes that prove them to each
-other write such an object at the latest after `CELLD_LTX_COMPACTION_MIN_TXIDS`
-transactions, and when the cell leaves its node. So their points are further
-apart, and an open cell can have writes that are newer than its last point. The
-`at` of the point says how far it is from the time that you asked for.
+other upload the writes of all their cells in bundles, every
+`CELLD_LOG_FLUSH_MS`, and each transaction there is a point too. After
+`CELLD_LTX_COMPACTION_MIN_TXIDS` transactions, and when the cell leaves its node,
+they become one object, and only its end is left as a point. The `at` of the point
+says how far it is from the time that you asked for.
 
-The command costs a few
-`LIST` requests, one or more for each 1000 objects, and about ten small `GET`
-requests.
+A point that only a bundle has is gone once the cell has left its node, so
+`celld cell restore` cannot go back to it. A
+[restore through the node](data-api.md#put-a-cell-back-to-a-point) can. Writes that
+are not in the bucket yet are no points for the command.
+
+The command costs a few `LIST` requests, one or more for each 1000 objects, and
+about ten small `GET` requests. If a node has the cell, there is one `GET` more for
+each bundle that this node keeps, because the name of a bundle does not say whose
+transactions it has. The command says on stderr how many they are, and reads 16 at
+once.
 
 `celld cell restore` puts the database of one cell back to such a point. In place
 of `--bookmark` it takes `--epoch` and `--txid`, as they stand in the names of the

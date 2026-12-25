@@ -4050,6 +4050,19 @@ impl LtxRepl {
         Ok((position, source))
     }
 
+    /// The transactions of an open cell that only the bundles of this node have.
+    pub(crate) async fn bundled_rows(
+        &self,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<Vec<celld_ltx::LocatedRow>> {
+        let targets = registered_durability(&self.registration);
+        let Some(manager) = targets.map(|targets| targets.manager.clone()) else {
+            return Ok(Vec::new());
+        };
+        manager.rows_for(cell, epoch).await
+    }
+
     /// Pack what a cell has committed, before a proof is asked for. The log packs all cells
     /// that wait for a proof in one round, so a large transaction in it makes the writes of
     /// the other cells wait. Packed already, it takes the round no time.

@@ -6,8 +6,11 @@
 //! time of its last transaction, also after objects were merged. The bucket says when the
 //! object was written, which is never earlier. So a point of a time is found with one
 //! listing and a few headers, and no node has to have the cell open.
+//!
+//! A pair has its last transactions in bundles, where each of them is a point.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context};
 use celld_ltx::client::epochs::EpochChain;
@@ -15,13 +18,17 @@ use celld_ltx::client::object_store::{list_stream, ObjectStoreConfig};
 use celld_ltx::client::Levels;
 use celld_ltx::ltx::{FileInfo, Header, HEADER_SIZE};
 use celld_ltx::object_store::path::Path;
-use celld_ltx::{replica, ObjectStoreClient, ReplicaClient as _, TXID};
+use celld_ltx::{
+    replica, BundleFetcher, BundleOverlayClient, ObjectStoreClient, ReplicaClient as _, TXID,
+};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 
 use crate::bucket::Bucket;
 use crate::cell_restore::Point;
 use crate::cli_options::{FleetFlags, FLEET_HELP};
 use crate::cli_output::{Format, Output, Record};
+use crate::ltx_repl::LtxRepl;
+use crate::node_log::cell_rows::{self, CellRow, Rows};
 
 /// How many epochs are listed at once, when they are too many for one listing.
 const LISTS: usize = 16;
@@ -55,7 +62,12 @@ pub(crate) struct History<'a> {
     store: &'a Bucket,
     scope: &'a str,
     epochs: BTreeMap<u64, Levels>,
+    /// The transactions of an epoch that only bundles have.
+    bundled: BTreeMap<u64, Arc<Rows>>,
 }
+
+/// The objects of an epoch, with the transactions that only bundles have.
+pub(crate) type Client = BundleOverlayClient<ObjectStoreClient>;
 
 impl<'a> History<'a> {
     pub(crate) async fn read(store: &'a Bucket, scope: &'a str) -> anyhow::Result<Self> {
@@ -76,7 +88,81 @@ impl<'a> History<'a> {
             store,
             scope,
             epochs,
+            bundled: BTreeMap::new(),
         })
+    }
+
+    /// [`Self::read`], with the transactions that only the bundles of the owner have.
+    pub(crate) async fn read_all(
+        store: &'a Bucket,
+        scope: &'a str,
+        reads: &(dyn Fn(usize) + Sync),
+    ) -> anyhow::Result<Self> {
+        // First the bundles: what one has can come under the cell meanwhile, and then it
+        // goes from there.
+        let rows = cell_rows::of_owner(store, scope, reads).await?;
+        let mut history = Self::read(store, scope).await?;
+        history.add(rows);
+        Ok(history)
+    }
+
+    /// [`Self::read`] at the node that has the cell open at `epoch`. Its index names the
+    /// bundles, so none is searched.
+    pub(crate) async fn read_open(
+        store: &'a Bucket,
+        scope: &'a str,
+        ltx: &LtxRepl,
+        epoch: u64,
+    ) -> anyhow::Result<Self> {
+        let rows = ltx.bundled_rows(scope, epoch).await?;
+        let mut history = Self::read(store, scope).await?;
+        let rows = rows.into_iter().map(|located| CellRow {
+            located,
+            written: None,
+        });
+        history.add(rows.collect());
+        Ok(history)
+    }
+
+    /// Add the rows that go on where the objects of an epoch end.
+    pub(crate) fn add(&mut self, rows: Vec<CellRow>) {
+        let mut epochs: BTreeMap<u64, Vec<CellRow>> = BTreeMap::new();
+        for row in rows {
+            let epoch = epochs.entry(row.located.row.cell_epoch).or_default();
+            epoch.push(row);
+        }
+        for (epoch, rows) in epochs {
+            let levels = self
+                .epochs
+                .entry(epoch)
+                .or_insert_with(|| vec![Vec::new(); replica::SNAPSHOT_LEVEL as usize + 1]);
+            let end = levels.iter().flatten().map(|file| file.max_txid.0).max();
+            let end = end.unwrap_or(0);
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter(|row| row.located.row.txid > end)
+                .collect();
+            levels[0].extend(rows.iter().map(|row| FileInfo {
+                level: 0,
+                min_txid: row.located.row.txid(),
+                max_txid: row.located.row.txid(),
+                pre_apply_checksum: Default::default(),
+                post_apply_checksum: Default::default(),
+                size: row.located.row.len as i64,
+                created_at: row.written,
+            }));
+            let rows = Rows {
+                bucket: self.store.clone(),
+                rows: rows.into_iter().map(|row| row.located).collect(),
+            };
+            self.bundled.insert(epoch, Arc::new(rows));
+        }
+    }
+
+    fn client(&self, epoch: u64) -> Client {
+        let rows = self.bundled.get(&epoch).cloned();
+        let rows = rows.map(|rows| rows as Arc<dyn BundleFetcher>);
+        BundleOverlayClient::new(client(self.store, self.scope, epoch), rows)
     }
 
     /// The chain that ends with transaction `last` of the newest epoch up to `upto`.
@@ -84,10 +170,10 @@ impl<'a> History<'a> {
         &self,
         upto: u64,
         last: u64,
-    ) -> celld_ltx::Result<EpochChain<ObjectStoreClient>> {
+    ) -> celld_ltx::Result<EpochChain<Client>> {
         let epochs = self.epochs.range(..=upto);
         let epochs = epochs.map(|(epoch, levels)| {
-            let client = client(self.store, self.scope, *epoch);
+            let client = self.client(*epoch);
             (*epoch, client, Some(levels.clone()))
         });
         EpochChain::build_listed(epochs.collect(), TXID(last)).await
@@ -144,7 +230,7 @@ impl<'a> History<'a> {
     }
 
     async fn header(&self, epoch: u64, file: &FileInfo) -> anyhow::Result<Header> {
-        let client = client(self.store, self.scope, epoch);
+        let client = self.client(epoch);
         let (min, max) = (file.min_txid, file.max_txid);
         let bytes = client.read_range(file.level, min, max, 0, HEADER_SIZE as u64);
         Ok(Header::parse(&bytes.await?)?)
@@ -244,7 +330,7 @@ impl<'a> History<'a> {
     pub(crate) async fn plan(
         &self,
         to: Point,
-    ) -> anyhow::Result<Option<(EpochChain<ObjectStoreClient>, Vec<FileInfo>)>> {
+    ) -> anyhow::Result<Option<(EpochChain<Client>, Vec<FileInfo>)>> {
         let planned = async {
             let chain = self.chain(to.epoch, to.txid).await?;
             let plan = replica::calc_restore_plan(&chain, TXID(to.txid)).await?;
@@ -371,18 +457,28 @@ impl Record for Answer {
 
 /// The last point of a cell, or the last one that is not later than `at_ms`.
 pub async fn history(store: &Bucket, scope: &str, at_ms: Option<i64>) -> anyhow::Result<Answer> {
-    let history = History::read(store, scope).await?;
-    let earliest = history.earliest().await?;
-    let earliest = earliest.with_context(|| format!("the bucket has no history of {scope}"))?;
-    let facets = Path::from(format!("{}cells/{scope}/facets", store.prefix));
-    let facets = store.store.list_with_delimiter(Some(&facets)).await?;
-    Ok(Answer {
-        scope: scope.to_string(),
-        point: history.point(at_ms).await?,
-        earliest,
-        history_bytes: history.bytes(),
-        has_facets: !facets.common_prefixes.is_empty(),
-    })
+    let reads = |bundles| {
+        eprintln!("celld: reading the index of {bundles} bundles of the node that has the cell");
+    };
+    let history = History::read_all(store, scope, &reads).await?;
+    history.answer(at_ms).await
+}
+
+impl History<'_> {
+    pub(crate) async fn answer(&self, at_ms: Option<i64>) -> anyhow::Result<Answer> {
+        let (history, store, scope) = (self, self.store, self.scope);
+        let earliest = history.earliest().await?;
+        let earliest = earliest.with_context(|| format!("the bucket has no history of {scope}"))?;
+        let facets = Path::from(format!("{}cells/{scope}/facets", store.prefix));
+        let facets = store.store.list_with_delimiter(Some(&facets)).await?;
+        Ok(Answer {
+            scope: scope.to_string(),
+            point: history.point(at_ms).await?,
+            earliest,
+            history_bytes: history.bytes(),
+            has_facets: !facets.common_prefixes.is_empty(),
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

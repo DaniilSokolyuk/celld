@@ -50,6 +50,7 @@ use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailCopy, TailSource};
 use tail_reader::TailReader;
 
 mod bundle_reader;
+pub(crate) mod cell_rows;
 mod fragment;
 mod last_copy;
 mod lost_rows;

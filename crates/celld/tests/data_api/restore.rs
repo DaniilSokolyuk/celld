@@ -476,6 +476,39 @@ async fn an_object_goes_back() {
     assert_eq!(fleet.visit(&node).await.1, 2);
 }
 
+/// A pair keeps its last writes in bundles. Each is a point there: for the command, also
+/// when no node runs, and for a restore through the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_write_of_a_pair_is_a_point() {
+    let fleet = Fleet::deployed().await;
+    let mut node = fleet.node("a").await;
+    let mut other = fleet.node("b").await;
+    let scope = fleet.numbered(&node).await;
+    let mut points = Vec::new();
+    for n in 1..4 {
+        fleet
+            .exec_ok(&node, &format!("INSERT INTO kept VALUES ({n})"))
+            .await;
+        // The next bundle comes within two seconds.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        points.push(fleet.point(&scope).await);
+    }
+    assert!(points.windows(2).all(|two| two[0] < two[1]), "{points:?}");
+    let (_, done) = fleet.restore(&node, &scope, "one", &points[1]).await;
+    assert_eq!(done["done"], true, "{done}");
+    assert_eq!(fleet.numbers_soon(&node).await, [1, 2]);
+    fleet.exec_ok(&node, "INSERT INTO kept VALUES (9)").await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let last = fleet.point(&scope).await;
+    node.process.kill().await.unwrap();
+    other.process.kill().await.unwrap();
+    assert_eq!(fleet.point(&scope).await, last);
+    assert!(
+        last.as_str() > done["now"].as_str().unwrap(),
+        "{last} {done}"
+    );
+}
+
 /// A request that comes again, or late, restores nothing. What was written since stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_request_does_not_restore_again() {

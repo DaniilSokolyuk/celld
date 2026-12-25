@@ -882,14 +882,14 @@ async fn run_restore(app: &AppHandle, cell: &str, uri: &hyper::Uri) -> anyhow::R
             return refuse(StatusCode::CONFLICT, error);
         }
     }
+    let runtime = app.runtime.as_ref().context("no cell runtime")?;
     // The id can be one of a restore that nobody remembers, and its request a late one. It
     // would throw away what was written since. Each restore begins an epoch.
-    let last = restore::last_point(&store, cell).await?;
+    let last = restore::last_point(runtime, &store, cell).await?;
     if last.is_some_and(|last| last.epoch > seen.epoch) {
         let error = "the cell has gone on since the bookmark in seen=; look at its history";
         return refuse(StatusCode::CONFLICT, error.into());
     }
-    let runtime = app.runtime.as_ref().context("no cell runtime")?;
     let epoch = runtime.published_epoch(cell).context("the cell has gone")? + 1;
     let last = known.as_ref().map(|(record, _)| record.clone());
     let earlier = last.map_or_else(Vec::new, restore::Record::into_earlier);
@@ -910,10 +910,10 @@ async fn run_restore(app: &AppHandle, cell: &str, uri: &hyper::Uri) -> anyhow::R
         let error = "another restore of this cell began meanwhile";
         return refuse(StatusCode::CONFLICT, error.into());
     };
-    let (app, scope) = (app.clone(), cell.to_owned());
+    let (app, runtime, scope) = (app.clone(), runtime.clone(), cell.to_owned());
     let work = tokio::spawn(async move {
         let begun = async {
-            let built = restore::prepare(&store, &scope, to).await?;
+            let built = restore::prepare(&runtime, &store, &scope, to).await?;
             // From here on the restore can change the cell. Whoever has said before that
             // it failed has written this record, and then it ends here.
             record.txid = Some(built.txid());
