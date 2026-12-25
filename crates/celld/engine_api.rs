@@ -345,10 +345,12 @@ pub fn over_a_limit(error: &anyhow::Error) -> bool {
 pub struct Unproven(pub String);
 
 impl Unproven {
+    /// The first words are older than the rest. Callers outside of celld know by them that
+    /// the error is not one of the application, and that the call can have run.
     pub fn new(verdict: celld_logic::RequestError) -> Self {
         Self(format!(
-            "durability unproven ({verdict:?}): the call ran, and whether its writes are kept \
-             is not known"
+            "route failed: durability unproven ({verdict:?}): the call ran, and whether its \
+             writes are kept is not known"
         ))
     }
 }
