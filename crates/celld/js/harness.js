@@ -151,17 +151,25 @@ function __iterableBody(body) {
   }
   return bytes;
 }
-// Drain a Request/Response body stream, caching the result on the
-// instance so later consumers see the materialized bytes.
-async function __drainBody(target) {
+// Read a stream to one `Uint8Array`.
+async function __readWhole(stream) {
+  // The host gives each chunk away. An application can fill its buffer again for
+  // the next one, so a chunk of its own is copied at the read, as in workerd.
+  const own = stream instanceof CelldHttpBodyStream || stream instanceof CelldBodyStream;
   const chunks = [];
   let length = 0;
-  const reader = target.body.getReader();
-  for (;;) {
-    const result = await reader.read();
-    if (result.done) break;
-    chunks.push(result.value);
-    length += result.value.byteLength;
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = __streamChunkBytes(value);
+      chunks.push(own ? chunk : chunk.slice());
+      length += chunk.byteLength;
+    }
+  } catch (error) {
+    reader.cancel(error).catch(() => {});
+    throw error;
   }
   const bytes = new Uint8Array(length);
   let offset = 0;
@@ -169,6 +177,12 @@ async function __drainBody(target) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return bytes;
+}
+// Drain a Request/Response body stream, caching the result on the
+// instance so later consumers see the materialized bytes.
+async function __drainBody(target) {
+  const bytes = await __readWhole(target.body);
   target._bodyBytes = bytes;
   // text() memoizes into _body on demand. Decoding here charges every
   // binary passthrough the cost of a string it never reads.
@@ -711,7 +725,10 @@ const __headOfBody = async (body) => {
   let length = 0;
   try {
     while (length < 64 * 1024) {
-      const read = head.reader.read();
+      // The upload reads this chunk later, when its source can have filled the
+      // same buffer again.
+      const read = head.reader.read().then(({ done, value }) =>
+        done ? { done } : { done, value: __streamChunkBytes(value).slice() });
       head.reads.push(read);
       const result = await Promise.race([read, pause]);
       if (typeof result === "string") return head;
@@ -724,7 +741,7 @@ const __headOfBody = async (body) => {
         }
         return head;
       }
-      const chunk = __chunkBytes(result.value);
+      const chunk = result.value;
       chunks.push(chunk);
       length += chunk.byteLength;
     }
@@ -1043,26 +1060,6 @@ const __r2Bytes = (hex) => {
   }
   return out.buffer;
 };
-// Read a `ReadableStream` to one `Uint8Array`. Bodies drained this way
-// are the ones the caller asked to have whole.
-const __r2Drain = async (stream) => {
-  const reader = stream.getReader();
-  const chunks = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.length;
-  }
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, at);
-    at += chunk.length;
-  }
-  return out;
-};
 const __r2Ms = (value) => {
   if (value === undefined || value === null) return undefined;
   const ms = value instanceof Date ? value.getTime() : Number(value);
@@ -1201,7 +1198,7 @@ const __r2Object = (object, body) => {
   };
   if (object.range) r2.range = { ...object.range };
   if (!body) return r2;
-  const drain = () => __r2Drain(body);
+  const drain = () => __readWhole(body);
   r2.body = body;
   Object.defineProperty(r2, "bodyUsed", {
     get: () => body.locked || body._disturbed === true,

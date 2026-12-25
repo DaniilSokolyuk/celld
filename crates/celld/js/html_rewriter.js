@@ -457,13 +457,18 @@
             return;
           }
           if (done) break;
+          if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
+            throw new TypeError("This ReadableStream did not return bytes.");
+          }
+          // It copies the chunk, and takes a view.
           __hr_write(
             state.id,
-            value instanceof Uint8Array ? value : new Uint8Array(value),
+            value instanceof ArrayBuffer ? new Uint8Array(value) : value,
           );
         }
         __hr_end(state.id);
       } catch (error) {
+        state.reader?.cancel(error).catch(() => {});
         __hrFail(state, error);
       }
     })();
