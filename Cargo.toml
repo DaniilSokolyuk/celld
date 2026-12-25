@@ -88,9 +88,10 @@ hmac = "0.12"
 pbkdf2 = "0.12"
 http-body-util = "0.1"
 # hyper also accepts h2 releases before 0.4.18, which retain the remotely
-# triggerable resource-exhaustion advisory. Keep a direct floor here because a
-# lockfile-only update does not preserve that security boundary when resolved.
-h2 = "0.4.18"
+# triggerable resource-exhaustion advisory. The next ones close a connection that has a
+# hundred small DATA frames unread, and 0.4.21 keeps more of the reset streams. The tests
+# of celld use h2 as a host, and that makes this floor hold when the lockfile is resolved.
+h2 = "0.4.21"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 httpdate = "1"
 lol_html = "3.0"
