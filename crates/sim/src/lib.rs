@@ -141,6 +141,9 @@ pub struct SimConfig {
     /// (`CELLD_LTX_PAGED`): the epoch continues the chain below it from the
     /// restored position instead of opening at the first one.
     pub paged: f64,
+    /// The share of uploads that are large. One goes to the bucket in parts, each within
+    /// seconds, and sometimes the bucket takes no more after one of them for a while.
+    pub large_uploads: f64,
     /// A bug planted in the simulated shell or bucket.
     pub mutation: Option<Mutation>,
     /// Keep a human-readable line for every event and effect.
@@ -411,10 +414,14 @@ pub enum Mutation {
     /// After a clean stop has failed, nobody looks for idle cells again. Caught by
     /// `idle-not-evicted`.
     IdleForgotten,
+    /// An upload that failed and begins again counts the parts that the bucket had
+    /// already as progress, so the write behind it never gives up. Caught by
+    /// `proof-without-progress`.
+    RepeatedPartMoves,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 62] = [
+    pub const ALL: [Mutation; 63] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -477,6 +484,7 @@ impl Mutation {
         Mutation::StopWaitsForTurn,
         Mutation::PlaceNotReturned,
         Mutation::IdleForgotten,
+        Mutation::RepeatedPartMoves,
     ];
 }
 
@@ -662,6 +670,7 @@ impl SimConfig {
             memory: None,
             epoch_gc_grace_ms: None,
             paged: 0.0,
+            large_uploads: 0.0,
             mutation: None,
             trace: false,
         }
@@ -1069,6 +1078,10 @@ pub struct Stats {
     pub restored: u64,
     /// Of those, the ones that paged their cell.
     pub paged: u64,
+    /// Parts of large uploads that the bucket refused, and proofs of a write that took
+    /// longer than one budget because something moved.
+    pub refused_parts: u64,
+    pub long_proofs: u64,
     /// Epochs holding objects that restores' chain walks passed over,
     /// because a paged epoch's marker named an older source.
     pub passed_by_source: u64,

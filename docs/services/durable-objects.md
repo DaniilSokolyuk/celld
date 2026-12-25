@@ -150,9 +150,8 @@ object does not wait for them.
 - `SqlStorage.Cursor.toArray()` gives a celld-specific error near the V8 heap
   limit.
 - `storage.sync()` waits for the object store or the fleet ensemble to hold all
-  earlier committed writes. The operation uses the shorter of the 10-second
-  `CELLD_LTX_DURABILITY_TIMEOUT_SECS` default and the 15-second
-  `CELLD_OPERATION_DEADLINE_MS` default.
+  earlier committed writes. It rejects when the proof stands still for 10 seconds
+  (`CELLD_LTX_DURABILITY_TIMEOUT_SECS`).
 - `storage.sync()` rejects during an open transaction and after an object abort.
   Without an object store, it resolves after the local commit.
 - A transaction and `blockConcurrencyWhile()` have a 30-second limit. A timeout

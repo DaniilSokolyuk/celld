@@ -24,6 +24,9 @@ pub struct Call {
     pub key: String,
     /// The bytes of the body, sent or received.
     pub bytes: u64,
+    /// The number of a `PART`, from 1.
+    #[allow(dead_code)]
+    pub part: u32,
 }
 
 impl Call {
@@ -191,6 +194,7 @@ async fn answer(
         op,
         key,
         bytes: body.len() as u64,
+        part: (query.get("partNumber")).map_or(0, |part| part.parse().unwrap()),
     };
     let fault = {
         let rule = s3.rule.lock().unwrap();

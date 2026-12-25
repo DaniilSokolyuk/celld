@@ -216,7 +216,9 @@ impl Pair {
             Node::start(root.path(), &s3, "first", env),
             Node::start(root.path(), &s3, "second", env)
         );
-        first.wait_for("fleet acks enabled").await;
+        if !env.contains(&BUCKET_ONLY) {
+            first.wait_for("fleet acks enabled").await;
+        }
         assert_eq!(first.get("/room?put=a").await.unwrap(), "a:1");
         Pair {
             root,
@@ -360,6 +362,61 @@ fn a_lost_answer_of_the_completion_is_no_loss() {
         assert!(lost.load(Ordering::SeqCst) > 1, "it completed at once");
         assert_eq!(pair.first.get("/room?put=c").await.unwrap(), "a:1,b:20,c:1");
         assert_eq!(pair.after_a_kill().await, "a:1,b:20,c:1");
+    });
+}
+
+/// A budget of three seconds, and four for every other operation of the core.
+const SHORT: [(&str, &str); 2] = [
+    ("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "3"),
+    ("CELLD_OPERATION_DEADLINE_MS", "4000"),
+];
+
+/// No follower takes the transaction when the bucket refuses it.
+const BUCKET_ONLY: (&str, &str) = ("CELLD_DURABILITY", "bucket");
+
+/// Each part comes well within the budget, and all of them together do not.
+#[test]
+fn an_upload_that_moves_is_waited_for() {
+    run(async {
+        let pair = Pair::start(&SHORT).await;
+        pair.s3.misbehave(|call| match call.op {
+            "PART" if is_row(call) => Fault::Slow(Duration::from_millis(1_200)),
+            _ => Fault::None,
+        });
+        let started = Instant::now();
+        let kept = pair.first.get("/room?put=b&mb=64").await;
+        let log = pair.first.log();
+        assert_eq!(kept.as_deref(), Some("a:1,b:64"), "{log}");
+        assert!(
+            started.elapsed() > Duration::from_secs(6),
+            "it was not slow"
+        );
+        assert_eq!(pair.after_a_kill().await, "a:1,b:64");
+    });
+}
+
+/// The bucket takes a part and then answers no more, or takes the first part again and
+/// again and never the next one. Neither is progress, and the write fails in time.
+#[test]
+fn an_upload_that_stands_still_fails_in_time() {
+    run(async {
+        let hang = Fault::Slow(Duration::from_secs(100));
+        let tries = [hang, Fault::Refuse].map(|fault| async move {
+            let pair = Pair::start(&[SHORT[0], SHORT[1], BUCKET_ONLY]).await;
+            pair.s3.misbehave(move |call| match call.op {
+                "PART" if is_row(call) && call.part != 1 => fault,
+                _ => Fault::None,
+            });
+            let started = Instant::now();
+            let kept = pair.first.get("/room?put=b&mb=40").await;
+            let took = started.elapsed();
+            assert_eq!(kept, None, "{fault:?}");
+            // The statement, the budget, and room for a busy machine.
+            let log = pair.first.log();
+            assert!(took < Duration::from_secs(12), "{fault:?} {took:?}\n{log}");
+            assert_eq!(pair.after_a_kill().await, "a:1");
+        });
+        futures_util::future::join_all(tries).await;
     });
 }
 

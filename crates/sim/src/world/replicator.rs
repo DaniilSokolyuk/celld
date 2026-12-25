@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
+use celld_logic::durability::{proof_deadline, Furthest, ProofProgress, ProofWait};
 use celld_logic::restore::previous_epoch_reusable;
 use celld_logic::{
     Epoch, Event, Failure, LocalCell, OpId, ProofSource, RestoreOutcome, RestoreSpec,
@@ -29,6 +29,11 @@ use crate::{Mutation, WriteId};
 /// in `ltx_repl.rs`). The gate's proof spends it as
 /// `celld_logic::durability` says; an eviction's waits it out once.
 const PROOF_BUDGET_MS: u64 = 10_000;
+/// A large upload has at most this many parts.
+const MOST_PARTS: u64 = 8;
+/// And each takes at most this long, so that one is longer than a budget, and shorter
+/// than the time in which the fleet has to serve a cell again.
+const PART_MS: u64 = 2_500;
 /// How many credited bundle rows past the per-cell coverage queue a
 /// compaction round (`CELLD_LTX_COMPACTION_MIN_TXIDS`, 256 in production,
 /// scaled to the simulator's short histories).
@@ -99,6 +104,12 @@ pub(super) struct Replica {
     /// clock: production's `capture_seq` and `capture_started_ms`.
     capture_len: u64,
     capture_started_ms: u64,
+    /// The large transaction that the bucket does not have yet.
+    large: Option<Large>,
+    /// How far the parts came, as production counts it (`Cell::uploads`), and as it is.
+    uploads: Furthest,
+    moved_ms: u64,
+    truly_moved_ms: u64,
     /// Proofs waiting for `uploaded` to reach a position.
     waiters: Vec<Waiter>,
     /// Each waiter's pending deadline, cancelled once it is answered.
@@ -109,6 +120,16 @@ pub(super) struct Replica {
     /// chain it restored, so epoch GC leaves the cell alone
     /// (`pinned_reads`).
     filling: bool,
+}
+
+/// An upload in parts. The next try begins with the same transaction, whatever was
+/// written since, and stops at the same part until the bucket is well again.
+#[derive(Clone, Copy)]
+struct Large {
+    len: u64,
+    parts: u64,
+    /// The bucket refuses this part until then.
+    refused: Option<(u64, u64)>,
 }
 
 /// A durability proof someone is waiting on. Production waits for an
@@ -165,6 +186,12 @@ pub(super) enum ReplicaWork {
     UploadFailed { cell: String, epoch: Epoch },
     /// Upload whatever the bucket does not have yet.
     Upload { cell: String, epoch: Epoch },
+    /// The bucket answers for one part of a large upload.
+    Part {
+        cell: String,
+        epoch: Epoch,
+        part: u64,
+    },
     /// The replicator gives up on a proof.
     ProofDeadline {
         cell: String,
@@ -203,6 +230,7 @@ impl World {
             ReplicaWork::Uploaded { cell, epoch, len } => self.uploaded(node, cell, epoch, len),
             ReplicaWork::UploadFailed { cell, epoch } => self.upload_failed(node, cell, epoch),
             ReplicaWork::Upload { cell, epoch } => self.upload(node, &cell, epoch),
+            ReplicaWork::Part { cell, epoch, part } => self.part(node, cell, epoch, part),
             ReplicaWork::ProofDeadline { cell, epoch, op } => {
                 self.proof_deadline(node, cell, epoch, op)
             }
@@ -501,6 +529,10 @@ impl World {
             uploading: false,
             capture_len: 0,
             capture_started_ms: 0,
+            large: None,
+            uploads: Furthest::default(),
+            moved_ms: 0,
+            truly_moved_ms: 0,
             waiters: Vec::new(),
             deadlines: BTreeMap::new(),
             stop: None,
@@ -598,6 +630,7 @@ impl World {
             started_ms: self.mono(node),
             ticket: position,
             budget_ms: PROOF_BUDGET_MS,
+            fixed: asker == Asker::Evict,
         };
         Waiter { op, wait, asker }
     }
@@ -659,9 +692,24 @@ impl World {
                 node_proof_ms,
                 capture_seq: replica.capture_len,
                 capture_started_ms: replica.capture_started_ms,
+                moved_ms: replica.moved_ms,
             };
             let deadline = proof_deadline(wait, &progress);
+            let truly = ProofProgress {
+                moved_ms: replica.truly_moved_ms,
+                ..progress
+            };
+            let late = mono >= proof_deadline(wait, &truly);
             if mono < deadline {
+                let resting = ProofProgress {
+                    moved_ms: 0,
+                    ..progress
+                };
+                self.stats.long_proofs += u64::from(mono >= proof_deadline(wait, &resting));
+                if late {
+                    let who = self.who(node);
+                    self.checker.waits_without_progress(self.t, &who, &cell);
+                }
                 let work = Work::Replica(ReplicaWork::ProofDeadline {
                     cell: cell.clone(),
                     epoch,
@@ -702,12 +750,91 @@ impl World {
             replica.capture_len = len;
             replica.capture_started_ms = mono;
         }
+        let known = replica.large;
+        if self.config.large_uploads > 0.0 {
+            let large = known.or_else(|| self.draw_large(len));
+            self.replica_mut(node, cell, epoch).large = large;
+            if large.is_some() {
+                return self.next_part(node, cell, epoch, 1);
+            }
+        }
+        self.upload_whole(node, cell, epoch);
+    }
+
+    /// The request that ends an upload, or all of a small one.
+    fn upload_whole(&mut self, node: usize, cell: &str, epoch: Epoch) {
         let req = StoreReq::Upload {
             cell: cell.to_string(),
             epoch,
-            content: replica.content.clone(),
+            content: self.replica_mut(node, cell, epoch).content.clone(),
         };
         self.store_call(node, req);
+    }
+
+    /// How long an upload can move.
+    pub(super) fn longest_upload_ms(&self) -> u64 {
+        match self.config.large_uploads > 0.0 {
+            true => MOST_PARTS * PART_MS,
+            false => 0,
+        }
+    }
+
+    fn draw_large(&mut self, len: u64) -> Option<Large> {
+        if !self.part_rng.chance(self.config.large_uploads) {
+            return None;
+        }
+        let parts = self.part_rng.range(2, MOST_PARTS);
+        let refused = self.part_rng.chance(0.3).then(|| {
+            let part = self.part_rng.range(1, parts);
+            let until = self.t + self.part_rng.range(5_000, 60_000);
+            // The fleet has to serve every cell some time after the end of the run.
+            (part, until.min(self.config.duration_ms))
+        });
+        Some(Large {
+            len,
+            parts,
+            refused,
+        })
+    }
+
+    fn next_part(&mut self, node: usize, cell: &str, epoch: Epoch, part: u64) {
+        let delay = self.part_rng.range(200, PART_MS);
+        let cell = cell.to_string();
+        self.work(
+            node,
+            delay,
+            Work::Replica(ReplicaWork::Part { cell, epoch, part }),
+        );
+    }
+
+    /// The bucket took a part, or refuses it, and then the upload begins again.
+    fn part(&mut self, node: usize, cell: String, epoch: Epoch, part: u64) {
+        let mono = self.mono(node);
+        let t = self.t;
+        let repeats = self.config.mutation == Some(Mutation::RepeatedPartMoves);
+        let key = (cell.clone(), epoch);
+        let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) else {
+            return;
+        };
+        // A stop has taken the upload over, or another one runs.
+        let Some(large) = replica.large.filter(|_| replica.uploading) else {
+            return;
+        };
+        if (large.refused).is_some_and(|(refused, until)| part == refused && t < until) {
+            self.stats.refused_parts += 1;
+            return self.upload_failed(node, cell, epoch);
+        }
+        replica.uploads.note(large.len, part, mono);
+        replica.truly_moved_ms = replica.uploads.at_ms();
+        replica.moved_ms = if repeats {
+            mono
+        } else {
+            replica.truly_moved_ms
+        };
+        if part < large.parts {
+            return self.next_part(node, &cell, epoch, part + 1);
+        }
+        self.upload_whole(node, &cell, epoch);
     }
 
     /// A bundle flush landed and was `credited`: the gate may count the
@@ -831,6 +958,7 @@ impl World {
             .get_mut(&(cell.clone(), epoch))
         {
             replica.uploading = false;
+            replica.large = None;
             replica.uploaded = replica.uploaded.max(len);
             let stopping = replica.stop.is_some();
             self.settle_proofs(node, &cell, epoch);

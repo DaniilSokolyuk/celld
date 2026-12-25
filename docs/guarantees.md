@@ -177,7 +177,14 @@ bucket has the whole of it. The followers get no later write of that object befo
 that, so they never hold one whose predecessor is missing. The price is that such a
 transaction fails while the bucket takes nothing. When the node knows that from an
 upload that failed, a transaction that fits into a sixteenth of its memory goes to the
-followers nevertheless.
+followers nevertheless. A node that wrote nothing since the outage began does not know
+it yet, so its first large transaction fails after ten seconds.
+
+A write waits for its proof while its transaction moves: while more of it is packed, or
+more of it is in the bucket than ever before. When it stands still for ten seconds
+(`CELLD_LTX_DURABILITY_TIMEOUT_SECS`), the write fails. A part that the bucket has to
+take again is no progress. A write whose turn has not come yet waits while the node
+proves other writes, for a minute at most.
 
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
