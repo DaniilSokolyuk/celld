@@ -33,7 +33,7 @@ const PROOF_BUDGET_MS: u64 = 10_000;
 const MOST_PARTS: u64 = 8;
 /// And each takes at most this long, so that one is longer than a budget, and shorter
 /// than the time in which the fleet has to serve a cell again.
-const PART_MS: u64 = 2_500;
+pub(super) const PART_MS: u64 = 2_500;
 /// How many credited bundle rows past the per-cell coverage queue a
 /// compaction round (`CELLD_LTX_COMPACTION_MIN_TXIDS`, 256 in production,
 /// scaled to the simulator's short histories).
@@ -851,6 +851,9 @@ impl World {
             return self.upload_failed(node, cell, epoch);
         }
         replica.uploads.note(large.len, part, mono);
+        if replica.uploads.at_ms() > replica.truly_moved_ms {
+            self.upload_moved_at = t;
+        }
         replica.truly_moved_ms = replica.uploads.at_ms();
         replica.moved_ms = if repeats {
             mono

@@ -1125,6 +1125,9 @@ pub struct Stats {
     /// longer than one budget because something moved.
     pub refused_parts: u64,
     pub long_proofs: u64,
+    /// How often the probe went on past its end: large uploads still moved, or a process
+    /// that slept past its lease was started again.
+    pub longer_probes: u64,
     /// Epochs holding objects that restores' chain walks passed over,
     /// because a paged epoch's marker named an older source.
     pub passed_by_source: u64,

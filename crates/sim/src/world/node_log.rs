@@ -947,7 +947,7 @@ impl World {
         if self.machines[node].leaving && !self.machines[node].retired {
             self.pod_gone(node);
         } else if !self.machines[node].retired {
-            self.schedule_restart(node);
+            self.schedule_restart(node, false);
         }
     }
 
