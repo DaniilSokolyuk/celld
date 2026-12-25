@@ -115,7 +115,7 @@ export class Room extends DurableObject {
       return new Response("the alarm ended");
     }
     if (params.has("hang")) await new Promise(() => setTimeout(() => {}, 1e6));
-    // One statement that no stop ends.
+    // One statement that does not end by itself.
     if (params.has("busy")) {
       this.sql.exec(`INSERT INTO kept WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL
         SELECT i + 1 FROM n WHERE i < 100000000000) SELECT count(*) FROM n`);
@@ -3895,8 +3895,8 @@ fn a_follower_that_was_replaced_is_no_loss_when_the_bucket_has_its_rows() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        let log = first.stop().await;
-        assert!(log.contains("shutdown_handoff_stalled"), "{log}");
+        // A stop would end the statement and close the log.
+        first.kill().await;
         third.assert_rows(0, "a").await;
         assert_eq!(store.count("%.loss.json"), 0);
     });
