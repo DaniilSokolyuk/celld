@@ -615,12 +615,22 @@ itself.
 `POST /shutdown?handoff=preserve` prepares a same-node restart that keeps
 the ownership records. It cancels cold activations and uploads each
 stopped database first. If an upload fails, the next process uses normal
-recovery. With `fleet` durability, use it only when no other node can take
-the cells over meanwhile: if the replacement renews the node lease as late
-as its expiry, a peer can already have claimed a cell, and the replacement
-then acknowledges writes to it that are lost. A stop with SIGTERM does not
-have this limit. The internal operator API is alpha and can change in any
-release, so keep operator tooling and celld releases together.
+recovery.
+
+With `fleet` durability this restart can lose acknowledged writes. The
+replacement opens its cells without a read of the ownership records. If a
+peer took a cell on the lease of the old process, the replacement does not
+know it, and its followers confirm writes that the new owner never sees.
+This goes on until it must prove a write through the bucket, not until a
+lease ends. A peer can take the cell when the replacement renews the lease
+late, and earlier when the clocks differ: in the simulator, with clocks 1 to
+1.6 seconds apart, the lease had up to 1.6 seconds left. Clocks that agree
+make this rarer; they do not rule it out. Stop the node with SIGTERM
+instead, or use `bucket` durability, where each acknowledgement reads the
+ownership record.
+
+The internal operator API is alpha and can change in any release, so keep
+operator tooling and celld releases together.
 
 ## Upgrade notes
 

@@ -523,8 +523,9 @@ When the expiry passes, the node fences itself: it stops each active cell and
 fails every incomplete request. It also fences at once when its lease record is
 gone or no longer matches what it published. The fence writes nothing; peers
 already read the lease as dead or replaced and acquire the cells through the
-ownership records. celld checks the published expiry on every routed request,
-so a request is safe even before the fence runs.
+ownership records. celld checks the expiry on every routed request, by its
+monotonic clock, so a request is safe even before the fence runs. The exception
+is a machine that was suspended ([How fresh a read is](#how-fresh-a-read-is)).
 
 An ingress checks a cached remote route against the observed lease deadline on
 each new request and rereads ownership at the deadline, even if the old owner
@@ -547,6 +548,43 @@ event for each store request against the node's own lease record, with an
 `outcome` of `found`, `missing`, `applied`, `rejected`, or `error`. An `error`
 carries the store failure in an `error` field; a `found` carries the record's
 `generation`. The target costs nothing at other filters.
+
+### How fresh a read is
+
+The owner answers a read that reveals no unproven write without a request to the
+bucket. The answer is as fresh as the belief of the node in its lease. In two
+cases another node already owns the cell, and the old owner still answers
+without the newest writes:
+
+- **The clocks differ.** The owner writes the expiry by its own clock, and a
+  peer compares it with its own. A peer whose clock is ahead by more than the
+  rest of the lease takes the cells of a healthy node. The rest is the whole
+  lifetime after a renewal and two thirds of it before the next one: 10 to 6.7
+  seconds by default, and less when a renewal is late.
+- **The machine was suspended.** The monotonic clock of the node did not count
+  that time. The next renewal, at most a third of the lifetime later, finds the
+  expiry passed, and the node fences itself.
+
+When the clocks differ, the end depends on the durability. With `fleet`, the
+takeover seals the log in the lease record of the old owner, so its next renewal
+fails and the node fences itself. With `bucket`, or when the node never had a
+follower, the lease holds no log, and nothing tells the owner. It renews the
+lease and answers reads of the cell until a write there needs a proof or the cell
+leaves memory. In the simulator this took up to 14 seconds with a lease of 5; a
+cell that is only read has no limit.
+
+Neither case loses an acknowledged write, because the old owner cannot complete
+a proof. An in-place restart with `fleet` durability can lose some
+([Shut down a node](README.md#shut-down-and-roll-out-a-node)).
+
+Synchronize the clocks of all nodes, and keep the difference far below two
+thirds of `CELLD_TTL_MS`. Where a stale answer does harm, let the handler prove
+the ownership before it answers:
+
+- With `bucket`, `await ctx.storage.sync()` reads the ownership record, also when
+  there is nothing new to upload. It costs one GET, and it rejects on an old owner.
+- With `fleet`, `sync()` without a new write proves nothing. Commit a write: the
+  followers of an old owner refuse it, and the request fails.
 
 ## Alarm discovery and the wake format
 
