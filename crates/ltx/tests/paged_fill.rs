@@ -12,7 +12,7 @@ use std::sync::Arc;
 use celld_ltx::client::file::FileReplicaClient;
 use celld_ltx::ltx::FileInfo;
 use celld_ltx::paged::{build_page_map, FileRangeReader, PageSource, RangeReader};
-use celld_ltx::paged_vfs::{self, Cut, Hydrator};
+use celld_ltx::paged_vfs::{self, Beside, Cut, Hydrator};
 use celld_ltx::{replica, Db, Error, ReplicaClient, TXID};
 use rusqlite::{Connection, OpenFlags};
 
@@ -235,4 +235,306 @@ async fn a_scan_is_not_disturbed_by_the_leaves_of_other_tables() {
     eprintln!("a scan of one table of three takes {one} reads, a join {both}");
     assert!(one < 100, "{one}");
     assert!(both < 200, "{both}");
+}
+
+/// A chain whose leaves lie one after another: rows of 3000 bytes with a chain of
+/// overflow pages every tenth, and an index.
+async fn scanned(root: &Path, rows: usize) -> FileReplicaClient {
+    let path = root.join("source");
+    let mut db = Db::open(&path).unwrap();
+    let app = Connection::open(&path).unwrap();
+    app.execute_batch(&format!(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k BLOB, b BLOB); CREATE INDEX tk ON t (k);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
+         INSERT INTO t SELECT i, randomblob(200), randomblob(iif(i % 10, 3000, 30000)) FROM n;"
+    ))
+    .unwrap();
+    db.sync().unwrap();
+    let client = FileReplicaClient::new(root.join("replica").to_str().unwrap());
+    for txid in 1..=db.pos().unwrap().txid.0 {
+        let bytes = db.read_ltx_file(0, TXID(txid), TXID(txid)).unwrap();
+        let written = client.write_ltx_file(0, TXID(txid), TXID(txid), &bytes);
+        written.await.unwrap();
+    }
+    client
+}
+
+/// The database of [`scanned`], paged in.
+struct Scanned {
+    root: tempfile::TempDir,
+    name: String,
+    path: std::path::PathBuf,
+    count: Arc<AtomicUsize>,
+    beside: Arc<Beside>,
+}
+
+impl Scanned {
+    async fn new(room: bool, memory: u64) -> Self {
+        Self::open(3_000, None, move || room, memory).await
+    }
+
+    /// `memory` is for what the disk does not take, and `room` tells whether it does.
+    async fn open(
+        rows: usize,
+        base: Option<&str>,
+        room: impl Fn() -> bool + Send + Sync + 'static,
+        memory: u64,
+    ) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let client = scanned(root.path(), rows).await;
+        let plan = replica::calc_restore_plan(&client, TXID(0)).await.unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let reads = Reads {
+            reader: FileRangeReader::new(root.path().join("replica").to_str().unwrap()),
+            count: count.clone(),
+            fails: |_| false,
+        };
+        let map = build_page_map(&client, &plan).await.unwrap();
+        let source = Arc::new(PageSource::new(map, Box::new(reads)));
+        let beside = Arc::new(Beside::new(memory, move |_| room()));
+        let name = paged_vfs::next_registration_name();
+        let path = root.path().join("cell");
+        let cut = Cut::beside(source, beside.clone());
+        paged_vfs::register_paged_vfs(&name, base, &path, cut).unwrap();
+        Self {
+            root,
+            name,
+            path,
+            count,
+            beside,
+        }
+    }
+
+    fn connect(&self) -> Connection {
+        let flags = OpenFlags::default();
+        Connection::open_with_flags_and_vfs(&self.path, flags, &*self.name).unwrap()
+    }
+
+    fn source(&self) -> Connection {
+        Connection::open(self.root.path().join("source")).unwrap()
+    }
+
+    /// The reads of the bucket that a scan takes. SQLite remembers pages, so it has a
+    /// connection of its own.
+    fn scan(&self) -> usize {
+        let before = self.count.load(Ordering::SeqCst);
+        assert_eq!(answer(&self.connect(), SCAN), answer(&self.source(), SCAN));
+        self.count.load(Ordering::SeqCst) - before
+    }
+
+    /// What the file takes, without its holes.
+    fn on_disk(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(&self.path).unwrap().blocks() * 512
+    }
+}
+
+impl Drop for Scanned {
+    fn drop(&mut self) {
+        paged_vfs::unregister_paged_vfs(&self.name).unwrap();
+        assert_eq!(self.beside.bytes(), 0, "a closed database keeps no memory");
+    }
+}
+
+fn answer(db: &Connection, sql: &str) -> i64 {
+    db.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+/// Every byte of the table, so a page of zeros or of another place shows.
+const SCAN: &str = "SELECT sum(unicode(hex(substr(b, -9))) + length(k) + length(b)) FROM t";
+
+#[tokio::test]
+async fn a_disk_without_room_gets_no_pages_of_a_scan() {
+    let roomy = Scanned::new(true, 16 << 20).await;
+    let with_room = [roomy.scan(), roomy.scan()];
+    assert_eq!(roomy.beside.bytes(), 0);
+    let tight = Scanned::new(false, 16 << 20).await;
+    let without = [tight.scan(), tight.scan(), tight.scan()];
+    eprintln!("reads of a scan and the next: with room {with_room:?}, without {without:?}");
+    assert_eq!(with_room[1], 0);
+    assert!(roomy.on_disk() > 15_000_000, "{}", roomy.on_disk());
+    assert_eq!(tight.on_disk(), 0);
+    // Each scan costs what the first one does with room.
+    let most = with_room[0] + with_room[0] / 10;
+    assert!(without.iter().all(|reads| *reads <= most), "{without:?}");
+    // At rest the memory comes back.
+    assert!((8 << 20..=16 << 20).contains(&tight.beside.bytes()));
+    tight.beside.rest();
+    assert!(tight.beside.bytes() > 0);
+    tight.beside.rest();
+    assert_eq!(tight.beside.bytes(), 0);
+    // All of it fits into the memory.
+    let large = Scanned::new(false, 64 << 20).await;
+    assert!(large.scan() > 0);
+    assert_eq!(large.scan(), 0);
+    // Without the memory the pages go to the disk.
+    let off = Scanned::new(false, 0).await;
+    assert!(off.scan() > 0 && off.scan() == 0);
+    assert!(off.on_disk() > 15_000_000);
+}
+
+#[tokio::test]
+async fn the_room_of_the_disk_comes_and_goes_in_a_scan() {
+    let asked = AtomicUsize::new(0);
+    let room = move || asked.fetch_add(1, Ordering::SeqCst).is_multiple_of(3);
+    let paged = Scanned::open(3_000, None, room, 16 << 20).await;
+    paged.scan();
+    paged.scan();
+    let mut fill = Hydrator::open(&paged.name, &paged.path).unwrap();
+    assert!(fill.step(u32::MAX).unwrap().complete());
+    assert_eq!(paged.scan(), 0);
+    drop(fill);
+    let room = Arc::new(AtomicUsize::new(0));
+    let now = room.clone();
+    let paged = Scanned::open(300, None, move || now.load(Ordering::SeqCst) > 0, 16 << 20).await;
+    paged.scan();
+    assert!(paged.beside.bytes() > 0);
+    room.store(1, Ordering::SeqCst);
+    paged.beside.rest();
+    assert_eq!(paged.beside.bytes(), 0);
+}
+
+type Row = (i64, Vec<u8>, Vec<u8>);
+
+fn rows(db: &Connection) -> Vec<Row> {
+    let mut rows = db.prepare_cached("SELECT * FROM t ORDER BY id").unwrap();
+    let row = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+    let rows = rows.query_map([], row).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// A page in memory is of the cut, so what the database writes is newer. A plain database
+/// goes the same way beside the paged one.
+#[tokio::test]
+async fn a_write_wins_over_a_page_in_memory() {
+    let set = |of: &str, value: &str| {
+        format!(
+            "UPDATE t SET b = CAST('{value}' || id || printf('%.2990c', '-') AS BLOB) WHERE {of}"
+        )
+    };
+    // The same pages again and again, and others beside them.
+    let changes = [
+        set("id % 7 = 0", "one"),
+        format!("BEGIN; {}; ROLLBACK", set("id % 3 = 0", "undone")),
+        format!("BEGIN; {}; COMMIT", set("id % 7 = 0", "two")),
+        format!(
+            "SAVEPOINT s; {}; ROLLBACK TO s; RELEASE s",
+            set("id % 7 = 1", "undone")
+        ),
+        "DELETE FROM t WHERE id % 5 = 0".into(),
+        "INSERT INTO t SELECT id + 10000, k, b FROM t WHERE id % 11 = 0".into(),
+        "DELETE FROM t WHERE id BETWEEN 100 AND 400".into(),
+        "VACUUM".into(),
+        "INSERT INTO t SELECT id + 20000, k, b FROM t".into(),
+        set("id % 2 = 0", "three"),
+    ];
+    for (memory, restart) in [(1 << 20, false), (64 << 20, false), (64 << 20, true)] {
+        let paged = Scanned::open(600, None, || false, memory).await;
+        let (db, source) = (paged.connect(), paged.source());
+        let other = paged.connect();
+        for db in [&db, &source, &other] {
+            db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            // SQLite asks for each page.
+            db.pragma_update(None, "cache_size", 2).unwrap();
+        }
+        for change in &changes {
+            // Another connection keeps what it saw at first, over the change and the
+            // checkpoint, which cannot go to the end then.
+            other.execute_batch("BEGIN").unwrap();
+            let before = rows(&other);
+            assert_eq!(before, rows(&source), "before {change}");
+            for db in [&db, &source] {
+                db.execute_batch(change).unwrap();
+            }
+            assert_eq!(rows(&db), rows(&source), "{change}");
+            let checkpoint = |db: &Connection, mode| {
+                let sql = format!("PRAGMA wal_checkpoint({mode})");
+                db.query_row(&sql, [], |_| Ok(())).unwrap();
+            };
+            checkpoint(&db, "PASSIVE");
+            assert_eq!(rows(&other), before, "the snapshot over {change}");
+            other.execute_batch("COMMIT").unwrap();
+            assert_eq!(rows(&other), rows(&source), "after {change}");
+            checkpoint(&db, if restart { "RESTART" } else { "TRUNCATE" });
+            assert_eq!(rows(&db), rows(&source), "after the checkpoint of {change}");
+            let check = "PRAGMA integrity_check";
+            let check = db.query_row(check, [], |row| row.get::<_, String>(0));
+            assert_eq!(check.unwrap(), "ok", "{change}");
+        }
+    }
+}
+
+/// The disk seems to have room, and has none when the page comes.
+#[tokio::test]
+async fn a_read_goes_on_when_the_disk_is_full() {
+    full::register();
+    let paged = Scanned::open(3_000, Some(full::NAME), || true, 16 << 20).await;
+    assert!(paged.scan() > 0);
+    // Nothing may stay in memory.
+    let off = Scanned::open(30, Some(full::NAME), || true, 0).await;
+    assert!(off.scan() > 0);
+    full::NOW.store(false, Ordering::SeqCst);
+    paged.beside.rest();
+    assert!(paged.scan() > 0, "a page that was not written counts");
+    assert_eq!(paged.scan(), 0);
+}
+
+/// A VFS whose writes fail as those on a full disk do.
+mod full {
+    use rusqlite::ffi;
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    pub const NAME: &str = "full-disk";
+    pub static NOW: AtomicBool = AtomicBool::new(true);
+    static METHODS: OnceLock<(ffi::sqlite3_io_methods, ffi::sqlite3_io_methods)> = OnceLock::new();
+
+    unsafe fn base() -> *mut ffi::sqlite3_vfs {
+        ffi::sqlite3_vfs_find(std::ptr::null())
+    }
+
+    pub fn register() {
+        // SAFETY: the VFS lives as long as the process, and is the default one but for a name
+        // and for `open`.
+        unsafe {
+            let mut vfs = *base();
+            vfs.zName = c"full-disk".as_ptr();
+            vfs.pNext = std::ptr::null_mut();
+            vfs.xOpen = Some(open);
+            ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0);
+        }
+    }
+
+    unsafe extern "C" fn open(
+        _: *mut ffi::sqlite3_vfs,
+        name: *const c_char,
+        file: *mut ffi::sqlite3_file,
+        flags: c_int,
+        out: *mut c_int,
+    ) -> c_int {
+        let rc = ((*base()).xOpen.unwrap())(base(), name, file, flags, out);
+        if rc == ffi::SQLITE_OK && flags & ffi::SQLITE_OPEN_MAIN_DB != 0 {
+            let (_, full) = METHODS.get_or_init(|| {
+                let real = *(*file).pMethods;
+                let mut full = real;
+                full.xWrite = Some(write);
+                (real, full)
+            });
+            (*file).pMethods = full;
+        }
+        rc
+    }
+
+    unsafe extern "C" fn write(
+        file: *mut ffi::sqlite3_file,
+        bytes: *const c_void,
+        amount: c_int,
+        offset: ffi::sqlite3_int64,
+    ) -> c_int {
+        match NOW.load(Ordering::SeqCst) {
+            true => ffi::SQLITE_FULL,
+            false => (METHODS.get().unwrap().0.xWrite.unwrap())(file, bytes, amount, offset),
+        }
+    }
 }

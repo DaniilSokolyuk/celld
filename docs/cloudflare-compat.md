@@ -164,6 +164,14 @@ The `tail` and `email` handlers are unavailable.
 - An alarm within the next hour keeps the object in memory, because its next start costs
   requests to the bucket. `CELLD_ALARM_RESIDENT_MS=0` lets it sleep, as on Cloudflare.
 
+### [Storage limits of a Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/)
+
+- On Cloudflare a write fails with `SQLITE_FULL` when the object has 10 GB. celld has no
+  such limit. There a write fails when the disk of the node is full, and so do the writes
+  of its other objects.
+- Reads go on in both. A database that is larger than the disk, or came to a node without
+  room for it, is read from the bucket, each time again.
+
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
 - An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the

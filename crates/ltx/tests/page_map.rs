@@ -157,7 +157,7 @@ async fn the_map_of_a_large_database_is_small() {
     let some = (1..=PAGES).step_by(997);
     for page in edges.into_iter().chain(past).chain(some) {
         *place.lock().unwrap() = None;
-        let read = source.read_run_blocking(page, &|_| true);
+        let read = source.read_run_blocking(page, &|_| true, true);
         let place = place.lock().unwrap().take();
         match plan.model.get(&page) {
             // The read begins with the page, and can go on with those behind it.
@@ -225,7 +225,7 @@ async fn the_pages_are_those_of_a_whole_restore() {
 
     let mut next = 1;
     while next <= source.commit() {
-        let run = source.read_run_blocking(next, &|_| true).unwrap();
+        let run = source.read_run_blocking(next, &|_| true, true).unwrap();
         assert_eq!(run.first().map(|(number, _)| *number), Some(next));
         // The pages of an interior page can come along, in any order.
         for (number, data) in run {
@@ -239,7 +239,7 @@ async fn the_pages_are_those_of_a_whole_restore() {
     assert_eq!(whole.len(), 40_050 * PAGE);
     for past in [40_051, 60_100] {
         assert!(source
-            .read_run_blocking(past, &|_| true)
+            .read_run_blocking(past, &|_| true, true)
             .unwrap()
             .is_empty());
     }

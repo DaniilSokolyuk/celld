@@ -24,6 +24,8 @@
 //! - The cut ends where the database was ever truncated. The pages above are
 //!   of the past: a database that grows again writes them itself, and no fault
 //!   that is under way, run or background fill brings the old ones back.
+//! - A disk without room to spare gets no page of a fault. SQLite reads it from
+//!   memory ([`Beside`]), and only as long as the file lacks it.
 //! - A registration serves one file, the cell's database; any other main
 //!   database opened by its name is a plain file, so no second sparse view
 //!   can mark the cell's hydration set for bytes the cell never received.
@@ -34,9 +36,9 @@
 //!   nothing new through an unregistered VFS.
 
 use crate::ltx::lock_pgno;
-use crate::paged::{PageSource, FILL_PART_DECODED_BYTES};
+use crate::paged::{PageSource, FAULT_BYTES, FILL_PART_DECODED_BYTES};
 use rusqlite::ffi;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
@@ -52,11 +54,13 @@ pub trait PageReader: Send + Sync {
     /// has no such page.
     fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>>;
     /// [`Self::read_run`], for a reader that fetches more than the run ahead. `lacks`
-    /// says which pages the local file does not have.
+    /// says which pages the local file does not have, and `stay` whether it gets those
+    /// that come.
     fn read_ahead(
         &self,
         pgno: u32,
         _lacks: &dyn Fn(u32) -> bool,
+        _stay: bool,
     ) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
         self.read_run(pgno)
     }
@@ -94,14 +98,15 @@ impl PageReader for PageSource {
         PageSource::commit(self)
     }
     fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
-        self.read_run_blocking(pgno, &|_| true)
+        self.read_run_blocking(pgno, &|_| true, true)
     }
     fn read_ahead(
         &self,
         pgno: u32,
         lacks: &dyn Fn(u32) -> bool,
+        stay: bool,
     ) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
-        self.read_run_blocking(pgno, lacks)
+        self.read_run_blocking(pgno, lacks, stay)
     }
     fn by_object(&self) -> Vec<u32> {
         PageSource::by_object(self)
@@ -117,6 +122,129 @@ impl PageReader for PageSource {
     }
     fn memory_bytes(&self) -> u64 {
         PageSource::memory_bytes(self)
+    }
+}
+
+/// Where the pages of faults stay when the disk has no room to spare for them. All paged
+/// databases of a node share it. Like this a scan of a database that is larger than the
+/// disk still finds the neighbours that came along with a page.
+pub struct Beside {
+    /// Whether the disk can take so many bytes.
+    has_room: Box<dyn Fn(u64) -> bool + Send + Sync>,
+    /// The memory for the pages. What one fault brought stays in any case. 0 gives every
+    /// page to the disk that it takes, and keeps none.
+    memory: u64,
+    next_cut: std::sync::atomic::AtomicU64,
+    /// Whether a request was here since the last [`Self::rest`].
+    used: std::sync::atomic::AtomicBool,
+    pages: Mutex<PagesInMemory>,
+}
+
+#[derive(Default)]
+struct PagesInMemory {
+    /// By the cut and the page.
+    pages: HashMap<(u64, u32), Vec<u8>>,
+    /// The oldest first.
+    order: VecDeque<(u64, u32)>,
+    bytes: u64,
+}
+
+impl Beside {
+    pub fn new(memory: u64, has_room: impl Fn(u64) -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            has_room: Box::new(has_room),
+            memory,
+            next_cut: Default::default(),
+            used: Default::default(),
+            pages: Default::default(),
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.memory == 0 || (self.has_room)(FAULT_BYTES)
+    }
+
+    /// Give the memory back when the disk has room again, or when no request was here since
+    /// the last call. The node calls this again and again.
+    pub fn rest(&self) {
+        let used = self.used.swap(false, Ordering::Relaxed);
+        if self.bytes() > 0 && (!used || self.has_room()) {
+            *self.pages.lock().unwrap() = Default::default();
+        }
+    }
+
+    /// The bytes of the pages in memory.
+    pub fn bytes(&self) -> u64 {
+        self.pages.lock().unwrap().bytes
+    }
+}
+
+impl PagesInMemory {
+    fn keep(&mut self, cut: u64, pages: Vec<(u32, Vec<u8>)>, most: u64) {
+        let came: u64 = pages.iter().map(|(_, page)| page.len() as u64).sum();
+        while self.bytes + came > most {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.bytes -= self
+                .pages
+                .remove(&oldest)
+                .map_or(0, |page| page.len() as u64);
+        }
+        for (pgno, page) in pages {
+            let bytes = page.len() as u64;
+            if self.pages.insert((cut, pgno), page).is_none() {
+                self.order.push_back((cut, pgno));
+                self.bytes += bytes;
+            }
+        }
+    }
+
+    fn forget(&mut self, cut: u64) {
+        self.order.retain(|(of, _)| *of != cut);
+        self.pages.retain(|(of, _), _| *of != cut);
+        self.bytes = self.pages.values().map(|page| page.len() as u64).sum();
+    }
+}
+
+/// The part of one cut in [`Beside`].
+#[derive(Clone)]
+struct OfCut {
+    beside: Arc<Beside>,
+    cut: u64,
+}
+
+impl OfCut {
+    fn new(beside: Arc<Beside>) -> Self {
+        let cut = beside.next_cut.fetch_add(1, Ordering::Relaxed);
+        Self { beside, cut }
+    }
+
+    fn has(&self, pgno: u32) -> bool {
+        let pages = self.beside.pages.lock().unwrap();
+        pages.pages.contains_key(&(self.cut, pgno))
+    }
+
+    /// Copies what the page has from `at` on into `out`. False if it is not here.
+    fn read(&self, pgno: u32, at: usize, out: &mut [u8]) -> bool {
+        let pages = self.beside.pages.lock().unwrap();
+        let page = pages.pages.get(&(self.cut, pgno));
+        let bytes = page.and_then(|page| page.get(at..at + out.len()));
+        self.beside.used.store(true, Ordering::Relaxed);
+        bytes.map(|bytes| out.copy_from_slice(bytes)).is_some()
+    }
+
+    fn keep(&self, pages: Vec<(u32, Vec<u8>)>) {
+        if self.beside.memory == 0 {
+            return;
+        }
+        self.beside.used.store(true, Ordering::Relaxed);
+        let mut held = self.beside.pages.lock().unwrap();
+        held.keep(self.cut, pages, self.beside.memory);
+    }
+
+    fn forget(&self) {
+        self.beside.pages.lock().unwrap().forget(self.cut);
     }
 }
 
@@ -196,6 +324,7 @@ struct VfsAppData {
     /// One registration serves one database, so registration scope is
     /// database scope.
     hydrated: Arc<Mutex<Hydrated>>,
+    beside: OfCut,
 }
 
 /// Our `sqlite3_file` subclass: SQLite reads `methods` (first field); the rest is
@@ -214,6 +343,7 @@ struct FileState {
     reader: Option<Arc<dyn PageReader>>,
     /// The registration's shared hydration set (see [`VfsAppData::hydrated`]).
     hydrated: Arc<Mutex<Hydrated>>,
+    beside: OfCut,
     page_size: u32,
 }
 
@@ -253,56 +383,112 @@ unsafe fn x_read_inner(
     let state = &*(*paged).state;
     if let Some(reader) = &state.reader {
         let ps = state.page_size.max(1) as i64;
-        let first = (ofst / ps) as u32 + 1;
-        let last = ((ofst + amt as i64 - 1) / ps) as u32 + 1;
-        for pgno in first..=last {
-            if !state.hydrated.lock().unwrap().lacks(pgno) {
-                continue;
-            }
-            // The fetch runs without the lock, so a fault by one connection
-            // never stalls another's read of a hydrated page, and a
-            // background hydration step never stalls a foreground fault.
-            // Two faults of one run both fetch; the loser writes nothing.
-            let lacks = |pgno| state.hydrated.lock().unwrap().lacks(pgno);
-            let run = match reader.read_ahead(pgno, &lacks) {
-                Ok(run) => run,
-                // The fill can complete while this fetch is in flight, and
-                // then the owner's epoch GC may delete the objects the fetch
-                // reads. The page is in the local file by then; read it there
-                // instead of failing the query.
-                Err(_) if !state.hydrated.lock().unwrap().lacks(pgno) => continue,
-                Err(error) => {
-                    // SQLite tells the request no more than "disk I/O error".
-                    let app = &*((*state.vfs).pAppData as *mut VfsAppData);
-                    tracing::warn!(
-                        event = "paged_read_failed",
-                        database = %app.path.to_string_lossy(),
-                        pgno,
-                        %error,
-                        "a page of a paged database could not be read from the bucket"
-                    );
-                    return ffi::SQLITE_IOERR_READ;
-                }
-            };
-            let mut hydrated = state.hydrated.lock().unwrap();
-            if !hydrated.lacks(pgno) {
-                continue;
-            }
-            // Absent in the cut, inside its commit. The map is broken — a plan
-            // starts with a snapshot, and a snapshot carries every page — and
-            // zeros would go out as data (a 2 GB opener two thirds holes,
-            // fleet 2026-09-02): fail the read instead.
-            if run.is_empty() {
-                return ffi::SQLITE_IOERR_READ;
-            }
-            let rc = land(file, &mut hydrated, run);
-            if rc != ffi::SQLITE_OK {
+        let pgno = (ofst / ps) as u32 + 1;
+        let end = i64::from(pgno) * ps;
+        if ofst + i64::from(amt) > end {
+            // SQLite reads within a page. Any other caller gets page by page.
+            let head = (end - ofst) as c_int;
+            let rc = x_read_inner(file, buf, head, ofst);
+            if rc != ffi::SQLITE_OK && rc != ffi::SQLITE_IOERR_SHORT_READ {
                 return rc;
             }
+            let rest = buf.cast::<u8>().add(head as usize).cast();
+            return x_read_inner(file, rest, amt - head, end);
+        }
+        let out = std::slice::from_raw_parts_mut(buf.cast::<u8>(), amt as usize);
+        match bring(file, state, &**reader, pgno, (ofst % ps) as usize, out) {
+            Ok(Brought::InFile) => {}
+            Ok(Brought::InMemory) => return ffi::SQLITE_OK,
+            Err(rc) => return rc,
         }
     }
     let read = (*base_methods(file)).xRead.unwrap();
     read((*paged).base, buf, amt, ofst)
+}
+
+enum Brought {
+    /// The local file has the page.
+    InFile,
+    /// The disk has no room for it, and `out` has what was asked for.
+    InMemory,
+}
+
+/// Bring page `pgno` of the cut, unless the local file has a newer one. `out` is for
+/// what the page has from `at` on.
+unsafe fn bring(
+    file: *mut ffi::sqlite3_file,
+    state: &FileState,
+    reader: &dyn PageReader,
+    pgno: u32,
+    at: usize,
+    out: &mut [u8],
+) -> Result<Brought, c_int> {
+    {
+        // A page that a checkpoint has written, or that the database has cut off, is not
+        // lacking. So what is in memory of it is never read, and the lock is held over both.
+        let hydrated = state.hydrated.lock().unwrap();
+        if !hydrated.lacks(pgno) {
+            return Ok(Brought::InFile);
+        }
+        if state.beside.read(pgno, at, out) {
+            return Ok(Brought::InMemory);
+        }
+    }
+    // The fetch runs without the lock, so a fault by one connection
+    // never stalls another's read of a hydrated page, and a
+    // background hydration step never stalls a foreground fault.
+    // Two faults of one run both fetch; the loser writes nothing.
+    let lacks = |pgno| state.hydrated.lock().unwrap().lacks(pgno) && !state.beside.has(pgno);
+    let room = state.beside.beside.has_room();
+    let run = match reader.read_ahead(pgno, &lacks, room) {
+        Ok(run) => run,
+        // The fill can complete while this fetch is in flight, and
+        // then the owner's epoch GC may delete the objects the fetch
+        // reads. The page is in the local file by then; read it there
+        // instead of failing the query.
+        Err(_) if !state.hydrated.lock().unwrap().lacks(pgno) => return Ok(Brought::InFile),
+        Err(error) => {
+            // SQLite tells the request no more than "disk I/O error".
+            let app = &*((*state.vfs).pAppData as *mut VfsAppData);
+            tracing::warn!(
+                event = "paged_read_failed",
+                database = %app.path.to_string_lossy(),
+                pgno,
+                %error,
+                "a page of a paged database could not be read from the bucket"
+            );
+            return Err(ffi::SQLITE_IOERR_READ);
+        }
+    };
+    let mut hydrated = state.hydrated.lock().unwrap();
+    if !hydrated.lacks(pgno) {
+        return Ok(Brought::InFile);
+    }
+    // Absent in the cut, inside its commit. The map is broken — a plan
+    // starts with a snapshot, and a snapshot carries every page — and
+    // zeros would go out as data (a 2 GB opener two thirds holes,
+    // fleet 2026-09-02): fail the read instead.
+    let first = run
+        .first()
+        .and_then(|(_, page)| page.get(at..at + out.len()));
+    let Some(first) = first else {
+        return Err(ffi::SQLITE_IOERR_READ);
+    };
+    if room {
+        match land(file, &mut hydrated, &run) {
+            ffi::SQLITE_OK => return Ok(Brought::InFile),
+            // The disk filled up meanwhile. The read does not need it.
+            ffi::SQLITE_FULL => {}
+            rc => return Err(rc),
+        }
+        if !hydrated.lacks(pgno) {
+            return Ok(Brought::InFile);
+        }
+    }
+    out.copy_from_slice(first);
+    drop(hydrated);
+    state.beside.keep(run);
+    Ok(Brought::InMemory)
 }
 
 /// Writes pages of the cut into the local file, except a page that already holds
@@ -311,11 +497,12 @@ unsafe fn x_read_inner(
 unsafe fn land(
     file: *mut ffi::sqlite3_file,
     hydrated: &mut Hydrated,
-    pages: Vec<(u32, Vec<u8>)>,
+    pages: &[(u32, Vec<u8>)],
 ) -> c_int {
     let paged = file as *mut PagedFile;
     let write = (*base_methods(file)).xWrite.unwrap();
     for (pgno, page) in pages {
+        let pgno = *pgno;
         if !hydrated.lacks(pgno) {
             continue;
         }
@@ -516,6 +703,7 @@ unsafe extern "C" fn x_open(
         vfs,
         reader,
         hydrated: app.hydrated.clone(),
+        beside: app.beside.clone(),
         page_size,
     }));
     app.users.fetch_add(1, Ordering::AcqRel);
@@ -632,6 +820,7 @@ pub fn next_registration_name() -> String {
 pub struct Cut {
     reader: Arc<dyn PageReader>,
     hydrated: Arc<Mutex<Hydrated>>,
+    beside: OfCut,
 }
 
 impl std::fmt::Debug for Cut {
@@ -641,12 +830,19 @@ impl std::fmt::Debug for Cut {
 }
 
 impl Cut {
-    /// A cut of which the file has nothing yet.
+    /// A cut of which the file has nothing yet. Its pages go to the file as long as the
+    /// disk takes them.
     pub fn new(reader: Arc<dyn PageReader>) -> Self {
+        Self::beside(reader, Arc::new(Beside::new(0, |_| true)))
+    }
+
+    /// A cut whose pages stay in `beside` when the disk has no room to spare.
+    pub fn beside(reader: Arc<dyn PageReader>, beside: Arc<Beside>) -> Self {
         let hydrated = Hydrated::new(reader.commit(), reader.page_size());
         Self {
             reader,
             hydrated: Arc::new(Mutex::new(hydrated)),
+            beside: OfCut::new(beside),
         }
     }
 
@@ -699,6 +895,7 @@ pub fn register_paged_vfs(
             path,
             reader: cut.reader,
             hydrated: cut.hydrated,
+            beside: cut.beside,
             users: std::sync::atomic::AtomicUsize::new(1),
         }));
         let vfs = Box::into_raw(Box::new(ffi::sqlite3_vfs {
@@ -765,6 +962,7 @@ impl VfsAppData {
         Cut {
             reader: self.reader.clone(),
             hydrated: self.hydrated.clone(),
+            beside: self.beside.clone(),
         }
     }
 
@@ -903,7 +1101,7 @@ impl Hydrator {
                     let mut hydrated = app.hydrated.lock().unwrap();
                     let had = hydrated.count;
                     // SAFETY: `file` is the live main file of this connection.
-                    let rc = unsafe { land(file, &mut hydrated, part) };
+                    let rc = unsafe { land(file, &mut hydrated, &part) };
                     self.landed +=
                         u64::from(hydrated.count - had) * u64::from(app.reader.page_size());
                     match rc {
@@ -958,6 +1156,7 @@ pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<Option<Cut>> {
         // A new user comes only through the name, under this lock.
         let app = registration.app();
         cut = (app.users.load(Ordering::Acquire) == 1).then(|| app.cut());
+        app.beside.forget();
         // SAFETY: SQLite forgets the pointer before this use of it ends.
         unsafe { ffi::sqlite3_vfs_unregister(registration.0) };
     }

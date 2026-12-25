@@ -83,6 +83,11 @@ impl Replication {
         self.ltx.keep_disk_free()
     }
 
+    /// Call this about once in a second. See [`LtxRepl::rest_paged_memory`].
+    pub fn rest_paged_memory(&self) {
+        self.ltx.rest_paged_memory();
+    }
+
     pub async fn close_for_reload(
         &self,
         cell: &str,

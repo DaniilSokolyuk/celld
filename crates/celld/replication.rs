@@ -9,7 +9,8 @@ use crate::node_log::scratch::Space;
 use celld_ltx::paged_vfs::Cut;
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 /// The first retry delay for a cell-release operation.
@@ -256,12 +257,38 @@ pub(crate) struct PreservedCache {
     /// `None` until the first adoption or while a failed mutation requires a
     /// rescan.
     since_resync: Option<u32>,
+    pub(crate) disk: Arc<Disk>,
+}
+
+/// The disk of the cells, for those who ask without the lock of the cache.
+pub(crate) struct Disk {
     /// The directory of the snapshots.
     watch: PathBuf,
     /// What the clones and the step of a fill that run now still may write.
-    claimed: u64,
-    /// How full the disk is. A test has a disk of its own.
-    pub(crate) disk: DiskOf,
+    claimed: AtomicU64,
+    /// How full it is. A test has a disk of its own.
+    space: RwLock<SpaceOf>,
+}
+
+impl Disk {
+    /// The bytes that are free beside what is claimed. Without an answer of the disk the
+    /// write finds out itself.
+    pub(crate) fn free(&self) -> u64 {
+        let free = self.space().map_or(u64::MAX, |space| space.free);
+        free.saturating_sub(self.claimed.load(Ordering::SeqCst))
+    }
+
+    fn space(&self) -> std::io::Result<Space> {
+        (self.space.read().unwrap())(&self.watch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_space(
+        &self,
+        space: impl Fn(&std::path::Path) -> std::io::Result<Space> + Send + Sync + 'static,
+    ) {
+        *self.space.write().unwrap() = Box::new(space);
+    }
 }
 
 /// The cache leaves an eighth of the disk free. By default a kubelet deletes images from
@@ -272,14 +299,13 @@ fn reserve(total: u64) -> u64 {
 
 /// Room on the disk that a clone or a step of a fill has until this is dropped.
 pub(crate) struct Room {
-    cache: Arc<Mutex<PreservedCache>>,
+    disk: Arc<Disk>,
     bytes: u64,
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
-        let mut cache = self.cache.lock().expect("preserved cache poisoned");
-        cache.claimed -= self.bytes;
+        self.disk.claimed.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 
@@ -291,7 +317,7 @@ impl Drop for Room {
 /// re-read periodically. At the 60 s prune period this is hourly.
 const RESYNC_EVERY: u32 = 60;
 
-type DiskOf = Box<dyn Fn(&std::path::Path) -> std::io::Result<Space> + Send>;
+type SpaceOf = Box<dyn Fn(&std::path::Path) -> std::io::Result<Space> + Send + Sync>;
 
 struct Left {
     /// The time and the length of the file.
@@ -322,30 +348,30 @@ impl PreservedCache {
             bytes: 0,
             parts_memory,
             since_resync: None,
-            watch,
-            claimed: 0,
-            disk: Box::new(crate::node_log::scratch::space),
+            disk: Arc::new(Disk {
+                watch,
+                claimed: AtomicU64::new(0),
+                space: RwLock::new(Box::new(crate::node_log::scratch::space)),
+            }),
         }
     }
 
-    fn claim_room(&mut self, cache: &Arc<Mutex<Self>>, bytes: u64) -> Room {
-        self.claimed += bytes;
+    fn claim_room(&mut self, bytes: u64) -> Room {
+        self.disk.claimed.fetch_add(bytes, Ordering::SeqCst);
         Room {
-            cache: cache.clone(),
+            disk: self.disk.clone(),
             bytes,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn claimed(&self) -> u64 {
-        self.claimed
+        self.disk.claimed.load(Ordering::SeqCst)
     }
 
-    /// Whether the disk has `bytes` free beside what the clones claim. Without an answer
-    /// of the disk the write finds out itself.
+    /// Whether the disk has `bytes` free beside what is claimed, or how many it lacks.
     fn has_room(&self, bytes: u64) -> Result<(), u64> {
-        let free = (self.disk)(&self.watch).map_or(u64::MAX, |disk| disk.free);
-        match bytes.saturating_sub(free.saturating_sub(self.claimed)) {
+        match bytes.saturating_sub(self.disk.free()) {
             0 => Ok(()),
             short => Err(short),
         }
@@ -374,7 +400,7 @@ impl PreservedCache {
     /// Delete what was used longest ago when the disk is nearly full, whoever fills it.
     /// Returns how many files went.
     pub(crate) fn keep_disk_free(&mut self) -> std::io::Result<usize> {
-        let Ok(disk) = (self.disk)(&self.watch) else {
+        let Ok(disk) = self.disk.space() else {
             return Ok(0);
         };
         let short = reserve(disk.total).saturating_sub(disk.free);
@@ -398,7 +424,7 @@ impl PreservedCache {
     pub(crate) fn claim_free(cache: &Arc<Mutex<Self>>, bytes: u64, spare: u64) -> Option<Room> {
         let mut held = cache.lock().expect("preserved cache poisoned");
         let fits = held.has_room(bytes.saturating_add(spare)).is_ok();
-        fits.then(|| held.claim_room(cache, bytes))
+        fits.then(|| held.claim_room(bytes))
     }
 
     /// Room for a clone of `bytes` that leaves `spare` free, if the disk has it or the
@@ -416,7 +442,7 @@ impl PreservedCache {
         let make_room = move || {
             let mut held = cache.lock().expect("preserved cache poisoned");
             Ok(match held.make_room(need)? {
-                true => Some(held.claim_room(&cache, bytes)),
+                true => Some(held.claim_room(bytes)),
                 false => None,
             })
         };
@@ -700,7 +726,7 @@ impl PreservedCache {
     /// candidates -- the live databases, their WALs, their shared-memory
     /// indexes and the meta directories are skipped on their names.
     fn adopt(&mut self) -> std::io::Result<()> {
-        let watch = self.watch.clone();
+        let watch = self.disk.watch.clone();
         let watch = watch.as_path();
         let mut entries = std::collections::BTreeMap::new();
         let mut bytes = 0_u64;

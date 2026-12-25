@@ -1583,14 +1583,19 @@ fn a_part_counts_and_gives_way_with_the_bytes_that_it_has() {
             assert_eq!(node.ltx.prune_local_cache(real).unwrap(), (1, 0, real));
             assert!(part.exists() && end());
             if full_disk {
-                node.ltx.preserved.lock().unwrap().disk = Box::new(|_| {
+                node.ltx.preserved.lock().unwrap().disk.set_space(|_| {
                     Ok(crate::node_log::scratch::Space {
                         free: 0,
                         total: 1 << 30,
                     })
                 });
                 assert_eq!(node.ltx.keep_disk_free().unwrap(), 1);
-                node.ltx.preserved.lock().unwrap().disk = Box::new(crate::node_log::scratch::space);
+                node.ltx
+                    .preserved
+                    .lock()
+                    .unwrap()
+                    .disk
+                    .set_space(crate::node_log::scratch::space);
             } else {
                 assert_eq!(node.ltx.prune_local_cache(real - 1).unwrap(), (0, 1, 0));
             }

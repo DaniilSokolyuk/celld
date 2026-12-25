@@ -435,6 +435,9 @@ pub struct Prefetch {
 const SCAN_AHEAD_FIRST_BYTES: u64 = 256 * 1024;
 const SCAN_AHEAD_BYTES: u64 = 1024 * 1024;
 
+/// What one fault brings at most: a run, and what a scan fetches ahead of it.
+pub(crate) const FAULT_BYTES: u64 = READAHEAD_BYTES + SCAN_AHEAD_BYTES;
+
 /// Concurrent range reads while fetching ahead. The client keeps as many connections
 /// open: a new one costs more time than the read, and most of the CPU.
 pub(crate) const PREFETCH_WORKERS: usize = 16;
@@ -511,9 +514,12 @@ struct Parent {
 }
 
 impl Scan {
-    /// The page came, and names its children if it is an interior one.
-    fn came(&mut self, pgno: u32, page: &[u8]) {
-        self.parent_of.remove(&pgno);
+    /// The page came, and names its children if it is an interior one. One that does not
+    /// stay in the file will be asked for again.
+    fn came(&mut self, pgno: u32, page: &[u8], stays: bool) {
+        if stays {
+            self.parent_of.remove(&pgno);
+        }
         let children = prefetch_plan(pgno, page).children;
         if children.is_empty() || self.parents.contains_key(&pgno) {
             return;
@@ -544,10 +550,13 @@ impl Scan {
         let Some(at) = children.iter().position(|child| *child == pgno) else {
             return Some(Vec::new());
         };
+        // A child behind the last one begins another walk: pages that did not stay in the
+        // file come again.
+        let last = parent.last.filter(|last| *last < at);
         // A child that the file has does not fault, so the way leads over it.
-        let from = parent.last.map_or(0, |last| last + 1);
-        let next = from <= at && !children[from..at].iter().any(|child| lacks(*child));
-        let before = match parent.last {
+        let from = last.map_or(0, |last| last + 1);
+        let next = !children[from..at].iter().any(|child| lacks(*child));
+        let before = match last {
             Some(_) => Some(parent.ahead),
             None => self.goes_on,
         };
@@ -618,11 +627,13 @@ impl PageSource {
     /// then what the faulted page's structure says comes next
     /// ([`prefetch_plan`]), concurrently: every page returned is hydrated by
     /// the VFS, so a scan or a big-row read pays one round-trip per level.
-    /// `lacks` says which pages the local file does not have.
+    /// `lacks` says which pages the local file does not have, and `stay` whether it gets
+    /// those that come.
     pub fn read_run_blocking(
         &self,
         pgno: u32,
         lacks: &dyn Fn(u32) -> bool,
+        stay: bool,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
         self.faults
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -654,7 +665,7 @@ impl PageSource {
         }
         let mut scan = self.scan.lock().unwrap();
         for (p, page) in &run {
-            scan.came(*p, page);
+            scan.came(*p, page, stay);
         }
         Ok(run)
     }
@@ -697,7 +708,7 @@ impl PageSource {
     /// page.
     pub fn read_page_blocking(&self, pgno: u32) -> Result<Option<Vec<u8>>> {
         Ok(self
-            .read_run_blocking(pgno, &|_| true)?
+            .read_run_blocking(pgno, &|_| true, true)?
             .into_iter()
             .next()
             .map(|(_, page)| page))

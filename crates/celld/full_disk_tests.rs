@@ -12,7 +12,7 @@ const MIB: u64 = 1 << 20;
 /// A disk of `total` bytes, of which others use `others` and the files of the node the
 /// rest.
 fn on_a_disk(ltx: &LtxRepl, total: u64, others: u64) {
-    ltx.preserved.lock().unwrap().disk = Box::new(move |watch| {
+    ltx.preserved.lock().unwrap().disk.set_space(move |watch| {
         let free = total.saturating_sub(others + bytes_below(watch));
         Ok(Space { free, total })
     });
@@ -246,6 +246,7 @@ fn copies_give_way_to_a_recovery() {
 fn the_fill_of_a_paged_cell_leaves_room_for_writes() {
     run(async {
         let first = Node::start_with_mib(40).await;
+        let whole = first.image();
         first.evict().await;
         let directory = tempfile::tempdir().unwrap();
         let watch = directory.path().join("node");
@@ -253,7 +254,7 @@ fn the_fill_of_a_paged_cell_leaves_room_for_writes() {
         // A step of the fill needs up to 12 of the 24 MiB to spare.
         let disk = CLONE_LEAVES_FREE + 24 * MIB;
         let cell = watch.clone();
-        ltx.preserved.lock().unwrap().disk = Box::new(move |_| {
+        ltx.preserved.lock().unwrap().disk.set_space(move |_| {
             let free = disk.saturating_sub(allocated_below(&cell));
             Ok(Space { free, total: disk })
         });
@@ -264,11 +265,82 @@ fn the_fill_of_a_paged_cell_leaves_room_for_writes() {
         assert!((4..=24).contains(&used), "the node uses {used} MiB");
         assert!(!hydration().complete());
         assert_eq!(ltx.preserved.lock().unwrap().claimed(), 0);
+        let image = || {
+            let (path, flags) = (ltx.db_path(CELL, 2), rusqlite::OpenFlags::default());
+            read_image(&rusqlite::Connection::open_with_flags_and_vfs(path, flags, &*vfs).unwrap())
+        };
+        assert_eq!(image(), whole);
+        assert!(ltx.beside.bytes() > 0);
         on_a_disk(&ltx, 1024 * MIB, 0);
         let started = std::time::Instant::now();
         while !hydration().complete() {
             assert!(started.elapsed().as_secs() < 30, "the fill does not go on");
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ltx.rest_paged_memory();
+        assert_eq!(ltx.beside.bytes(), 0);
+        assert_eq!(image(), whole);
+    });
+}
+
+/// A request reads more of a paged cell than the disk has room for. The room for writes stays.
+#[test]
+fn a_scan_of_a_paged_cell_leaves_room_for_writes() {
+    run(async {
+        let first = Node::start_with_mib(40).await;
+        let image = first.image();
+        first.evict().await;
+        let directory = tempfile::tempdir().unwrap();
+        let watch = directory.path().join("node");
+        let ltx = Arc::new(start_paged(&watch, first.store.clone(), "0"));
+        let disk = CLONE_LEAVES_FREE + 10 * MIB;
+        let cell = watch.clone();
+        let space = move |_: &Path| {
+            let free = disk.saturating_sub(allocated_below(&cell));
+            Ok(Space { free, total: disk })
+        };
+        ltx.preserved.lock().unwrap().disk.set_space(space);
+        let vfs = open(&ltx, CELL).await.unwrap().vfs;
+        assert!(vfs.is_some());
+        let store = first.store.clone();
+        let mut node = Node {
+            directory,
+            store,
+            ltx,
+            cell: CELL.into(),
+            epoch: 2,
+            vfs,
+        };
+        for _ in 0..2 {
+            assert_eq!(node.image(), image);
+            let used = allocated_below(&watch) / MIB;
+            assert!((4..=11).contains(&used), "the node uses {used} MiB");
+        }
+        // Writes beside pages in memory, then a sleep, and a sleep without its copy.
+        for (value, copy) in [(4, true), (5, false)] {
+            node.write(value..=value);
+            node.sql("UPDATE base SET written = written + 1, fill = randomblob(3000) WHERE id = 7");
+            let image = node.image();
+            assert_eq!(image.values.last(), Some(&value));
+            assert!(node.ltx.beside.bytes() > 0);
+            match copy {
+                true => node.sleep().await,
+                false => node.evict().await,
+            };
+            assert_eq!(node.ltx.beside.bytes(), 0);
+            node.wake().await;
+            assert!(node.vfs.is_some());
+            assert_eq!(node.image(), image);
+        }
+        let image = node.image();
+        node.evict().await;
+        for paged in [true, false] {
+            let mut next = node.elsewhere(paged);
+            next.epoch = node.epoch;
+            next.wake_as(true).await;
+            assert_eq!(next.image(), image, "the next owner, paged: {paged}");
+            next.evict().await;
+            node.epoch = next.epoch;
         }
     });
 }
