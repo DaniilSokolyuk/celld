@@ -274,6 +274,11 @@ Differences from Cloudflare:
   table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
   too many statements inside each other and was undone`. The error is celld's own. In a
   transaction of a Durable Object the object then starts again. The same holds in D1.
+- `meta.changes` of a D1 statement on its own that writes to an FTS5 table is higher: 7 for
+  one inserted row, and 3 in workerd. FTS5 writes a part of its index at the commit. workerd
+  reads the counter before the commit. In celld such a statement commits before it ends, and
+  a transaction around each write only for this number would cost every write. In a `batch()`
+  the number is the one of workerd.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
