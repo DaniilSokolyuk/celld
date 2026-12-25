@@ -1359,20 +1359,15 @@ impl RuntimeManager {
         // Building an isolate compiles the script, so it runs on a blocking
         // thread: the pool builds before taking its lock, but the caller is a
         // tokio worker either way.
-        let placed = {
+        let place = || {
             let isolates = isolates.clone();
-            tokio::task::spawn_blocking(move || isolates.place_cell())
-                .await
-                .context("cell placement panicked")?
-        };
-        let residency = match placed {
-            Ok(residency) => residency,
-            Err(error) => {
-                startup_timing.emit("error", "worker_load");
-                return Err(error);
+            async {
+                tokio::task::spawn_blocking(move || isolates.place_cell())
+                    .await
+                    .context("cell placement panicked")
             }
         };
-        let placed_in = residency.slot().heap_id();
+        let mut placed = place().await?;
 
         // Everything the cell needs that the isolate must do: open its
         // SQLite — which the isolate owns, not the caller — and restore its
@@ -1399,25 +1394,37 @@ impl RuntimeManager {
             Some(replication) => replication.ltx().reopens_unproven(&cell, epoch).await,
             None => false,
         };
-        let adopted = residency
-            .adopt(
-                &cell,
-                CellStorage {
-                    path: path_text(&db_path),
-                    epoch,
-                    replicated_wake: self.wake.is_some(),
-                    vfs: paged_vfs.as_deref(),
-                    unproven,
-                    commits: (self.replication.as_ref())
-                        .and_then(|replication| replication.ltx().commit_signal(&cell, epoch)),
-                },
-            )
-            .await;
-        let (residency, alarm) = match adopted {
-            Ok(adopted) => adopted,
-            Err(error) => {
-                startup_timing.emit("error", "storage_open");
-                return Err(error);
+        // A turn can become long after the placement, which cannot see that. Then the
+        // cell is placed once more, and waits for what it gets.
+        let mut wait = false;
+        let (residency, alarm, placed_in) = loop {
+            let residency = match placed {
+                Ok(residency) => residency,
+                Err(error) => {
+                    startup_timing.emit("error", "worker_load");
+                    return Err(error);
+                }
+            };
+            let placed_in = residency.slot().heap_id();
+            let storage = CellStorage {
+                path: path_text(&db_path),
+                epoch,
+                replicated_wake: self.wake.is_some(),
+                vfs: paged_vfs.as_deref(),
+                unproven,
+                commits: (self.replication.as_ref())
+                    .and_then(|replication| replication.ltx().commit_signal(&cell, epoch)),
+            };
+            match residency.adopt(&cell, storage, wait).await {
+                Ok(Some((residency, alarm))) => break (residency, alarm, placed_in),
+                Ok(None) => {
+                    wait = true;
+                    placed = place().await?;
+                }
+                Err(error) => {
+                    startup_timing.emit("error", "storage_open");
+                    return Err(error);
+                }
             }
         };
         let startup_us = startup_timing.emit("ready", "");

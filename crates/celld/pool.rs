@@ -738,29 +738,36 @@ impl Residency {
     /// Open a reserved cell's storage and return its residency with its alarm snapshot.
     /// Collection follows the last completed adoption, because reservation
     /// order can differ from the order in which activation futures resume.
+    ///
+    /// Without `wait`, a long turn of another cell gives `None`: nothing has run, and
+    /// the place is free again.
     pub(crate) async fn adopt(
         mut self,
         cell: &str,
         storage: js::CellStorage<'_>,
-    ) -> Result<(Self, celld_logic::wake::AlarmSnapshot)> {
+        wait: bool,
+    ) -> Result<Option<(Self, celld_logic::wake::AlarmSnapshot)>> {
         anyhow::ensure!(!self.adopted, "cell residency already adopted");
         let slot = self.slot.clone();
-        let alarm = slot
-            .turn(|worker| -> Result<celld_logic::wake::AlarmSnapshot> {
-                let alarm = worker.own_cell(cell, Some(storage))?;
-                // There is no await between adoption and accounting. Cancellation
-                // before this turn drops only the reservation; afterward the
-                // residency owns both counters, including on an error unwind.
-                self.adopted = true;
-                let adopted = slot.adopted_cells.fetch_add(1, Ordering::Relaxed) + 1;
-                debug_assert!(adopted <= self.max_cells);
-                if adopted == self.max_cells {
-                    worker.settle_heap();
-                }
-                Ok(alarm)
-            })
-            .await?;
-        Ok((self, alarm))
+        let start = |worker: &mut js::Worker| -> Result<celld_logic::wake::AlarmSnapshot> {
+            let alarm = worker.own_cell(cell, Some(storage))?;
+            // There is no await between adoption and accounting. Cancellation
+            // before this turn drops only the reservation; afterward the
+            // residency owns both counters, including on an error unwind.
+            self.adopted = true;
+            let adopted = slot.adopted_cells.fetch_add(1, Ordering::Relaxed) + 1;
+            debug_assert!(adopted <= self.max_cells);
+            if adopted == self.max_cells {
+                worker.settle_heap();
+            }
+            Ok(alarm)
+        };
+        let alarm = match wait {
+            true => Some(slot.turn_cell(cell, start).await),
+            false => slot.turn_unless_busy(cell, start).await,
+        }
+        .transpose()?;
+        Ok(alarm.map(|alarm| (self, alarm)))
     }
 }
 
@@ -978,9 +985,19 @@ impl Pool {
     /// shape: one call against one snapshot. It cannot refuse — by the time
     /// a cell needs a realm, ownership has already agreed the node serves
     /// it, so `celld_logic::isolate::place_cell` always answers.
+    ///
+    /// An isolate in a long turn is passed over as one with a crowded heap is. A cell
+    /// that starts there waits for the end of a statement that can take minutes, and its
+    /// callers give up after 15 seconds. So the node has one more isolate for a time.
     pub fn place_cell(&self) -> Result<Residency> {
         let _maintenance = self.maintenance.write().expect("pool poisoned");
-        let placement = celld_logic::isolate::place_cell(&self.load());
+        let mut load = self.load();
+        for (isolate, slot) in
+            (load.isolates.iter_mut()).zip(&*self.slots.read().expect("pool poisoned"))
+        {
+            isolate.heap_crowded |= slot.in_long_turn();
+        }
+        let placement = celld_logic::isolate::place_cell(&load);
         // Cell isolates have no arbitrary total cap. The resident-cell and
         // RSS limits bound node memory before placement. The lock keeps this
         // reservation exact and prevents maintenance from retiring the slot.
