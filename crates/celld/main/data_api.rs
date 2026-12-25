@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use celld::data_api::{self as data, export, import, sql, Snapshot};
 use celld::js::RequestBody;
-use futures_util::TryStreamExt as _;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use subtle::ConstantTimeEq as _;
 
@@ -154,7 +153,9 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     let Some(api) = API.get() else {
         return response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}");
     };
-    let given = request.headers().get(AUTHORIZATION);
+    let (request, body) = request.into_parts();
+    let mut body = Caller::new(body, UNREAD_BYTES);
+    let given = request.headers.get(AUTHORIZATION);
     let given = given.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
     let known = given.is_some_and(|given| {
         let token = api.token.read().unwrap();
@@ -164,7 +165,8 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
         let error = "a valid token is required";
         return refuse(StatusCode::UNAUTHORIZED, State::NotRun, error);
     }
-    let uri = request.uri().clone();
+    body.unread = u64::MAX;
+    let (uri, method) = (request.uri, request.method);
     let path = uri.path().strip_prefix("/data/").unwrap_or("");
     let (cell, action) = path.split_once('/').unwrap_or((path, ""));
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {
@@ -173,14 +175,19 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     if !["", "export", "import", "sql"].contains(&action) {
         return refuse(StatusCode::NOT_FOUND, State::NotRun, "no such action");
     }
-    let loads = action == "import" && request.method() == hyper::Method::POST;
-    if action == "sql" && request.method() != hyper::Method::POST {
+    let loads = action == "import" && method == hyper::Method::POST;
+    if action == "sql" && method != hyper::Method::POST {
         let error = "SQL comes in the body of a POST";
         return refuse(StatusCode::METHOD_NOT_ALLOWED, State::NotRun, error);
     }
-    if request.method() != hyper::Method::GET && !loads && action != "sql" {
+    if method != hyper::Method::GET && !loads && action != "sql" {
         let error = "method not allowed";
         return refuse(StatusCode::METHOD_NOT_ALLOWED, State::NotRun, error);
+    }
+    // Before the route, which creates a cell.
+    if loads && !cell.starts_with("__D1Database:") {
+        let error = "only a D1 database takes an import";
+        return refuse(StatusCode::BAD_REQUEST, State::NotRun, error);
     }
     // A new database can begin with an import, so there its caller can ask for the cell.
     let creates = loads && matches!(import_options(&uri), Ok((_, true)));
@@ -189,7 +196,7 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
         false => exists(api, &app, cell).await,
     };
     match exists {
-        Ok(true) => match Upload::of(request) {
+        Ok(true) => match Upload::of(&method, body) {
             Ok(upload) => dispatch(&app, cell, &uri, &upload).await,
             Err(error) => refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
         },
@@ -217,15 +224,11 @@ async fn exists(api: &Api, app: &AppHandle, cell: &str) -> anyhow::Result<bool> 
 struct Upload(Option<u64>);
 
 impl Upload {
-    fn of(request: Request<Incoming>) -> Result<Self, String> {
-        if request.method() != hyper::Method::POST {
+    fn of(method: &hyper::Method, body: Caller) -> Result<Self, String> {
+        if method != hyper::Method::POST {
             return Ok(Self(None));
         }
-        let chunks = http_body_util::BodyStream::new(request.into_body())
-            .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
-            .map_ok(|data| data.to_vec())
-            .map_err(|error| error.to_string());
-        celld::js::register_body_stream(Box::pin(chunks)).map(|stream| Self(Some(stream)))
+        celld::js::register_body_stream(Box::pin(body)).map(|stream| Self(Some(stream)))
     }
 
     fn body(&self) -> RequestBody {
@@ -241,6 +244,89 @@ impl Drop for Upload {
         if let Some(stream) = self.0 {
             let _ = celld::js::take_body_stream(stream);
         }
+    }
+}
+
+/// What is read of a body after the answer to a caller without a token.
+const UNREAD_BYTES: u64 = 64 << 20;
+
+/// The body as the caller sends it. An answer can be there before the end of the body, and
+/// a connection that closes then can take the answer with it. So what nobody has read is
+/// read when this is dropped, and thrown away.
+struct Caller {
+    body: Option<Incoming>,
+    /// The most bytes of that.
+    unread: u64,
+}
+
+impl Caller {
+    fn new(body: Incoming, unread: u64) -> Self {
+        let body = Some(body);
+        Self { body, unread }
+    }
+}
+
+impl futures_util::Stream for Caller {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        loop {
+            let Some(body) = &mut self.body else {
+                return std::task::Poll::Ready(None);
+            };
+            let frame = hyper::body::Body::poll_frame(std::pin::Pin::new(body), context);
+            match std::task::ready!(frame) {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return std::task::Poll::Ready(Some(Ok(data.to_vec())));
+                    }
+                }
+                Some(Err(error)) => {
+                    self.body = None;
+                    return std::task::Poll::Ready(Some(Err(error.to_string())));
+                }
+                None => self.body = None,
+            }
+        }
+    }
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        let rest = self
+            .body
+            .take()
+            .filter(|body| !hyper::body::Body::is_end_stream(body));
+        let (Some(mut rest), Ok(tasks)) = (rest, tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let mut left = self.unread;
+        tasks.spawn(async move {
+            let read = async {
+                while let Ok(Some(Ok(frame))) =
+                    tokio::time::timeout(import_idle(), rest.frame()).await
+                {
+                    left =
+                        left.saturating_sub(frame.data_ref().map_or(0, |data| data.len() as u64));
+                    if left == 0 {
+                        return;
+                    }
+                }
+            };
+            let longest = import::longest().unwrap_or(Duration::from_secs(3600));
+            let stops = async {
+                while !celld::statement_limit::stops() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            celld::asyncrt::select! {
+                _ = tokio::time::timeout(longest, read) => {}
+                () = stops => {}
+            }
+        });
     }
 }
 
@@ -335,8 +421,9 @@ pub(crate) async fn from_peer(
     request: Request<Incoming>,
     capacity_handoff: bool,
 ) -> HttpReply {
-    let uri = request.uri().clone();
-    let upload = match Upload::of(request) {
+    let (request, body) = request.into_parts();
+    let uri = request.uri;
+    let upload = match Upload::of(&request.method, Caller::new(body, u64::MAX)) {
         Ok(upload) => upload,
         Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
     };
@@ -485,16 +572,30 @@ async fn import_state(app: &AppHandle, cell: &str, id: &str) -> HttpReply {
         // The snapshot waits until what it shows is durable.
         let snapshot = Snapshot::take(runtime, cell, epoch).await?;
         let asked = id.to_owned();
-        snapshot.read(move |db| import::done(db, &asked)).await
+        snapshot
+            .read(move |db| Ok((import::done(db, &asked)?, import::has_forgotten(db)?)))
+            .await
     };
     let body = match known.await {
-        Ok(Some(loaded)) => done_line(id, &loaded),
-        Ok(None) => match import::failure(cell, id) {
-            Some(error) => serde_json::json!({"id": id, "state": "failed", "error": error}),
-            None => serde_json::json!({
+        Ok((Some(loaded), _)) => done_line(id, &loaded),
+        Ok((None, forgotten)) => match (import::failure(cell, id), forgotten) {
+            (Some(error), _) => serde_json::json!({"id": id, "state": "failed", "error": error}),
+            // It can still be on its way here, so it has not failed.
+            (None, false) => serde_json::json!({
                 "id": id,
-                "state": "failed",
-                "error": "nothing of this import is in the database",
+                "state": "unknown",
+                "in_database": false,
+                "error": "nothing of this import is in the database. The file can be sent \
+                          again with the same id",
+            }),
+            (None, true) => serde_json::json!({
+                "id": id,
+                "state": "unknown",
+                "error": format!(
+                    "this is none of the last {} imports that the database remembers. Look \
+                     whether its rows are there before you send the file again",
+                    import::KEPT
+                ),
             }),
         },
         Err(error) => {
@@ -519,10 +620,6 @@ async fn run_import(
     id: String,
     stream: u64,
 ) -> HttpReply {
-    if !cell.starts_with("__D1Database:") {
-        let error = "only a D1 database takes an import";
-        return refuse(StatusCode::BAD_REQUEST, State::NotRun, error);
-    }
     let Some(runtime) = app.runtime.clone() else {
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -715,7 +812,7 @@ async fn run_sql(
             Err(error) => return not_run(error),
         },
         true => {
-            let kept = match data::keep(runtime, cell, epoch, statements).await {
+            let kept = match data::keep(runtime, cell, epoch, statements, options.timeout_ms).await {
                 Ok(kept) => kept,
                 Err(error) => return not_run(error),
             };
