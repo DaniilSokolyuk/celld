@@ -225,11 +225,11 @@ impl WsAccount {
     }
 
     /// Wait until a limit ended the socket and its peer had the time to take the
-    /// frame on its way and the close. A large frame gets none: its memory is
+    /// frame on its way and the close. A frame above 1 MiB gets none: its memory is
     /// what the limit is about.
     pub async fn abandoned(&self) {
         self.ended.cancelled().await;
-        if self.held.lock().unwrap().cut <= 1 << 20 {
+        if self.held.lock().unwrap().cut <= (1 << 20) + FRAME_BYTES {
             asyncrt::sleep(std::time::Duration::from_secs(5)).await;
         }
     }
