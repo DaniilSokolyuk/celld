@@ -119,7 +119,7 @@ export default {
         case "/source-fails":
           return new Response(await send("/sink", source(2, () => { throw new RangeError("mine"); }, 50)));
         case "/not-bytes":
-          return new Response(await send("/sink", source(1, (c) => c.enqueue("text"), 50)));
+          return new Response(await send("/sink", source(1, (c) => c.enqueue(7), 50)));
         case "/redirect":
           return new Response(await send("/redirect", source(1)));
         case "/redirect-303":
