@@ -46,7 +46,8 @@ pub(crate) struct WalPages {
     pub(crate) salts: (u32, u32),
     chain: WalChain,
     frame_size: usize,
-    /// The length of the file when the scan began. It read nothing past it.
+    /// Where the scan had to end: the length of the file when it began, or `end` of
+    /// [`WalPages::scan`]. It read nothing past it.
     pub(crate) file_len: u64,
     pub(crate) read_bytes: u64,
     /// The largest read.
@@ -59,9 +60,13 @@ impl WalPages {
     /// starts a WAL over, so the end is the first frame that does not continue the
     /// checksums, and the reads grow from one frame to a window: a small commit in
     /// front of a long old tail reads about twice its own size.
+    ///
+    /// No frame past `end` counts. The file can have valid ones there, with a commit
+    /// mark, that SQLite does not know: see [`crate::wal::WalIndex`].
     pub(crate) fn scan(
         file: &mut HostFile,
         resume: Option<(i64, u32, u32)>,
+        end: Option<u64>,
     ) -> io::Result<std::result::Result<Self, WalError>> {
         let file_len = file.file_len()?;
         if file_len < WAL_HEADER_SIZE as u64 {
@@ -91,6 +96,7 @@ impl WalPages {
             cursor = offset as u64;
         }
         let salts = chain.salts();
+        let file_len = end.map_or(file_len, |end| end.min(file_len));
 
         let mut found = Self {
             frames: HashMap::new(),
@@ -109,7 +115,7 @@ impl WalPages {
         let most = (WINDOW / frame_size).max(1) as u64;
         let mut wanted = 1;
         'wal: loop {
-            let left = (file_len - cursor) / frame_size as u64;
+            let left = file_len.saturating_sub(cursor) / frame_size as u64;
             let count = left.min(wanted);
             if count == 0 {
                 break;

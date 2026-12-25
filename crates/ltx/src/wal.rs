@@ -668,3 +668,51 @@ impl WalChain {
 fn be_u32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
+
+/// What the wal-index, the shared memory of SQLite, says of the WAL.
+///
+/// A commit is one when its number is here. SQLite writes the frames into the file
+/// first, and when it cannot note them, for example because the disk has no room for a
+/// larger index, the commit has failed. Its frames stay in the file, valid and with
+/// their commit mark, until the next transaction writes over them with the same salts.
+/// Litestream asks with `PRAGMA wal_checkpoint(NOOP)` (litestream@bcd69ae), which SQLite
+/// refuses to a connection with an open transaction, and in a checkpoint both of ours
+/// have one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WalIndex {
+    /// The number of the last committed frame.
+    pub(crate) frames: u32,
+    /// The salts of the WAL that has them.
+    pub(crate) salts: (u32, u32),
+}
+
+/// `WALINDEX_PGSZ`, the size in which SQLite maps the index.
+pub(crate) const WAL_INDEX_REGION: usize = 32 * 1024;
+/// `sizeof(WalIndexHdr)`. Two copies of it begin the index, so that a reader without a
+/// lock can tell when one is being written.
+const INDEX_HEADER: usize = 48;
+
+impl WalIndex {
+    /// Read the index at `region`. `None` when its two headers differ, or it is empty.
+    ///
+    /// # Safety
+    /// `region` is the first region of a wal-index, mapped for the whole call.
+    pub(crate) unsafe fn read(region: *const u8) -> Option<Self> {
+        let word = |copy: usize, index: usize| {
+            // SAFETY: the caller maps the region, whose headers are aligned words. Other
+            // connections write them meanwhile, so the read is atomic.
+            let word = unsafe { region.add(copy * INDEX_HEADER + index * 4) };
+            unsafe { std::sync::atomic::AtomicU32::from_ptr(word.cast_mut().cast()) }
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        // SQLite writes the second copy first, and reads the first one first.
+        let first: [u32; INDEX_HEADER / 4] = std::array::from_fn(|index| word(0, index));
+        let same = (0..first.len()).all(|index| word(1, index) == first[index]);
+        let initialized = first[3].to_ne_bytes()[0] != 0;
+        // The salts have the bytes of the WAL header, and the rest those of the machine.
+        (same && initialized).then(|| Self {
+            frames: first[4],
+            salts: (u32::from_be(first[8]), u32::from_be(first[9])),
+        })
+    }
+}

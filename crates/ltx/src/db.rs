@@ -49,7 +49,7 @@
 use crate::capture::{decode, foreign_salts, write_atomic, WalPages};
 use crate::error::{new_ltx_error, Error, Result};
 use crate::ltx::{self, lock_pgno, Crc64};
-use crate::wal::{WalError, WalReader};
+use crate::wal::{WalError, WalIndex, WalReader, WAL_INDEX_REGION};
 use crate::{
     ltx_file_path, ltx_level_dir, Pos, CHECKPOINT_MODE_PASSIVE, CHECKPOINT_MODE_RESTART,
     CHECKPOINT_MODE_TRUNCATE, META_DIR_SUFFIX, TXID, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
@@ -1453,6 +1453,11 @@ impl Db {
     /// One attempt of [`Self::sync_inner`]. `None` when the WAL changed under it.
     fn capture(&mut self, info: &mut SyncInfo) -> Result<Option<bool>> {
         let phase = crate::host::telemetry_us();
+        if info.snapshotting {
+            // An image needs every frame that is not in the database yet, also those
+            // before the end of the last capture (litestream@6620cc3).
+            info.offset = WAL_HEADER_SIZE as i64;
+        }
         // A capture that starts at the WAL header reads a logical WAL with no
         // backfilled prefix: the first sync, a restart, or a boundary image.
         // The checkpoint trigger counts from the backfilled boundary, so it
@@ -1488,7 +1493,9 @@ impl Db {
         ));
         #[cfg(test)]
         capture_tests::before_the_first_pass(self);
-        let mut scanned = self.with_wal_file(|file| WalPages::scan(file, resume))?;
+        let Some(scanned) = self.scan_wal(resume, info.snapshotting)? else {
+            return Ok(None);
+        };
         let started_over = match &scanned {
             Ok(wal) => resume.is_none() && wal.salts != (info.salt1, info.salt2),
             Err(error) => matches!(error, WalError::PrevFrameMismatch),
@@ -1499,11 +1506,6 @@ impl Db {
             // all that is missing. Litestream reads on from the header here
             // (db.go:1565-1581), and a copy without those commits is damaged.
             return Ok(None);
-        }
-        if resume.is_some() && scanned.is_err() && started_over {
-            info.offset = WAL_HEADER_SIZE as i64;
-            self.last_sync_timing.wal_read_kind = 3;
-            scanned = self.with_wal_file(|file| WalPages::scan(file, None))?;
         }
         let wal = scanned.map_err(Error::from)?;
         self.last_sync_timing.wal_read_us = crate::host::telemetry_us().saturating_sub(phase);
@@ -1662,6 +1664,104 @@ impl Db {
         Ok(Some(true))
     }
 
+    /// Scan the WAL up to the last commit that SQLite knows ([`WalIndex`]). `None` when
+    /// what is there does not go on from `resume`, and the capture is no `image`.
+    #[allow(clippy::type_complexity)]
+    fn scan_wal(
+        &mut self,
+        resume: Option<(i64, u32, u32)>,
+        image: bool,
+    ) -> Result<Option<std::result::Result<WalPages, WalError>>> {
+        let frame_size = u64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as u64;
+        let end_of = |frames: u32| WAL_HEADER_SIZE as u64 + u64::from(frames) * frame_size;
+        let mut attempt = 0;
+        loop {
+            // First the index: a commit that comes after it waits for the next capture.
+            let index = self.wal_index()?;
+            let end = index.map(|index| end_of(index.frames));
+            if let (Some((from, salt1, salt2)), Some(index)) = (resume, index) {
+                if index.salts == (salt1, salt2) && from as u64 > end_of(index.frames) {
+                    // The last capture has more than SQLite has.
+                    return Ok(None);
+                }
+            }
+            let scanned = self.with_wal_file(|file| WalPages::scan(file, resume, end))?;
+            let other = match (&scanned, index) {
+                (Ok(wal), Some(index)) => wal.salts != index.salts,
+                _ => false,
+            };
+            if !other {
+                return Ok(Some(scanned));
+            }
+            // A writer starts the WAL over: it changes the index first, and the header of
+            // the file in the same call. When that write failed, the two stay apart until
+            // the next one, and the database file has everything.
+            attempt += 1;
+            if attempt < 10 {
+                std::thread::sleep(Duration::from_millis(1));
+            } else if image {
+                let nothing = Some(WAL_HEADER_SIZE as u64);
+                let scanned = self.with_wal_file(|file| WalPages::scan(file, None, nothing))?;
+                return Ok(Some(scanned));
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// The main database file of `conn`.
+    fn main_file(&self) -> Result<*mut ffi::sqlite3_file> {
+        let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+        // SAFETY: `conn` is open, and FILE_POINTER hands out the main file,
+        // which lives as long as the connection.
+        let rc = unsafe {
+            ffi::sqlite3_file_control(
+                self.conn.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_FILE_POINTER,
+                (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+            )
+        };
+        if rc != ffi::SQLITE_OK || file.is_null() {
+            return Err(std::io::Error::other("no main database file").into());
+        }
+        Ok(file)
+    }
+
+    /// The end of the WAL as SQLite knows it. `None` when the VFS has no shared memory.
+    ///
+    /// It comes from the mapping that `conn` has already. The `-shm` file itself must
+    /// not be opened: closing it would drop the locks that this process has on it.
+    fn wal_index(&self) -> Result<Option<WalIndex>> {
+        let file = self.main_file()?;
+        // SAFETY: `file` is the live main file.
+        let methods = unsafe { &*(*file).pMethods };
+        let Some(map) = methods.xShmMap.filter(|_| methods.iVersion >= 2) else {
+            return Ok(None);
+        };
+        let mut region: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: as above. SQLite asks for the region in the same way, with the same
+        // size, and keeps it mapped as long as a connection has the WAL open.
+        let rc = unsafe { map(file, 0, WAL_INDEX_REGION as c_int, 0, &mut region) };
+        if rc != ffi::SQLITE_OK {
+            return Err(sql_err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(rc),
+                Some("map the wal-index".to_string()),
+            )));
+        }
+        if region.is_null() {
+            return Ok(None);
+        }
+        for _ in 0..100 {
+            // SAFETY: the region is mapped, see above.
+            if let Some(index) = unsafe { WalIndex::read(region.cast()) } {
+                return Ok(Some(index));
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        Err(std::io::Error::other("the wal-index does not come to rest").into())
+    }
+
     /// Encodes `pgnos`, which ascend, one after the other: the newest version of each
     /// page, from the WAL or from the database. Returns the post-apply checksum, which
     /// a file without [`ltx::HEADER_FLAG_NO_CHECKSUM`] has, or `None` when the WAL is
@@ -1712,20 +1812,7 @@ impl Db {
     /// epoch restored a database whose integrity_check named every overflow
     /// chain (fleet, 2026-09-02). The VFS faults the page in instead.
     fn read_db_page(&self, pgno: u32) -> Result<Vec<u8>> {
-        let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
-        // SAFETY: `conn` is open, and FILE_POINTER hands out the main file,
-        // which lives as long as the connection.
-        let rc = unsafe {
-            ffi::sqlite3_file_control(
-                self.conn.handle(),
-                c"main".as_ptr(),
-                ffi::SQLITE_FCNTL_FILE_POINTER,
-                (&mut file as *mut *mut ffi::sqlite3_file).cast(),
-            )
-        };
-        if rc != ffi::SQLITE_OK || file.is_null() {
-            return Err(std::io::Error::other("no main database file").into());
-        }
+        let file = self.main_file()?;
         let n = self.page_size as usize;
         let mut page = vec![0u8; n];
         let offset = i64::from(pgno - 1) * i64::from(self.page_size);
@@ -2089,8 +2176,11 @@ impl Db {
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
 
+        let scanned = self.scan_wal(None, true)?;
+        let wal = scanned
+            .expect("an image has no other way")
+            .map_err(Error::from)?;
         let mut wal_file = self.host.open(&self.wal_path())?;
-        let wal = WalPages::scan(&mut wal_file, None)?.map_err(Error::from)?;
         if wal.commit > 0 {
             commit = wal.commit;
         }
@@ -2211,7 +2301,7 @@ fn commit_after(file: &mut crate::HostFile, info: &SyncInfo, page_size: u32) -> 
     let first = WAL_HEADER_SIZE as i64;
     let frame = page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
     let resume = (info.offset != first).then_some((info.offset, info.salt1, info.salt2));
-    let wal = WalPages::scan(file, resume)?.map_err(Error::from)?;
+    let wal = WalPages::scan(file, resume, None)?.map_err(Error::from)?;
     if resume.is_none() && wal.file_len < (first + frame) as u64 {
         // No frame at all says nothing about a commit.
         return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
