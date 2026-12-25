@@ -40,8 +40,26 @@ export class Child extends DurableObject {
   use(url) { return use(this.ctx.storage, new URL(url)); }
 }
 export class Room extends DurableObject {
+  runs = [];
+  async run(refused) { this.runs.push([Date.now(), refused]); }
+  // Rewrites one row, so that the WAL grows to the limit and the database does not.
+  async alarm() {
+    const { sql } = this.ctx.storage;
+    let refused = 0;
+    for (const size of [500000, 50000, 5000, 1]) {
+      for (let i = 0; i < 40; i++) {
+        try { sql.exec("UPDATE kept SET value = randomblob(?)", size); } catch { refused++; break; }
+      }
+    }
+    this.env.ROOM.getByName("log").run(refused);
+  }
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/runs") return Response.json(this.runs);
+    if (url.pathname === "/alarm") {
+      await this.ctx.storage.setAlarm(Date.now() + 100);
+      return new Response();
+    }
     if (request.headers.get("upgrade") === "websocket") {
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
@@ -62,6 +80,17 @@ export default {
   },
 };
 "#;
+
+/// The process has one host runtime, so the tests share it.
+fn run(test: impl std::future::Future<Output = ()>) {
+    static HOST: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let host = HOST.get_or_init(|| {
+        let host = tokio::runtime::Runtime::new().unwrap();
+        celld::asyncrt::set_host_handle(host.handle().clone());
+        host
+    });
+    host.block_on(test);
+}
 
 async fn deploy(root: &Path) {
     std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
@@ -123,48 +152,77 @@ async fn node(root: &Path) -> (Child, String) {
     (child, address)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_object_with_a_broken_database_starts_again() {
-    celld::asyncrt::set_host_handle(tokio::runtime::Handle::current());
-    let root = tempfile::tempdir().unwrap();
-    deploy(root.path()).await;
-    let (_node, address) = node(root.path()).await;
-    let get = async |path: &str, name: &str, query: &str| {
-        let url = format!("http://{address}/{path}?n={name}{query}");
-        let response = reqwest::get(url).await.unwrap();
-        (response.status().as_u16(), response.text().await.unwrap())
-    };
-    let mut failures = Vec::new();
-    // Alone, in a facet, and with a client whose socket keeps the object busy.
-    for (path, name) in [("root", "alone"), ("facet", "facet"), ("root", "busy")] {
-        assert_eq!(get(path, name, "&put=a").await, (200, "a".into()));
-        let _socket = match name {
-            "busy" => {
-                let url = format!("ws://{address}/?n={name}");
-                let opened = ws_client::connect(&url, Default::default()).await;
-                Some(opened.unwrap_or_else(|error| panic!("{error}")))
-            }
-            _ => None,
+#[test]
+fn an_object_with_a_broken_database_starts_again() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let (_node, address) = node(root.path()).await;
+        let get = async |path: &str, name: &str, query: &str| {
+            let url = format!("http://{address}/{path}?n={name}{query}");
+            let response = reqwest::get(url).await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
         };
-        let (status, error) = get(path, name, "&fill").await;
-        assert_eq!(status, 500, "the transaction fits: {error}");
-        assert!(error.contains("disk"), "{error}");
+        let mut failures = Vec::new();
+        // Alone, in a facet, and with a client whose socket keeps the object busy.
+        for (path, name) in [("root", "alone"), ("facet", "facet"), ("root", "busy")] {
+            assert_eq!(get(path, name, "&put=a").await, (200, "a".into()));
+            let _socket = match name {
+                "busy" => {
+                    let url = format!("ws://{address}/?n={name}");
+                    let opened = ws_client::connect(&url, Default::default()).await;
+                    Some(opened.unwrap_or_else(|error| panic!("{error}")))
+                }
+                _ => None,
+            };
+            let (status, error) = get(path, name, "&fill").await;
+            assert_eq!(status, 500, "the transaction fits: {error}");
+            assert!(error.contains("disk"), "{error}");
 
-        let started = Instant::now();
-        let last = loop {
-            let reply = get(path, name, "").await;
-            if reply.0 == 200 || started.elapsed() > Duration::from_secs(15) {
-                break reply;
+            let started = Instant::now();
+            let last = loop {
+                let reply = get(path, name, "").await;
+                if reply.0 == 200 || started.elapsed() > Duration::from_secs(15) {
+                    break reply;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            eprintln!("{name}: {last:?} after {:?}", started.elapsed());
+            // What was acknowledged is there, and nothing of the transaction.
+            if last != (200, "a".into()) {
+                failures.push(format!("{name}: {last:?}"));
+                continue;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
-        eprintln!("{name}: {last:?} after {:?}", started.elapsed());
-        // What was acknowledged is there, and nothing of the transaction.
-        if last != (200, "a".into()) {
-            failures.push(format!("{name}: {last:?}"));
-            continue;
+            assert_eq!(get(path, name, "&put=b").await, (200, "a,b".into()));
         }
-        assert_eq!(get(path, name, "&put=b").await, (200, "a,b".into()));
-    }
-    assert!(failures.is_empty(), "{failures:#?}");
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// Neither the end of the alarm nor a retry can be written. The alarm runs again,
+/// because nothing says that it ran, but it waits as a failed one does.
+#[test]
+fn an_alarm_on_a_full_disk_does_not_run_without_a_pause() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let (_node, address) = node(root.path()).await;
+        let get = async |path: &str, name: &str, query: &str| {
+            let url = format!("http://{address}/{path}?n={name}{query}");
+            let response = reqwest::get(url).await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        };
+        assert_eq!(get("root", "full", "&put=a").await.0, 200);
+        assert_eq!(get("alarm", "full", "").await.0, 200);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        let (_, runs) = get("runs", "log", "").await;
+        let runs: Vec<(u64, u32)> = serde_json::from_str(&runs).unwrap();
+        let pauses: Vec<_> = runs.windows(2).map(|pair| pair[1].0 - pair[0].0).collect();
+        eprintln!("{} runs, {runs:?}, {pauses:?}", runs.len());
+        assert!(
+            runs.len() > 1,
+            "the end of the alarm was recorded: {runs:?}"
+        );
+        assert!(pauses.iter().all(|pause| *pause >= 1_900), "{pauses:?}");
+    });
 }

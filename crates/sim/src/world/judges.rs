@@ -67,6 +67,7 @@ impl World {
         let who = self.who(node);
         let pinned = self.pinned(node, cell);
         self.checker.evicting(self.t, &who, cell, pinned);
+        self.judge_wanted(node, cell);
     }
 
     /// The eviction of `cell` closes its database now. Until here the core
@@ -358,6 +359,7 @@ impl World {
             .published
             .iter()
             .filter(|(cell, _)| !p.sockets.values().any(|s| s.cell == **cell))
+            .filter(|(cell, _)| !p.tasks.values().any(|(of, _)| of == *cell))
             .filter(|(cell, _)| {
                 !p.pending.values().any(|pending| match pending {
                     Pending::Client(req) => req.cell == **cell && req.epoch.is_some(),

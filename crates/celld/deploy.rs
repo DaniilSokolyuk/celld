@@ -2803,6 +2803,20 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             .get("class_name")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("durable object binding {name} has no `class_name`"))?;
+        // A class is looked up in the script that is deployed, so the class of
+        // another script would be taken for one of this script.
+        match binding.get("script_name") {
+            None => {}
+            Some(Value::String(script)) if *script == script_name => {}
+            Some(Value::String(script)) => bail!(
+                "durable object binding {name} sets `script_name` {script:?}; celld binds a \
+                 Durable Object class only in the script that exports it"
+            ),
+            Some(_) => bail!("durable object binding {name} `script_name` must be a string"),
+        }
+        if binding.get("environment").is_some() {
+            bail!("durable object binding {name} sets `environment`, which celld does not model");
+        }
         do_classes.push(class_name.to_string());
         bindings.push(json!({
             "type": "durable_object_namespace",
@@ -3404,6 +3418,11 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         // field below is the runtime contract; this copy keeps a settings-only
         // deploy from reusing the previous code-and-bindings version.
         metadata.insert("queue_consumers".into(), json!(queue_consumers));
+    }
+    if !crons.is_empty() {
+        // For the same reason: a node adopts another version, and a version that
+        // serves is not written again.
+        metadata.insert("crons".into(), json!(crons));
     }
     if !sqlite_classes.is_empty() {
         metadata.insert(

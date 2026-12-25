@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
 pub(crate) mod input_gate_lifecycle;
+mod instances;
 use input_gate_lifecycle::{CrossEntryGateClaim, CrossEntryGateClaims};
 
 pub use crate::engine_api::answer_ticket;
@@ -79,6 +80,7 @@ pub use crate::engine_api::{cut_by_stop, CutByStop};
 pub use crate::host_channels::install_outbound_ws_connector_for_test;
 pub(crate) use crate::host_channels::outbound_ws_tx;
 pub use crate::host_channels::set_asset_call_tx;
+pub use crate::host_channels::set_background_work;
 pub use crate::host_channels::set_broken_cell;
 pub use crate::host_channels::set_facet_tx;
 pub use crate::host_channels::set_gate_tx;
@@ -803,6 +805,8 @@ fn fetch_error_cause<'a>(
 }
 
 #[cfg(test)]
+mod dropped_timer_tests;
+#[cfg(test)]
 mod fetch_error_tests;
 
 #[doc(hidden)]
@@ -877,6 +881,57 @@ impl EgressGate {
 /// for a context that installs no continuation token.
 fn event_context(scope: &mut v8::PinScope) -> Arc<IoContext> {
     current_reaction_io_context(scope).unwrap_or_else(current_context)
+}
+
+/// Move a body stream into the guard of a subrequest.
+///
+/// An event owns the streamed body of its own request. The body of a response
+/// or of an R2 object has no owner, and neither has one that `fetch()` pumps
+/// from JavaScript, so it is claimed here (denoland/celld#324). The harness
+/// names only a stream whose `CelldHttpBodyStream` the caller holds.
+fn transfer_body_stream(scope: &mut v8::PinScope, stream_id: u64) -> Option<RequestBodyGuard> {
+    event_context(scope)
+        .transfer_body_stream(stream_id)
+        .or_else(|| claim_http_stream(stream_id).map(RequestBodyGuard::transferred))
+}
+
+/// Encode the answer to a call for the event that made the call.
+///
+/// A socket that a Durable Object accepted has a route of its own. One that
+/// a Worker made is only the channel into its isolate, so the calling event
+/// keeps that and JavaScript gets its id (denoland/celld#305).
+fn encode_subrequest_response(
+    mut response: HttpResponse,
+    caller: &std::sync::Weak<IoContext>,
+    stream_service: &Arc<HttpStreamService>,
+) -> Result<String, String> {
+    response.websocket = match response.websocket.take() {
+        Some(HttpResponseWebSocket::Worker(socket)) => {
+            let caller = caller
+                .upgrade()
+                .ok_or("the event that asked for the WebSocket has ended")?;
+            let id = socket.id();
+            caller.joined_sockets.lock().unwrap().insert(id, socket);
+            Some(HttpResponseWebSocket::Cell(WsTarget {
+                id,
+                scope: String::new(),
+                tunnel: None,
+                joined: true,
+            }))
+        }
+        other => other,
+    };
+    encode_http_response(response, true, stream_service)
+}
+
+fn take_joined_socket(scope: &mut v8::PinScope, id: u64) -> Result<WorkerWebSocket> {
+    let taken = event_context(scope)
+        .joined_sockets
+        .lock()
+        .unwrap()
+        .remove(&id);
+    taken
+        .ok_or_else(|| anyhow!("the WebSocket was accepted already, or belongs to another request"))
 }
 
 /// What one cell event's outbound effects gate against.
@@ -2278,6 +2333,9 @@ pub struct CellStorage<'a> {
     /// The activation's paged VFS, when its restore paged. The file at `path`
     /// is then sparse; opening it without this VFS reads holes as data.
     pub vfs: Option<&'a str>,
+    /// A runtime before this one left a commit in the database that no proof
+    /// covers.
+    pub unproven: bool,
 }
 
 pub struct Worker {
@@ -2475,6 +2533,21 @@ const HEAP_RECOVERY_SHARE: f64 = 0.75;
 /// condemned isolate on collecting than on serving.
 const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
 
+const OVER_MEMORY_LINE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A script can have several isolates, and a loader gives each of its Workers a name.
+fn due_for_over_memory_line(script: &str, now: Instant) -> bool {
+    static LINES: Mutex<std::collections::BTreeMap<String, Instant>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    let mut lines = LINES.lock().unwrap();
+    lines.retain(|_, at| now.saturating_duration_since(*at) < OVER_MEMORY_LINE_INTERVAL);
+    let due = !lines.contains_key(script);
+    if due {
+        lines.insert(script.to_string(), now);
+    }
+    due
+}
+
 pub(crate) struct HeapLimitState {
     excessively_exceeded: AtomicBool,
     /// What was in use at the end of the last turn, garbage included.
@@ -2484,6 +2557,11 @@ pub(crate) struct HeapLimitState {
     /// the current one.
     limit: usize,
     last_gc_nudge: Mutex<Option<Instant>>,
+    /// The heap and the buffers outside of it were over the limit after a collection.
+    over_memory: AtomicBool,
+    /// When the next collection may look whether they are.
+    next_memory_look: Mutex<Option<Instant>>,
+    script: String,
     /// An explicit admission refusal cannot use the condemnation flag because
     /// recovery clears that flag at the next turn.
     #[cfg(celld_internal_tests)]
@@ -2491,6 +2569,50 @@ pub(crate) struct HeapLimitState {
 }
 
 impl HeapLimitState {
+    /// Say when the isolate holds more than its limit, of the heap and the buffers outside
+    /// of it together, as workerd counts (`SingleTenantIsolateLimitEnforcer`). It only
+    /// reports: V8 limits the heap alone, and applications may hold more today. V8 does
+    /// not count the memory of WebAssembly.
+    fn look_at_memory(&self, isolate: &mut v8::Isolate, held: v8::HeapStatistics) {
+        let sum = |held: &v8::HeapStatistics| held.used_heap_size() + held.external_memory();
+        if sum(&held) <= self.limit {
+            self.over_memory.store(false, Ordering::Relaxed);
+            return;
+        }
+        let mut next_look = self.next_memory_look.lock().unwrap();
+        let now = Instant::now();
+        if next_look.is_some_and(|at| now < at) {
+            return;
+        }
+        // Dead buffers count until a collection.
+        isolate.low_memory_notification();
+        let held = isolate.get_heap_statistics();
+        let over = sum(&held) > self.limit;
+        self.over_memory.store(over, Ordering::Relaxed);
+        // Who is over the limit is told once a minute, so it pays for no more collections.
+        let wait = if over {
+            OVER_MEMORY_LINE_INTERVAL
+        } else {
+            HEAP_GC_NUDGE_INTERVAL
+        };
+        *next_look = Some(Instant::now() + wait);
+        if over && due_for_over_memory_line(&self.script, now) {
+            tracing::warn!(
+                event = "isolate_over_memory",
+                script = self.script,
+                heap_bytes = held.used_heap_size(),
+                external_bytes = held.external_memory(),
+                limit_bytes = self.limit,
+                "the heap and the buffers of an isolate are over CELLD_V8_HEAP_LIMIT_MB \
+                 together; workerd replaces such an isolate"
+            );
+        }
+    }
+
+    pub(crate) fn over_memory(&self) -> bool {
+        self.over_memory.load(Ordering::Relaxed)
+    }
+
     /// Whether placement prefers another isolate.
     pub(crate) fn crowded(&self) -> bool {
         self.excessively_exceeded.load(Ordering::Relaxed)
@@ -2553,7 +2675,16 @@ struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
+    /// When the interval began of each round that no event has taken yet, by the
+    /// operation of the round.
+    interval_starts: Mutex<HashMap<u64, u64>>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    instances: Mutex<instances::Instances>,
+    /// The continuation record of the last event that was found to act in this turn. V8
+    /// gives the same record to each op of a continuation, and to read the event out of
+    /// it costs a twentieth of a `storage.get()`. The end of an instance and that of a
+    /// turn clear it.
+    acting: Mutex<Option<v8::Global<v8::Value>>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -2564,6 +2695,8 @@ struct ActorRuntimeState {
     resource_limits: Option<ResourceLimits>,
     tail_reporting: bool,
     script_name: String,
+    /// Timers that were dropped before they fired, which `__timers` still names.
+    dropped_timers: Arc<Mutex<Vec<u64>>>,
     event_hooks: OnceLock<EventHooks>,
     /// See [`internals`].
     internals: OnceLock<v8::Global<v8::Object>>,
@@ -2886,6 +3019,21 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
     let _ = abandon_context_input_gates(context);
     let context_id = context.continuation_id().unwrap_or_default();
     retire_input_gate_js_context(scope, context_id);
+    roll_back_cut_transactions(scope, context_id);
+}
+
+/// Roll back what the event `context_id` left open, and reset each object whose
+/// transaction that was: its memory can hold what the database does not.
+fn roll_back_cut_transactions(scope: &mut v8::PinScope, context_id: u64) {
+    for cell in storage::roll_back_cut_transactions(context_id) {
+        tracing::warn!(scope = %cell, "rolled back the transaction of an event that was cut");
+        let Ok(function) = internal_function(scope, "__transactionCut") else {
+            return;
+        };
+        let cell = v8::String::new(scope, &cell).unwrap();
+        let recv = v8::undefined(scope).into();
+        let _ = function.call(scope, recv, &[cell.into()]);
+    }
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
@@ -2954,6 +3102,16 @@ fn take_execution_termination_in_context(
                 finish_terminated_actor_event(scope, context);
             } else {
                 finish_terminated_actor_event(scope, &current_context());
+            }
+        } else {
+            // The CPU limit. What the turn was in the middle of has nobody left to
+            // end it: neither a critical section nor a transaction.
+            let current = current_context();
+            let context = context.unwrap_or(&current);
+            if context.holds_input_gate() {
+                finish_terminated_actor_event(scope, context);
+            } else if let Some(context_id) = context.continuation_id() {
+                roll_back_cut_transactions(scope, context_id);
             }
         }
         return Some(anyhow!(termination.error));
@@ -3419,6 +3577,10 @@ pub struct InFlight {
     /// The subset of `ops` that can run while referenced work is live but
     /// cannot keep this event alive by themselves.
     unrefed_ops: std::collections::HashSet<u64>,
+    /// When each operation that keeps the event alive began.
+    op_starts: HashMap<u64, u64>,
+    /// When the `waitUntil` work was first seen to outlive the handler.
+    background_start: Option<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -3843,6 +4005,31 @@ impl InFlight {
         self.context.seal_wait_until();
     }
 
+    /// Why the instance of this event has ended, once. Its driver ends the event then
+    /// with [`Self::end_with_instance`] and drops its operations.
+    pub(crate) fn take_instance_end(&mut self) -> Option<String> {
+        let mut end = self.context.instance_end.lock().unwrap();
+        let answered = self.reply.is_none() && self.gated_reply.is_none();
+        let now = end
+            .as_ref()
+            .is_some_and(|(_, answering)| !answering || answered);
+        now.then(|| end.take()).flatten().map(|(reason, _)| reason)
+    }
+
+    /// End the event with its instance, as workerd ends the contexts of an actor.
+    pub(crate) fn end_with_instance(&mut self, reason: String) {
+        self.fail(anyhow!(reason));
+        self.background = None;
+        self.completed_cell_event = false;
+        self.disconnected_cell_event = false;
+        self.context.seal_wait_until();
+        self.context.close_sockets();
+        if let Some(id) = self.context.continuation_id() {
+            let mut instances = self.runtime_state.instances.lock().unwrap();
+            instances.answered(id);
+        }
+    }
+
     /// Whether a nested `WorkerEntrypoint` call is still pending. When no
     /// native operation can resume JavaScript, the call itself must reject;
     /// failing the enclosing event would prevent its caller from catching the
@@ -3961,6 +4148,7 @@ impl InFlight {
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
+        self.op_starts.clear();
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -4018,9 +4206,37 @@ impl InFlight {
         if lifetime == asyncrt::OpLifetime::IoContext {
             self.io_context_ops.insert(id);
         }
+        let mut interval_starts = self.runtime_state.interval_starts.lock().unwrap();
+        let start = interval_starts.remove(&id);
+        drop(interval_starts);
         if lifetime == asyncrt::OpLifetime::Unrefed {
             self.unrefed_ops.insert(id);
+        } else {
+            let start = start.unwrap_or_else(asyncrt::mono_ms);
+            self.op_starts.insert(id, start);
         }
+    }
+
+    /// When the youngest work began that goes on after the answer of this event.
+    pub(crate) fn background_since(&mut self) -> Option<u64> {
+        if !self.answered() {
+            return None;
+        }
+        if self.background.is_none() {
+            self.background_start = None;
+        } else if self.background_start.is_none() {
+            self.background_start = Some(asyncrt::mono_ms());
+        }
+        let youngest = self.op_starts.values().copied().max();
+        youngest.max(self.background_start)
+    }
+
+    /// The object that this event keeps in memory: the root of a facet.
+    pub(crate) fn root_cell(&self) -> String {
+        let root = current_cell_event(&self.context).and_then(|frame| frame.root);
+        root.map(|root| root.cell)
+            .or_else(|| self.scope.clone())
+            .unwrap_or_default()
     }
 
     /// Take the ops another turn enqueued for this event, and record them as
@@ -4242,8 +4458,15 @@ fn op_with_input_gate_context(
     let previous = scope.get_continuation_preserved_embedder_data();
     let token = cped_io_context(scope);
     // A nested block inherits its driver's identity, even if a third event
-    // runs the checkpoint. A new block uses the entry driving this turn.
-    if !token.is_array() {
+    // runs the checkpoint. A new block uses the entry driving this turn. So
+    // does one of work that a block started and did not wait for, such as that
+    // of a constructor, when the driver of that block has ended: the block is
+    // over, and nobody is left to take the gate (denoland/celld#277).
+    let nested = token.is_array()
+        && operation_continuation_id(scope)
+            .and_then(|id| actor_runtime_state(scope).io_context(id))
+            .is_some_and(|driver| driver.accepts_handed_ops());
+    if !nested {
         if let Some(origin) = reaction_continuation_id(scope) {
             let current = current_context();
             let driver = current.continuation_id().unwrap_or(origin);
@@ -4345,8 +4568,11 @@ impl Worker {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
-        let used = inner.isolate.lock().get_heap_statistics().used_heap_size();
+        let mut isolate = inner.isolate.lock();
+        let held = isolate.get_heap_statistics();
+        let used = held.used_heap_size();
         inner.heap.used.store(used, Ordering::Relaxed);
+        inner.heap.look_at_memory(&mut isolate, held);
     }
 
     /// The heap V8 reports for this isolate. Takes the isolate lock, so the
@@ -4515,6 +4741,7 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let context_id = entry.context.continuation_id().unwrap_or_default();
         retire_input_gate_js_context(cs, context_id);
+        roll_back_cut_transactions(cs, context_id);
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
@@ -4666,10 +4893,18 @@ pub type Op = (u64, asyncrt::OpFuture);
 /// sections carry an explicit driver alongside their resource context; the
 /// op wrapper uses that driver so gate retirement and op cancellation agree.
 fn adopt(entry: &mut InFlight) -> Vec<Op> {
+    *entry.runtime_state.acting.lock().unwrap() = None;
     let spawns = asyncrt::drain_spawns();
     let mine = entry.context.continuation_id();
     let mut ops = Vec::with_capacity(spawns.len());
     for (id, future, lifetime, owner) in spawns {
+        // Code of an instance that has ended started it. Nothing resumes that code.
+        let acts = |owner| entry.runtime_state.instances.lock().unwrap().acts(owner);
+        if owner.is_some_and(|owner| !acts(owner)) {
+            let resolver = entry.runtime_state.promises.lock().unwrap().remove(&id);
+            drop((future, resolver));
+            continue;
+        }
         let future = match owner.filter(|owner| Some(*owner) != mine) {
             Some(owner) => match entry.hand_op(owner, id, future, lifetime) {
                 Ok(()) => continue,
@@ -4826,6 +5061,8 @@ fn begin<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -4933,6 +5170,8 @@ fn begin_entrypoint_rpc(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5178,6 +5417,8 @@ fn begin_queue(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5306,7 +5547,7 @@ fn start_cell_event<'s>(
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
-    let context = IoContext::tracked(&runtime_state);
+    let context = IoContext::of_object(&runtime_state, scope);
     if let Some(stream_id) = body_stream_id {
         context.own_body_stream(stream_id);
     }
@@ -5364,6 +5605,8 @@ fn start_cell_event<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5420,6 +5663,8 @@ fn start_cell_event<'s>(
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
+                    op_starts: HashMap::new(),
+                    background_start: None,
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -5801,6 +6046,7 @@ fn deliver(
     entry.ops.remove(&op);
     entry.io_context_ops.remove(&op);
     entry.unrefed_ops.remove(&op);
+    entry.op_starts.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();
@@ -6079,6 +6325,9 @@ impl Worker {
             used: AtomicUsize::new(0),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
+            over_memory: AtomicBool::new(false),
+            next_memory_look: Mutex::new(None),
+            script: script_name.to_string(),
             #[cfg(celld_internal_tests)]
             forced_admission_refusal: AtomicBool::new(false),
         });
@@ -6425,6 +6674,12 @@ impl Worker {
         Ok(observe_alarm(cell, alarm))
     }
 
+    /// See [`storage::is_untouched`].
+    pub(crate) fn is_untouched(&mut self, cell: &str) -> bool {
+        let (_locker, _cells) = self.lock();
+        storage::is_untouched(cell)
+    }
+
     /// Collect objects left by cell adoption after an isolate becomes full.
     /// The pool calls this when completed adoptions reach the resident limit,
     /// because collecting after every adoption slows activation.
@@ -6734,6 +6989,10 @@ macro_rules! ops {
                     let mut rv = rv;
                     #[cfg(celld_internal_tests)]
                     if call_op_patch(scope, $name, &args, &mut rv) {
+                        return;
+                    }
+                    const ACTS: bool = instances::acts_on_the_object($name);
+                    if ACTS && instances::refuses(scope, $name, &args) {
                         return;
                     }
                     let before = asyncrt::spawn_count();
@@ -7057,6 +7316,8 @@ ops! { OP_NAMES, install_op_functions,
         "__storage_queue_put_serialized" => storage_ops::op_storage_queue_put_serialized,
         "__storage_flush_pending_puts" => storage_ops::op_storage_flush_pending_puts,
         "__storage_sync" => storage_ops::op_storage_sync,
+        "__instance_serial" => op_instance_serial,
+        "__instance_end" => op_instance_end,
         "__storage_cancel_pending_puts" => storage_ops::op_storage_cancel_pending_puts,
         "__actor_abort" => op_actor_abort,
         "__cron_plan" => op_cron_plan,
@@ -7129,6 +7390,9 @@ ops! { OP_NAMES, install_op_functions,
         "__http_stream_tee" => op_http_stream_tee,
         "__response_stream_create" => op_response_stream_create,
         "__response_stream_write" => op_response_stream_write,
+        "__fetch_stream_create" => op_fetch_stream_create,
+        "__fetch_stream_write" => op_fetch_stream_write,
+        "__fetch_stream_cut" => op_fetch_stream_cut,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
@@ -7140,6 +7404,7 @@ ops! { OP_NAMES, install_op_functions,
         "__gate_wait" => op_gate_wait,
         "__gate_release" => op_gate_release,
         "__timer_cancel" => op_timer_cancel,
+        "__timers_dropped" => op_timers_dropped,
         "__crypto_operation" => crypto::op_crypto_operation,
         "$$randomValues" => crypto::op_webcrypto_random,
         "$$digest" => crypto::op_webcrypto_digest,
@@ -7454,7 +7719,7 @@ fn op_svc_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "service binding: the body stream is not owned"),
         },
@@ -7494,12 +7759,13 @@ fn op_svc_call_impl(
         headers,
         reply: tx,
     };
+    let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_subrequest_response(response, &caller, &stream_service),
             Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -8070,7 +8336,7 @@ fn op_loader_fetch(
         (None, None)
     };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "worker loader: the body stream is not owned"),
         },
@@ -8082,6 +8348,7 @@ fn op_loader_fetch(
         .get(&id)
         .map(|entry| entry.state.clone());
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
+    let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
@@ -8133,7 +8400,7 @@ fn op_loader_fetch(
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, false, &stream_service)
+        encode_subrequest_response(response, &caller, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -8776,7 +9043,7 @@ fn op_facet_fetch(
             Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
         };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "facet: the body stream is not owned"),
         },
@@ -8795,6 +9062,7 @@ fn op_facet_fetch(
     let host = FacetHost::of(loader);
     let starting = StartingFacet::begin(&parent, &parent_scope, &owner, &name);
     let trace = current_trace_context(scope);
+    let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue_on_own_task(async move {
         let facet = prepare_facet(
@@ -8842,7 +9110,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, true, &stream_service)
+                encode_subrequest_response(response, &caller, &stream_service)
             }
             Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
             Err(_) => match driving.await {
@@ -9198,7 +9466,7 @@ fn op_do_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "durable object: the body stream is not owned"),
         },
@@ -9234,11 +9502,12 @@ fn op_do_call_impl(
         order,
         parent: current_trace_context(scope),
     };
+    let caller = Arc::downgrade(&event_context(scope));
     let stream_service = http_stream_service();
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_subrequest_response(response, &caller, &stream_service),
             Ok(Err(e)) => Err(crate::engine_api::call_error(&e)),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -9503,7 +9772,7 @@ fn op_fetch(
     // request it asked for.
     let cancellable = args.get(6).boolean_value(scope);
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "fetch: the body stream is not owned"),
         },
@@ -9546,12 +9815,13 @@ fn op_fetch(
             headers,
             reply: tx,
         };
+        let caller = Arc::downgrade(&event_context(scope));
         let stream_service = http_stream_service();
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
-                Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+                Ok(Ok(response)) => encode_subrequest_response(response, &caller, &stream_service),
                 Ok(Err(error)) => Err(crate::engine_api::call_error(&error)),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -9666,6 +9936,8 @@ fn op_fetch(
             crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
                 .expect("validated CELLD_FETCH_TIMEOUT_S"),
         );
+        // A body that still goes out is progress, however long it takes.
+        let progress = crate::http_streams::UploadProgress::default();
         let mut rb = client.request(m, &url);
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
@@ -9685,7 +9957,9 @@ fn op_fetch(
             rb = match body {
                 RequestBody::Bytes(bytes) => rb.body(bytes),
                 RequestBody::Stream(stream_id) => match body_guard.take_stream(stream_id) {
-                    Ok(stream) => rb.body(reqwest::Body::wrap_stream(stream)),
+                    Ok(stream) => {
+                        rb.body(reqwest::Body::wrap_stream(progress.clone().watch(stream)))
+                    }
                     Err(error) => {
                         finish(false, None, Some(error.clone()));
                         return Err(error);
@@ -9702,9 +9976,9 @@ fn op_fetch(
         // this point the response body is a registered stream, and
         // `__http_stream_cancel` is what ends it.
         let send = async {
-            match crate::asyncrt::timeout(fetch_timeout, rb.send()).await {
-                Ok(sent) => sent.map_err(|error| fetch_request_error(&error)),
-                Err(_) => Err(format!(
+            match progress.timeout(fetch_timeout, rb.send()).await {
+                Some(sent) => sent.map_err(|error| fetch_request_error(&error)),
+                None => Err(format!(
                     "fetch: no response within {} s",
                     fetch_timeout.as_secs()
                 )),
@@ -9739,6 +10013,9 @@ fn op_fetch(
                         )
                     })
                     .collect::<Vec<_>>();
+                // What the body has, not what the header says: the two differ
+                // for HEAD.
+                let length = resp.content_length();
                 let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(
                     crate::http_streams::fetch_body_stream(resp, fetch_timeout),
                 )) else {
@@ -9749,6 +10026,7 @@ fn op_fetch(
                 finish(true, Some(status), None);
                 Ok(serde_json::json!({
                     "status": status, "streamId": stream_id, "headers": headers,
+                    "length": length,
                 })
                 .to_string())
             }
@@ -9860,7 +10138,7 @@ fn op_http_stream_tee(
             return;
         }
     };
-    current_context().replace_body_stream(stream_id, &service, ids);
+    event_context(scope).replace_body_stream(stream_id, &service, ids);
     let json = serde_json::to_string(&ids).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
 }
@@ -9874,11 +10152,32 @@ fn op_http_stream_cancel(
     http_stream_service().cancel_source(stream_id);
 }
 
+/// A stream for the body of a `fetch()` or of a call. It ends with the event
+/// that feeds it: the receiver holds the other end, and would wait for ever.
+fn op_fetch_stream_create(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(stream_id) = create_response_stream(scope) else {
+        return;
+    };
+    event_context(scope).uploads.lock().unwrap().push(stream_id);
+    rv.set(v8::Number::new(scope, stream_id as f64).into());
+}
+
 fn op_response_stream_create(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    if let Some(stream_id) = create_response_stream(scope) {
+        rv.set(v8::Number::new(scope, stream_id as f64).into());
+    }
+}
+
+/// Throws and returns `None` when the stream service is closed.
+fn create_response_stream(scope: &mut v8::PinScope) -> Option<u64> {
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
     let (finished, _) = tokio::sync::watch::channel(false);
     let Some(stream_id) = http_stream_service()
@@ -9887,15 +10186,42 @@ fn op_response_stream_create(
         let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
-        return;
+        return None;
     };
-    rv.set(v8::Number::new(scope, stream_id as f64).into());
+    Some(stream_id)
 }
 
 fn op_response_stream_write(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    stream_write(scope, args, rv, celld_logic::Channel::Response);
+}
+
+fn op_fetch_stream_cut(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    http_stream_service().cut_source(stream_id);
+}
+
+/// Not the channel of a response: that one says that the handler has ended.
+fn op_fetch_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    stream_write(scope, args, rv, celld_logic::Channel::Fetch);
+}
+
+fn stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
+    channel: celld_logic::Channel,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let bytes = args
@@ -9913,7 +10239,7 @@ fn op_response_stream_write(
     // as surely as the response head did. So each chunk takes its own ticket,
     // sampled here while JS still runs, exactly as `fetch` does.
     //
-    // The pump in `__bridgeResponseStream` awaits each write before it asks
+    // The pumps in `__bridgeResponseStream` and `__uploadBody` await each write before it asks
     // the producer for the next chunk, so one chunk is in flight at a time and
     // a held chunk cannot overtake a released one. The ticket is taken before
     // `response_stream_write` reserves the stream's write activity, so a long
@@ -9921,7 +10247,7 @@ fn op_response_stream_write(
     // expiry still runs during the wait, so a proof that never lands ends the
     // body with an error rather than releasing the chunk, which is the
     // direction this gate exists to fail in.
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Response);
+    let gate = egress_gate_request(&event_context(scope), channel);
     let service = http_stream_service();
     let id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
@@ -9984,12 +10310,35 @@ fn op_timer(
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    /// The timer can also end with its event, before it fires. The harness has an entry
+    /// for it then.
+    struct Armed {
+        id: u64,
+        dropped: Option<Arc<Mutex<Vec<u64>>>>,
+    }
+    impl Armed {
+        fn fired(mut self) {
+            self.dropped = None;
+        }
+    }
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            timer_cancels().lock().unwrap().remove(&self.id);
+            if let Some(dropped) = self.dropped.take() {
+                dropped.lock().unwrap().push(self.id);
+            }
+        }
+    }
+    let armed = Armed {
+        id: timer_id,
+        dropped: Some(actor_runtime_state(scope).dropped_timers.clone()),
+    };
     let timer = async move {
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
-        timer_cancels().lock().unwrap().remove(&timer_id);
+        armed.fired();
         Ok(String::new())
     };
     // A true third argument keeps the event alive after its handler ends, as
@@ -9999,6 +10348,12 @@ fn op_timer(
     } else {
         asyncrt::enqueue(timer)
     };
+    // A round of `setInterval` is as old as the interval.
+    if let Some(age_ms) = args.get(3).number_value(scope).filter(|age| *age > 0.0) {
+        let start = asyncrt::mono_ms().saturating_sub(age_ms as u64);
+        let state = actor_runtime_state(scope);
+        state.interval_starts.lock().unwrap().insert(id, start);
+    }
     let p = promise_for(scope, id);
     rv.set(p);
 }
@@ -10270,6 +10625,31 @@ fn op_timer_alloc(
     rv.set(id.into());
 }
 
+/// So many timers are dropped before the harness looks for them among its own.
+const DROPPED_TIMERS_OF_A_SWEEP: usize = 256;
+
+/// `__timers_dropped()`: the timers that were dropped since the last answer, once they
+/// are worth a look.
+fn op_timers_dropped(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let state = actor_runtime_state(scope);
+    let dropped = {
+        let mut dropped = state.dropped_timers.lock().unwrap();
+        if dropped.len() < DROPPED_TIMERS_OF_A_SWEEP {
+            return;
+        }
+        std::mem::take(&mut *dropped)
+    };
+    let ids: Vec<v8::Local<v8::Value>> = dropped
+        .into_iter()
+        .map(|id| v8::Number::new(scope, id as f64).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &ids).into());
+}
+
 fn op_timer_cancel(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -10444,6 +10824,34 @@ pub use tcp::init_socket_tls;
 #[cfg(celld_internal_tests)]
 pub use tcp::test_extra_tls_root;
 mod zlib;
+
+/// `__instance_serial(scope)`: what names the running instance of `scope`.
+fn op_instance_serial(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let state = actor_runtime_state(scope);
+    let serial = state.instances.lock().unwrap().serial(&cell);
+    rv.set(v8::String::new(scope, &serial.to_string()).unwrap().into());
+}
+
+/// `__instance_end(scope, serial, reason)`: `scope` resets, and the instance of this
+/// serial is over. The running event answers for it.
+fn op_instance_end(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Ok(serial) = args.get(1).to_rust_string_lossy(scope).parse() else {
+        return;
+    };
+    let reason = args.get(2).to_rust_string_lossy(scope);
+    let answering = reaction_continuation_id(scope);
+    instances::end(scope, &cell, Some(serial), answering, &reason);
+}
 
 fn op_actor_abort(
     scope: &mut v8::PinScope,
@@ -11436,6 +11844,10 @@ pub struct IoContext {
     /// them as an op of this event, so the queues go in [`IoContext::drop`],
     /// when no op of the event can ask for another frame.
     socket_queues: Mutex<Vec<u64>>,
+    /// Sockets in the answers to calls of this event, which Workers in other
+    /// isolates made. `accept()` takes one, and so does an answer that passes
+    /// it on. One that nobody takes closes with the event.
+    joined_sockets: Mutex<HashMap<u64, WorkerWebSocket>>,
     /// HTMLRewriter instances this request created. Each holds a parked
     /// parser thread; freeing them at retirement is what reclaims the
     /// thread when a transform is abandoned unread — nothing else can,
@@ -11445,6 +11857,8 @@ pub struct IoContext {
     /// its event: retirement drops the registry entries, which closes
     /// the connections.
     tcp_sockets: Mutex<Vec<u64>>,
+    /// Bodies that this event sends from a JavaScript stream.
+    uploads: Mutex<Vec<u64>>,
     /// Input-gate holds and pending acquisitions for this event.
     ///
     /// The event owns the cell and host id together, and retirement wakes a
@@ -11498,6 +11912,8 @@ pub struct IoContext {
     /// Wakes this event's driver when `handed` grows or a pending entrypoint
     /// starts. Both changes can make the driver's current wait obsolete.
     handed_wake: tokio::sync::Notify,
+    /// Why the instance of this event has ended, and whether the event still answers.
+    instance_end: Mutex<Option<(String, bool)>>,
     /// Ticks that `InFlight::background_look_due` has counted.
     background_ticks: AtomicU64,
     /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
@@ -11677,8 +12093,10 @@ impl IoContext {
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
             socket_queues: Mutex::new(Vec::new()),
+            joined_sockets: Mutex::new(HashMap::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11687,6 +12105,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            instance_end: Mutex::new(None),
             background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
@@ -11702,8 +12121,15 @@ impl IoContext {
         })
     }
 
+    #[cfg(celld_internal_tests)]
     fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
         Self::tracked_with_options(runtime_state, runtime_state.resource_limits, false)
+    }
+
+    /// The context of an event of the running instance of `scope`.
+    fn of_object(runtime_state: &Arc<ActorRuntimeState>, scope: &str) -> Arc<Self> {
+        let id = runtime_state.instances.lock().unwrap().next_event_id(scope);
+        Self::tracked_as(id, runtime_state, runtime_state.resource_limits, false)
     }
 
     /// A tracked context with the limits and the tail capture of one
@@ -11714,6 +12140,15 @@ impl IoContext {
         tail_reporting: bool,
     ) -> Arc<Self> {
         let id = allocate_io_context_id();
+        Self::tracked_as(id, runtime_state, limits, tail_reporting)
+    }
+
+    fn tracked_as(
+        id: u64,
+        runtime_state: &Arc<ActorRuntimeState>,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
         let context = Arc::new(Self {
             continuation: Some((id, Arc::downgrade(runtime_state))),
             call_chains: Mutex::new(CallChains::default()),
@@ -11721,8 +12156,10 @@ impl IoContext {
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
             socket_queues: Mutex::new(Vec::new()),
+            joined_sockets: Mutex::new(HashMap::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11731,6 +12168,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            instance_end: Mutex::new(None),
             background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
@@ -11829,6 +12267,13 @@ impl IoContext {
         self.handed_wake.notified().await;
     }
 
+    /// The instance that this event ran for has ended, for `reason`. Its driver ends the
+    /// event, one that is `answering` only after its answer.
+    fn end_instance(&self, reason: &str, answering: bool) {
+        *self.instance_end.lock().unwrap() = Some((reason.to_string(), answering));
+        self.handed_wake.notify_one();
+    }
+
     /// Hand this event's driver everything a foreign turn left for it.
     fn take_handed_ops(&self) -> Vec<HandedOp> {
         let mut handed = self.handed.lock().unwrap();
@@ -11870,11 +12315,15 @@ impl IoContext {
 
     fn release_input_gate(&self, cell: &str, event: celld_logic::gate::EventId) -> bool {
         let mut claims = self.input_gates.lock().unwrap();
-        if !claims.held.get(&event).is_some_and(|owned| owned == cell) {
+        if claims.held.get(&event).is_none_or(|owned| owned != cell) {
             return false;
         }
         claims.held.remove(&event);
         true
+    }
+
+    fn holds_input_gate(&self) -> bool {
+        !self.input_gates.lock().unwrap().held.is_empty()
     }
 
     fn retire_input_gates(&self) -> Vec<(String, celld_logic::gate::EventId)> {
@@ -11995,6 +12444,10 @@ impl IoContext {
         let tcp: Vec<u64> = self.tcp_sockets.lock().unwrap().drain(..).collect();
         for id in tcp {
             tcp::free(id);
+        }
+        let uploads: Vec<u64> = self.uploads.lock().unwrap().drain(..).collect();
+        for id in uploads {
+            http_stream_service().cut_source(id);
         }
     }
 
@@ -12188,6 +12641,7 @@ impl Drop for IoContext {
         if let Some((id, runtime_state)) = &self.continuation {
             if let Some(runtime_state) = runtime_state.upgrade() {
                 runtime_state.io_contexts.lock().unwrap().remove(id);
+                runtime_state.instances.lock().unwrap().answered(*id);
             }
         }
         if let Some(payload) = first_panic {
@@ -13160,7 +13614,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .get(scope, wk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "null".into());
-    let ws = serde_json::from_str(&ws_json).ok();
+    let ws: Option<WsTarget> = serde_json::from_str(&ws_json).ok();
     let worker_id = out
         .get(scope, worker_wk.into())
         .and_then(|value| value.integer_value(scope))
@@ -13178,6 +13632,9 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         tracing::info!(%ws_json, has_target = ws.is_some(), "JS WebSocket response");
     }
     let websocket = match (ws, worker_ws) {
+        (Some(target), None) if target.joined => Some(HttpResponseWebSocket::Worker(
+            take_joined_socket(scope, target.id)?,
+        )),
         (Some(target), None) => Some(HttpResponseWebSocket::Cell(target)),
         (None, Some(worker)) => Some(HttpResponseWebSocket::Worker(worker)),
         (None, None) => None,

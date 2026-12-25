@@ -85,6 +85,90 @@ pub(crate) fn report_broken_cell(cell: String) {
     }
 }
 
+/// Work that goes on in an object after the answer of an event.
+#[derive(Clone, Debug)]
+pub struct BackgroundWork {
+    /// The root cell, also for an event of a facet.
+    pub cell: String,
+    pub event: u64,
+    /// How long the work keeps the object in memory at most. `None` when it has ended.
+    pub until_mono_ms: Option<u64>,
+}
+type ReportBackground = dyn Fn(BackgroundWork) + Send + Sync;
+static BACKGROUND_WORK: OnceLock<Box<ReportBackground>> = OnceLock::new();
+/// Who hears of the work that goes on after an answer: the actor.
+pub fn set_background_work(report: Box<ReportBackground>) {
+    let _ = BACKGROUND_WORK.set(report);
+}
+/// The report of one event. It takes its word back when the event ends, however that is.
+pub(crate) struct BackgroundReport {
+    event: u64,
+    told: Option<(String, u64)>,
+}
+
+impl BackgroundReport {
+    pub(crate) fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            event: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            told: None,
+        }
+    }
+
+    /// The youngest operation of the event began at `since_mono_ms`, or nothing is left.
+    /// `cell` names the object when there is something new to tell.
+    pub(crate) fn update(&mut self, since_mono_ms: Option<u64>, cell: impl FnOnce() -> String) {
+        let hold_ms = pending_io_hold_ms();
+        let until = since_mono_ms.map(|since| since.saturating_add(hold_ms));
+        let told = self.told.as_ref().map(|(_, until)| *until);
+        let news = match (told, until) {
+            (None, until) => until.is_some_and(|until| until > crate::asyncrt::mono_ms()),
+            (Some(_), None) => true,
+            // Work that starts one operation after the other does not tell of each.
+            (Some(told), Some(until)) => until >= told.saturating_add(hold_ms / 100),
+        };
+        if !news {
+            return;
+        }
+        let cell = match self.told.take() {
+            Some((cell, _)) => cell,
+            None => cell(),
+        };
+        self.send(cell.clone(), until);
+        self.told = until.map(|until| (cell, until));
+    }
+
+    fn send(&self, cell: String, until_mono_ms: Option<u64>) {
+        if let Some(report) = BACKGROUND_WORK.get() {
+            report(BackgroundWork {
+                cell,
+                event: self.event,
+                until_mono_ms,
+            });
+        }
+    }
+}
+
+impl Drop for BackgroundReport {
+    fn drop(&mut self) {
+        if let Some((cell, _)) = self.told.take() {
+            self.send(cell, None);
+        }
+    }
+}
+
+/// How long one operation that a handler left behind keeps its object from falling
+/// asleep, from its start. Cloudflare lets a pending operation prevent the eviction for
+/// up to 15 minutes ("Lifecycle of a Durable Object").
+fn pending_io_hold_ms() -> u64 {
+    static HOLD_MS: OnceLock<u64> = OnceLock::new();
+    *HOLD_MS.get_or_init(|| {
+        crate::env_vars::with_default("CELLD_PENDING_IO_HOLD_S", 900u64)
+            .expect("validated CELLD_PENDING_IO_HOLD_S")
+            .saturating_mul(1_000)
+    })
+}
+
 /// A service-binding call: `env.NAME.fetch()`. Unlike a Durable Object call
 /// there is no identity to resolve — any isolate running `script` will do — so
 /// the runtime hands this straight to that script's stateless isolate pool.

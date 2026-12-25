@@ -48,6 +48,8 @@ pub(crate) enum HttpStreamTerminationReason {
     Finished = 1,
     Cancelled = 2,
     Expired = 3,
+    /// The sender of a request body ended before the body did.
+    Cut = 4,
 }
 
 impl HttpStreamTerminationReason {
@@ -57,6 +59,7 @@ impl HttpStreamTerminationReason {
             1 => Self::Finished,
             2 => Self::Cancelled,
             3 => Self::Expired,
+            4 => Self::Cut,
             _ => unreachable!("invalid HTTP stream termination reason {value}"),
         }
     }
@@ -492,6 +495,9 @@ impl HttpStreamService {
                 Ok(None)
             }
             HttpStreamTerminationReason::Expired => Err(Self::expired_error(stream_id)),
+            HttpStreamTerminationReason::Cut => {
+                Err("the request body was cut: its sender has ended".into())
+            }
             HttpStreamTerminationReason::Live => Err(Self::unknown_error(stream_id)),
         }
     }
@@ -1038,6 +1044,26 @@ impl HttpStreamService {
                 HttpStreamTerminationReason::Cancelled,
                 &mut drain,
             );
+        }
+        self.sweeper_notify.notify_one();
+        drain.dispose_propagating();
+    }
+
+    /// End a body that its sender still writes. The receiver gets an error, as
+    /// a clean end would make the part look whole. A body that the sender has
+    /// closed is complete, and the receiver can take its time to read the rest.
+    pub(crate) fn cut_source(&self, stream_id: u64) {
+        let mut drain = HttpStreamDrain::default();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.response_writers.contains_key(&stream_id) {
+                Self::remove_locked(
+                    &mut state,
+                    stream_id,
+                    HttpStreamTerminationReason::Cut,
+                    &mut drain,
+                );
+            }
         }
         self.sweeper_notify.notify_one();
         drain.dispose_propagating();
@@ -1705,14 +1731,22 @@ pub(crate) struct HttpStreamClaim {
 }
 
 impl HttpStreamClaim {
-    fn take_source(mut self) -> Result<HttpChunkStream, String> {
+    fn is_whole(&self) -> bool {
+        let state = self.service.state.lock().unwrap();
+        state.sources.get(&self.stream_id).is_some_and(|entry| {
+            entry.generation == self.generation
+                && matches!(entry.source, HttpStreamSourceSlot::Available(_))
+        })
+    }
+
+    fn take_source(mut self) -> Result<HttpTransferredStream, String> {
         let source = self
             .service
             .checkout_transfer(self.stream_id, Some(self.generation));
         if source.is_ok() {
             self.armed = false;
         }
-        source.map(|source| Box::pin(source) as HttpChunkStream)
+        source
     }
 }
 
@@ -1746,7 +1780,7 @@ pub(crate) fn claim_http_stream(stream_id: u64) -> Option<HttpStreamClaim> {
 /// JS string (cheap, lossless), binary as a byte array, and a streaming body
 /// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
 /// for real DO responses. `ws_target` is carried by the paths that can answer
-/// with a WebSocket upgrade: a Durable Object call and a service-binding call.
+/// with a WebSocket upgrade, through `js::encode_subrequest_response`.
 pub(crate) fn encode_http_response(
     mut response: HttpResponse,
     ws_target: bool,
@@ -1796,7 +1830,12 @@ impl RequestBodyGuard {
         drop(self.0.take());
     }
 
-    pub(crate) fn take_stream(&mut self, stream_id: u64) -> Result<HttpChunkStream, String> {
+    /// Whether nobody has begun to read the body.
+    pub fn is_whole(&self) -> bool {
+        self.0.as_ref().is_some_and(HttpStreamClaim::is_whole)
+    }
+
+    pub(crate) fn take_stream(&mut self, stream_id: u64) -> Result<HttpTransferredStream, String> {
         let Some(claim) = self.0.take() else {
             return Err(format!("body stream {stream_id} is not registered"));
         };
@@ -1977,6 +2016,59 @@ pub(crate) fn fetch_body_stream(
             }
         },
     ))
+}
+
+/// Tells the wait for a `fetch()` response how the request body goes. A long
+/// upload is not a server that does not answer, and neither is a source that
+/// gives nothing for a while.
+#[derive(Clone, Default)]
+pub(crate) struct UploadProgress(Arc<UploadProgressState>);
+
+#[derive(Default)]
+struct UploadProgressState {
+    waits_for_source: std::sync::atomic::AtomicBool,
+    moved: tokio::sync::Notify,
+}
+
+impl UploadProgress {
+    /// The body to send. A cancelled stream just ends, which would tell the
+    /// peer that a cut body is whole, so here it ends with an error.
+    pub(crate) fn watch(self, mut body: HttpTransferredStream) -> HttpChunkStream {
+        let termination = body.termination_handle();
+        Box::pin(futures_util::stream::poll_fn(move |context| {
+            let mut next = body.poll_next_unpin(context);
+            if matches!(next, std::task::Poll::Ready(None))
+                && termination.reason() == HttpStreamTerminationReason::Cancelled
+            {
+                next = std::task::Poll::Ready(Some(Err("the request body was cut".into())));
+            }
+            let waits = next.is_pending();
+            let waited = self.0.waits_for_source.swap(waits, Ordering::AcqRel);
+            if !waits || !waited {
+                self.0.moved.notify_one();
+            }
+            next
+        }))
+    }
+
+    /// The result of `send`, or `None` when the peer did nothing for `silence`.
+    pub(crate) async fn timeout<F: std::future::Future>(
+        &self,
+        silence: std::time::Duration,
+        send: F,
+    ) -> Option<F::Output> {
+        let mut send = std::pin::pin!(send);
+        loop {
+            let moved = std::pin::pin!(self.0.moved.notified());
+            let step = futures_util::future::select(send.as_mut(), moved);
+            match asyncrt::timeout(silence, step).await {
+                Ok(futures_util::future::Either::Left((output, _))) => return Some(output),
+                Ok(futures_util::future::Either::Right(_)) => {}
+                Err(_) if self.0.waits_for_source.load(Ordering::Acquire) => {}
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 /// Move a host response source into a directly-polled stream. No pump task is

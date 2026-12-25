@@ -67,15 +67,16 @@ A process that stops mid-test can leave a small object under `probe/`; celld
 never reads it.
 
 celld reserves `probe/`, `cells/`, `nodes/`, `node-cells/`, `fleet/`, `deploy/`,
-`deploy-blobs/`, `log/`, `wake/`, and `telemetry/`, and deletes objects under
-some of them. An application must not write under any of them.
+`deploy-blobs/`, `log/`, `wake/`, `kv/`, `r2/`, and `telemetry/`, and deletes
+objects under some of them. An application must not write under any of them.
 
 An operator must not delete, expire, or overwrite an object under these
-prefixes, except under `probe/` and `telemetry/`. celld reads these objects to
-fence and restore cells, and celld deletes the objects that it no longer needs.
-A bucket lifecycle rule therefore must not select an object under another
-reserved prefix. With a key prefix, each reserved prefix follows the key prefix,
-for example `PREFIX/telemetry/`.
+prefixes, except under `probe/` and `telemetry/`. Large values of KV are under
+`kv/` and the objects of R2 bindings under `r2/`; nothing else has a copy of
+them. celld reads the others to fence and restore cells, and celld deletes the
+objects that it no longer needs. A bucket lifecycle rule therefore must not
+select an object under another reserved prefix. With a key prefix, each reserved
+prefix follows the key prefix, for example `PREFIX/telemetry/`.
 
 ## The supervisor
 
@@ -272,6 +273,32 @@ Recovery has these limits:
   records a bounded loss (`log/<session>.e<epoch>.loss.json`), and recovers what
   the bucket holds. A follower whose lease record cannot be read is never given
   up.
+- Unless the disk of the dead node itself gives the rows, as described above, a
+  recorded loss is final: the cells go on from what recovery found, and new
+  writes can get the same transaction numbers, row ids, or counters of the
+  application as the lost ones. A client that kept such a value can later find
+  other data under it.
+
+  A follower that comes back after the loss was recorded does not restore its
+  rows, but keeps them. Within ten minutes, and at once after a start, or when
+  the same leader session recruits it again, it moves their files to
+  `peerlog/<node>/<generation>/lost-e<epoch>/` in its data directory and logs
+  one error with the path. It then copies the rows to
+  `log/<session>.e<epoch>.late-<follower>-<first>-<last>.ltxb`, where the
+  numbers are positions in the lost log epoch, and deletes each file once the
+  bucket has its rows. `late_rows` in the loss record is the prefix of these
+  names. celld never deletes the objects. Some of their rows can also be in the
+  cells. They have the format of [the kept rows](#rows-past-a-missing-one), and
+  the same warning holds: do not upload the files to the prefix of a cell.
+
+  The copy costs one PUT for each 16 MiB of rows, or for each row that is
+  larger, with a pause of one second between two objects. After a failure it
+  goes on a minute later. It delays no append, no recovery, and no stop: a pod
+  that is stopped before the copy ends takes the remaining rows with its disk.
+  Each closed log epoch of which a follower still has rows costs one GET, and so
+  does each session with rows whose node runs again under its name, once per
+  start of the follower. A damaged file is not copied and stays on the disk as
+  `.damaged`.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
 - A restore applies a cell's rows as one unbroken chain. If no bundle and no
@@ -360,17 +387,21 @@ other, then an index. The last 4 bytes are `CLB1`, and the 4 bytes before them
 are the length of the index. Each index entry is a 2-byte length and the stream
 name, then the cell epoch, the transaction, the offset of its file, and the
 length of its file, each of 8 bytes. All numbers are little-endian. This script
-writes each file under the name that Litestream tools use:
+writes each file under the name that Litestream tools use, in a directory for its
+cell and epoch:
 
 ```python
-import struct, sys
+import os, struct, sys, urllib.parse
 data = open(sys.argv[1], "rb").read()
 assert data[-4:] == b"CLB1"
 index = data[-8 - struct.unpack("<I", data[-8:-4])[0] : -8]
 while index:
     size = struct.unpack("<H", index[:2])[0]
+    cell = urllib.parse.quote(index[2 : 2 + size].decode(), safe="")
     epoch, txid, offset, length = struct.unpack("<4Q", index[2 + size : 34 + size])
-    open(f"{txid:016x}-{txid:016x}.ltx", "wb").write(data[offset : offset + length])
+    os.makedirs(f"{cell}/e{epoch}", exist_ok=True)
+    name = f"{cell}/e{epoch}/{txid:016x}-{txid:016x}.ltx"
+    open(name, "wb").write(data[offset : offset + length])
     index = index[34 + size :]
 ```
 
@@ -455,7 +486,10 @@ restores, so no write past the cut can be acknowledged.
 
 Each node holds a lease in the bucket with an expiry, renewed after one third of
 the lifetime (`CELLD_TTL_MS`, default 10000 ms). A failed renewal is retried
-while the published expiry has not passed.
+while the published expiry has not passed. A node therefore outlives an outage
+of the store of a little less than two thirds of the lifetime, some six seconds
+by default. A longer one can fence all nodes at once. A longer lifetime outlives
+more, but the cells of a dead node wait longer for their next owner.
 
 When the expiry passes, the node fences itself: it stops each active cell and
 fails every incomplete request. It also fences at once when its lease record is

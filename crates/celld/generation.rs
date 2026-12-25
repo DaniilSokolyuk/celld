@@ -69,6 +69,60 @@ pub enum ReloadOutcome {
     },
 }
 
+/// The deployment that a node could not adopt, and when it tries again.
+///
+/// The cause can pass, like a failure of the bucket, or stay, like a broken
+/// bundle, and the error does not say which. So the pause doubles after each
+/// failure and has no limit: the node tries soon after a short failure, and a
+/// deployment that stays broken for a month costs 17 tries, not 86,400. While the
+/// pointer itself cannot be read nothing is tried, so an outage of the whole
+/// bucket does not make the pause longer.
+#[derive(Debug)]
+pub struct FailedAdoption {
+    identity: ServingIdentity,
+    outcome: ReloadOutcome,
+    /// Looks at the pointer from one try to the next.
+    pause: u64,
+    left: u64,
+}
+
+impl FailedAdoption {
+    /// Remember a failure after `previous`, the one before it if there was one.
+    pub fn after(
+        previous: Option<Self>,
+        identity: ServingIdentity,
+        outcome: ReloadOutcome,
+    ) -> Self {
+        let pause = previous
+            .filter(|previous| previous.identity == identity)
+            .map_or(1, |previous| previous.pause.saturating_mul(2));
+        Self {
+            identity,
+            outcome,
+            pause,
+            left: pause,
+        }
+    }
+
+    pub fn outcome(&self) -> &ReloadOutcome {
+        &self.outcome
+    }
+
+    pub fn pause(&self) -> u64 {
+        self.pause
+    }
+
+    /// One more look found `identity`. The outcome to repeat, or `None` when it
+    /// is time to try.
+    pub fn look(&mut self, identity: &ServingIdentity) -> Option<ReloadOutcome> {
+        if self.identity != *identity {
+            return None;
+        }
+        self.left = self.left.saturating_sub(1);
+        (self.left > 0).then(|| self.outcome.clone())
+    }
+}
+
 pub type ReloadSender = tokio::sync::mpsc::UnboundedSender<ReloadRequest>;
 pub type ReloadReceiver = tokio::sync::mpsc::UnboundedReceiver<ReloadRequest>;
 
@@ -472,6 +526,14 @@ impl Generation {
             .map(|config| celld_logic::cron::reserved_cell(&config.script_name))
     }
 
+    /// The queues with a consumer in this generation.
+    pub fn consumed_queues(&self) -> Vec<String> {
+        (self.cell_configs.get(crate::deploy::QUEUE_CLASS).iter())
+            .flat_map(|config| &config.queue_consumers)
+            .map(|consumer| consumer.config.queue.clone())
+            .collect()
+    }
+
     pub(crate) fn cell_config(&self, class: &str) -> Option<Arc<WorkerConfig>> {
         self.cell_configs.get(class).cloned()
     }
@@ -791,5 +853,46 @@ fn register_cell_class(
         }
         Entry::Occupied(slot) if crate::deploy::is_shared_reserved_class(slot.key()) => Ok(()),
         Entry::Occupied(slot) => Err(duplicate(slot.key())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_deployment_is_tried_more_and_more_seldom() {
+        let identity = |version: &str| ServingIdentity {
+            script_name: Some("app".into()),
+            version: version.into(),
+            prefix: format!("deploy/app/{version}"),
+            components: None,
+        };
+        let outcome = ReloadOutcome::Failed {
+            version: "broken".into(),
+            prefix: "deploy/app/broken".into(),
+            error: "no module".into(),
+        };
+        let broken = identity("broken");
+        let mut failed = FailedAdoption::after(None, broken.clone(), outcome.clone());
+        let mut tries = Vec::new();
+        // Thirty days of looks, one each 30 seconds.
+        for look in 1..=86_400 {
+            match failed.look(&broken) {
+                Some(repeated) => assert_eq!(repeated, outcome),
+                None => {
+                    tries.push(look);
+                    failed = FailedAdoption::after(Some(failed), broken.clone(), outcome.clone());
+                }
+            }
+        }
+        assert_eq!(tries[..5], [1, 3, 7, 15, 31]);
+        assert_eq!(tries.len(), 16);
+
+        // Another deployment is tried at once, and its pauses begin anew.
+        let other = identity("other");
+        assert_eq!(failed.look(&other), None);
+        let failed = FailedAdoption::after(Some(failed), other, outcome);
+        assert_eq!(failed.pause(), 1);
     }
 }

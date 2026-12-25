@@ -1,6 +1,6 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm | --rollout]
 //! [--killed SHARE] [--pod-start LO..HI] [--nodes N] [--surge true|false] [--fleet] [--memory ROOM] [--page-cache] [--mutation NAME] [--coverage] [--trace]
-//! [--strict] [--slow-store]`
+//! [--strict] [--slow-store] [--short-sleep]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
 //! with its first violation or panic, and one line per watched property a
@@ -35,6 +35,7 @@ fn main() {
     let (mut nodes, mut surge, mut page_cache) = (None, None, false);
     let mut strict = false;
     let mut slow_store = false;
+    let mut short_sleep = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -79,6 +80,8 @@ fn main() {
             "--nodes" => nodes = args.next().and_then(|s| s.parse().ok()),
             "--surge" => surge = args.next().and_then(|s| s.parse().ok()),
             "--strict" => strict = true,
+            // Objects that sleep after 1 to 10 seconds; each seed draws the rest.
+            "--short-sleep" => short_sleep = true,
             // Some requests to the store take seconds.
             "--slow-store" => slow_store = true,
             "--chaos" => config = SimConfig::chaos(),
@@ -92,6 +95,8 @@ fn main() {
     let config_for = |seed| {
         let base = if swarm {
             SimConfig::swarm(seed)
+        } else if short_sleep {
+            SimConfig::short_sleep(seed)
         } else if rollout {
             SimConfig::rollout(seed)
         } else {
@@ -134,6 +139,8 @@ fn main() {
             sum.fleet_losses += s.fleet_losses;
             sum.longest_gate_ms = sum.longest_gate_ms.max(s.longest_gate_ms);
             halts += outcome.halts.len();
+            sum.sleep.add(&s.sleep);
+            sum.long_tasks += s.long_tasks;
             slow_gates += u64::from(s.longest_gate_ms > 30_000);
             for (transition, times) in &outcome.coverage {
                 let entry = covered.entry(*transition).or_default();
@@ -154,6 +161,19 @@ fn main() {
             if let Some(first) = &first {
                 failed += 1;
                 println!("FAIL {seed}: {first}");
+            }
+            // The first of each other kind: one frequent failure hides no other.
+            let mut kinds: Vec<&str> = outcome
+                .violations
+                .first()
+                .map(|v| v.kind)
+                .into_iter()
+                .collect();
+            for v in &outcome.violations {
+                if !kinds.contains(&v.kind) {
+                    kinds.push(v.kind);
+                    println!("FAIL {seed}: t={} {}: {}", v.at_ms, v.kind, v.detail);
+                }
             }
             if let Err(new) = excused(&config_for(seed), &outcome) {
                 unexpected += 1;
@@ -189,13 +209,16 @@ fn main() {
             sum.dark_ms,
             sum.longest_gate_ms
         );
+        if sum.sleep.sleeps > 0 {
+            println!("sleep: {:?}, long tasks {}", sum.sleep, sum.long_tasks);
+        }
         println!("{failed} of {total} seeds failed");
         println!("{unexpected} of {total} seeds failed in a way that is not known");
         let bad = if strict { unexpected } else { failed };
         std::process::exit(i32::from(bad > 0));
     }
     let config = config_for(seed);
-    if swarm {
+    if swarm || short_sleep {
         println!("{config:?}");
     }
     let outcome = run(seed, &config);

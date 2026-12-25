@@ -935,6 +935,9 @@ pub(super) fn adopt_cell(
             compat.sqlite_vec,
         )
         .context("cell storage open failed")?;
+        if cell_storage.unproven {
+            storage::reopened_unproven(cell);
+        }
     }
     finish_cell_adoption(tc, cell, owned)
 }
@@ -1012,14 +1015,18 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     // The release loses nothing the cell needs back: `register_actor_name`
     // persists the id name before writing it here, so the take-in below reads
     // it back.
+    const LEFT: &str = "the Durable Object left memory while this ran";
     let source = format!("__celld.__cell.release({cell:?});");
     run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
+    // The events of the instance end before its database closes.
+    instances::end(tc, cell, None, None, LEFT);
     if !owned {
         // A facet of the root's own class lives in this isolate, and nothing
         // else releases it: its realm and connection would outlive the root.
         for facet in storage::embedded_facets(cell) {
             let source = format!("__celld.__cell.release({facet:?});");
             run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("release failed"))?;
+            instances::end(tc, &facet, None, None, LEFT);
             storage::close(&facet);
             crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
         }

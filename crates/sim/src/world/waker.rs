@@ -34,7 +34,7 @@ use super::{Work, World};
 use crate::Mutation;
 
 /// The wake loops' period (`run_due_scans`, `run_cleanup`).
-const WAKE_TICK_MS: u64 = 1_000;
+pub(super) const WAKE_TICK_MS: u64 = 1_000;
 
 /// Which of the two loops a step belongs to.
 #[derive(Clone, Debug)]
@@ -256,6 +256,9 @@ impl World {
     fn wake_hint(&mut self, node: usize, cell: String, entry_ms: i64, scope: WakeHintScope) {
         // A preserving actor drops every hint.
         if self.preserving(node) {
+            return;
+        }
+        if self.config.mutation == Some(Mutation::SleepingAlarmLost) && self.sleeps(node, &cell) {
             return;
         }
         self.stats.wake_hints += 1;

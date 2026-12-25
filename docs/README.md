@@ -25,8 +25,8 @@ bucket.
 A cell has the same states as a Durable Object. A **resident** cell is in
 memory: it is **active** while it does work, and **idle** when it waits.
 celld removes an idle cell from memory after `CELLD_IDLE_EVICT_S` seconds
-without work, and earlier under memory pressure or at the residency cap.
-Without `CELLD_IDLE_EVICT_S`, only pressure or the cap removes an idle
+without a request, once the work that goes on after an answer has ended, and earlier
+under memory pressure or at the residency cap. Without `CELLD_IDLE_EVICT_S`, only pressure or the cap removes an idle
 cell. A cell that keeps its hibernatable WebSocket clients on its node is
 **hibernated**. A cell that no node holds is **inactive**: it is only an
 object in the bucket and costs almost zero. Every cell starts inactive.
@@ -291,8 +291,9 @@ A running node does not restart for a new deployment. Each node reads
 adopts a new deployment in place. `POST /reload` on the internal listener
 adopts it now, and also rebuilds an unchanged deployment. A request that
 started on the previous deployment finishes on it. A deployment that does
-not build leaves the current one serving, and the node reports the error
-in its log and in the `/reload` response.
+not load or build leaves the current one serving, and the node reports the
+error in its log and in the `/reload` response. The node tries it again at the
+next poll, then after 2, 4, 8 polls and so on.
 
 An inactive Durable Object runs the new deployment at its next activation.
 A resident one moves when no request, alarm handler, or regular WebSocket
@@ -492,11 +493,17 @@ cache, active or not, so a node can have headroom while `pressured` is true.
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
-| `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
+| `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes`, `over_memory` |
 
 A `live_empty` count that persists for more than 30 seconds means that
 isolate maintenance does not run. A persistent `retiring` count means that
 a turn or a request still holds the heap.
+
+`over_memory` counts isolates whose JavaScript heap and ArrayBuffers together
+are over `CELLD_V8_HEAP_LIMIT_MB` (default: 128). celld limits the heap alone, so
+it goes on. workerd, with a memory limit set, counts both and replaces such an
+isolate. The log names the script
+once a minute (`isolate_over_memory`). WebAssembly memory is not counted.
 
 A positive `capacity_waiting` or a `pressured` lease is the signal to add
 a node. Scale down only when every remaining node reports
@@ -547,9 +554,10 @@ give a handler more time, raise the total to at least 8/5 of the time that the
 handler needs, and the stop grace above the total. A cron of two minutes needs
 `CELLD_SHUTDOWN_TOTAL_MS=200000` and `terminationGracePeriodSeconds: 210`. A
 stop takes that long only while a handler runs. A handler ends at
-`CELLD_HANDLER_BUDGET_S` in any case. The node does not wait for the alarm of a
-class with a container, because `@cloudflare/containers` sleeps in it for as
-long as the container runs.
+`CELLD_HANDLER_BUDGET_S` in any case, but for the steps of a Workflow, which
+end at their own `timeout`. The node does not wait for the alarm of a class
+with a container, because `@cloudflare/containers` sleeps in it for as long as
+the container runs.
 
 Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot
@@ -799,10 +807,12 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
+| `CELLD_PENDING_IO_HOLD_S` | How long an operation that goes on after the answer (a timer, a `fetch()`, an RPC, `ctx.waitUntil()`) keeps its object from the idle eviction, in seconds from its start (default 900; 0: not at all) |
 | `CELLD_PLACEMENT_WEIGHT` | The ownership share of this node, relative to the other nodes (default: the CPU count) |
 | `CELLD_REBALANCE_INTERVAL_MS` | The fleet sample interval and maximum age (default: 5000; 0 disables balancing) |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the cgroup charge without file cache (default: 80% of the available memory; 0 disables the threshold and the absolute cap). File cache does not close a node: beside a database larger than its memory a pod of 256 MiB opens other objects, and large transactions at once can end it. A quarter of it is for the [messages of WebSockets](cloudflare-compat.md#websockets); 0 does not change this share |
 | `CELLD_FOLLOWER_GRACE_S` | How long the recovery of a dead node waits for a follower that does not answer before it gives up the writes that only that follower has and records the loss. The default is three times `CELLD_TTL_MS`, at least 20 seconds; a smaller value has no effect. Raise it when a follower can be away for longer and come back with its disk, for example while the kubelet holds back a container that crashed several times. The price: until this time is over, the cells of the dead node do not open, also when the follower is gone for good |
+| `CELLD_LOCAL_CACHE_MAX_BYTES` | The disk that the databases of evicted cells may use, so that a cell that wakes on the same node reads nothing from the bucket (default: 2 GiB; 0 for no limit). The oldest go earlier when less than an eighth of the file system is free, or when a cell that opens or a recovery needs their room. If the data directory is a volume with a size limit, for example an `emptyDir` with a `sizeLimit`, set this so that the open databases and the logs fit beside it: a node cannot see that limit |
 | `CELLD_RECOVERY_SCRATCH_MB` | The disk that all recoveries of dead nodes may use together (default: 2048; 0 uses none). They leave 512 MiB of the file system free. Without this room a follower that leaves with its disk during a recovery takes the rows with it that were not read yet; the default covers a log of about 1.75 GiB. If the data directory is a volume with a size limit, set this so that the logs, the databases and this fit: a node cannot see that limit |
 | `CELLD_DURABILITY` | `fleet` (default): the node sends each write to one or two other nodes and answers when they hold it on disk or the bucket upload finishes. A single node has no peer, so every write waits for the bucket. `bucket`: always wait for the bucket |
 | `CELLD_LOG_PIPELINE` | Fleet log rounds in flight (default: 4) |

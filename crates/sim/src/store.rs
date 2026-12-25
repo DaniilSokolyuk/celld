@@ -817,6 +817,9 @@ impl Store {
 
     /// Delete every wake entry of `cell` its certificate retires.
     pub fn delete_retired(&mut self, cell: &str) {
+        if self.mutation == Some(Mutation::KeepWakeEntries) {
+            return;
+        }
         if let Some(certificate) = self.retirement(cell) {
             self.wake
                 .retain(|(c, id), _| c != cell || !certificate.retires(*id));
@@ -825,7 +828,9 @@ impl Store {
 
     /// Delete one wake entry.
     pub fn delete_wake(&mut self, cell: &str, id: PublicationId) {
-        self.wake.remove(&(cell.to_string(), id));
+        if self.mutation != Some(Mutation::KeepWakeEntries) {
+            self.wake.remove(&(cell.to_string(), id));
+        }
     }
 
     /// Every wake entry, by cell: its installation and the minute it is

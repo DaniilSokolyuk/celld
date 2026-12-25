@@ -108,6 +108,10 @@ pub struct WsTarget {
     /// survive the isolate round trip, so it serializes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<u64>,
+    /// The socket is one that a Worker in another isolate made, and not a
+    /// cell's. The event that got the response holds it (`joined_sockets`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 pub enum HttpResponseWebSocket {
@@ -715,6 +719,9 @@ pub struct PoolCensus {
     /// External memory those isolates track: array buffer stores and the
     /// like, which live outside the V8 heap.
     pub external_bytes: u64,
+    /// Isolates that were over `CELLD_V8_HEAP_LIMIT_MB` at the end of a turn, with their
+    /// heap and these buffers together. Nothing happens to them.
+    pub over_memory: usize,
 }
 
 /// Refused by policy, or the isolate could not be built. Distinct because the

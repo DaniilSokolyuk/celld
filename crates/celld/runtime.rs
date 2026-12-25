@@ -1108,7 +1108,10 @@ impl RuntimeManager {
         let generation = self.generation_by_id(generation);
         generation
             .service(script)
-            .ok_or_else(|| anyhow!("no Queue consumer Worker for script {script}"))?
+            .ok_or_else(|| {
+                let missing = anyhow!("no Queue consumer Worker for script {script}");
+                crate::engine_api::AdmitError::Build(missing)
+            })?
             .queue(batch)
             .await
     }
@@ -1268,16 +1271,20 @@ impl RuntimeManager {
                 if let Some(error) = crate::engine_api::injected_swap_release_failure() {
                     return Err(error);
                 }
-                worker.own_cell(cell, None)
+                let untouched = worker.is_untouched(cell);
+                worker.own_cell(cell, None).map(|_| untouched)
             });
             // An eviction that ran meanwhile closed the cell and its facets, and
             // the isolate can be gone with it.
             let Some(released) = release.await else {
                 continue;
             };
-            released.with_context(|| {
+            let untouched = released.with_context(|| {
                 format!("release {cell} from its isolate for a generation swap")
             })?;
+            if let Some(replication) = self.replication.as_ref().filter(|_| untouched) {
+                replication.ltx().closed_untouched(cell, epoch);
+            }
             crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
             tracing::info!(
                 event = "generation_swap_out",
@@ -1383,6 +1390,10 @@ impl RuntimeManager {
             },
             None => None,
         };
+        let unproven = match self.replication.as_ref() {
+            Some(replication) => replication.ltx().reopens_unproven(&cell, epoch).await,
+            None => false,
+        };
         let adopted = residency
             .adopt(
                 &cell,
@@ -1391,6 +1402,7 @@ impl RuntimeManager {
                     epoch,
                     replicated_wake: self.wake.is_some(),
                     vfs: paged_vfs.as_deref(),
+                    unproven,
                 },
             )
             .await;
@@ -2425,6 +2437,7 @@ async fn drive_worker(
                 entry.time_out(budget);
                 Vec::new()
             }
+            Wake::InstanceEnded(_) => unreachable!("a stateless event has no instance"),
             Wake::Idle => {
                 entry.stuck();
                 Vec::new()
@@ -2466,6 +2479,8 @@ enum Wake {
     Cancelled { shutdown: bool },
     /// It ran past the handler budget without answering.
     Expired,
+    /// The instance of the object that it ran for has ended.
+    InstanceEnded(String),
     /// Nothing outstanding could ever move it.
     Idle,
     /// A nested Worker entrypoint is pending without native work. Reject that
@@ -2504,6 +2519,9 @@ async fn wake_with_cross_entry_gate(
 
 async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake {
     loop {
+        if let Some(reason) = entry.take_instance_end() {
+            return Wake::InstanceEnded(reason);
+        }
         // An op this event enqueued from inside another event's turn reaches
         // this driver here rather than through `adopt`, because the turn that
         // took it belongs to another entry. See `js::adopt`.
@@ -3446,6 +3464,15 @@ async fn drive_cell_inner(
     // a parked event (denoland/celld#147).
     let slot = affiliation.slot().clone();
     let scope = job.scope().to_string();
+    // The alarm of a Workflow drives all its steps. On Cloudflare a step has no
+    // limit of wall time but its own `timeout`, and that and the stall timer of
+    // the drive end whatever hangs in it. A cut from here would also leave the
+    // instance waiting for a drive that never settles.
+    let class = scope.split_once(':').map_or("", |(class, _)| class);
+    let budget = match &job {
+        CellJob::Alarm { .. } if crate::deploy::is_workflow_class(class) => Duration::MAX,
+        _ => budget,
+    };
     let _queue_producer = if job.is_queue_producer() {
         match slot.queue_producer(&scope) {
             Some(permit) => Some(permit),
@@ -3589,6 +3616,7 @@ async fn drive_cell_inner(
         notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
+    let mut background = crate::host_channels::BackgroundReport::new();
     loop {
         // The turn before reported the alarm to the host already.
         if entry.answered() && !entry.owes_alarm() {
@@ -3604,6 +3632,7 @@ async fn drive_cell_inner(
             }
             CellProgress::Wait => {}
         }
+        background.update(entry.background_since(), || entry.root_cell());
         let (started, moves) = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await
         {
             Wake::Op(op, result) => {
@@ -3647,6 +3676,12 @@ async fn drive_cell_inner(
                     .await;
                 #[cfg(celld_internal_tests)]
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
+                (Vec::new(), Vec::new())
+            }
+            Wake::InstanceEnded(reason) => {
+                // No turn: the database can be closed or be the one of the next instance.
+                entry.end_with_instance(reason);
+                abort_ops(&mut ops, &mut entry);
                 (Vec::new(), Vec::new())
             }
             Wake::Idle => {

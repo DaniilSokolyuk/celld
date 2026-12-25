@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 use celld_logic::{Effect, Event, Failure, HaltReason, StopCause, Timer};
 
+use super::alarms::observed;
 use super::bucket::{Fate, StoreReq, STORE_TIMEOUT_MS};
 use super::node_log::LogWork;
 use super::shutdown;
@@ -148,8 +149,13 @@ impl World {
                     self.work(node, apply_ms, Work::Log(work));
                 }
             }
-            Effect::ReadOwner { op, cell } => {
-                self.store_call(node, StoreReq::ReadOwner { op, cell })
+            step @ (Effect::ReadOwner { .. } | Effect::Restore { .. }) => {
+                match self.slow_wake_ms() {
+                    Some(delay) => {
+                        self.work(node, delay, Work::SlowStep(Box::new(step)));
+                    }
+                    None => self.slow_step(node, step),
+                }
             }
             Effect::ReadNodeLease { op, owner, .. } => {
                 self.store_call(node, StoreReq::ReadLease { op, node: owner })
@@ -171,7 +177,6 @@ impl World {
                 };
                 self.store_call(node, req)
             }
-            Effect::Restore { op, cell, spec } => self.restore(node, op, cell, spec),
             Effect::StopRuntime {
                 op,
                 cell,
@@ -197,6 +202,17 @@ impl World {
                     // The core has forgotten them, and hears of no close.
                     let sockets = &mut self.machines[node].proc_mut().sockets;
                     sockets.retain(|_, socket| socket.cell != cell);
+                }
+                if evict && self.config.mutation == Some(Mutation::SleepClosesSockets) {
+                    let p = self.machines[node].proc();
+                    let open = p.sockets.iter().filter(|(_, socket)| socket.cell == cell);
+                    immediate.extend(open.map(|(websocket, _)| Event::WebSocketClosed {
+                        cell: cell.clone(),
+                        websocket: *websocket,
+                    }));
+                }
+                if cause != StopCause::Swap {
+                    self.end_tasks(node, &cell);
                 }
                 // The realm leaves its heap as the runtime closes.
                 self.machines[node].proc_mut().isolates.unplace(&cell);
@@ -235,6 +251,15 @@ impl World {
                     let max = self.config.faults.max_slow_start_ms;
                     delay += self.chances.slow_start.rng.range(1, max);
                     self.disturbed_until(self.t + delay);
+                }
+                delay += self.slow_wake_ms().unwrap_or(0);
+                // The registry reports the alarm of each runtime that it takes, also
+                // that there is none (`alarm_observer` in `start_cell`): the core
+                // retires what is left of an alarm that is gone.
+                if result.is_ok() {
+                    let content = self.seen(node, &cell, epoch).expect("an open database");
+                    let alarm = self.reported(self.alarm_of(content, epoch));
+                    self.deliver(node, delay, observed(&cell, alarm, alarm.at_ms().is_none()));
                 }
                 let event = Event::RuntimeStarted {
                     op,
@@ -301,6 +326,7 @@ impl World {
                 alarm,
                 keep_hibernatable,
             } => {
+                self.judge_cut(node, &cell, &requests);
                 self.abort_requests(node, requests);
                 if let Some(op) = alarm {
                     self.abort_alarm(node, op);
@@ -384,6 +410,12 @@ impl World {
             return;
         }
         let (_, timer, _) = n.timers.remove(&slot).unwrap();
+        if let Timer::CellAlarm { cell, .. } = &timer {
+            let lost = self.config.mutation == Some(Mutation::SleepingAlarmLost);
+            if lost && self.sleeps(node, cell) {
+                return;
+            }
+        }
         self.drive(
             node,
             Event::TimerFired {
@@ -475,6 +507,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::OwnershipVerified { .. }
         | Event::WebSocketOpened { .. }
         | Event::WebSocketClosed { .. }
+        | Event::BackgroundWork { .. }
         | Event::WakeHint { .. }
         | Event::NodeLogRecovered { .. }
         | Event::OwnerCasCompleted { .. }

@@ -3,7 +3,7 @@
 
 use celld_logic::isolate::HeapId;
 use celld_logic::pressure::PressureConfig;
-use celld_logic::wake::AlarmSnapshot;
+use celld_logic::wake::{AlarmSnapshot, AlarmSource, PublicationId};
 use celld_logic::{
     on_event, AdoptedCell, CasOutcome, Config, Effect, Event, Failure, OwnershipOnEvict, Phase,
     RestoreOutcome, RestoredAlarm, State, Timer, WakeHintScope,
@@ -825,4 +825,186 @@ fn an_alarm_does_not_keep_a_cell_in_a_condemned_heap() {
     let effects = settle(&mut state, condemned, nothing);
     let cut = |effect: &Effect| matches!(effect, Effect::CancelCellActivity { alarm: Some(_), .. });
     assert!(effects.iter().any(cut), "{effects:?}");
+}
+
+/// A cell sleeps with an alarm that comes due after a second, and what `fails`
+/// names fails until `heals_ms`. Returns when the alarm claimed the cell, until
+/// it ran or ten minutes were over.
+fn claims(fails: fn(&Effect) -> bool, heals_ms: u64) -> (Vec<u64>, Option<u64>) {
+    let mut state = node();
+    let mut effects = settle(&mut state, observed(1_000, true), nothing);
+    let evict = Event::Evict { cell: CELL.into() };
+    effects.extend(settle(&mut state, evict, nothing));
+    assert!(matches!(state.phase(CELL), Some(Phase::Dormant { .. })));
+
+    let mut timers: Vec<(u64, Timer)> = Vec::new();
+    let mut claimed = Vec::new();
+    loop {
+        timers.extend(effects.drain(..).filter_map(|effect| match effect {
+            Effect::ScheduleTimer {
+                timer: timer @ Timer::CellAlarm { .. },
+                at_mono_ms,
+            } => Some((at_mono_ms.saturating_sub(10), timer)),
+            _ => None,
+        }));
+        let next = (0..timers.len()).min_by_key(|at| timers[*at].0);
+        let (at, timer) = timers.swap_remove(next.expect("the alarm is not forgotten"));
+        if at > 600_000 {
+            return (claimed, None);
+        }
+        let mut events = VecDeque::from([due(timer, at)]);
+        while let Some(event) = events.pop_front() {
+            // A restore that succeeds reports the alarm that it finds.
+            let restores: fn(&Effect) -> bool = |effect| matches!(effect, Effect::Restore { .. });
+            let holds = if at < heals_ms { fails } else { restores };
+            for effect in settle(&mut state, event, holds) {
+                match &effect {
+                    Effect::ReadOwner { .. } => claimed.push(at),
+                    Effect::FireAlarm { .. } => return (claimed, Some(at)),
+                    _ => {}
+                }
+                if at < heals_ms && fails(&effect) {
+                    events.push_back(failure(&effect));
+                } else if let (Effect::Restore { op, .. }, true) = (&effect, at >= heals_ms) {
+                    let alarm = Some(RestoredAlarm {
+                        at_ms: (WALL_MS + 1_000) as i64,
+                        covered: true,
+                    });
+                    events.push_back(Event::RestoreCompleted {
+                        op: *op,
+                        result: Ok(RestoreOutcome {
+                            restored: true,
+                            alarm,
+                        }),
+                    });
+                }
+                effects.push(effect);
+            }
+        }
+    }
+}
+
+fn failure(effect: &Effect) -> Event {
+    let failed = Failure::Definite;
+    match effect {
+        Effect::ReadOwner { op, .. } => Event::OwnerRead {
+            op: *op,
+            now_ms: WALL_MS,
+            result: Err(failed),
+        },
+        Effect::Restore { op, .. } => Event::RestoreCompleted {
+            op: *op,
+            result: Err(failed),
+        },
+        Effect::Publish { op, .. } => Event::Published {
+            op: *op,
+            result: Err(failed),
+        },
+        other => panic!("no failure for {other:?}"),
+    }
+}
+
+/// A damaged database fails each restore. The alarm that is due must not write
+/// the ownership record ten times a second for it.
+#[test]
+fn a_due_alarm_claims_a_cell_that_cannot_start_more_and_more_seldom() {
+    let fails: [fn(&Effect) -> bool; 3] = [
+        |effect| matches!(effect, Effect::ReadOwner { .. }),
+        |effect| matches!(effect, Effect::Restore { .. }),
+        |effect| matches!(effect, Effect::Publish { .. }),
+    ];
+    for fails in fails {
+        let (claimed, ran) = claims(fails, u64::MAX);
+        assert_eq!(ran, None);
+        assert!(claimed.len() < 25, "{} claims", claimed.len());
+        let pauses: Vec<_> = claimed.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(pauses.is_sorted(), "{pauses:?}");
+        assert_eq!(pauses.last(), Some(&60_000), "it still tries: {pauses:?}");
+    }
+}
+
+/// A store that failed for a moment costs the alarm no more than that again.
+#[test]
+fn an_alarm_runs_soon_after_the_store_answers_again() {
+    let restore = |effect: &Effect| matches!(effect, Effect::Restore { .. });
+    for heals_ms in [1_050, 1_500, 3_000, 6_000] {
+        let (_, ran) = claims(restore, heals_ms);
+        let late = ran.expect("the alarm runs") - heals_ms;
+        assert!(late <= heals_ms - 1_000 + 100, "{late} ms after {heals_ms}");
+    }
+}
+
+/// The alarm of a resident cell fires, and the database cannot record that it
+/// ran: the row stays as it is. Each request reports it again. Returns when the
+/// handler started, in ms after the first time.
+fn unrecorded_runs(state: &mut State, source: Option<u64>, until_ms: u64) -> Vec<u64> {
+    let alarm = match source {
+        None => AlarmSnapshot::without_wake(Some(WALL_MS as i64)),
+        Some(position) => AlarmSnapshot::committed(
+            Some(WALL_MS as i64),
+            AlarmSource {
+                id: PublicationId {
+                    epoch: 1,
+                    sequence: 1,
+                },
+                position,
+            },
+        ),
+    };
+    let report = |at: u64| Event::AlarmObserved {
+        cell: CELL.into(),
+        alarm,
+        covered: true,
+        now_ms: WALL_MS + at,
+        now_mono_ms: 10 + at,
+    };
+    let mut effects = settle(state, report(0), nothing);
+    let mut timer = None;
+    let mut runs = Vec::new();
+    for at in (0..until_ms).step_by(50) {
+        effects.extend(settle(state, report(at), nothing));
+        loop {
+            for effect in effects.drain(..) {
+                if let Effect::ScheduleTimer {
+                    timer: armed @ Timer::CellAlarm { .. },
+                    at_mono_ms,
+                } = effect
+                {
+                    timer = Some((armed, at_mono_ms));
+                }
+            }
+            let Some((fired, _)) = timer.take_if(|(_, due)| *due <= 10 + at) else {
+                break;
+            };
+            effects = settle(state, due(fired, at), nothing);
+            let Some((op, _)) = fires(&effects) else {
+                break;
+            };
+            runs.push(at);
+            effects.extend(settle(
+                state,
+                Event::AlarmFinished {
+                    op,
+                    cell: CELL.into(),
+                    epoch: 1,
+                    now_ms: WALL_MS + at,
+                    now_mono_ms: 10 + at,
+                    result: Ok((alarm, true, None)),
+                },
+                nothing,
+            ));
+            assert!(runs.len() < 100, "without a pause: {runs:?}");
+        }
+    }
+    runs
+}
+
+/// On a full disk neither the end of an alarm nor its retry can be written.
+#[test]
+fn an_alarm_whose_end_is_not_recorded_waits_like_a_retry() {
+    for source in [None, Some(7)] {
+        let mut state = node();
+        let runs = unrecorded_runs(&mut state, source, 40_000);
+        assert_eq!(runs, [0, 2_000, 6_000, 14_000, 30_000], "{source:?}");
+    }
 }

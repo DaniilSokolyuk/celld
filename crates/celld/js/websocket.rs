@@ -417,6 +417,7 @@ pub(super) fn op_ws_upgrade(
                 headers,
                 want_response: true,
                 target: None,
+                joined: None,
                 facet,
                 reply: tx,
             })
@@ -538,6 +539,7 @@ pub(super) fn op_ws_connect(
                 headers: Vec::new(),
                 want_response: false,
                 target: None,
+                joined: None,
                 facet,
                 reply: tx,
             })
@@ -579,6 +581,14 @@ pub(super) fn op_ws_bind_target(
     else {
         return loader_throw(scope, "WebSocket target is not valid");
     };
+    let joined = if target.joined {
+        match take_joined_socket(scope, target.id) {
+            Ok(socket) => Some(socket),
+            Err(error) => return loader_throw(scope, &error.to_string()),
+        }
+    } else {
+        None
+    };
     // The caller's scope, which is empty for a Worker — the socket is
     // accounted against the isolate holding it, exactly as `op_ws_connect`
     // accounts an outbound one.
@@ -613,6 +623,7 @@ pub(super) fn op_ws_bind_target(
                 headers: Vec::new(),
                 want_response: false,
                 target: Some(target),
+                joined,
                 // `scope` names the target, which keeps its own route.
                 facet: None,
                 reply: tx,

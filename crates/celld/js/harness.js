@@ -211,8 +211,21 @@ class CelldBodyStream extends ReadableStream {
     return super._cancel(reason);
   }
 }
+// How many bytes a stream still gives, when that is known. A stream that
+// somebody has read from has fewer than its length says.
+const __remainingLength = (stream) =>
+  stream._disturbed === true ? undefined : stream._expectedLength;
 class CelldHttpBodyStream extends ReadableStream {
-  constructor(streamId) {
+  #id;
+  // The host stream behind `body`, if there is one. The ids are numbers in a
+  // row for the whole process, and the host gives the stream to whoever names
+  // it. So a body is taken by this field, which the application cannot set,
+  // and never by the property below, which it can.
+  static idOf(body) {
+    return body !== null && typeof body === "object" && #id in body
+      ? body.#id : undefined;
+  }
+  constructor(streamId, length = undefined) {
     const id = Number(streamId);
     super({
       async pull(controller) {
@@ -224,18 +237,21 @@ class CelldHttpBodyStream extends ReadableStream {
       },
       cancel() { __http_stream_cancel(id); },
     }, { highWaterMark: 0 });
+    this.#id = id;
     this.__celldStreamId = id;
+    if (length !== undefined) this._expectedLength = length;
   }
   tee() {
     if (this.locked) throw new TypeError("ReadableStream is locked");
+    const length = __remainingLength(this);
     this._locked = true;
     this._disturbed = true;
     const [left, right] = JSON.parse(
-      __http_stream_tee(this.__celldStreamId),
+      __http_stream_tee(this.#id),
     );
     return [
-      new CelldHttpBodyStream(left),
-      new CelldHttpBodyStream(right),
+      new CelldHttpBodyStream(left, length),
+      new CelldHttpBodyStream(right, length),
     ];
   }
 }
@@ -587,17 +603,136 @@ globalThis.console = {
 };
 
 // async-op shims: outbound fetch + timers, driven by the host event loop.
+// Send a JavaScript stream as the body of a `fetch()` or of a call, chunk by
+// chunk. A write waits until the receiver has room, so the source never runs
+// ahead. `length` is what the request promises in Content-Length, if anything.
+// `head` is what `__headOfBody` has read already.
+const __uploadBody = (body, length, head) => {
+  // First, because it throws for a locked stream.
+  const reader = head?.reader ?? body.getReader();
+  const streamId = __fetch_stream_create();
+  let ended = false;
+  const upload = {
+    streamId,
+    // Why the source failed. The caller rejects with it, as in workerd.
+    failure: null,
+    // Nobody reads any more. The `cancel()` of the application can take for
+    // ever, so nothing waits for it.
+    cancel(reason) {
+      if (ended) return;
+      ended = true;
+      __fetch_stream_cut(streamId);
+      reader.cancel(reason).catch(() => {});
+    },
+  };
+  // One watch for the whole upload. A race in each turn of the loop would keep
+  // every chunk until the upload ends.
+  __response_stream_closed(streamId).then((status) => {
+    if (status === "cancelled")
+      upload.cancel(new Error("The receiver of the body has gone"));
+  }).catch(() => {});
+  const fail = (reason) => {
+    if (ended) return;
+    upload.failure = { reason };
+    ended = true;
+    reader.cancel(reason).catch(() => {});
+  };
+  const pump = async () => {
+    let sent = 0;
+    for (;;) {
+      let bytes;
+      try {
+        const { done, value } = await (head?.reads.shift() ?? reader.read());
+        if (ended) return;
+        if (!done && !(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value))
+          throw new TypeError("This ReadableStream did not return bytes.");
+        if (!done) bytes = __chunkBytes(value);
+        sent += done ? 0 : bytes.byteLength;
+        if (length !== undefined && (done ? sent < length : sent > length))
+          throw new TypeError(
+            `The request body has not the ${length} bytes that its stream promised.`);
+      } catch (error) {
+        return fail(error);
+      }
+      if (bytes === undefined) {
+        ended = true;
+        return;
+      }
+      for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+        try {
+          await __fetch_stream_write(
+            streamId, bytes.subarray(offset, offset + 64 * 1024));
+        } catch (error) {
+          // The watch above cancels the source when the receiver has gone.
+          if (!String(error).includes("response stream consumer canceled"))
+            fail(error);
+          return;
+        }
+        if (ended) return;
+      }
+    }
+  };
+  // An upload can go on after the answer has begun. An error must reach the
+  // peer as a broken request: a clean end would make a part look complete.
+  __registerWaitUntil(pump()
+    .then(() => __response_stream_close(
+      streamId, upload.failure ? "the stream of the request body failed" : ""))
+    .catch(() => {}));
+  return upload;
+};
+// The beginning of a body: the first 64 KiB, or less when the stream ends or
+// gives nothing more within 10 ms. `reads` has the reads in order, the last of
+// them perhaps still open, and `bytes` the body if this is all of it.
+const __headOfBody = async (body) => {
+  const head = { reader: body.getReader(), reads: [], bytes: undefined };
+  const timer = __timer_alloc();
+  const pause = __op_timer(timer, 10);
+  const chunks = [];
+  let length = 0;
+  try {
+    while (length < 64 * 1024) {
+      const read = head.reader.read();
+      head.reads.push(read);
+      const result = await Promise.race([read, pause]);
+      if (typeof result === "string") return head;
+      if (result.done) {
+        head.bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {
+          head.bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return head;
+      }
+      const chunk = __chunkBytes(result.value);
+      chunks.push(chunk);
+      length += chunk.byteLength;
+    }
+  } catch { /* the upload reads the same error */ } finally {
+    __timer_cancel(timer);
+  }
+  return head;
+};
 // Move one request body through a host subrequest seam. A body that already
-// names a host stream keeps that stream incremental. An ordinary JavaScript
-// stream has no host owner, so it uses the existing byte fallback.
-const __subrequestBody = async (req, absent = false) => {
+// names a host stream keeps that stream, one that is in memory goes as its
+// bytes, and any other stream goes out as it is read.
+//
+// The host can send bytes again when the object has moved to another node, and
+// a stream never. `again` asks for bytes where that costs little: a small body
+// that is there at once.
+const __subrequestBody = async (req, absent = false, length = undefined, again = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
-  const streamId = req.body?.__celldStreamId;
+  const streamId = CelldHttpBodyStream.idOf(req.body);
   if (streamId === undefined) {
     req.bodyUsed = true;
-    return { body: await req._consume(), streamId: undefined };
+    if (req.body.__celldBodyBytes !== undefined)
+      return { body: await req._consume(), streamId: undefined };
+    const head = again ? await __headOfBody(req.body) : undefined;
+    if (head?.bytes !== undefined) return { body: head.bytes, streamId: undefined };
+    const upload = __uploadBody(req.body, length, head);
+    return { body: new Uint8Array(), streamId: upload.streamId, upload };
   }
   // The receiver now owns the one host source. Lock the wrapper so a later
   // read fails instead of racing the receiver, and expose the transfer through
@@ -605,6 +740,25 @@ const __subrequestBody = async (req, absent = false) => {
   req.bodyUsed = true;
   req.body.getReader();
   return { body: new Uint8Array(), streamId };
+};
+// Make the call that takes `sent`, a body from `__subrequestBody`. From then on
+// the target has the body, also after an error: its `waitUntil` work can read
+// on. A source that fails is the error of the call.
+const __callWithBody = async (sent, signal, call) => {
+  let answer;
+  try {
+    answer = call();
+  } catch (error) {
+    sent.upload?.cancel(error);
+    throw error;
+  }
+  try {
+    return await answer;
+  } catch (error) {
+    if (signal?.aborted && error === signal.reason) throw error;
+    if (sent.upload?.failure) throw sent.upload.failure.reason;
+    throw error;
+  }
 };
 // A data: URL carries its response inline; RFC 2397 percent-decoding
 // happens byte-wise, so a payload that is deliberately invalid UTF-8
@@ -671,8 +825,18 @@ const __outboundFetch = async (input, init, keepHost) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId } = await __subrequestBody(
-    req, ["GET", "HEAD"].includes(req.method));
+  // A JavaScript stream goes out as it is read. One over bytes that are in
+  // memory anyway goes as those bytes.
+  const absent = ["GET", "HEAD"].includes(req.method);
+  const streams = !absent && req._bodyBytes === null &&
+    req.body.__celldBodyBytes === undefined;
+  // As workerd does: a known length is a Content-Length, any other body is
+  // chunked.
+  const length = streams ? __remainingLength(req.body) : undefined;
+  if (length !== undefined && !req.headers.has("content-length") &&
+      !req.headers.has("transfer-encoding"))
+    req.headers.set("content-length", String(length));
+  const { body, streamId, upload } = await __subrequestBody(req, absent, length);
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
   // for two appends and put celld's casing on the wire in place of the
@@ -697,9 +861,13 @@ const __outboundFetch = async (input, init, keepHost) => {
     }
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
   } catch (error) {
+    // The host may have refused the request before it took the body.
+    if (upload) upload.cancel(error);
+    else if (streamId !== undefined) __http_stream_cancel(streamId);
     // An abort is the caller's reason, not a network error, so it skips
     // every translation below.
     if (signal?.aborted && error === signal.reason) throw error;
+    if (upload?.failure) throw upload.failure.reason;
     // The Fetch API represents a redirect refusal as a network error, which
     // rejects with TypeError. Keep the host message for diagnostics.
     if (req.redirect === "error") {
@@ -712,12 +880,24 @@ const __outboundFetch = async (input, init, keepHost) => {
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
   const responseBody = r.streamId !== undefined
-    ? new CelldHttpBodyStream(r.streamId)
+    ? new CelldHttpBodyStream(r.streamId, r.length ?? undefined)
     : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
   const response = new Response(
     responseBody,
     { status: r.status, headers: r.headers },
   );
+  // The host follows a redirect that drops the body. One that needs it again
+  // comes back here, because a stream cannot be read twice. The words are
+  // workerd's.
+  if (streamId !== undefined && req.redirect === "follow" &&
+      (r.status === 307 || r.status === 308) && response.headers.has("location")) {
+    response.body.cancel().catch(() => {});
+    throw new TypeError(
+      "A request with a one-time-use body (it was initialized from a stream, " +
+      "not a buffer) encountered a redirect requiring the body to be " +
+      "retransmitted. To avoid this error in the future, construct this " +
+      "request from a buffer-like body initializer.");
+  }
   response.url = req.url;
   return response;
 };
@@ -1245,11 +1425,22 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
     return __r2Multipart(binding, bucketName, name, { value: id, host });
   },
 });
+// A request that answers first drops its timers, and their entries would stay.
+const __newTimer = () => {
+  const ids = __timers_dropped();
+  if (ids !== undefined) {
+    const dropped = new Set(ids);
+    for (const [id, armed] of __timers)
+      if (dropped.has(armed)) __timers.delete(id);
+  }
+  return __timer_alloc();
+};
 // A host timer op resolves once, so an interval arms a new one after every
 // round. `__timers` maps the id the caller holds to the op that is armed
 // right now: for a timeout that is the same id, and for an interval it is a
 // fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
+const __wallNow = Date.now;
 const __clearTimer = (id) => {
   const armed = __timers.get(id);
   if (armed === undefined) return;
@@ -1257,7 +1448,7 @@ const __clearTimer = (id) => {
   __timer_cancel(armed);
 };
 globalThis.setTimeout = (cb, ms, ...a) => {
-  const id = __timer_alloc();
+  const id = __newTimer();
   __timers.set(id, id);
   __op_timer(id, ms | 0).then(() => {
     if (!__timers.delete(id)) return;
@@ -1266,11 +1457,12 @@ globalThis.setTimeout = (cb, ms, ...a) => {
   return id;
 };
 globalThis.setInterval = (cb, ms, ...a) => {
-  const id = __timer_alloc();
+  const id = __newTimer();
   const delay = ms | 0;
+  const began = __wallNow();
   const arm = (armed) => {
     __timers.set(id, armed);
-    __op_timer(armed, delay).then(() => {
+    __op_timer(armed, delay, false, __wallNow() - began).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test
@@ -1736,7 +1928,14 @@ class DurableObjectStorage {
     if (!this._flushPendingPuts()) return;
     __alarm_delete(this._scope);
   }
+  // The host has rolled back what a cut event left open. Code of that event that
+  // something else resumes must not end a transaction of the next instance.
+  _assertTransactionNotCut() {
+    if (this._state?._transactionCut)
+      throw new Error("the Durable Object was reset during the transaction");
+  }
   _transactionStart() {
+    this._assertTransactionNotCut();
     const root = this._transactionRoot;
     const savepoint = "cells_tx_" + (++root._transactionSerial);
     __storage_transaction_control(
@@ -1745,11 +1944,13 @@ class DurableObjectStorage {
     return savepoint;
   }
   _transactionCommit(savepoint) {
+    this._assertTransactionNotCut();
     __storage_transaction_control(
       this._scope, "commit", this._transactionDepth > 0, savepoint,
     );
   }
   _transactionRollback(savepoint, explicit = false) {
+    if (this._state?._transactionCut) return;
     __storage_transaction_control(
       this._scope,
       explicit ? "rollback_explicit" : "rollback",
@@ -2325,10 +2526,11 @@ class DurableObjectFacets {
       return invoke(async ([loader, className, id, propsSc]) => {
         const req = new Request(input, init);
         const headers = JSON.stringify(req.headers.__celldHeaderList);
-        const { body, streamId } = await __subrequestBody(req);
-        const response = JSON.parse(await __facet_fetch(
-          loader, className, manager._state._scope, record.owner, name, id,
-          propsSc, req.url, req.method, body, headers, streamId));
+        const sent = await __subrequestBody(req);
+        const response = JSON.parse(await __callWithBody(sent, null, () =>
+          __facet_fetch(
+            loader, className, manager._state._scope, record.owner, name, id,
+            propsSc, req.url, req.method, sent.body, headers, sent.streamId)));
         const responseBody = response.streamId !== undefined
           ? new CelldHttpBodyStream(response.streamId)
           : response.body !== undefined ? response.body
@@ -2720,6 +2922,7 @@ class Container {
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;
+    this._serial = __instance_serial(scope);
     this._aborted = false;
     this.storage = new DurableObjectStorage(scope, this);
     this.facets = new DurableObjectFacets(this);
@@ -2931,6 +3134,7 @@ class DurableObjectState {
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
+    __instance_end(this._scope, this._serial, __describeFailure(error));
     // Under a stub-mediated caller (this scope is not the current
     // event) the failure breaks the actor, as Workerd joins it
     // into the on-abort promise; a direct event keeps reset-only
@@ -2949,6 +3153,7 @@ class DurableObjectState {
       ? reason.message
       : String(reason);
     this.facets._abortAll(reason instanceof Error ? reason : new Error(message));
+    __instance_end(this._scope, this._serial, message);
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
@@ -2982,6 +3187,8 @@ class DurableObjectState {
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
     __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
+    ws._keepsAttachment = true;
+    ws._storeAttachment();
     __sockets.set(ws._id, ws);
   }
   _socket(id) {
@@ -3142,10 +3349,13 @@ __celld.__retireInputGateContext = (context) => {
     );
     const instance = __cell.instances[scope];
     if (instance !== undefined) instance.__celldState._aborted = true;
+    holderRecord.storage._state._transactionCut = true;
     holderRecord.storage._wakeQueuedTransactions();
     __storage_cancel_pending_puts(scope);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
+    const { _serial } = holderRecord.storage._state;
+    __instance_end(scope, _serial, "the cell's critical section ended without releasing");
     for (const record of block.events.values()) {
       record.retired = true;
       record.settleReady();
@@ -3157,6 +3367,16 @@ __celld.__retireInputGateContext = (context) => {
     if (__cellBlocks.get(scope) === block) __cellBlocks.delete(scope);
   }
   __endActorEventsForContext(context);
+};
+__celld.__transactionCut = (scope) => {
+  const instance = __cell.instances[scope];
+  if (instance === undefined) return;
+  instance.__celldState._aborted = true;
+  instance.__celldState._transactionCut = true;
+  __storage_cancel_pending_puts(scope);
+  delete __cell.instances[scope];
+  __instance_end(scope, instance.__celldState._serial,
+    "the Durable Object was reset during the transaction");
 };
 // Race a pending dispatch against the caller's abort signal: on abort,
 // run `abandon` (which reaches the target's side) and reject with the
@@ -3421,16 +3641,18 @@ __celld.__makeLoader = () => {
         // The loaded worker rebuilds a `Headers` from these pairs, so a
         // repeat and its casing survive the isolate boundary.
         const headers = JSON.stringify(req.headers.__celldHeaderList);
-        const { body, streamId } = await __subrequestBody(req);
-        const loaded = __loader_fetch(
-          id, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc === undefined ? new Uint8Array() : propsSc,
-          limitsJson, tails.length !== 0, signal != null);
-        const dispatch = tails.length === 0 ? loaded : loaded[0];
-        const response = signal
-          ? __awaitCancellableDoCall(dispatch, signal)
-          : dispatch;
-        if (tails.length !== 0) {
+        const sent = await __subrequestBody(req);
+        let loaded;
+        const response = __callWithBody(sent, signal, () => {
+          loaded = __loader_fetch(
+            id, req.url, req.method, sent.body, headers, sent.streamId, entrypoint,
+            propsSc === undefined ? new Uint8Array() : propsSc,
+            limitsJson, tails.length !== 0, signal != null);
+          const dispatch = tails.length === 0 ? loaded : loaded[0];
+          return signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch;
+        });
+        // No report comes when the host refused the call.
+        if (tails.length !== 0 && loaded !== undefined) {
           const delivery = loaded[1]
             .then((report) => JSON.parse(report))
             .then((events) => Promise.allSettled(
@@ -3452,7 +3674,9 @@ __celld.__makeLoader = () => {
           ? new CelldHttpBodyStream(r.streamId)
           : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
         return __wrapServiceResponse(
-          new Response(responseBody, { status: r.status, headers: r.headers }),
+          new Response(responseBody, {
+            status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+          }),
           req.url);
       },
     };
@@ -3715,7 +3939,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     if (req._bodyBytes === null &&
         !req.headers.has("content-length") &&
         !req.headers.has("transfer-encoding")) {
-      const length = req.body._expectedLength;
+      const length = __remainingLength(req.body);
       if (length === undefined)
         req.headers.set("transfer-encoding", "chunked");
       else req.headers.set("content-length", String(length));
@@ -3769,18 +3993,16 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     // target isolate rebuilds a `Headers` from these pairs, so a repeat and
     // its casing survive the crossing.
     const headers = JSON.stringify(req.headers.__celldHeaderList);
-    // Cross-isolate calls carry exact bytes. A host-backed stream transfers
-    // its one source to the target, and another stream uses the byte fallback.
-    const { body, streamId } = await __subrequestBody(req);
-    const r = JSON.parse(await (signal
+    const sent = await __subrequestBody(req);
+    const r = JSON.parse(await __callWithBody(sent, signal, () => signal
       ? __awaitCancellableDoCall(
         __svc_call_cancellable(
-          script, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc),
+          script, req.url, req.method, sent.body, headers, sent.streamId,
+          entrypoint, propsSc),
         signal)
       : __svc_call(
-        script, req.url, req.method, body, headers, streamId, entrypoint,
-        propsSc)));
+        script, req.url, req.method, sent.body, headers, sent.streamId,
+        entrypoint, propsSc)));
     const responseBody = r.streamId !== undefined
       ? new CelldHttpBodyStream(r.streamId)
       : r.body !== undefined
@@ -4116,19 +4338,16 @@ const __newEntry = (target) => {
   __stubEntries.set(entry.id, entry);
   return entry;
 };
-// Actors broken in JS: scope -> reason. Workerd's DO ctx.abort
-// rejects in-flight and future calls; when the abort fires under a
+// An instance broken in JS. When a DO's ctx.abort fires under a
 // same-isolate stub caller, terminate_execution would unwind that
 // caller too (the routed dispatch re-enters the isolate), so the
-// breakage is recorded here instead: contexts hosting the actor's
-// exported stubs abort (in-flight ops reject with the reason,
-// later ops with the post-abort message) and RPC dispatch to the
-// scope rejects with the reason. Direct host-dispatched DO events
-// keep the uncatchable terminate_execution path.
-const __brokenActors = new Map();
+// contexts hosting the actor's exported stubs abort instead
+// (in-flight ops reject with the reason, later ops with the
+// post-abort message). The caller has removed the instance, so the
+// next call gets a new one, as on Cloudflare. Direct
+// host-dispatched DO events keep the uncatchable
+// terminate_execution path.
 const __actorBreak = (scope, reason) => {
-  if (__brokenActors.has(scope)) return;
-  __brokenActors.set(scope, reason);
   for (const entry of __stubEntries.values())
     if (entry.scope === scope)
       __ctxAbort(entry.ctx, new __ActorAbort(reason));
@@ -4144,7 +4363,6 @@ const __cellRelease = (scope) => {
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
-  __brokenActors.delete(scope);
   // An abandoned block can never run `__blockLeave`. A normal eviction
   // cannot abandon a block because its event keeps the cell in flight. A
   // stop that waits for nobody can, so the release drops every block record
@@ -4158,9 +4376,7 @@ const __cellRelease = (scope) => {
     if (entry.scope !== scope) continue;
     entry.released = true;
     __stubEntries.delete(entry.id);
-    // Break in-flight ops as an abort would, but not through
-    // `__actorBreak`: that records the scope broken for the life of the
-    // isolate, which is the state this function drops.
+    // Break in-flight ops as an abort would.
     __ctxAbort(entry.ctx, new __ActorAbort(__releasedStubError()));
   }
 };
@@ -5372,29 +5588,13 @@ class DurableObjectNamespace {
         const req = new Request(input, init);
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
-        // A body already backed by a host stream forwards to the cell as its
-        // stream id, so a proxied upload to a cell on this node costs a chunk
-        // rather than the whole body (#156). The host keeps it a stream for a
-        // local cell and collects it only to sign a cross-node frame. A held
-        // body -- or a stream with no host id -- crosses as its bytes.
-        const bodyStreamId =
-          req._bodyBytes === null && req.body && req.body.__celldStreamId !== undefined
-            ? req.body.__celldStreamId
-            : undefined;
-        const body_ = bodyStreamId !== undefined
-          ? new Uint8Array()
-          : req._bodyBytes === null
-            ? await req._consume()
-            : req._bodyBytes;
-        if (bodyStreamId !== undefined) {
-          // The cell reads this upload through the same host stream id, so the
-          // Worker's wrapper must not also read it: lock it (a late read throws
-          // instead of racing the cell over one host stream) and mark it used,
-          // which is what awaiting the old _consume() did and what workerd
-          // reports as request.bodyUsed after the forward.
-          req.bodyUsed = true;
-          req.body.getReader();
-        }
+        if (brokenReason !== null) throw new Error(brokenReason);
+        // A stream costs a chunk of memory and not the whole body (#156),
+        // also when the cell is on another node: the tunnel carries it in
+        // parts. No wait for a held body, so that calls keep their order.
+        const sent = req._bodyBytes !== null
+          ? { body: req._bodyBytes, streamId: undefined }
+          : await __subrequestBody(req, false, undefined, true);
         // Forward the request's headers to the cell as JSON. When they were
         // never materialized -- a Worker that only routes to a cell reads
         // none -- pass the raw header string straight through, so the whole
@@ -5408,19 +5608,19 @@ class DurableObjectNamespace {
         const headersJson = req._headersJson !== undefined
           ? req._headersJson
           : JSON.stringify(req.headers.__celldHeaderList);
-        const r = JSON.parse(await invoke(() => {
+        const r = JSON.parse(await invoke(() => __callWithBody(sent, signal, () => {
           if (!signal) return __do_call(
-            scope, dispatchName ?? null, req.url, req.method, body_,
-            headersJson, bodyStreamId,
+            scope, dispatchName ?? null, req.url, req.method, sent.body,
+            headersJson, sent.streamId,
           );
           return __awaitCancellableDoCall(
             __do_call_cancellable(
-              scope, dispatchName ?? null, req.url, req.method, body_,
-              headersJson, bodyStreamId,
+              scope, dispatchName ?? null, req.url, req.method, sent.body,
+              headersJson, sent.streamId,
             ),
             signal,
           );
-        }));
+        })));
         const body = r.streamId !== undefined
           ? new CelldHttpBodyStream(r.streamId)
           : r.body !== undefined
@@ -5609,12 +5809,6 @@ __celld.__dispatchRpc = async (scope, method, args) => {
       const decoded = __rpcDesArgs(args);
       try {
         return await __rpcRun(async () => {
-          // A broken actor (JS-flavored ctx.abort) rejects every
-          // later call with the reason. One gated field read.
-          if (__brokenActors.size !== 0) {
-            const broken = __brokenActors.get(scope);
-            if (broken !== undefined) throw broken;
-          }
           const [inst, fn] = await __rpcTargetMethod(scope, method);
           return fn.apply(inst, decoded.args);
         }, true);
@@ -5740,7 +5934,9 @@ __celld.__dispatchEntrypointQueue = async (name, incoming) => {
     if (value === undefined) return undefined;
     if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff)
       throw new TypeError("delaySeconds must be a 32-bit integer");
-    return value;
+    // workerd passes a negative delay on, and the timer of Miniflare takes it for
+    // none. The broker would refuse the settlement of the whole batch.
+    return Math.max(0, value);
   };
   const decode = (message) => {
     switch (message.contentType) {
@@ -6184,9 +6380,10 @@ class CelldCronSchedule {
     // with no retry at all, which is a budget for the schedule and not for
     // the tick.
     this._retry = failed.length ? (retried ? this._retry + 1 : 1) : 0;
-    // A negative first argument means "arming only, nothing fired".
-    const plan = __cron_plan(crons, -1, Date.now(), this._retry, failed.length > 0);
-    // The next occurrence beats the backoff whenever it is sooner, and it then
+    // A negative first argument means "arming only, nothing fired". What came due
+    // during the run is owed, and its deadline is then in the past.
+    const plan = __cron_plan(crons, occurrence ?? -1, Date.now(), this._retry, failed.length > 0);
+    // An occurrence to come beats the backoff whenever it is sooner, and it then
     // cancels the retry rather than queueing behind it, so the record the
     // retry needed goes when the retry does. The record changes before the
     // deadline: a node that dies between the two runs the occurrence again.
@@ -6804,14 +7001,19 @@ class __QueueCell {
         now,
       ).toArray()[0]?.visible_at ?? null
       : null;
-    const earliestLeaseExpiry = paused
+    // Only a consumer with a free place takes an expired lease over. Without one
+    // the lease has nothing to wake for, and its past deadline would ring the
+    // alarm again at once, for as long as the message is retained. A full one
+    // waits for the next lease that ends.
+    const earliestLeaseExpiry = paused || consumer === undefined
       ? null
       : sql.exec(
         `SELECT leased_until
            FROM ${__QUEUE_MESSAGES} INDEXED BY ${__QUEUE_MESSAGES}_lease
-          WHERE lease_id IS NOT NULL
+          WHERE lease_id IS NOT NULL AND leased_until > ?
           ORDER BY leased_until
           LIMIT 1`,
+        hasCapacity ? 0 : now,
       ).toArray()[0]?.leased_until ?? null;
     const nextSweep = sql.exec(
       `SELECT enqueued_at + ? AS next_sweep
@@ -6834,8 +7036,8 @@ class __QueueCell {
         LIMIT 1`,
     ).toArray()[0]?.next_sweep ?? null;
     // A queue without an attached consumer only wakes to reclaim retention.
-    // Consumer attachment will nudge the cell when the fleet catalog gains a
-    // registration; spinning on an already-visible row cannot make progress.
+    // A node that loads a deployment asks the brokers of its consumers to arm
+    // (`/__qArm`); spinning on an already-visible row cannot make progress.
     let batchDeadline = null;
     if (ready.length > 0) {
       batchDeadline = ready.length >= consumer.maxBatchSize
@@ -6843,7 +7045,8 @@ class __QueueCell {
         : ready[0].ready_at + consumer.maxBatchTimeoutMs;
     }
     if (dlqPending) {
-      batchDeadline = batchDeadline === null ? now : Math.min(batchDeadline, now);
+      const transferAt = this._transferRetryAt();
+      batchDeadline = Math.min(batchDeadline ?? transferAt, transferAt);
     }
     const sweepDeadlines = [nextSweep, receiptSweep]
       .filter((deadline) => deadline !== null && deadline !== undefined);
@@ -7275,8 +7478,30 @@ class __QueueCell {
     return this._metrics(now);
   }
 
-  async _driveDlq(limit = 100) {
+  _transferRetryAt() {
+    return Number(this._meta("transfer_retry_at") ?? 0);
+  }
+
+  // A transfer that fails waits longer each time, or a target that is down for an
+  // hour costs a turn of this cell after the other. An operator does not wait.
+  async _driveDlq(asked = false) {
     const now = Date.now();
+    if (!asked && this._transferRetryAt() > now) return;
+    const failed = Number(this._meta("transfer_failures") ?? 0);
+    try {
+      await this._transfer(now);
+    } catch (error) {
+      this._setMeta("transfer_failures", failed + 1);
+      this._setMeta("transfer_retry_at", __queuePolicy({ op: "transfer-retry", now: Date.now(), failed }));
+      throw error;
+    }
+    if (failed > 0) {
+      this._setMeta("transfer_failures", null);
+      this._setMeta("transfer_retry_at", null);
+    }
+  }
+
+  async _transfer(now) {
     const pending = this._open().exec(
       `SELECT seq, id, body, content_type, size, dlq_target, dlq_transfer_id,
               transfer_kind
@@ -7284,9 +7509,8 @@ class __QueueCell {
         WHERE dlq_target IS NOT NULL
           AND enqueued_at > ?
         ORDER BY seq
-        LIMIT ?`,
+        LIMIT 100`,
       now - __queueLimits().retentionMs,
-      limit,
     ).toArray();
     const groups = new Map();
     for (const row of pending) {
@@ -7331,7 +7555,6 @@ class __QueueCell {
         }
       });
     }
-    return pending.length;
   }
 
   async alarm() {
@@ -7339,8 +7562,8 @@ class __QueueCell {
     try {
       await this._driveDlq();
     } catch (error) {
-      // The durable source mark is the retry record. An alarm stays armed at
-      // `now`, and the target's transfer identity makes a replay idempotent.
+      // The durable source mark is the retry record. An alarm stays armed for
+      // it, and the target's transfer identity makes a replay idempotent.
       console.error("Queue DLQ transfer failed:", error);
     }
     const swept = this._sweep(now);
@@ -7421,8 +7644,9 @@ class __QueueCell {
   async _settle(body) {
     const rows = this._matchingLease(body);
     if (rows === null) return false;
-    const consumer = __cell.queueConsumers?.[this.queue];
-    if (consumer === undefined) return false;
+    // A deployment can take the consumer away while its handler runs. What that
+    // handler did counts, and what it gave back waits for another consumer.
+    const consumer = __cell.queueConsumers?.[this.queue] ?? { maxRetries: 0xffff };
     const explicitAcks = new Set(body.explicitAcks ?? []);
     const retryMessages = new Map(
       (body.retryMessages ?? []).map((retry) => [retry.msgId, retry.delaySeconds]),
@@ -7513,7 +7737,45 @@ class __QueueCell {
       // is alarm work now, not a reason to put the message back in delivery.
       console.error("Queue DLQ transfer deferred:", error);
     }
+    if (this._meta("release_rounds") !== undefined) {
+      this._setMeta("release_rounds", null);
+      this._setMeta("release_at", null);
+    }
     await this._rearm();
+    return true;
+  }
+
+  // The node had no place for the consumer, so no line of its handler ran and the
+  // delivery is no attempt. The messages come again after a pause, which grows
+  // while each round is refused.
+  async _release(body) {
+    const rows = this._matchingLease(body);
+    if (rows === null) return false;
+    const now = Date.now();
+    // The other batches of a round are refused with it, and wait as long.
+    let releaseAt = Number(this._meta("release_at") ?? 0);
+    if (releaseAt <= now) {
+      const rounds = Number(this._meta("release_rounds") ?? 0);
+      releaseAt = __queuePolicy({ op: "release", now, rounds });
+      this._setMeta("release_rounds", rounds + 1);
+      this._setMeta("release_at", releaseAt);
+    }
+    const sql = this._open();
+    this.ctx.storage.transactionSync(() => {
+      // A purge has left them to the consumer that had them, and none had.
+      sql.exec(
+        `DELETE FROM ${__QUEUE_MESSAGES} WHERE lease_id = ? AND purge_on_settle = 1`,
+        body.leaseId,
+      );
+      sql.exec(
+        `UPDATE ${__QUEUE_MESSAGES}
+            SET lease_id = NULL, leased_until = NULL, visible_at = ?
+          WHERE lease_id = ?`,
+        releaseAt,
+        body.leaseId,
+      );
+    });
+    await this._rearm(now);
     return true;
   }
 
@@ -7633,7 +7895,7 @@ class __QueueCell {
     // Finish an interrupted move before selecting more work. A transfer mark
     // is durable, so selecting it a second time would invent another identity
     // where replaying the existing identity is sufficient.
-    await this._driveDlq(100);
+    await this._driveDlq(true);
     const now = Date.now();
     const cutoff = now - __queueLimits().retentionMs;
     const candidates = this._open().exec(
@@ -7674,7 +7936,7 @@ class __QueueCell {
     // Arm before the cross-cell call. If the process stops after the durable
     // mark, the alarm replays the same transfer identity.
     await this._rearm(now);
-    await this._driveDlq(100);
+    await this._driveDlq(true);
     await this._rearm();
     return { redriven: transfers.length, metrics: this._metrics() };
   }
@@ -7683,6 +7945,10 @@ class __QueueCell {
     const path = new URL(request.url).pathname;
     if (request.method !== "POST") {
       return new Response("Queue route not found", { status: 404 });
+    }
+    if (path === "/__qArm") {
+      await this._rearm();
+      return new Response(null, { status: 204 });
     }
     let body;
     try {
@@ -7695,6 +7961,11 @@ class __QueueCell {
         return await this._settle(body)
           ? new Response(null, { status: 204 })
           : new Response("stale Queue settlement", { status: 409 });
+      }
+      if (path === "/__qRelease") {
+        return await this._release(body)
+          ? new Response(null, { status: 204 })
+          : new Response("stale Queue lease", { status: 409 });
       }
       if (body.op === "info") {
         const metrics = this._metrics();
@@ -10633,7 +10904,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     this._bound = false;
     this._pendingClose = null;
     this._id = outbound ? __ws_alloc() : Number(id);
-    this._attachment = undefined;
+    // The serialized bytes, or null. As in workerd, each end of a pair has its
+    // own, and only `acceptWebSocket()` gives them to the host.
+    this._attachment = null;
+    this._keepsAttachment = false;
     this._target = null;
     this._accepted = false;
     this._hibernatable = false;
@@ -10934,11 +11208,20 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   serializeAttachment(value) {
     // Structured clone, not JSON: Cloudflare accepts anything cloneable
-    // here, so a Date must come back a Date and a Map a Map.
-    this._attachment = value;
-    __ws_attachment_set(this._id, __sc_encode(value));
+    // here, so a Date must come back a Date and a Map a Map. The bytes are a
+    // copy: what the caller does to the value later is not in them.
+    this._attachment = __sc_encode(value);
+    this._storeAttachment();
   }
-  deserializeAttachment() { return this._attachment; }
+  deserializeAttachment() {
+    return this._attachment === null ? null : __sc_decode(this._attachment);
+  }
+  // Both ends of a pair share the host's id, so the end that the object did
+  // not accept must not write here. Before the accept the host has no entry.
+  _storeAttachment() {
+    if (this._keepsAttachment && this._attachment !== null)
+      __ws_attachment_set(this._id, this._attachment);
+  }
   _dispatchMessage(data) {
     const early = this._beforeAccept;
     if (early) {
@@ -11001,13 +11284,8 @@ const __socketFromRow = __celld.__socketFromRow = (row) => {
   }
   ws._tags = row.tags || [];
   ws._hibernatable = true;
-  if (row.attachment != null) {
-    try {
-      ws._attachment = __sc_decode(new Uint8Array(row.attachment));
-    } catch {
-      ws._attachment = undefined;
-    }
-  }
+  ws._keepsAttachment = true;
+  if (row.attachment != null) ws._attachment = new Uint8Array(row.attachment);
   return ws;
 };
 // Workerd's api::WebSocketRequestResponsePair (websocket.h): an immutable
@@ -11762,9 +12040,9 @@ __celld.__readResponse = (r) => {
     }
   }
   const bodyStreamId = r._bodyBytes === null
-    ? typeof r.body?.__celldStreamId === "number" &&
+    ? CelldHttpBodyStream.idOf(r.body) !== undefined &&
         !r.__celldRequestControllers
-      ? r.body.__celldStreamId
+      ? CelldHttpBodyStream.idOf(r.body)
       : __bridgeResponseStream(
         r.body,
         r.__celldRequestControllers,

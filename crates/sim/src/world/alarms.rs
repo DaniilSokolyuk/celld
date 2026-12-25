@@ -39,10 +39,9 @@ use celld_logic::{Epoch, Event, Failure, OpId, ProofSource, RequestId, Timer};
 use super::bucket::StoreReq;
 use super::waker::WakerReq;
 use super::{Time, Work, World};
+use crate::checks::AN_ALARM;
 use crate::{Mutation, WriteId};
 
-/// How far ahead a handler sets an alarm.
-const ALARM_AHEAD_MS: (u64, u64) = (50, 3_000);
 /// How long after a request a background task of its handler writes.
 const BACKGROUND_LAG_MS: (u64, u64) = (1, 3_000);
 /// How long an alarm handler runs.
@@ -76,6 +75,14 @@ pub(super) struct ProcAlarms {
     /// position; and the gates proving them, by the gate's op.
     commits: BTreeMap<(String, Epoch, u64), WriteId>,
     proving: BTreeMap<OpId, (String, Epoch, u64, WriteId)>,
+}
+
+impl ProcAlarms {
+    /// The alarm handler that runs on `cell`, for a report.
+    pub(super) fn runs_on(&self, cell: &str) -> Option<String> {
+        let (op, _) = self.firing.iter().find(|(_, (of, _))| of == cell)?;
+        Some(format!("alarm handler {op} ran on it"))
+    }
 }
 
 /// Whose reply an arm gate holds.
@@ -194,7 +201,7 @@ impl World {
         if !self.work_rng.chance(self.config.alarm_probability) {
             return None;
         }
-        let (lo, hi) = ALARM_AHEAD_MS;
+        let (lo, hi) = self.config.alarm_ahead_ms;
         Some((!self.work_rng.chance(0.2)).then(|| self.work_rng.range(lo, hi)))
     }
 
@@ -262,6 +269,7 @@ impl World {
     /// An activity on the cell is over: report its alarm, then finish it.
     pub(super) fn activity_done(&mut self, node: usize, request: RequestId, cell: &str) {
         self.touch(node, cell);
+        self.used(node, cell, "a request");
         if let Some((alarm, covered)) = self.observation(node, cell) {
             self.drive(node, observed(cell, alarm, covered));
         }
@@ -299,7 +307,7 @@ impl World {
         let Some((write, _)) = self.commit_write(node, &cell, epoch) else {
             return;
         };
-        let (lo, hi) = ALARM_AHEAD_MS;
+        let (lo, hi) = self.config.alarm_ahead_ms;
         let ahead = (!self.background_rng.chance(0.2)).then(|| self.background_rng.range(lo, hi));
         let (alarm, _) = self.alarm_written(node, &cell, epoch, write, ahead, None);
         let alarm = self.reported(alarm);
@@ -330,11 +338,14 @@ impl World {
 
     /// `ReconcileWakeEntry`: write the alarm's wake entry, then retire the
     /// entries it makes obsolete, if this owner can prove it may.
+    /// The core hears of an entry that was not known before
+    /// (`schedule_wake_maintenance`), or it would keep the cell in memory.
     pub(super) fn reconcile_wake(&mut self, node: usize, cell: &str, alarm: AlarmSnapshot) {
+        let report = alarm.at_ms().is_some() && !self.known_covered(node, cell, alarm);
         let req = StoreReq::Wake {
             cell: cell.to_string(),
             alarm,
-            report: false,
+            report,
             retire: true,
             gate: None,
         };
@@ -415,6 +426,7 @@ impl World {
         let name = self.machines[node].name.clone();
         self.checker.routed_local(self.t, &name, &cell, published);
         self.judge_fire(node, &cell, epoch);
+        self.worked(node, &cell);
         let t = self.t;
         let alarms = &mut self.machines[node].proc_mut().alarms;
         let running = (alarms.firing.iter()).find(|(_, (other, _))| *other == cell);
@@ -445,6 +457,7 @@ impl World {
             return;
         };
         self.touch(node, &cell);
+        self.used(node, &cell, AN_ALARM);
         let now = self.wall(node) as i64;
         let result = match self.seen(node, &cell, epoch) {
             None => Err(Failure::Definite),
@@ -458,10 +471,11 @@ impl World {
                         .find(|w| self.alarm_writes.contains_key(w))
                         .copied()
                         .expect("armed");
+                    let ahead = self.config.alarm_ahead_ms;
                     let rearm = self
                         .work_rng
                         .chance(0.3)
-                        .then(|| self.work_rng.range(ALARM_AHEAD_MS.0, ALARM_AHEAD_MS.1));
+                        .then(|| self.work_rng.range(ahead.0, ahead.1));
                     let (write, position) = self
                         .commit_write(node, &cell, epoch)
                         .expect("open database");

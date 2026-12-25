@@ -160,9 +160,26 @@ impl SwapReason {
     }
 }
 
+/// An alarm whose row stayed as it was after its handler, because a write failed,
+/// as on a full disk. The row still says that the alarm is due.
+#[derive(Clone, Copy, Debug)]
+struct UnrecordedAlarm {
+    at_ms: i64,
+    runs: i64,
+    not_before_mono_ms: u64,
+}
+
 /// How long the alarm of a cell waits after its runtime has failed to start:
 /// about as long as a scan of the wake entries takes to come round.
 const FAILED_START_ALARM_MS: u64 = 60_000;
+
+/// How long a due alarm waits before it claims its cell again, when it has done
+/// so `wakes` times and the cell did not start. The first repetition follows at
+/// once, for a store that refused one request. Each one writes the ownership
+/// record and restores the database, and a database can be damaged for good.
+fn alarm_wake_pause_ms(wakes: u8) -> u64 {
+    (100 << wakes.min(10)).min(FAILED_START_ALARM_MS)
+}
 
 /// The two local upper bounds on reusing an observed remote lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,6 +514,10 @@ struct Cell {
     /// It also suppresses repeated retirement work for unrelated cell writes.
     alarm_source: Option<wake::PublicationId>,
     alarm_wake: bool,
+    /// How often the due alarm has claimed the cell since it last ran here.
+    alarm_wakes: u8,
+    /// The alarm ran, and the database did not record it.
+    unrecorded_alarm: Option<UnrecordedAlarm>,
     /// Startup, rather than a request or alarm, demands this activation.
     resume_demand: bool,
     /// The cell's last restore here failed, and none has succeeded since.
@@ -547,6 +568,9 @@ struct Cell {
     swap_urgent: bool,
     /// Since when the instance is of no use (`Event::RuntimeBroken`).
     broken_mono_ms: Option<u64>,
+    /// The events whose work goes on after their answer, and until when each keeps the
+    /// cell from falling asleep (`Event::BackgroundWork`).
+    background: BTreeMap<u64, u64>,
     /// When the runtime started, and when a broken one was last replaced.
     started_mono_ms: u64,
     replaced_mono_ms: Option<u64>,
@@ -720,6 +744,8 @@ impl Default for Cell {
             alarm: None,
             alarm_source: None,
             alarm_wake: false,
+            alarm_wakes: 0,
+            unrecorded_alarm: None,
             resume_demand: false,
             restore_failed: false,
             unrestored_claim: false,
@@ -730,6 +756,7 @@ impl Default for Cell {
             swap_cancelled: false,
             swap_urgent: false,
             broken_mono_ms: None,
+            background: BTreeMap::new(),
             started_mono_ms: 0,
             replaced_mono_ms: None,
             queued_generation: None,
@@ -3397,17 +3424,22 @@ impl State {
         cell: &str,
         generation: u64,
         at_ms: i64,
-        now_ms: u64,
-        now_mono_ms: u64,
+        (now_ms, now_mono_ms): (u64, u64),
+        unrecorded: Option<UnrecordedAlarm>,
         effects: &mut Vec<Effect>,
     ) {
+        let not_before_mono_ms = unrecorded
+            .filter(|alarm| alarm.at_ms == at_ms)
+            .map_or(0, |alarm| alarm.not_before_mono_ms);
         let at_ms = u64::try_from(at_ms).unwrap_or(0);
         effects.push(Effect::ScheduleTimer {
             timer: Timer::CellAlarm {
                 cell: cell.to_string(),
                 generation,
             },
-            at_mono_ms: now_mono_ms.saturating_add(at_ms.saturating_sub(now_ms)),
+            at_mono_ms: now_mono_ms
+                .saturating_add(at_ms.saturating_sub(now_ms))
+                .max(not_before_mono_ms),
         });
     }
 
@@ -3554,7 +3586,14 @@ impl State {
                 .next_timer_generation
                 .checked_add(1)
                 .expect("timer generation exhausted");
-            self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
+            self.schedule_alarm_timer(
+                id,
+                generation,
+                at_ms,
+                (now_ms, now_mono_ms),
+                cell.unrecorded_alarm,
+                effects,
+            );
             AlarmState::Armed {
                 at_ms,
                 generation,
@@ -3622,7 +3661,14 @@ impl State {
             return;
         }
         if i64::try_from(now_ms).unwrap_or(i64::MAX) < at_ms {
-            self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
+            self.schedule_alarm_timer(
+                id,
+                generation,
+                at_ms,
+                (now_ms, now_mono_ms),
+                cell.unrecorded_alarm,
+                effects,
+            );
             self.cells.insert(id.to_string(), cell);
             return;
         }
@@ -3710,7 +3756,10 @@ impl State {
                 // settles the older resume-vs-release race deterministically.
                 // A move owns the cell until its release has settled, and then
                 // takes this demand up.
+                let mut pause_ms = 100;
                 if !self.hands_off(&cell) {
+                    pause_ms = alarm_wake_pause_ms(cell.alarm_wakes);
+                    cell.alarm_wakes = cell.alarm_wakes.saturating_add(1);
                     self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
                 }
                 effects.push(Effect::ScheduleTimer {
@@ -3718,20 +3767,22 @@ impl State {
                         cell: id.to_string(),
                         generation,
                     },
-                    at_mono_ms: now_mono_ms.saturating_add(100),
+                    at_mono_ms: now_mono_ms.saturating_add(pause_ms),
                 });
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
             Phase::Inactive => {
                 cell.alarm_wake = true;
+                let pause_ms = alarm_wake_pause_ms(cell.alarm_wakes);
+                cell.alarm_wakes = cell.alarm_wakes.saturating_add(1);
                 self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
                         generation,
                     },
-                    at_mono_ms: now_mono_ms.saturating_add(100),
+                    at_mono_ms: now_mono_ms.saturating_add(pause_ms),
                 });
                 self.cells.insert(id.to_string(), cell);
                 return;
@@ -3851,6 +3902,27 @@ impl State {
         };
         match result {
             Ok((alarm, covered)) => {
+                // A handler that ended has either deleted its row or moved it to
+                // the next attempt. A row that is still the one that fired
+                // failed to change, and would fire again at once, for as long as
+                // the disk is full. It waits as a retry does.
+                let rewritten = cell
+                    .alarm_source
+                    .zip(alarm.source())
+                    .is_some_and(|(fired, now)| fired != now.id);
+                cell.unrecorded_alarm = (alarm.at_ms() == Some(at_ms) && !rewritten).then(|| {
+                    let runs = cell
+                        .unrecorded_alarm
+                        .filter(|before| before.at_ms == at_ms)
+                        .map_or(0, |before| before.runs);
+                    let wait_ms = alarm::alarm_retry(0, runs, 0, false).unwrap_or(0);
+                    UnrecordedAlarm {
+                        at_ms,
+                        runs: runs.saturating_add(1),
+                        not_before_mono_ms: now_mono_ms
+                            .saturating_add(u64::try_from(wait_ms).unwrap_or(0)),
+                    }
+                });
                 // Leave the fired alarm in place for `alarm_observed` to
                 // replace: it assigns unconditionally, and it compares against
                 // what was there to decide whether the bucket entry has to
@@ -5206,8 +5278,8 @@ impl State {
                         &id,
                         generation,
                         alarm.at_ms,
-                        now_ms,
-                        now_mono_ms,
+                        (now_ms, now_mono_ms),
+                        cell.unrecorded_alarm,
                         effects,
                     );
                     cell.alarm = Some(AlarmState::Armed {
@@ -5385,6 +5457,7 @@ impl State {
                 cell.swapping = false;
                 cell.swap_cancelled = false;
                 cell.swap_urgent = false;
+                cell.alarm_wakes = 0;
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
             Err(_) => {
@@ -5532,9 +5605,10 @@ impl State {
                 );
                 self.finish_requests(&id, &mut cell, Ok(route), effects);
             }
-            // A drain has no future here, so its parked requests fail. A
-            // balancing move only released the record: the cell is unowned,
-            // and its requests re-read ownership like any cold request.
+            // The record is released: the cell is unowned, or a peer has it
+            // whose answer was lost. The parked requests did not run, so they
+            // read the record like any cold request. On a node that leaves,
+            // the lookup of a peer follows, and `NoPeer` lets the caller wait.
             _ if handoff => {
                 self.activity.handoff_failed = self.activity.handoff_failed.saturating_add(1);
                 self.activity.rebalance_failed = self.activity.rebalance_failed.saturating_add(1);
@@ -5546,7 +5620,9 @@ impl State {
             _ => {
                 self.activity.handoff_failed = self.activity.handoff_failed.saturating_add(1);
                 set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
-                self.finish_requests(&id, &mut cell, Err(RequestError::NodeUnavailable), effects);
+                if !cell.requests.is_empty() {
+                    self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                }
             }
         }
         self.cells.insert(id, cell);
@@ -6040,6 +6116,25 @@ impl State {
             );
             if lives && at_mono_ms >= cell.started_mono_ms {
                 cell.broken_mono_ms.get_or_insert(at_mono_ms);
+            }
+        }
+    }
+
+    fn background_work(&mut self, id: &str, event: u64, until_mono_ms: Option<u64>) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        match until_mono_ms {
+            Some(until)
+                if matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                ) =>
+            {
+                cell.background.insert(event, until);
+            }
+            _ => {
+                cell.background.remove(&event);
             }
         }
     }
@@ -6938,6 +7033,7 @@ impl State {
         let mut candidates: BinaryHeap<_> = self
             .shed_candidates_where(|cell| {
                 now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
+                    && cell.background.values().all(|until| *until <= now_mono_ms)
                     && cell
                         .eviction_refused_mono_ms
                         .is_none_or(|refused| now_mono_ms.saturating_sub(refused) >= idle_ms)
@@ -7814,6 +7910,11 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             &mut effects,
         ),
         Event::RuntimeBroken { cell, at_mono_ms } => state.runtime_broken(&cell, at_mono_ms),
+        Event::BackgroundWork {
+            cell,
+            event,
+            until_mono_ms,
+        } => state.background_work(&cell, event, until_mono_ms),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
         Event::EvictRequested {
             request,
@@ -7968,6 +8069,8 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
         Phase::Resident { .. } | Phase::EnsuringDurability { .. } | Phase::Cleaning { .. }
     ) {
         cell.broken_mono_ms = None;
+        // The work belonged to the runtime that is gone.
+        cell.background.clear();
     }
     match (
         phase_occupies_capacity(&cell.phase),

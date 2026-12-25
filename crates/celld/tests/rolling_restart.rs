@@ -103,7 +103,10 @@ export class Room extends DurableObject {
   }
   async fetch(request) {
     const params = new URL(request.url).searchParams;
-    if (request.body && !params.has("unread")) await request.arrayBuffer();
+    if (request.body && !params.has("unread")) {
+      const { byteLength } = await request.arrayBuffer();
+      if (params.has("size")) return new Response([byteLength, request.headers.get("expect")]);
+    }
     if (params.has("alarm")) {
       await this.ctx.storage.setAlarm(Date.now());
       await new Promise((done) => { this.rang = done; });
@@ -663,11 +666,23 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
     });
 }
 
-/// An address that no other process of this test run listens on, unless the
-/// caller gives it to one.
+/// An address for a node that is not at it all the time. It is below the ports that a
+/// system gives to whoever asks for any (from 32768 on Linux and 49152 on macOS), so
+/// that nobody gets it while the node is away. Each process begins at another place.
 fn free_address() -> String {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    free.local_addr().unwrap().to_string()
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const PORTS: std::ops::Range<u64> = 20_000..32_000;
+    static NEXT: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(RandomState::new().hash_one(0) >> 1));
+    loop {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = PORTS.start + next % (PORTS.end - PORTS.start);
+        let address = format!("127.0.0.1:{port}");
+        if std::net::TcpListener::bind(&address).is_ok() {
+            return address;
+        }
+    }
 }
 
 /// A pair in which each node acknowledged writes that only the disk of the
@@ -969,7 +984,8 @@ fn a_node_without_a_proof_gives_its_rows_to_a_log_that_another_one_gave_up() {
     run(another_node_recovers_the_log_first(false, true, false));
 }
 
-/// The same with a disk that is empty: the wait and the record of the loss.
+/// The same with a disk that is empty: the wait, the record of the loss, and what
+/// becomes of the rows that the follower has.
 #[test]
 fn a_node_that_lost_its_disk_waits_and_records_the_loss() {
     run(async {
@@ -982,6 +998,13 @@ fn a_node_that_lost_its_disk_waits_and_records_the_loss() {
         let took = started.elapsed();
         assert!(took > Duration::from_secs(20), "{took:?}");
         assert_eq!(pair.store.count("%log/first/%.loss.json"), 1);
+
+        // The follower comes back too late, with the only copy of the rows. Its
+        // disk can go with its pod, so it brings them to the bucket.
+        let second = Node::start_with(root.path(), "second", &env).await;
+        second.wait_for("copied lost rows to the bucket").await;
+        assert!(pair.store.count("%log/first/%.late-second-%.ltxb") > 0);
+        assert!(second.logged("this follower came back after a loss was recorded"));
     });
 }
 
@@ -2728,8 +2751,7 @@ fn a_node_that_starts_again_is_reached_at_once() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         deploy(root.path()).await;
-        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let internal = free().local_addr().unwrap().to_string();
+        let internal = free_address();
         let env = [
             ("CELLD_DURABILITY", "bucket"),
             ("CELLD_INTERNAL_ADDR", internal.as_str()),
@@ -2882,6 +2904,88 @@ fn a_request_without_an_end_does_not_hold_back_the_other_cells() {
         caller.assert_rows_within(0, "a").await;
         let row = caller.get("/endless").await.unwrap();
         assert_eq!(row, (200, "a".into()));
+    });
+}
+
+/// The owner stops and has given its cells away, but for the one of a request without an
+/// end. The other node has the old routes, and sends uploads that it does not hold in
+/// memory, those from 1 MiB and those without a length. They did not run at the old
+/// owner, so they go to the next one, whole.
+#[test]
+fn an_upload_with_an_old_route_reaches_the_next_owner() {
+    run(async {
+        const CELLS: usize = 8;
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "24000"),
+            ("CELLD_TTL_MS", "300000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        // The cells go to one of the others, and the other one has the old route.
+        let (owner, second, third) = tokio::join!(start("owner"), start("second"), start("third"));
+        let callers = [&second, &third];
+        let upload = |caller: &Node, cell: usize, more: &str, expect: Option<&str>| {
+            let url = format!("http://{}/{cell}?{more}", caller.address);
+            let mut call = caller.client.post(url);
+            if let Some(expect) = expect {
+                call = call.header("expect", expect);
+            }
+            let call = if cell.is_multiple_of(2) {
+                call.body(vec![7; 2 << 20])
+            } else {
+                let chunks = (0..32).map(|_| Ok::<_, std::io::Error>(vec![7; 64 << 10]));
+                let chunks = futures_util::stream::iter(chunks);
+                call.body(reqwest::Body::wrap_stream(chunks))
+            };
+            async move {
+                let reply = call.send().await.unwrap();
+                (reply.status().as_u16(), reply.text().await.unwrap())
+            }
+        };
+        for cell in 0..CELLS {
+            assert_eq!(owner.get(&format!("/{cell}?put=a")).await.unwrap().0, 200);
+            for caller in callers {
+                // The object sees no header of the nodes. An application can have its own.
+                let none = upload(caller, cell, "size", None).await;
+                assert_eq!(none, (200, "2097152,".into()));
+                let own = upload(caller, cell, "size", Some("100-continue")).await;
+                assert_eq!(own, (200, "2097152,100-continue".into()));
+            }
+        }
+        // An object that answers without a look at the body does not wait for it. The
+        // client can lose that answer, because the node closes on what it still sends.
+        let unread = second
+            .client
+            .post(format!("http://{}/0?unread", second.address));
+        let unread = unread.body(vec![7; 2 << 20]).send();
+        let _ = tokio::time::timeout(Duration::from_secs(10), unread)
+            .await
+            .unwrap();
+        let endless = tokio::spawn({
+            let url = format!("http://{}/endless?stay", owner.address);
+            owner.client.get(url).send()
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let uploads = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut replies = Vec::new();
+            for cell in 0..CELLS {
+                for caller in callers {
+                    replies.push(upload(caller, cell, "size", None).await);
+                }
+            }
+            replies
+        };
+        let (log, replies) = tokio::join!(owner.stop(), uploads);
+        for reply in replies {
+            assert_eq!(reply, (200, "2097152,".into()), "{log}");
+        }
+        for cell in 0..CELLS {
+            second.assert_rows(cell, "a").await;
+        }
+        drop(endless);
     });
 }
 
@@ -3085,6 +3189,31 @@ fn a_request_for_a_new_cell_waits_for_the_next_pod() {
         let root = tempfile::tempdir().unwrap();
         deploy(root.path()).await;
         let owner = Node::start_with(root.path(), "owner", &BODIES).await;
+        let sent = writes_after_the_stop(&owner, 24).await;
+        let next = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Node::start_with(root.path(), "next", &BODIES).await
+        };
+        let (log, next) = tokio::join!(owner.stop(), next);
+        for (value, reply) in sent.into_iter().enumerate() {
+            let reply = reply.await.unwrap();
+            assert_eq!(reply, (200, format!("v{value}")), "{log}");
+            next.assert_rows(value, &format!("v{value}")).await;
+        }
+    });
+}
+
+/// The same for cells that the node owned. It has released them and found nobody to
+/// take them when the requests come to wait, and they have not run.
+#[test]
+fn a_request_for_a_released_cell_waits_for_the_next_pod() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let owner = Node::start_with(root.path(), "owner", &BODIES).await;
+        for cell in 0..24 {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
         let sent = writes_after_the_stop(&owner, 24).await;
         let next = async {
             tokio::time::sleep(Duration::from_secs(3)).await;

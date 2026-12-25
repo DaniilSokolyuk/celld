@@ -985,10 +985,17 @@ async fn send_peer_abort(
     Ok(())
 }
 
-/// Call the reserved cron cell's arm endpoint, through the ordinary Durable
+/// A reserved cell that has to look at its deployment, and how to ask it.
+struct ArmCall {
+    cell: String,
+    name: Option<String>,
+    url: &'static str,
+}
+
+/// Call the arm endpoint of a reserved cell, through the ordinary Durable
 /// Object routing path so ownership resolution and remote forwarding are the
 /// ones every other call gets.
-async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+async fn arm_reserved_cell(app: AppHandle, call: &ArmCall) -> anyhow::Result<()> {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let body = celld::js::RequestBody::Bytes(Bytes::new());
     dispatch_do_call(
@@ -997,9 +1004,9 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
             request_id: None,
             cancel: None,
             deliver_abort_to_handler: false,
-            scope: cell,
-            name: None,
-            url: "https://cron.celld.internal/arm".to_string(),
+            scope: call.cell.clone(),
+            name: call.name.clone(),
+            url: call.url.to_string(),
             method: "POST".to_string(),
             body_guard: celld::js::RequestBodyGuard::of(&body),
             body,
@@ -1010,14 +1017,15 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
         },
     )
     .await;
-    let response = receive.await.context("cron arm dispatch dropped")??;
+    let response = receive.await.context("arm dispatch dropped")??;
     if !(200..300).contains(&response.status) {
-        anyhow::bail!("cron arm returned status {}", response.status);
+        anyhow::bail!("arm returned status {}", response.status);
     }
     Ok(())
 }
 
-/// Arm the current deployment's cron schedule, if it declares one.
+/// Arm what the current deployment starts without a request: its cron schedule,
+/// and the brokers of the queues in `queues`.
 ///
 /// A cron cell has no client to wake it, so somebody has to make the first
 /// call; every node makes it, and ownership CAS decides which one keeps the
@@ -1025,18 +1033,32 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
 /// node -- the same arbiter that makes an alarm fire once per fleet makes a
 /// cron trigger fire once too. Boot and adoption both come through here, so
 /// a schedule change arrives with the deployment that carries it.
-fn spawn_cron_arm(app: AppHandle) {
+///
+/// A broker without a consumer has no alarm for its messages. The consumer that
+/// comes with a deployment gets them then, and not after the next send.
+fn spawn_arms(app: AppHandle, queues: Vec<String>) {
     let Some(runtime) = app.runtime.clone() else {
         return;
     };
     let generation = runtime.generation();
-    let Some(cell) = generation.cron_cell() else {
+    let cron = generation.cron_cell().map(|cell| ArmCall {
+        cell,
+        name: None,
+        url: "https://cron.celld.internal/arm",
+    });
+    let brokers = queues.into_iter().map(|queue| ArmCall {
+        cell: celld::js::queue_cell_scope(&queue),
+        name: Some(queue),
+        url: "https://queue.celld.internal/__qArm",
+    });
+    let mut calls: Vec<ArmCall> = cron.into_iter().chain(brokers).collect();
+    if calls.is_empty() {
         return;
-    };
+    }
     let generation = generation.id();
     tokio::spawn(async move {
-        // Nothing else arms a schedule that is new, so this goes on until the
-        // cell has answered or another deployment is there, which arms its own.
+        // Nothing else arms what is new, so this goes on until each cell has
+        // answered or another deployment is there, which arms its own.
         let mut delay = std::time::Duration::from_millis(500);
         while runtime.generation().id() == generation {
             // Routing needs node authority, exactly as the wake scan does.
@@ -1044,12 +1066,17 @@ fn spawn_cron_arm(app: AppHandle) {
             while !app.healthy().await && Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            match arm_cron_schedule(app.clone(), cell.clone()).await {
-                Ok(()) => return,
-                Err(error) => {
-                    tracing::warn!(cell, %error, "cron schedule not armed, retrying");
+            let mut left = Vec::new();
+            for call in calls {
+                if let Err(error) = arm_reserved_cell(app.clone(), &call).await {
+                    tracing::warn!(cell = call.cell, %error, "reserved cell not armed, retrying");
+                    left.push(call);
                 }
             }
+            if left.is_empty() {
+                return;
+            }
+            calls = left;
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(std::time::Duration::from_secs(30));
         }
@@ -1059,7 +1086,7 @@ fn spawn_cron_arm(app: AppHandle) {
 /// Adopt the deployment `pointer` names.
 ///
 /// The same two calls boot makes -- `DeploymentGraph::load` and
-/// `Generation::build` -- then the flip and the cron arm. A build that fails
+/// `Generation::build` -- then the flip and the arms. A build that fails
 /// leaves the current generation serving; nothing has changed until `adopt`.
 async fn adopt_deployment(
     app: &AppHandle,
@@ -1113,7 +1140,10 @@ async fn adopt_deployment(
         max_age_ms: celld::generation::max_age().as_millis() as u64,
         eager_classes: adopted.reserved_classes(),
     });
-    spawn_cron_arm(app.clone());
+    let had = current.consumed_queues();
+    let mut queues = adopted.consumed_queues();
+    queues.retain(|queue| !had.contains(queue));
+    spawn_arms(app.clone(), queues);
     ReloadOutcome::Adopted {
         generation: adopted.id(),
         version: adopted.version().to_string(),
@@ -1127,10 +1157,10 @@ async fn adopt_deployment(
 /// It polls on a slow interval and adopts what the pointer names through
 /// `adopt_deployment`; a `POST /reload` or a managed notification only makes
 /// it look now. The pointer is the authority, so a missed nudge degrades to
-/// "adopts one interval later". A generation that failed to build is
-/// remembered by its full pointer identity and not retried until the
-/// pointer names something else or a reload is forced: a broken bundle
-/// must not recompile every interval on every node.
+/// "adopts one interval later". A generation that failed is
+/// remembered by its full pointer identity and tried again after a pause that
+/// doubles, or when a reload is forced: a broken bundle must not recompile
+/// every interval on every node.
 fn start_pointer_watcher(
     app: AppHandle,
     bucket: Bucket,
@@ -1142,7 +1172,7 @@ fn start_pointer_watcher(
         let period = celld::generation::poll_interval();
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut failed: Option<(celld::generation::ServingIdentity, ReloadOutcome)> = None;
+        let mut failed: Option<celld::generation::FailedAdoption> = None;
         loop {
             let request = celld::asyncrt::select! {
                 _ = tick.tick() => ReloadRequest { force: false, reply: None },
@@ -1165,18 +1195,23 @@ fn start_pointer_watcher(
                 }
                 Ok(pointer) => {
                     let identity = celld::generation::ServingIdentity::of_pointer(&pointer);
-                    let outcome = match &failed {
-                        Some((failed_for, outcome))
-                            if !request.force && failed_for == &identity =>
-                        {
-                            outcome.clone()
+                    let known = failed.as_mut().filter(|_| !request.force);
+                    match known.and_then(|failed| failed.look(&identity)) {
+                        // Not tried, so there is nothing new to remember.
+                        Some(outcome) => (outcome, None),
+                        None => {
+                            let outcome = adopt_deployment(
+                                &app,
+                                &bucket,
+                                &node,
+                                &region,
+                                pointer,
+                                request.force,
+                            )
+                            .await;
+                            (outcome, Some(identity))
                         }
-                        _ => {
-                            adopt_deployment(&app, &bucket, &node, &region, pointer, request.force)
-                                .await
-                        }
-                    };
-                    (outcome, Some(identity))
+                    }
                 }
             };
             match &outcome {
@@ -1194,7 +1229,7 @@ fn start_pointer_watcher(
                         "deployment adopted in place"
                     );
                 }
-                ReloadOutcome::Unchanged { .. } => {}
+                ReloadOutcome::Unchanged { .. } => failed = None,
                 ReloadOutcome::Failed {
                     version,
                     prefix,
@@ -1202,7 +1237,7 @@ fn start_pointer_watcher(
                 } => {
                     let already = failed
                         .as_ref()
-                        .is_some_and(|(_, previous)| previous == &outcome);
+                        .is_some_and(|previous| previous.outcome() == &outcome);
                     if !already {
                         tracing::error!(
                             event = "deployment_adoption_failed",
@@ -1212,10 +1247,12 @@ fn start_pointer_watcher(
                             "deployment did not build; the current generation keeps serving"
                         );
                     }
-                    if !version.is_empty() {
-                        if let Some(identity) = identity {
-                            failed = Some((identity, outcome.clone()));
-                        }
+                    if let Some(identity) = identity {
+                        failed = Some(celld::generation::FailedAdoption::after(
+                            failed.take(),
+                            identity,
+                            outcome.clone(),
+                        ));
                     }
                 }
             }
@@ -1496,13 +1533,6 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         }
                         owner_unreachable(scope, &addr, error)
                     })?;
-                    // Only after the tunnel has taken the stream: `disarm`
-                    // releases the guard's registry claim, and a claim that
-                    // drops to zero deletes the entry, so disarming before
-                    // the take deletes the body out from under the attempt.
-                    // An error above keeps the guard armed so an untaken
-                    // stream is still cleaned up.
-                    body_guard.disarm();
                     if response
                         .headers()
                         .get(STALE_ROUTE_HEADER)
@@ -1517,6 +1547,14 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             }),
                         ));
                     }
+                    // Only after the tunnel has taken the stream: `disarm`
+                    // releases the guard's registry claim, and a claim that
+                    // drops to zero deletes the entry, so disarming before
+                    // the take deletes the body out from under the attempt.
+                    // An error or an old route above keeps the guard
+                    // armed: the next attempt can need the stream, and one
+                    // that nobody took is still cleaned up.
+                    body_guard.disarm();
                     let status = response.status().as_u16();
                     if status == 101 {
                         // Park the inner upgrade; once this node's client socket
@@ -1541,6 +1579,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                 id: 0,
                                 scope: scope.clone(),
                                 tunnel: Some(parked),
+                                joined: false,
                             })),
                             stream: None,
                             write_position: None,
@@ -1620,10 +1659,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // A streamed upload is not replayable after the HTTP
                     // client starts pulling it. Retrying would send only the
                     // unread suffix as a new request, so fail this attempt
-                    // instead of manufacturing a truncated body. Without a
-                    // tunnel nothing has pulled it.
-                    let sent = error.downcast_ref::<peer_tunnel::NothingSent>();
-                    if streamed_attempt && !sent.is_some_and(|nothing| nothing.whole) {
+                    // instead of manufacturing a truncated body. Until the
+                    // owner asks for the body nothing has pulled it.
+                    if streamed_attempt && !body_guard.is_whole() {
                         break Err(error);
                     }
                     // Epoch zero is a candidate, not an owner. A peer refusal
@@ -2411,6 +2449,13 @@ pub(crate) async fn dispatch_forwarded_fetch(
                     // handler that is still running.
                     abort.handler_answered();
                     let response = result?;
+                    // The object passes on the socket of a Worker that it
+                    // called. That one has no route from another node.
+                    anyhow::ensure!(
+                        !matches!(response.websocket, Some(HttpResponseWebSocket::Worker(_))),
+                        "a WebSocket that another Worker made cannot leave the node of its \
+                         Durable Object"
+                    );
                     if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
                         accepted = Some(target.clone());
                         // The same object-level check as a local call, so a
@@ -2836,34 +2881,56 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
         Some(runtime) => runtime.queue_service(generation, &script, batch).await,
         None => Err(anyhow::anyhow!("no Worker runtime")),
     };
-    let result = match result {
-        Ok(result) => result,
+    let answer = match result {
+        Ok(result) => {
+            let outcome = match result.outcome {
+                celld::js::QueueOutcome::Ok => "ok",
+                celld::js::QueueOutcome::Exception => "exception",
+            };
+            QueueAnswer {
+                path: "__qSettle",
+                body: serde_json::json!({
+                    "leaseId": lease_id,
+                    "leases": leases,
+                    "outcome": outcome,
+                    "error": result.error,
+                    "ackAll": result.ack_all,
+                    "retryBatch": {
+                        "retry": result.retry_batch.retry,
+                        "delaySeconds": result.retry_batch.delay_seconds,
+                    },
+                    "explicitAcks": result.explicit_acks,
+                    "retryMessages": result.retry_messages.into_iter().map(|retry| serde_json::json!({
+                        "msgId": retry.msg_id,
+                        "delaySeconds": retry.delay_seconds,
+                    })).collect::<Vec<_>>(),
+                }),
+            }
+        }
+        // The handler did not begin, so the delivery is no attempt.
+        Err(error) if error.is::<celld::engine_api::AdmitError>() => {
+            tracing::warn!(%scope, %queue, %script, %error, "Queue batch found no place; it comes again");
+            QueueAnswer {
+                path: "__qRelease",
+                body: serde_json::json!({ "leaseId": lease_id, "leases": leases }),
+            }
+        }
         Err(error) => {
             tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
             return;
         }
     };
-    let outcome = match result.outcome {
-        celld::js::QueueOutcome::Ok => "ok",
-        celld::js::QueueOutcome::Exception => "exception",
-    };
-    let body = serde_json::json!({
-        "leaseId": lease_id,
-        "leases": leases,
-        "outcome": outcome,
-        "error": result.error,
-        "ackAll": result.ack_all,
-        "retryBatch": {
-            "retry": result.retry_batch.retry,
-            "delaySeconds": result.retry_batch.delay_seconds,
-        },
-        "explicitAcks": result.explicit_acks,
-        "retryMessages": result.retry_messages.into_iter().map(|retry| serde_json::json!({
-            "msgId": retry.msg_id,
-            "delaySeconds": retry.delay_seconds,
-        })).collect::<Vec<_>>(),
-    });
-    let body = celld::js::RequestBody::Bytes(body.to_string().into_bytes().into());
+    answer_queue(app, &scope, &queue, answer).await;
+}
+
+/// What became of a leased batch, for the broker.
+struct QueueAnswer {
+    path: &'static str,
+    body: serde_json::Value,
+}
+
+async fn answer_queue(app: AppHandle, scope: &str, queue: &str, answer: QueueAnswer) {
+    let body = celld::js::RequestBody::Bytes(answer.body.to_string().into_bytes().into());
     let (reply, receive) = oneshot::channel();
     dispatch_do_call(
         app,
@@ -2871,9 +2938,9 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
             request_id: None,
             cancel: None,
             deliver_abort_to_handler: false,
-            scope: scope.clone(),
+            scope: scope.to_string(),
             name: None,
-            url: "https://queue.celld.internal/__qSettle".to_string(),
+            url: format!("https://queue.celld.internal/{}", answer.path),
             method: "POST".to_string(),
             body_guard: celld::js::RequestBodyGuard::of(&body),
             body,
@@ -4010,6 +4077,8 @@ const DEFAULT_REBALANCE_BATCH_CELLS: usize = 32;
 /// The walk is O(cached cells), so keep it off the hot maintenance cadence.
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
+const DISK_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn main() -> anyhow::Result<()> {
     celld::env_vars::validate()?;
     // Parse the telemetry group once, before any command or runtime work.
@@ -4961,6 +5030,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         let at_mono_ms = celld::asyncrt::mono_ms();
         let _ = broken_tx.send(Message::RuntimeBroken { cell, at_mono_ms });
     }));
+    let background_tx = app.tx.clone();
+    celld::js::set_background_work(Box::new(move |work| {
+        let _ = background_tx.send(Message::BackgroundWork(work));
+    }));
     let (facet_tx, mut facet_rx) = mpsc::unbounded_channel();
     celld::js::set_facet_tx(facet_tx);
     {
@@ -5372,7 +5445,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
 
     // Arm the schedule, then watch the pointer. Adoption arms it again, so
     // a cron change travels with the deployment that carries it.
-    spawn_cron_arm(app.clone());
+    let queues = (app.runtime.as_ref())
+        .map(|runtime| runtime.generation().consumed_queues())
+        .unwrap_or_default();
+    spawn_arms(app.clone(), queues);
     if let Some(bucket) = deploy_bucket {
         start_pointer_watcher(
             app.clone(),
@@ -5443,6 +5519,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         LOCAL_CACHE_PRUNE_PERIOD,
     );
     local_cache_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // One fill of a paged cell alone writes 16 MiB in a second.
+    let mut disk_checks = FuturesUnordered::new();
+    let mut disk_check = tokio::time::interval(DISK_CHECK_PERIOD);
+    disk_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut public_accept = AcceptBackoff::new(HttpSurface::Public.name())
         .with_reserve(celld::startup::open_file_limit());
     let mut internal_accept = AcceptBackoff::new(HttpSurface::Internal.name());
@@ -5568,6 +5648,29 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     }
                     Err(error) => {
                         tracing::warn!(%error, "local cache pruning task failed");
+                    }
+                }
+            }
+            _ = disk_check.tick(), if local_cache_replication.is_some()
+                && disk_checks.is_empty() => {
+                let replication = local_cache_replication.clone().unwrap();
+                disk_checks.push(celld::asyncrt::blocking(move || replication.keep_disk_free()));
+            }
+            Some(result) = disk_checks.next(), if !disk_checks.is_empty() => {
+                match result {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(evicted)) => tracing::info!(
+                        event = "local_cache_gave_way",
+                        evicted,
+                        "deleted eviction snapshots because the disk is nearly full"
+                    ),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "the local cache could not give way");
+                        disk_check.reset_after(LOCAL_CACHE_PRUNE_PERIOD);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the check of the disk failed");
+                        disk_check.reset_after(LOCAL_CACHE_PRUNE_PERIOD);
                     }
                 }
             }
@@ -6366,11 +6469,21 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // must not leave its container running until the next start of this
     // node reaps it. Idempotent after the preserve drain's own call.
     before_process_deadline(process_deadline, celld::container::shutdown()).await;
+    websocket::end_connections();
     let flush_connections = async {
-        while drain_connections.next().await.is_some() {}
-        while connections.next().await.is_some() {}
-        while websockets.next().await.is_some() {}
-        peer_tunnel::answers_gone().await;
+        let answers = async {
+            while drain_connections.next().await.is_some() {}
+            while connections.next().await.is_some() {}
+            peer_tunnel::answers_gone().await;
+        };
+        // A connection that hangs must not keep the others from their close.
+        let sockets = async {
+            while let Ok(socket) = websocket_rx.try_recv() {
+                websockets.push(socket);
+            }
+            while websockets.next().await.is_some() {}
+        };
+        tokio::join!(answers, sockets);
     };
     flush_shutdown_connections(
         process_deadline,

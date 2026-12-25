@@ -57,6 +57,11 @@ and `CELLD_ALARM_RESIDENT_MS` changes it.
 `retries` object: 5 retries, a delay of 10 seconds, exponential backoff, and a
 timeout of 10 minutes for one attempt.
 
+That `timeout` is the only limit of a step, as on Cloudflare:
+`CELLD_HANDLER_BUDGET_S` does not end a Workflow. A node that stops or a new
+deployment can end a step that runs, and the step then starts again from its
+beginning. The attempt that was ended does not count.
+
 celld sets no limit on the number of concurrent instances. Fleet memory and the
 resident-cell cap bound it.
 

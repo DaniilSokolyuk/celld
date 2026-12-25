@@ -38,7 +38,10 @@ function make(format, decompress) {
       if (out.byteLength) controller.enqueue(out);
     },
     cancel() { __zlib_stream_drop(id); },
-  });
+    // A write does not wait for a reader, as in workerd (compression.c++,
+    // "there is currently no backpressure"). Workers rely on it: they write
+    // all of the input, close, and only then read.
+  }, undefined, { highWaterMark: Infinity });
   // Workerd's compression streams are internal streams: a
   // pending read() rejects with the cancel reason instead
   // of resolving {done: true}.
