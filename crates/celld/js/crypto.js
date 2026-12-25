@@ -6,6 +6,10 @@
 (function () {
   const _randomValues = $$randomValues;
   const _digest = $$digest;
+  const _digestNew = $$digestNew;
+  const _digestUpdate = $$digestUpdate;
+  const _digestFinish = $$digestFinish;
+  const _digestFree = $$digestFree;
   const _hmacSign = $$hmacSign;
   const _hmacVerify = $$hmacVerify;
   const _aesEncrypt = $$aesEncrypt;
@@ -778,16 +782,20 @@
 
   // Cloudflare's DigestStream: a WritableStream that hashes what is written
   // to it and resolves `digest` when the stream closes. Not Web Crypto, and
-  // the reason a Worker can hash a body it never has to hold whole -- though
-  // celld buffers here, as its Hash already does.
+  // the reason a Worker can hash a body it never has to hold whole. The host
+  // hashes each chunk as it comes, and this frees what a stream that nobody
+  // closed has there. Ids are never reused, so a late free does nothing.
+  let _digestStreams;
   class DigestStream extends WritableStream {
+    #id;
     constructor(algorithm) {
       const name = _algorithmName(algorithm);
       // DigestStream takes the CRC checksums too; `subtle.digest` does not.
       if (!_DIGEST_ALGS.has(name) && !_CRC_ALGS.has(name)) {
         throw _notSupported("unsupported digest algorithm: " + name);
       }
-      const state = { chunks: [], written: 0, resolve: null, reject: null };
+      const id = _digestNew(name);
+      const state = { written: 0, resolve: null, reject: null };
       const digest = new Promise((resolve, reject) => {
         state.resolve = resolve;
         state.reject = reject;
@@ -806,26 +814,20 @@
           const bytes = typeof chunk === "string"
             ? new TextEncoder().encode(chunk)
             : _toBuf(chunk);
-          state.chunks.push(bytes);
+          _digestUpdate(id, bytes);
           state.written += bytes.byteLength;
         },
         close() {
-          const joined = new Uint8Array(state.written);
-          let offset = 0;
-          for (const chunk of state.chunks) {
-            joined.set(chunk, offset);
-            offset += chunk.byteLength;
-          }
-          state.chunks.length = 0;
-          const out = _digest(name, joined);
-          state.resolve(
-            out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength));
+          state.resolve(_digestFinish(id).buffer);
         },
         abort(reason) {
-          state.chunks.length = 0;
+          _digestFree(id);
           state.reject(reason);
         },
       });
+      _digestStreams ??= new FinalizationRegistry(_digestFree);
+      _digestStreams.register(this, id);
+      this.#id = id;
       // A stream that is written to and never closed is legal, and so is one
       // that is disposed. Neither should raise an unhandled rejection just
       // because nobody awaited `digest`.
@@ -841,7 +843,7 @@
       const state = this.__celldDigestState;
       if (state.disposed) return; // disposing twice is a no-op
       state.disposed = true;
-      state.chunks.length = 0;
+      _digestFree(this.#id);
       const error = new Error("The DigestStream was disposed.");
       state.reject(error);
       // Error the stream itself, so a later write() rejects with the same
