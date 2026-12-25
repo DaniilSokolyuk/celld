@@ -747,14 +747,45 @@ activation has a write and, if paged, after its local file is complete.
 With `CELLD_LTX_COMPACTION=0`, a cell on a fleet node waits for a handoff
 snapshot. One pass deletes at most 64 epochs of a cell.
 
-`celld cell restore` puts the database of one cell back to an earlier
-transaction. A point is an epoch and a transaction, as they stand in the names
-of the objects under `cells/SCOPE/ltx/`: `e2/0000/…-0000000000000007.ltx` ends
-with transaction 7 of epoch 2.
+`celld cell history` prints a point that a cell can go back to: the last one,
+or with `--at` the last one that is not later than a time. It reads the bucket
+alone, so no node has to run, and it writes nothing.
+
+```sh
+celld cell history "$SCOPE" --at 2026-01-31T12:00:00Z --json --bucket "$CELLD_BUCKET"
+```
+
+```json
+{"earliest":{"at":"2026-01-01T09:00:00.000Z","at_ms":1767258000000,"bookmark":"0000000000000001-0000000000000002","bytes":8192,"epoch":1,"txid":2},"has_facets":false,"history_bytes":73400320,"point":{"at":"2026-01-31T11:59:58.120Z","at_ms":1769860798120,"bookmark":"0000000000000002-0000000000000007","bytes":20480,"epoch":2,"txid":7},"scope":"Room:d99d…"}
+```
+
+- `bookmark` names the point. Of two bookmarks of a cell, the smaller text is the
+  earlier point.
+- `at` is when its last transaction was made, by the clock of the node that made
+  it.
+- `point` is `null` if the history begins after the time. `earliest` is the first
+  point that is left.
+- `bytes` is the size of the database at the point, and `history_bytes` that of all
+  objects of the history.
+
+A point is the end of an object under `cells/SCOPE/ltx/`. A node that proves its
+writes in the bucket has about one for each write. Nodes that prove them to each
+other write such an object at the latest after `CELLD_LTX_COMPACTION_MIN_TXIDS`
+transactions, and when the cell leaves its node. So their points are further
+apart, and an open cell can have writes that are newer than its last point. The
+`at` of the point says how far it is from the time that you asked for.
+
+The command costs a few
+`LIST` requests, one or more for each 1000 objects, and about ten small `GET`
+requests.
+
+`celld cell restore` puts the database of one cell back to such a point. In place
+of `--to` it takes `--epoch` and `--txid`, as they stand in the names of the
+objects: `e2/0000/…-0000000000000007.ltx` ends with transaction 7 of epoch 2.
 
 ```sh
 curl -X POST "http://$NODE_INTERNAL/evict/$SCOPE?release"
-celld cell restore "$SCOPE" --epoch 2 --txid 7 --bucket "$CELLD_BUCKET"
+celld cell restore "$SCOPE" --to "$BOOKMARK" --bucket "$CELLD_BUCKET"
 ```
 
 The eviction must release the ownership record, so ask the node that has the

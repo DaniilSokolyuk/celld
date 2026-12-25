@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 //! `celld cell restore` over the histories that a fleet leaves in the bucket:
-//! an epoch that paged its predecessor in, epoch GC, and the late rows of a
+//! the points that `celld cell history` finds, an epoch that paged its predecessor in, epoch GC, and the late rows of a
 //! dead owner.
 
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use celld::bucket::Bucket;
+use celld::cell_history::history;
 use celld::cell_restore::{restore, Point};
 use celld::ltx_repl::{scan_epochs, EpochGcOutcome};
 use celld::ltx_replication::Replication;
@@ -186,6 +187,76 @@ async fn collect(node: &Replication, epoch: u64, grace_ms: u64) -> EpochGcOutcom
     };
     let limit = Duration::from_secs(30);
     tokio::time::timeout(limit, decided).await.unwrap()
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as i64
+}
+
+/// Each word is there at a time after it, and not at a time before it. That holds in each
+/// epoch, in one that was opened without a write, and after restores.
+#[test]
+fn a_time_has_the_last_point_that_is_not_later() {
+    RUNTIME.block_on(async {
+        for paged in [false, true] {
+            let fleet = Fleet::new();
+            let node = fleet.node("node", paged);
+            let pause = || tokio::time::sleep(Duration::from_millis(20));
+            let begin = now_ms();
+            pause().await;
+            let (mut said, mut times) = (Vec::new(), Vec::new());
+            for (epoch, words) in [(1, &["a", "b"][..]), (2, &[]), (3, &["c", "d", "e"])] {
+                let active = open(&node, epoch).await;
+                for word in words {
+                    active.say(&node, word).await;
+                    said.push(*word);
+                    pause().await;
+                    times.push((now_ms(), said.join(" ")));
+                    pause().await;
+                }
+                active.evict(&node).await;
+            }
+            fleet.free(3).await;
+
+            let answer = history(&fleet.bucket, CELL, Some(begin)).await.unwrap();
+            assert_eq!(answer.point, None);
+            let mut earlier = answer.earliest.point;
+            for (at, words) in times.iter().chain(times.iter().rev()) {
+                let found = history(&fleet.bucket, CELL, Some(*at)).await.unwrap();
+                assert_eq!(found.earliest.point, answer.earliest.point);
+                let found = found.point.unwrap();
+                assert!(found.at_ms <= *at && found.bytes >= 4096, "{found:?}");
+                restore(&fleet.bucket, CELL, found.point).await.unwrap();
+                assert_eq!(fleet.rows(&node).await, *words, "paged: {paged}");
+                let text = found.point.to_string();
+                assert_eq!(text.parse::<Point>().unwrap(), found.point);
+                if *at > times[0].0 && earlier < found.point {
+                    assert!(earlier.to_string() < text, "{earlier} {text}");
+                }
+                earlier = found.point;
+            }
+            // The last point is that of the last restore, which is made now.
+            let last = history(&fleet.bucket, CELL, None).await.unwrap();
+            let last = last.point.unwrap();
+            assert_eq!(last.point.epoch, 3 + 2 * times.len() as u64);
+            assert!(last.at_ms > times.last().unwrap().0);
+        }
+    });
+}
+
+#[test]
+fn what_is_no_bookmark_is_refused() {
+    let point = Point { epoch: 2, txid: 17 };
+    let text = "0000000000000002-0000000000000011";
+    assert_eq!(point.to_string(), text);
+    assert_eq!(text.parse::<Point>().unwrap(), point);
+    let zero = "0000000000000000-0000000000000011";
+    let long = "00000000000000002-0000000000000011";
+    let signed = "+000000000000002-0000000000000011";
+    for text in ["", "2-17", zero, long, signed, "0000000000000002"] {
+        assert!(text.parse::<Point>().is_err(), "{text}");
+    }
 }
 
 /// A database above the paging threshold: its epoch has no snapshot, and each
