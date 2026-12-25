@@ -72,16 +72,19 @@ impl World {
         }
     }
 
-    /// The actor of a process is busy for a while.
+    /// The actor of a process is busy for a while. One that is busy already gets no
+    /// second stall: an empty mailbox says only that nothing has come yet, and the judges
+    /// allow for stalls that do not overlap.
     pub(super) fn stall(&mut self) {
         if self.t >= self.config.duration_ms {
             return;
         }
         let node = self.turn_rng.below(self.machines.len() as u64) as usize;
         let busy = self.turn_rng.range(10, self.config.max_stall_ms.max(10));
-        let until = self.t + busy;
+        let (t, until) = (self.t, self.t + busy);
         if let Some(p) = self.machines[node].proc.as_mut() {
-            if p.paused_until.is_none() && p.turns.mailbox.is_empty() {
+            let idle = t > p.turns.stalled_until && p.turns.mailbox.is_empty();
+            if p.paused_until.is_none() && idle {
                 p.turns.stalled_until = until;
                 self.work(node, busy, Work::Mailbox);
             }
@@ -92,6 +95,11 @@ impl World {
 
     /// The actor reads what has come, in order.
     pub(super) fn read_mailbox(&mut self, node: usize) {
+        // A pause can hold the wake of one stall back until the next one has begun, which
+        // has a wake of its own.
+        if self.t < self.machines[node].proc().turns.stalled_until {
+            return;
+        }
         if self.config.mutation == Some(Mutation::MailboxLost) {
             self.machines[node].proc_mut().turns.mailbox.clear();
         }
