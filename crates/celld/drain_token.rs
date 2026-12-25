@@ -12,7 +12,7 @@
 //! recovery with the pre-drain restoration baseline retained after release.
 
 use crate::bucket::Bucket;
-use celld_logic::drain::DrainToken;
+use celld_logic::drain::{DrainToken, RestorationBaseline};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -20,8 +20,8 @@ use std::time::Duration;
 /// and dead-node GC never see it.
 pub const TOKEN_KEY: &str = "drain/token.json";
 
-/// How long one claim lives without a renewal. The drain loop renews well
-/// before expiry, so only a dead holder lets the token lapse.
+/// How long one claim lives without a renewal, at most. The drain loop renews
+/// well before expiry. The claim of a dead holder ends with its node lease.
 pub const TOKEN_TTL_MS: u64 = 120_000;
 
 /// Delay between claim attempts while another donor holds the token.
@@ -83,7 +83,7 @@ pub async fn read(bucket: &Bucket) -> anyhow::Result<Option<Current>> {
             restoration_baseline: wire
                 .restoration_baseline
                 .into_iter()
-                .map(|baseline| celld_logic::drain::RestorationBaseline {
+                .map(|baseline| RestorationBaseline {
                     node: baseline.node,
                     restoring: baseline.restoring,
                 })
@@ -92,7 +92,8 @@ pub async fn read(bucket: &Bucket) -> anyhow::Result<Option<Current>> {
     Ok(Some(Current { token, etag }))
 }
 
-/// One claim attempt. `None` means another donor holds a live claim or the
+/// One claim attempt. `None` means another donor holds a live claim, or the lease
+/// that says whether it lives cannot be read, or the
 /// conditional write lost a race; the caller retries within its bound. An
 /// ambiguous write also returns `None`: if it committed, the next attempt
 /// reads this node's own record back and claims over it.
@@ -100,21 +101,33 @@ async fn try_claim(
     bucket: &Bucket,
     node: &str,
     now_ms: u64,
-    restoration_baseline: &[RestorationBaselineWire],
+    measured: &[RestorationBaseline],
 ) -> Option<Hold> {
     let current = read(bucket).await.ok().flatten();
-    if !celld_logic::drain::may_claim(
-        current.as_ref().and_then(|current| current.token.as_ref()),
-        node,
-        now_ms,
-    ) {
+    let token = current.as_ref().and_then(|current| current.token.as_ref());
+    let mut holder = None;
+    if let Some(token) = token.filter(|token| token.node != node && token.expires_ms > now_ms) {
+        // An unreadable lease does not say that the holder is gone.
+        holder = crate::ownership_store::load_capacity_peer(bucket, &token.node)
+            .await
+            .ok()?;
+    }
+    if !celld_logic::drain::may_claim(token, node, now_ms, holder.as_slice()) {
         return None;
     }
+    let restoration_baseline: Vec<RestorationBaselineWire> =
+        celld_logic::drain::baseline_of_claim(token, now_ms, measured.to_vec())
+            .into_iter()
+            .map(|baseline| RestorationBaselineWire {
+                node: baseline.node,
+                restoring: baseline.restoring,
+            })
+            .collect();
     let expires_ms = now_ms + TOKEN_TTL_MS;
     let body = serde_json::to_vec(&Wire {
         node: node.to_string(),
         expires_ms,
-        restoration_baseline: restoration_baseline.to_vec(),
+        restoration_baseline: restoration_baseline.clone(),
     })
     .expect("encode drain token");
     let guard = current.as_ref().map(|current| current.etag.as_str());
@@ -122,7 +135,7 @@ async fn try_claim(
         Ok(Some(etag)) => Some(Hold {
             etag,
             expires_ms,
-            restoration_baseline: restoration_baseline.to_vec(),
+            restoration_baseline,
         }),
         Ok(None) | Err(_) => None,
     }
@@ -134,15 +147,8 @@ pub async fn acquire(
     bucket: &Bucket,
     node: &str,
     wait: Duration,
-    restoration_baseline: Vec<celld_logic::drain::RestorationBaseline>,
+    restoration_baseline: Vec<RestorationBaseline>,
 ) -> Outcome {
-    let restoration_baseline = restoration_baseline
-        .into_iter()
-        .map(|baseline| RestorationBaselineWire {
-            node: baseline.node,
-            restoring: baseline.restoring,
-        })
-        .collect::<Vec<_>>();
     let started_mono_ms = crate::asyncrt::mono_ms();
     let wait_ms = wait.as_millis() as u64;
     loop {

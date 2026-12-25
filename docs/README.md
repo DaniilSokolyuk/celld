@@ -563,6 +563,8 @@ Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot
 claim the token within its wait proceeds without it. The donor releases the
 token when its last cell is gone, before it waits for the logs of dead nodes.
+The token of a donor that is killed holds nobody back once its node lease is
+over (`CELLD_TTL_MS`), or once a new process has the name of that node.
 
 A peer answers the offer of a cell when it has claimed the ownership record. A
 node that stops waits 5 seconds for that answer and asks twice. Then it leaves
@@ -579,7 +581,9 @@ its own memory only: the other node is the next one to stop, and it can stay
 full until then. In a larger fleet it does not wait for a node that only file
 cache fills, if it can take that node's cells itself. An update that starts the
 new process before it stops an old one has three live nodes in a fleet of two,
-and waits for both old ones. At `CELLD_READY_FLEET_GATE_MS`,
+and waits for both old ones. A process that is not ready after one lease
+lifetime logs `ready_gate_closed` with the reason, and again when the reason
+is another one. At `CELLD_READY_FLEET_GATE_MS`,
 celld logs `ready_gate_expired` once, but readiness stays closed, so set
 an orchestrator rollout deadline. After the first healthy response, fleet
 state does not remove readiness.

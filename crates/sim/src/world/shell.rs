@@ -97,7 +97,8 @@ impl World {
                     pressured: p.state.shedding(),
                     memory_headroom: p.state.memory_headroom(),
                     restoring: p.state.activation_backlog() as u64,
-                    draining: p.state.draining(),
+                    // Said from the signal on (`Message::Leaving`).
+                    draining: self.shutdown_phase(node) == Some("draining"),
                 };
                 // A renewal must come back while authority remains, so the
                 // shell bounds it to half of what is left, as production

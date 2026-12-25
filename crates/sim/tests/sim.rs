@@ -492,8 +492,8 @@ fn a_replacement_in_place_loses_writes_when_a_clock_is_wrong() {
 fn a_fault_that_a_run_allows_does_not_excuse_another_bug() {
     for (mutation, seeds) in [
         (Mutation::StaleRestore, [80, 114, 197]),
-        (Mutation::NewestBase, [84, 148, 195]),
-        (Mutation::SkipLogRecovery, [3, 8, 60]),
+        (Mutation::NewestBase, [148, 195, 197]),
+        (Mutation::SkipLogRecovery, [8, 23, 60]),
     ] {
         for seed in seeds {
             let config = SimConfig {
@@ -548,6 +548,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::GcChainHead => &["unrestorable"],
         Mutation::IgnoreDrainToken => &["donors-overlap"],
         Mutation::GateReadsReleasedClaim => &["ready-stuck"],
+        Mutation::GateForgetsTheLease => &["ready-stuck"],
         Mutation::GateStopsAsking => &["ready-stuck"],
         Mutation::DropLeaseRetry => &["zombie-process"],
         Mutation::AlarmClockAhead => &["alarm-not-due"],
@@ -690,6 +691,23 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
                 ..SimConfig::calm().operator
             },
             ..crashing_and_pausing()
+        },
+        // Only a donor that crashes leaves a claim behind. A handler that lasts keeps
+        // it in its drain, and with few drains nobody takes the claim over.
+        Mutation::GateForgetsTheLease => SimConfig {
+            duration_ms: 90_000,
+            long_handlers: 1.0,
+            max_handler_ms: 10_000,
+            faults: Faults {
+                crashes: 30.0,
+                ..SimConfig::crashing(6.0).faults
+            },
+            operator: Operator {
+                drains: 1.0,
+                rebalances: 6.0,
+                ..SimConfig::calm().operator
+            },
+            ..SimConfig::crashing(6.0)
         },
         // Only a paged restore continues a chain.
         Mutation::NewestBase => SimConfig {
