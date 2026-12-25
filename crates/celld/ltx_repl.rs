@@ -1308,6 +1308,8 @@ impl celld_ltx::HostFileIo for Uploading {
 
     fn read_exact_at(&mut self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
         note_progress(&self.furthest, self.txid, offset);
+        // The part before this one is sent and freed.
+        crate::memory::large_buffers_freed(len);
         self.file.read_exact_at(offset, len)
     }
 
