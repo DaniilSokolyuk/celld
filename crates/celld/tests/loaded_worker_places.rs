@@ -8,7 +8,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use celld::ws_client;
 use fastwebsockets::Frame;
@@ -49,6 +49,7 @@ export class Child extends DurableObject {
 export default { async fetch(request, env, ctx) {
   const kind = new URL(request.url).pathname.slice(1);
   if (kind === "slow") await wait(4000);
+  if (kind === "slower") await wait(16000);
   if (kind === "after") ctx.waitUntil(wait(4000).then(() => console.log("after ended")));
   if (kind === "stream") {
     let left = 8;
@@ -85,7 +86,7 @@ export class Room extends DurableObject {
   fetch(request) { return this.child(new URL(request.url).pathname.split("/")[3]).fetch(request); }
 }
 
-export default { async fetch(request, env) {
+export default { async fetch(request, env, ctx) {
   const url = new URL(request.url);
   const [, what, kind, name] = url.pathname.split("/");
   const bytes = Number(url.searchParams.get("bytes") ?? 0);
@@ -96,7 +97,14 @@ export default { async fetch(request, env) {
   }
   if (what === "kept") return new Response(await call(kept.get(name), kind));
   if (what === "hold") {
-    held = new Uint8Array(Number(kind) << 20).fill(1);
+    // Touched again and again, or the system could compress it or write it out.
+    held = new Uint8Array(Number(kind) << 20);
+    ctx.waitUntil((async () => {
+      for (let round = 1; round < 60; round++) {
+        for (let at = 0; at < held.length; at += 4096) held[at] = round;
+        await new Promise((done) => setTimeout(done, 250));
+      }
+    })());
     return Response.json(held.length);
   }
   if (what === "asked") return Response.json(asked);
@@ -310,13 +318,17 @@ async fn workers_without_work_leave_a_node_that_needs_memory() {
     assert_eq!(places(&dev).await["loaded"], 10, "there is memory enough");
     ask(&dev, "/hold/900").await;
     let slow = async {
-        let slow = ask(&dev, "/get/slow/busy").await;
+        let slow = ask(&dev, "/get/slower/busy").await;
         assert_eq!(slow["calls"], 1, "{slow}");
     };
+    // The node looks at its memory every few seconds.
     let others = async {
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        let loaded = places(&dev).await["loaded"].clone();
-        assert_eq!(loaded, 1, "the one that works\n{}", dev.log());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = Instant::now() + Duration::from_secs(14);
+        while places(&dev).await["loaded"] != 1 {
+            assert!(Instant::now() < deadline, "{}", dev.log());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     };
     tokio::join!(slow, others);
     assert_eq!(ask(&dev, "/get/look/n0").await["calls"], 1);
