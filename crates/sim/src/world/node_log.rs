@@ -576,6 +576,10 @@ impl World {
     }
 
     /// The process stops and closes its log.
+    pub(super) fn closes_log(&self, node: usize) -> bool {
+        self.closing(node)
+    }
+
     fn closing(&self, node: usize) -> bool {
         (self.machines[node].proc().log.as_ref()).is_some_and(|log| log.closing.is_some())
     }

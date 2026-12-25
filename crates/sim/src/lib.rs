@@ -425,10 +425,17 @@ pub enum Mutation {
     /// so a cell that goes on writing to a bucket that takes nothing never gives up.
     /// Caught by `proof-without-progress`.
     LaterWriteMoves,
+    /// A node that stays opens its door and does not tell its core, which gives the
+    /// cells away all the same. Caught by `evicted-while-waiting`.
+    StayUntold,
+    /// A node goes back although it has begun to close its log. No follower
+    /// acknowledges a write for it any more, until it starts again. Caught by
+    /// `reopen-stuck`.
+    StayAfterClose,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 65] = [
+    pub const ALL: [Mutation; 67] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -494,6 +501,8 @@ impl Mutation {
         Mutation::IdleForgotten,
         Mutation::RepeatedPartMoves,
         Mutation::LaterWriteMoves,
+        Mutation::StayUntold,
+        Mutation::StayAfterClose,
     ];
 }
 
@@ -510,6 +519,9 @@ pub struct Operator {
     /// An operator shuts a node down gracefully: it hands every cell to a
     /// peer, exits, and is restarted.
     pub drains: f64,
+    /// Share of those shutdowns that the operator takes back while they are under
+    /// way, some of them too late (`Event::Stay`).
+    pub stays: f64,
     /// An operator replaces a node's process in place: the replacement
     /// resumes its databases where they are.
     pub preserves: f64,
@@ -1030,6 +1042,9 @@ impl Operator {
             self.killed = *pods.pick(&[0.0, 0.3]).unwrap();
             self.pod_start_ms = *pods.pick(&[(500, 3_000), (5_000, 10_000)]).unwrap();
         }
+        if let Some(mut staying) = drawn(seed, 0x5354_4159_0000_0000) {
+            self.stays = *staying.pick(&[0.5, 1.0]).unwrap();
+        }
         self
     }
 
@@ -1112,6 +1127,9 @@ pub struct Stats {
     pub evicted: u64,
     /// Graceful shutdowns, and cells a peer acquired from their donor.
     pub drains: u64,
+    /// Those that were taken back in time, and the ones that came too late.
+    pub stays: u64,
+    pub late_stays: u64,
     pub handed_off: u64,
     /// Pods replaced by one with a new name and an empty disk.
     pub replaced: u64,

@@ -61,6 +61,8 @@ enum Phase {
 pub(super) enum ShutdownWork {
     /// The operator starts a graceful shutdown.
     Begin(Mode),
+    /// The operator takes it back.
+    Stay,
     /// Has the shutdown finished?
     Poll,
 }
@@ -69,6 +71,9 @@ impl World {
     pub(super) fn shutdown_work(&mut self, node: usize, work: ShutdownWork) {
         match work {
             ShutdownWork::Begin(mode) => self.shut_down(node, mode),
+            ShutdownWork::Stay => self.stay(node),
+            // The operator took it back.
+            ShutdownWork::Poll if self.machines[node].proc().shutdown.is_none() => {}
             ShutdownWork::Poll => self.shutdown_poll(node),
         }
     }
@@ -154,6 +159,30 @@ impl World {
         if let Some(request) = ran {
             let (who, left) = (self.who(node), began + SHUTDOWN_HANDLERS_MS - self.t);
             (self.checker).cut_in_window(self.t, &who, cell, *request, left);
+        }
+    }
+
+    /// The node does not leave after all. It is too late once its log closes: from
+    /// then on no follower acknowledges a write for it, and the seal is on its way.
+    fn stay(&mut self, node: usize) {
+        let Some(shutdown) = self.machines[node].proc().shutdown else {
+            return;
+        };
+        let drains = matches!(shutdown.phase, Phase::HoldingAlarms | Phase::Draining);
+        let closes = self.closes_log(node);
+        if !drains || (closes && self.config.mutation != Some(Mutation::StayAfterClose)) {
+            self.stats.late_stays += 1;
+            return;
+        }
+        self.stats.stays += 1;
+        self.note(|| format!("n{node} stays"));
+        self.machines[node].proc_mut().shutdown = None;
+        self.release_token(node);
+        if self.config.mutation != Some(Mutation::StayUntold) {
+            self.drive(node, Event::Stay);
+        }
+        if self.machines[node].up() {
+            self.work(node, 0, Work::Operator(OperatorWork::Nudge));
         }
     }
 

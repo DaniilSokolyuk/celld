@@ -808,12 +808,15 @@ pub struct State {
     config: Config,
     fenced: bool,
     /// A shutdown handoff is under way: every resident cell is to be
-    /// released, pumped at most `max_releases` at a time. Sticky -- a
-    /// draining node never goes back to serving.
+    /// released, pumped at most `max_releases` at a time. Only [`Event::Stay`]
+    /// ends it.
     draining: bool,
     /// The most handoffs that the drain may hold: `max_releases`, or what was
     /// in flight already when the drain began, if that was more.
     drain_handoff_ceiling: usize,
+    /// The evictions that a drain left behind when the node stayed. They can be more
+    /// than `max_evictions`, and none begins before they are fewer.
+    evictions_after_drain: usize,
     /// Set from the stop signal on: no alarm starts here any more. Holds the
     /// classes whose running alarm the node does not wait for.
     alarms_held: Option<BTreeSet<String>>,
@@ -1034,6 +1037,7 @@ impl State {
             fenced: false,
             draining: false,
             drain_handoff_ceiling: 0,
+            evictions_after_drain: 0,
             alarms_held: None,
             handlers_until_mono_ms: 0,
             ran_at_drain: BTreeSet::new(),
@@ -1545,7 +1549,7 @@ impl State {
                 self.config.max_resident
             ));
         }
-        let eviction_ceiling = self.eviction_ceiling();
+        let eviction_ceiling = self.eviction_ceiling().max(self.evictions_after_drain);
         for op in self.eviction_notifications.keys() {
             let waiting = self.cell_ops.get(op).and_then(|id| self.cells.get(id));
             if !waiting.is_some_and(|cell| {
@@ -6471,6 +6475,49 @@ impl State {
         self.pump_release(effects);
     }
 
+    /// The node stays ([`Event::Stay`]). A cell whose runtime is there serves again,
+    /// also while its last proof is out: nothing of it has gone yet.
+    ///
+    /// A cell whose runtime has stopped goes the rest of the way like a balancing
+    /// move, so the requests that wait for it read its record afterwards.
+    fn stay(&mut self, effects: &mut Vec<Effect>) {
+        if self.fenced {
+            return;
+        }
+        self.alarms_held = None;
+        self.handlers_until_mono_ms = 0;
+        self.ran_at_drain.clear();
+        if !std::mem::take(&mut self.draining) {
+            return;
+        }
+        self.last_handlers.clear();
+        for id in self.cells.keys().cloned().collect::<Vec<_>>() {
+            let mut cell = self.cells.remove(&id).expect("cell listed above");
+            match cell.phase {
+                Phase::Resident { .. } if cell.quiescing => {
+                    cell.quiescing = false;
+                    self.quiescing_cells.remove(&id);
+                    self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
+                }
+                Phase::EnsuringDurability { epoch, .. } if cell.evict_rebalance => {
+                    cell.evict_rebalance = false;
+                    let reason = EvictCancellation::Activity;
+                    self.cancel_eviction(&id, &mut cell, epoch, reason, effects);
+                    self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
+                }
+                Phase::Dormant { .. } if cell.releasing.is_some() => cell.handoff = true,
+                Phase::Adopting { .. } => cell.handoff = true,
+                // Its release has failed, and the drain would have tried it again.
+                Phase::Dormant { .. } if !cell.requests.is_empty() || cell.alarm_wake => {
+                    self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                }
+                _ => {}
+            }
+            self.cells.insert(id, cell);
+        }
+        self.evictions_after_drain = self.eviction_permits.len();
+    }
+
     /// The requests to `id` whose handler has answered and whose answer waits
     /// for a proof of what it reveals.
     fn answers_held(&self, id: &str) -> BTreeSet<RequestId> {
@@ -8104,6 +8151,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             unwaited_classes,
             handlers_until_mono_ms,
         } => state.hold_alarms(unwaited_classes, handlers_until_mono_ms, &mut effects),
+        Event::Stay => state.stay(&mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
     }
     state.pump_activations(&mut effects);

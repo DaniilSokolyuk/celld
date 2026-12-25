@@ -451,6 +451,40 @@ fn every_fault_at_once_breaks_nothing_but_the_known_core_bugs() {
     );
 }
 
+/// A rollout behind a slow bucket. Between the pods that go for good, others are told
+/// to leave, and the operator takes that back, sometimes too late.
+fn taken_back(seed: u64) -> SimConfig {
+    let rollout = SimConfig::rollout(seed).slow_store();
+    SimConfig {
+        operator: Operator {
+            drains: 6.0,
+            stays: 1.0,
+            ..rollout.operator.clone()
+        },
+        ..rollout
+    }
+}
+
+/// A node that stays after all loses no write and no request, and its log takes the
+/// acknowledgements of its followers again.
+#[test]
+fn a_shutdown_that_is_taken_back_loses_nothing() {
+    let (mut stays, mut late) = (0, 0);
+    for seed in 0..40 {
+        let config = taken_back(seed);
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+        let stuck = outcome.watched.iter().find(|v| v.kind == "reopen-stuck");
+        assert!(stuck.is_none(), "seed {seed}: {stuck:?}");
+        stays += outcome.stats.stays;
+        late += outcome.stats.late_stays;
+    }
+    assert!(
+        stays > 40 && late > 5,
+        "{stays} taken back, {late} too late"
+    );
+}
+
 /// The replacement of a process in place opens its databases without a look at the
 /// owner records. If the clock of a peer is ahead, that peer can have taken a cell
 /// before the replacement renewed the lease. It is one run in some hundreds, so these
@@ -597,6 +631,8 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::LostRelease => &["release-not-written"],
         Mutation::LeaveLastCopy => &["loss-after-kill"],
         Mutation::LeaveLiveLeader => &["rollout-loss"],
+        Mutation::StayUntold => &["evicted-while-waiting"],
+        Mutation::StayAfterClose => &["reopen-stuck"],
         Mutation::ForgetLogStamp => &["fenced-by-itself"],
         Mutation::FlushWhileClosing => &["sealed-over-bundle"],
         Mutation::RequestLostInEviction => &["evicted-while-waiting", "request-lost"],
@@ -874,6 +910,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
                 ..rollout
             }
         }
+        Mutation::StayUntold | Mutation::StayAfterClose => taken_back(0),
         // Only a slow store applies a renewal after its attempt has ended.
         Mutation::ForgetLogStamp => SimConfig {
             ttl_ms: 10_000,

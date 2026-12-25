@@ -1,6 +1,6 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm | --rollout]
 //! [--killed SHARE] [--pod-start LO..HI] [--nodes N] [--surge true|false] [--fleet] [--memory ROOM] [--page-cache] [--mutation NAME] [--coverage] [--trace]
-//! [--strict] [--slow-store] [--short-sleep]`
+//! [--strict] [--stays SHARE] [--slow-store] [--short-sleep]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
 //! with its first violation or panic, and one line per watched property a
@@ -30,6 +30,7 @@ fn main() {
     let mut rollout = false;
     let (mut killed, mut pod_start) = (None::<f64>, None);
     let mut mutation = None;
+    let mut stays = None;
     let mut coverage = false;
     let mut memory = None;
     let (mut nodes, mut surge, mut page_cache) = (None, None, false);
@@ -81,6 +82,7 @@ fn main() {
             "--nodes" => nodes = args.next().and_then(|s| s.parse().ok()),
             "--surge" => surge = args.next().and_then(|s| s.parse().ok()),
             "--strict" => strict = true,
+            "--stays" => stays = args.next().and_then(|s| s.parse().ok()),
             // Objects that sleep after 1 to 10 seconds; each seed draws the rest.
             "--short-sleep" => short_sleep = true,
             // Some requests to the store take seconds.
@@ -107,6 +109,11 @@ fn main() {
         };
         let base = if slow_store { base.slow_store() } else { base };
         let mut operator = base.operator.clone();
+        // A rollout has no other shutdown that could be taken back.
+        if let (Some(share), true) = (stays, rollout) {
+            (operator.stays, operator.drains) = (share, 6.0);
+        }
+        operator.stays = stays.unwrap_or(operator.stays);
         operator.surge = surge.unwrap_or(operator.surge);
         operator.killed = killed.unwrap_or(operator.killed);
         operator.pod_start_ms = pod_start.unwrap_or(operator.pod_start_ms);
@@ -285,7 +292,7 @@ fn main() {
         stats.ready
     );
     println!(
-        "evictions asked {}, evicted {}, drains {}, cells handed off {}, preserves {}, \
+        "evictions asked {}, evicted {}, drains {} ({} taken back, {} too late), cells handed off {}, preserves {}, \
          databases resumed {}, websockets {}\n\
          handler calls released {}, worker requests {} ({} on a resident), deploys {}\n\
          alarms set {}, alarms fired {} ({} proven), wake hints {}\n\
@@ -296,6 +303,8 @@ fn main() {
         stats.evictions,
         stats.evicted,
         stats.drains,
+        stats.stays,
+        stats.late_stays,
         stats.handed_off,
         stats.preserves,
         stats.resumed,

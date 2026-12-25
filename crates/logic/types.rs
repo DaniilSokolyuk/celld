@@ -942,6 +942,11 @@ pub enum Event {
         unwaited_classes: Vec<String>,
         handlers_until_mono_ms: u64,
     },
+    /// The node does not leave after all: it takes back [`Event::HoldAlarms`] and
+    /// [`Event::ReleaseAll`]. A cell that still runs serves again at its epoch. One
+    /// that is on its way goes on, and comes back with the next request, if no other
+    /// node has it by then.
+    Stay,
     /// Give up to `cells` idle cells to the fleet through the shutdown
     /// handoff pipeline without draining. The core picks dormant cells
     /// first, then hibernatable residents, and skips any cell with work.
