@@ -1838,24 +1838,6 @@ fn header_pairs(headers: &hyper::HeaderMap) -> impl Iterator<Item = (String, Str
     })
 }
 
-async fn request_payload(
-    request: Request<Incoming>,
-    trust_forwarded_headers: bool,
-    max_body_bytes: usize,
-) -> Result<(String, String, Vec<u8>, Vec<(String, String)>), Box<HttpReply>> {
-    let (parts, body) = request.into_parts();
-    let body = collect_limited_body(body, max_body_bytes)
-        .await
-        .map_err(|error| Box::new(body_read_error("request", error)))?;
-    let headers = header_pairs(&parts.headers).collect();
-    Ok((
-        request_url(&parts, trust_forwarded_headers),
-        parts.method.to_string(),
-        body.to_vec(),
-        headers,
-    ))
-}
-
 /// A body at or above this many bytes reaches the Worker as a stream.
 ///
 /// A small body crosses as bytes. The host makes one copy, and the handler
@@ -2097,11 +2079,11 @@ fn ingress_payload_parts(
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    // A method that carries no body does not stream. There is nothing to
-    // pull, and a stream costs the handler one operation to learn this.
-    let bodyless =
-        matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD) || declared == Some(0);
-    if bodyless || declared.is_some_and(|length| length < INGRESS_STREAM_THRESHOLD) {
+    // A request without a body does not stream. There is nothing to
+    // pull, and a stream costs the handler one operation to learn this. The
+    // headers tell, and not the method: a GET can have a body (RFC 9112, 6.3),
+    // and workerd gives it to the Worker as well.
+    if body.is_end_stream() || declared.is_some_and(|length| length < INGRESS_STREAM_THRESHOLD) {
         return Ok((
             url,
             method,
@@ -2678,6 +2660,7 @@ async fn handle_ingress(
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> HttpReply {
+    let upgrade = fastwebsockets::upgrade::is_upgrade_request(&request);
     let bytes = match request.body().size_hint().exact() {
         Some(length) if length < INGRESS_STREAM_THRESHOLD => length,
         _ => celld::body_budget::STREAM_BYTES,
@@ -2686,7 +2669,13 @@ async fn handle_ingress(
     let Ok(room) = bodies.room(bytes).await else {
         return draining_response();
     };
-    let answer = answer_ingress(request, app, connection);
+    let answer = async {
+        if upgrade {
+            handle_websocket(request, app).await
+        } else {
+            answer_ingress(request, app, connection).await
+        }
+    };
     if room.is_none() {
         return answer.await;
     }
@@ -3276,7 +3265,7 @@ async fn answer_public(
         && app.runtime.is_some()
         && fastwebsockets::upgrade::is_upgrade_request(&request)
     {
-        return Ok(handle_websocket(request, app).await);
+        return Ok(handle_ingress(request, app, connection).await);
     }
     let mut result = match path.as_str() {
         "/.well-known/celld/health"
