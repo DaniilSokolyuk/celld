@@ -5,8 +5,8 @@
 #![allow(clippy::disallowed_methods)]
 
 //! `celld cell restore` over the histories that a fleet leaves in the bucket:
-//! the points that `celld cell history` finds, an epoch that paged its predecessor in, epoch GC, and the late rows of a
-//! dead owner.
+//! the points that `celld cell history` finds, an epoch that paged its predecessor in, epoch
+//! GC, and the late rows of a dead owner.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -386,6 +386,33 @@ fn epoch_gc_keeps_the_point_before_a_restore_for_the_grace() {
             active.evict(&node).await;
             assert_eq!(fleet.rows(&node).await, "a b d");
         }
+    });
+}
+
+/// An object that cannot be read is no reason to call an earlier point the last one.
+#[test]
+fn an_object_that_cannot_be_read_is_an_error() {
+    RUNTIME.block_on(async {
+        let fleet = Fleet::new();
+        let node = fleet.node("node", true);
+        visit(&node, 1, &["a"]).await;
+        visit(&node, 2, &["b"]).await;
+        fleet.free(2).await;
+        let last = history(&fleet.bucket, CELL, None).await.unwrap().point;
+        let last = last.unwrap().point;
+        assert_eq!(last.epoch, 2);
+        // It names the epoch that this one went on from.
+        let damage = "UPDATE objects SET body = zeroblob(length(body)) WHERE key = \
+                      (SELECT min(key) FROM objects WHERE key LIKE ?1)";
+        let first = format!("cells/{CELL}/ltx/e2/%");
+        assert_eq!(fleet.objects().execute(damage, [first]).unwrap(), 1);
+        let answer = history(&fleet.bucket, CELL, None).await;
+        assert!(answer.is_err(), "{answer:?}");
+        let error = restore(&fleet.bucket, CELL, last).await.unwrap_err();
+        assert!(
+            !format!("{error:#}").contains("has no transaction"),
+            "{error:#}"
+        );
     });
 }
 

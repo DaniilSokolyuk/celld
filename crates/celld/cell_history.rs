@@ -198,7 +198,7 @@ impl<'a> History<'a> {
             epoch,
             txid: end.max_txid.0,
         };
-        if self.plan(point).await.is_none() {
+        if self.plan(point).await?.is_none() {
             return Ok(None);
         }
         let header = self.header(epoch, end).await?;
@@ -210,20 +210,31 @@ impl<'a> History<'a> {
     }
 
     /// The objects that make the database at a point, or none if some are gone.
+    ///
+    /// All listings are here, but the chain asks the bucket for the header of an object that
+    /// went on from another epoch. If the bucket refuses that, the point can well be there.
     pub(crate) async fn plan(
         &self,
         to: Point,
-    ) -> Option<(EpochChain<ObjectStoreClient>, Vec<FileInfo>)> {
-        let chain = self.chain(to.epoch, to.txid).await.ok()?;
-        if chain.spans().last().map(|(epoch, _)| *epoch) != Some(to.epoch) {
-            return None;
-        }
-        let plan = replica::calc_restore_plan(&chain, TXID(to.txid))
-            .await
-            .ok()?;
-        let from = plan.first()?.min_txid;
-        let end = plan.last()?.max_txid;
-        (from == TXID(1) && end == TXID(to.txid)).then_some((chain, plan))
+    ) -> anyhow::Result<Option<(EpochChain<ObjectStoreClient>, Vec<FileInfo>)>> {
+        let planned = async {
+            let chain = self.chain(to.epoch, to.txid).await?;
+            let plan = replica::calc_restore_plan(&chain, TXID(to.txid)).await?;
+            Ok((chain, plan))
+        };
+        let (chain, plan) = match planned.await {
+            Ok(planned) => planned,
+            Err(celld_ltx::Error::TxNotAvailable) => return Ok(None),
+            Err(error) => {
+                let error: celld_ltx::Error = error;
+                return Err(anyhow::Error::new(error).context(format!("read what makes {to}")));
+            }
+        };
+        let is_of_epoch = chain.spans().last().map(|(epoch, _)| *epoch) == Some(to.epoch);
+        let from = plan.first().map(|file| file.min_txid);
+        let end = plan.last().map(|file| file.max_txid);
+        let is_whole = (from, end) == (Some(TXID(1)), Some(TXID(to.txid)));
+        Ok((is_of_epoch && is_whole).then_some((chain, plan)))
     }
 
     fn bytes(&self) -> u64 {

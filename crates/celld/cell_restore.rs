@@ -143,7 +143,7 @@ pub async fn restore_with(
             to.epoch
         )
     };
-    let (history, plan) = epochs.plan(to).await.ok_or_else(no_point)?;
+    let (history, plan) = epochs.plan(to).await?.ok_or_else(no_point)?;
 
     // The restore is a transaction after the last one. An owner that opens the
     // cell before the snapshot is there continues the old chain with that
