@@ -286,6 +286,8 @@ USAGE:
   celld dev [PROJECT] [--host IP] [--port PORT] [--logs]
   celld cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell history SCOPE [--at TIME] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell restore SCOPE --to BOOKMARK --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld node disk NAME --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 execute DATABASE --command SQL [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]

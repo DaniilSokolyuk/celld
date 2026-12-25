@@ -15,12 +15,11 @@
 //! what the next request reads.
 
 use anyhow::{bail, ensure, Context};
-use celld_ltx::client::epochs::EpochChain;
-use celld_ltx::client::object_store::ObjectStoreConfig;
 use celld_ltx::object_store::path::Path;
-use celld_ltx::{replica, LtxHost, ObjectStoreClient, ReplicaClient as _, TXID};
+use celld_ltx::{replica, LtxHost, ReplicaClient as _, TXID};
 
 use crate::bucket::Bucket;
+use crate::cell_history::{client, History};
 use crate::cli_options::{FleetFlags, FLEET_HELP};
 use crate::cli_output::{Format, Output, Record};
 use crate::ownership_store::{read_free_owner, take_free_epoch, FreeOwner};
@@ -30,7 +29,7 @@ const RELEASE_LOOKS: u32 = 10;
 const RELEASE_LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// A transaction of a cell: `txid` in the chain that ends with `epoch`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Point {
     pub epoch: u64,
     pub txid: u64,
@@ -53,7 +52,7 @@ pub struct Restored {
 
 impl Record for Restored {
     fn json(&self) -> serde_json::Value {
-        let point = |p: Point| serde_json::json!({ "epoch": p.epoch, "txid": p.txid });
+        let point = |p: Point| serde_json::json!({ "bookmark": p.to_string(), "epoch": p.epoch, "txid": p.txid });
         serde_json::json!({
             "scope": self.scope,
             "now": point(self.now),
@@ -122,24 +121,9 @@ pub async fn restore_with(
         "{scope} has {facets} facet(s), whose databases would stay as they are now; nothing is \
          changed. Pass --root-only if the object can live with that"
     );
-    let client = |epoch: u64| {
-        ObjectStoreClient::with_store(
-            ObjectStoreConfig {
-                bucket: store.name.clone(),
-                path: format!("{}cells/{scope}/ltx/e{epoch}", store.prefix),
-                ..Default::default()
-            },
-            store.store.clone(),
-        )
-    };
-    let path = format!("{}cells/{scope}/ltx", store.prefix);
-    let epochs = celld_ltx::client::object_store::list_stream(store.store.as_ref(), &path).await?;
-    let chain = |upto: u64, last: u64| {
-        let below = epochs.iter().filter(|(epoch, _)| *epoch <= upto);
-        let below = below.map(|(epoch, files)| (*epoch, client(*epoch), files.clone()));
-        EpochChain::build_listed(below.collect(), TXID(last))
-    };
-    let whole = chain(u64::MAX, u64::MAX)
+    let epochs = History::read(store, scope).await?;
+    let whole = epochs
+        .chain(u64::MAX, u64::MAX)
         .await
         .context("read the cell's history")?;
     let last = whole.spans().last().map_or(0, |(epoch, _)| *epoch);
@@ -159,21 +143,7 @@ pub async fn restore_with(
             to.epoch
         )
     };
-    let history = chain(to.epoch, to.txid).await.map_err(|_| no_point())?;
-    ensure!(
-        history.spans().last().map(|(epoch, _)| *epoch) == Some(to.epoch),
-        no_point()
-    );
-    let plan = replica::calc_restore_plan(&history, TXID(to.txid))
-        .await
-        .map_err(|_| no_point())?;
-    ensure!(
-        plan.first().is_some_and(|file| file.min_txid == TXID(1))
-            && plan
-                .last()
-                .is_some_and(|file| file.max_txid == TXID(to.txid)),
-        no_point()
-    );
+    let (history, plan) = epochs.plan(to).await?.ok_or_else(no_point)?;
 
     // The restore is a transaction after the last one. An owner that opens the
     // cell before the snapshot is there continues the old chain with that
@@ -199,7 +169,7 @@ pub async fn restore_with(
     if !take_free_epoch(store, scope, now.epoch, &free.1).await? {
         bail!("{scope} was opened meanwhile; nothing is changed, try again");
     }
-    let written = client(now.epoch)
+    let written = client(store, scope, now.epoch)
         .write_ltx_file_from_file(
             replica::SNAPSHOT_LEVEL,
             TXID(1),
@@ -239,6 +209,7 @@ pub(crate) fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<O
     let mut fleet = FleetFlags::default();
     let (mut root_only, mut json) = (false, false);
     let (mut scope, mut epoch, mut txid) = (None, None, None);
+    let mut to = None;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         let mut value = |option: &str| {
@@ -256,6 +227,7 @@ pub(crate) fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<O
             "-h" | "--help" => return Ok(None),
             "--json" => json = true,
             "--root-only" => root_only = true,
+            "--to" => to = Some(value("--to")?.parse::<Point>()?),
             "--epoch" => epoch = Some(number("--epoch", value("--epoch")?)?),
             "--txid" => txid = Some(number("--txid", value("--txid")?)?),
             other => {
@@ -279,10 +251,14 @@ pub(crate) fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<O
             }
         }
     }
-    let (Some(scope), Some(epoch), Some(txid)) = (scope, epoch, txid) else {
-        bail!("celld cell restore takes a cell scope, --epoch, and --txid");
+    let to = match (to, epoch, txid) {
+        (Some(to), None, None) => Some(to),
+        (None, Some(epoch), Some(txid)) => Some(Point { epoch, txid }),
+        _ => None,
     };
-    let to = Point { epoch, txid };
+    let (Some(scope), Some(to)) = (scope, to) else {
+        bail!("celld cell restore takes a cell scope, and either --to or --epoch and --txid");
+    };
     Ok(Some(Options {
         fleet,
         scope,
@@ -297,6 +273,7 @@ pub(crate) fn help_text() -> String {
         r#"Put a cell's database back to one of its transactions.
 
 USAGE:
+  celld cell restore SCOPE --to BOOKMARK --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell restore SCOPE --epoch N --txid N --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
 
 No node may have the cell: evict it with its ownership record first
@@ -311,6 +288,7 @@ The facets of an object have databases of their own, with other transactions.
 The command does not restore them, so it refuses a cell that has any.
 
 OPTIONS:
+  --to BOOKMARK       The point, as `celld cell history` prints it
   --epoch N           The epoch of the point
   --txid N            The transaction of the point
   --root-only         Restore a cell that has facets, and leave them as they are
