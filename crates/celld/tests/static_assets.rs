@@ -142,9 +142,9 @@ async fn a_page_without_an_address_keeps_its_name() {
 
 /// A browser drops a tab from a URL and takes two slashes at the begin for a host.
 /// So a part of the path that a rule puts into its target must stay a part of a path.
-#[test]
-fn a_rule_does_not_send_a_visitor_to_another_site() {
-    let (_node, port, _project) = start("auto-trailing-slash");
+#[tokio::test]
+async fn a_rule_does_not_send_a_visitor_to_another_site() {
+    let (_dev, port) = start("auto-trailing-slash").await;
     let to = |path: &str| {
         let (status, location, _) = answer(port, path);
         assert_eq!(status, "302", "{path}");
