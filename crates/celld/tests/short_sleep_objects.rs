@@ -714,10 +714,15 @@ fn an_instance_that_was_reset_does_nothing_more() {
         let node = &node;
         join_all(["stop", "reset"].map(|end| async move {
             let first: State = node.json(&format!("{end}/interval?ms=50")).await;
+            let ticks = || node.logged(&format!("tick of {}", first.me));
             let path = format!("{end}/awaited-fetch?ms=15000");
             let running = node.get(&path);
             let ended = async {
                 sleep(Duration::from_millis(500)).await;
+                // The interval runs before the end, or its silence afterwards says nothing.
+                while ticks() <= 5 {
+                    sleep(Duration::from_millis(50)).await;
+                }
                 let ended = node.get(&format!("{end}/{end}")).await;
                 assert!(
                     ended.0 == 500 && ended.1.contains("stopped by the test"),
@@ -734,10 +739,8 @@ fn an_instance_that_was_reset_does_nothing_more() {
                 started.elapsed() < Duration::from_secs(8),
                 "{end}: it went on"
             );
-            let ticks = || node.logged(&format!("tick of {}", first.me));
             sleep(Duration::from_millis(300)).await;
             let before = ticks();
-            assert!(before > 5, "the interval did not run");
             sleep(Duration::from_millis(1000)).await;
             assert_eq!(ticks(), before, "{end}: the interval goes on");
             assert_ne!(node.state(end).await.me, first.me);
