@@ -926,6 +926,9 @@ where
     let frame = match out {
         celld::js::WsOut::Text(text) => Frame::text(text.into_bytes().into()),
         celld::js::WsOut::Binary(data) => Frame::binary(data.into()),
+        // The other side of a passed on socket ended like this. A frame cannot say so.
+        celld::js::WsOut::Close(1006 | 1015, _) => return false,
+        celld::js::WsOut::Close(1005, _) => Frame::close_raw(Vec::new().into()),
         celld::js::WsOut::Close(code, reason) => Frame::close(code, reason.as_bytes()),
     };
     ws.lock().await.write_frame(frame).await.is_ok() && keep_open
@@ -1014,11 +1017,13 @@ where
             let result = {
                 let messages = async {
                     loop {
+                        account.other_side_has_room().await;
                         let writer = &writer;
                         let reply =
                             |frame| async move { writer.lock().await.write_frame(frame).await };
                         match reader.read(reply).await {
                             Ok(WsRead::Message(data)) => {
+                                account.hand_over();
                                 if inbound(data).await.is_err() {
                                     return None;
                                 }
@@ -1476,6 +1481,16 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
 /// Finish the client upgrade through the same owned response value that
 /// survives validation. Keeping this work in one future makes a failed client
 /// upgrade and a cancelled executor task drop the same owned response.
+/// Serve the socket of an object as a local client has it, over a tunnel.
+pub(super) async fn serve_upgrade(
+    app: AppHandle,
+    upgrade: fastwebsockets::upgrade::UpgradeFut,
+    websocket: HttpResponseWebSocket,
+) -> anyhow::Result<()> {
+    run_websocket_upgrade(app, upgrade, PendingWebSocket::new(websocket)?).await;
+    Ok(())
+}
+
 async fn run_websocket_upgrade(
     task_app: AppHandle,
     upgrade: fastwebsockets::upgrade::UpgradeFut,

@@ -12165,12 +12165,17 @@ const __relayUpgrade = (upstream) => {
       from.readyState = WebSocket.READY_STATE_CLOSED;
       __sockets.delete(from._id);
       if (to.readyState !== WebSocket.READY_STATE_OPEN) return;
-      // No Close frame carries these.
-      to.close(code === 1005 ? 1000 : [1006, 1015].includes(code) ? 1011 : code, reason);
+      // Not close(): that refuses 1005 and 1006, and here they say how it ended. The host
+      // passes on a close without a code, and a connection that is lost.
+      to.readyState = WebSocket.READY_STATE_CLOSED;
+      if (to._outbound || to._target) __ws_close(to._id, code, reason);
+      else to._pending.push(["close", code, reason]);
     };
   };
   carry(upstream, server);
   carry(server, upstream);
+  // The host reads from one side only while the other one takes what came before.
+  __ws_join(upstream._id, server._id);
   server.accept();
   upstream.accept();
   for (const data of early?.messages ?? []) upstream._dispatchMessage(data);
@@ -12193,8 +12198,15 @@ __celld.__readResponse = (r) => {
   // only a generic invalid status instead of the Worker contract failure.
   if (r.type === "error" || r.status === 0)
     return { error: __ERROR_RESPONSE_MESSAGE };
-  if (r.status === 101 && r.webSocket?._fromUpgrade && !r.webSocket._accepted)
+  if (r.status === 101 && r.webSocket?._fromUpgrade) {
+    // Its client would get a socket on which nobody ever says anything.
+    if (r.webSocket._accepted) {
+      return {
+        error: "TypeError: Can't return WebSocket in a Response after calling accept().",
+      };
+    }
     r.webSocket = __relayUpgrade(r.webSocket);
+  }
   let workerSocketId = 0;
   let wsTarget = r._wsTarget || (r.webSocket && r.webSocket._target) || null;
   if (r.status === 101 && r.webSocket && wsTarget === null) {
