@@ -132,8 +132,9 @@ object does not wait for them.
 - What is left of this work ends with the object: when it leaves memory, after
   `ctx.abort()`, and after a failed `blockConcurrencyWhile()`. Code of the old instance
   that something still resumes gets an error from the storage and sends nothing.
-- A WebSocket that the object opened ends with its instance too. The connection drops
-  without a Close frame, as in workerd, and the other end hears code 1006. The
+- A WebSocket that the object opened, or took with `accept()`, ends with its instance
+  too. The connection drops without a Close frame, as in workerd, and the other end
+  hears code 1006. A deployment and a stop of the node close it with 1012 first. The
   hibernatable sockets of the clients stay, except where the object loses its state.
 - An open WebSocket of `accept()`, or one that the object opened, keeps the object in
   memory without a limit. Cloudflare evicts an idle object with an accepted socket
