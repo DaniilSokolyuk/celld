@@ -399,7 +399,7 @@ pub fn caller_gone(text: &str) -> String {
 
 /// The text without the mark of [`caller_gone`], if it has one. What reads the body can have
 /// put its own words before it.
-pub(crate) fn text_of_a_caller_gone(error: &str) -> Option<String> {
+pub fn text_of_a_caller_gone(error: &str) -> Option<String> {
     (error.contains(CALLER_GONE_MARK)).then(|| error.replace(CALLER_GONE_MARK, ""))
 }
 

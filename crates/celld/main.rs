@@ -414,6 +414,12 @@ impl std::error::Error for RemoteHandlerFailure {}
 const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLD_DO_ROUTING_ERROR__:";
 
 fn owner_unreachable(scope: &str, owner: &str, source: anyhow::Error) -> anyhow::Error {
+    // The owner is well: the sender of the body went away, and with it the connection. The
+    // caller hears what it hears of an object on this node.
+    let cause = source.root_cause().to_string();
+    if celld::engine_api::text_of_a_caller_gone(&cause).is_some() {
+        return anyhow::anyhow!(cause);
+    }
     // Record how the attempt failed, not just that it did. `connect` is the
     // one that decides whether a retry is safe -- a request that never left
     // this node may be re-sent, a truncated read may not, because the owner
