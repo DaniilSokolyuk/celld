@@ -1535,6 +1535,9 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             r.resolve(tc, v);
         }
         Err(e) => {
+            let gone = crate::engine_api::text_of_a_caller_gone(&e);
+            let caller_is_gone = gone.is_some();
+            let e = gone.unwrap_or(e);
             let cut = crate::engine_api::text_of_a_cut(&e);
             let full = crate::engine_api::text_of_a_full_heap(&e);
             let unproven = crate::engine_api::text_of_unproven(&e);
@@ -1544,6 +1547,12 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             let ex = v8::Exception::error(tc, s);
             if cut.is_some() {
                 mark_cut_by_stop(tc, ex);
+            }
+            if caller_is_gone {
+                let key = caller_gone_key(tc);
+                let yes = v8::Boolean::new(tc, true).into();
+                let error = ex.to_object(tc).expect("an error is an object");
+                error.set_private(tc, key, yes);
             }
             match full {
                 // As workerd describes an overload, and one that resets an object.
@@ -1563,6 +1572,19 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             r.reject(tc, ex);
         }
     }
+}
+
+fn caller_gone_key<'s>(tc: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(tc, "celldCallerGone").unwrap();
+    v8::Private::for_api(tc, Some(name))
+}
+
+/// Whether the error only says that nobody waits for the event any more: the sender of its
+/// body went away. The application did nothing wrong, and no answer can reach anybody.
+fn caller_is_gone(tc: &mut v8::PinScope, error: v8::Local<v8::Value>) -> bool {
+    let key = caller_gone_key(tc);
+    let error: Result<v8::Local<v8::Object>, _> = error.try_into();
+    error.is_ok_and(|error| error.has_private(tc, key).unwrap_or(false))
 }
 
 fn cut_by_stop_key<'s>(tc: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
@@ -2045,7 +2067,7 @@ fn log_rejected_promises(tc: &mut v8::PinScope, ended: Option<&Arc<IoContext>>) 
             continue;
         }
         let thrown = promise.result(tc);
-        if is_cut_by_stop(tc, thrown) {
+        if is_cut_by_stop(tc, thrown) || caller_is_gone(tc, thrown) {
             continue;
         }
         let text = format!("(in promise) {}", thrown_text(tc, thrown));
@@ -4142,6 +4164,11 @@ impl InFlight {
     fn fail_in_turn(&mut self, error: anyhow::Error) {
         let error = self.own_error(error);
         self.log_uncaught(&error);
+        self.answer_failure_in_turn(error);
+    }
+
+    /// [`Self::fail_in_turn`] for an error that is none of the application.
+    fn answer_failure_in_turn(&mut self, error: anyhow::Error) {
         // As in workerd, or the alarm would hold its isolate again and again for ever. An
         // alarm that ends with the turn of another event does not get here, nor does it
         // count: it can do nothing about it. For the heap see `end_full_heap`.
@@ -6003,7 +6030,6 @@ fn start_cell_event<'s>(
     answer: Answer,
     request_id: Option<RequestId>,
     body_stream_id: Option<u64>,
-    capture_frames: bool,
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
@@ -6029,6 +6055,7 @@ fn start_cell_event<'s>(
         // one without the other.
         root: storage::embedded_root_gate(scope),
     });
+    let capture_frames = matches!(answer, Answer::WsMessage(_));
     if capture_frames {
         ws_capture_begin();
     }
@@ -6203,7 +6230,6 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 Answer::Fetch(reply),
                 request_id,
                 body_stream_id,
-                false,
                 |tc| {
                     let f = internal_function(tc, "__dispatchTo")?;
                     // A held body crosses as its bytes; a streamed body crosses as
@@ -6258,7 +6284,6 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 Answer::CellRpc(reply),
                 request_id,
                 None,
-                false,
                 |tc| {
                     let f = internal_function(tc, "__dispatchRpc")?;
                     let arguments = [
@@ -6286,26 +6311,17 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 return Begun::Nothing;
             }
             let event = crate::console::Event::new("websocket", Some("open".into()), None);
-            start_cell_event(
-                tc,
-                &scope,
-                event,
-                Answer::Ack(reply),
-                None,
-                None,
-                false,
-                |tc| {
-                    let f = internal_function(tc, "__wsOpen")?;
-                    let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::Number::new(tc, ws_id as f64).into(),
-                        v8::String::new(tc, &protocol).unwrap().into(),
-                    ];
-                    let recv = v8::undefined(tc).into();
-                    f.call(tc, recv, &arguments)
-                        .ok_or_else(|| anyhow!("wsOpen threw"))
-                },
-            )
+            start_cell_event(tc, &scope, event, Answer::Ack(reply), None, None, |tc| {
+                let f = internal_function(tc, "__wsOpen")?;
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::Number::new(tc, ws_id as f64).into(),
+                    v8::String::new(tc, &protocol).unwrap().into(),
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments)
+                    .ok_or_else(|| anyhow!("wsOpen threw"))
+            })
         }
         CellJob::WsMessage {
             scope,
@@ -6326,7 +6342,6 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 Answer::WsMessage(reply),
                 None,
                 None,
-                true,
                 |tc| {
                     let (name, data) = match data {
                         WsIn::Text(text) => {
@@ -6363,28 +6378,19 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 return Begun::Nothing;
             }
             let event = crate::console::Event::new("websocket", Some("close".into()), None);
-            start_cell_event(
-                tc,
-                &scope,
-                event,
-                Answer::Ack(reply),
-                None,
-                None,
-                false,
-                |tc| {
-                    let f = internal_function(tc, "__wsClosed")?;
-                    let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::Number::new(tc, ws_id as f64).into(),
-                        v8::Number::new(tc, f64::from(code)).into(),
-                        v8::String::new(tc, &reason).unwrap().into(),
-                        v8::Boolean::new(tc, was_clean).into(),
-                    ];
-                    let recv = v8::undefined(tc).into();
-                    f.call(tc, recv, &arguments)
-                        .ok_or_else(|| anyhow!("wsClosed threw"))
-                },
-            )
+            start_cell_event(tc, &scope, event, Answer::Ack(reply), None, None, |tc| {
+                let f = internal_function(tc, "__wsClosed")?;
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::Number::new(tc, ws_id as f64).into(),
+                    v8::Number::new(tc, f64::from(code)).into(),
+                    v8::String::new(tc, &reason).unwrap().into(),
+                    v8::Boolean::new(tc, was_clean).into(),
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments)
+                    .ok_or_else(|| anyhow!("wsClosed threw"))
+            })
         }
         CellJob::Alarm {
             request_id,
@@ -6416,7 +6422,6 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             Answer::Ack(reply),
             None,
             None,
-            false,
             |tc| {
                 register_arm_gate_with_current_event(gate, installed_context());
                 if let Some(socket_id) = socket_id {
@@ -6525,7 +6530,6 @@ fn fire_alarm_handler(
         Answer::Alarm(reply),
         request_id,
         None,
-        false,
         |tc| {
             let f = internal_function(tc, "__fireAlarm")?;
             let arguments = [
@@ -6681,6 +6685,7 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 let reason = format!("rejected: {}", reject_reason(tc, promise));
                 let error = promise.result(tc);
                 let cut = is_cut_by_stop(tc, error);
+                let gone = caller_is_gone(tc, error);
                 if let Some(event) = entry.context.console_event.get() {
                     event.threw(thrown_text(tc, error), is_remote(tc, error));
                 }
@@ -6710,7 +6715,10 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                     finish_incoming_request(tc, request_id);
                 }
                 drop(guard);
-                entry.fail_in_turn(error);
+                match gone {
+                    true => entry.answer_failure_in_turn(error),
+                    false => entry.fail_in_turn(error),
+                }
             }
         }
     }
@@ -12885,6 +12893,7 @@ impl IoContext {
             cpu_turn: Mutex::new(None),
             tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
+            console_event: OnceLock::new(),
         })
     }
 

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use celld::{deploy, ws_client};
 use fastwebsockets::Frame;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 const CONFIG: &str = r#"{
@@ -33,6 +33,7 @@ const CONFIG: &str = r#"{
 const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+console.log("module scope");
 export class Cell extends DurableObject {
   look() { return "here"; }
   async say(text) { await wait(20); console.log("rpc " + text); }
@@ -70,8 +71,25 @@ export default {
     if (path === "arm") return new Response(await cell.arm());
     if (path === "queue") return new Response(await env.JOBS.send("job"));
     if (path === "throw") throw new Error("from fetch");
+    if (path === "upload") {
+      console.log("upload begins");
+      ctx.waitUntil(wait(1500).then(() => console.log("upload is over")));
+      // The body goes to an object on another node too, which reads its half of it.
+      const [here, there] = request.body.tee();
+      const far = cell.fetch("http://cell", { method: "POST", body: there });
+      const length = (await new Response(here).text()).length;
+      await far;
+      return new Response(length);
+    }
+    if (path === "words") throw "only words";
+    if (path === "head") throw new RangeError("from " + request.method);
+    if (path === "forms") {
+      console.warn(`{"level":"info","tag":"structured","big":12345678901234567890123}`);
+      console.error("said", new Error("as an argument"), { a: 1 });
+      return new Response();
+    }
     if (path === "later") { await wait(5); null.x; }
-    if (path === "nothing") return "from no answer";
+    if (path === "nothing") return Response.error();
     if (path === "lost") {
       // One is awaited after it has failed, and one never.
       const late = (async () => { throw new Error("awaited late"); })();
@@ -218,6 +236,14 @@ async fn a_record_names_its_event_on_each_node() {
     let (_caller, second) = node(root, "caller", &lines).await;
     let soon = Duration::from_secs(20);
 
+    // Nothing of the module scope belongs to a request.
+    for line in with(&lines, "module scope") {
+        assert_eq!(
+            (&line["request_id"], &line["worker_event"]),
+            (&Value::Null, &Value::Null)
+        );
+    }
+
     // Two at once on the second node, with the object on the first one.
     let (one, two) = tokio::join!(get(&second, "one", "id-1"), get(&second, "two", "id-2"));
     for (answer, name, id) in [(one, "one", "id-1"), (two, "two", "id-2")] {
@@ -255,7 +281,8 @@ async fn a_record_names_its_event_on_each_node() {
     assert_eq!(get(&second, "later", "id-4").await.0, 500);
     assert_eq!(get(&second, "nothing", "id-5").await.0, 500);
     let (_, caught) = get(&second, "caught", "id-6").await;
-    assert_eq!(caught, r#"["from rpc","from object"]"#);
+    // The text that an object's fetch() gives its caller has more around it.
+    assert!(caught.starts_with(r#"["from rpc",""#) && caught.contains("from object"));
     get(&second, "arm", "id-7").await;
     get(&second, "queue", "id-8").await;
     let connected = ws_client::connect(&format!("ws://{second}/socket"), Default::default()).await;
@@ -321,6 +348,61 @@ async fn a_record_names_its_event_on_each_node() {
     assert_eq!(all.iter().filter(of_no_answer).count(), 1, "{all:?}");
     // The caller of the method caught it.
     assert!(with(&lines, "from rpc").is_empty());
+
+    // What was thrown is no Error, and what failed had no body to say so.
+    assert_eq!(get(&second, "words", "id-12").await.0, 500);
+    let words = only(&lines, "only words", soon).await;
+    assert_eq!(words["message"], "Uncaught only words");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let head = client.head(format!("http://{second}/head"));
+    let head = head.header("x-ray", "id-13").send().await.unwrap();
+    assert_eq!(head.status(), 500);
+    let head = only(&lines, "from HEAD", soon).await;
+    assert_eq!(
+        (&head["request_id"], &head["severity"]),
+        (&json!("id-13"), &json!("ERROR"))
+    );
+
+    // A client that goes away in the middle of its upload is no error of the application.
+    let mut upload = tokio::net::TcpStream::connect(&second).await.unwrap();
+    let head =
+        "POST /upload HTTP/1.1\r\nhost: a\r\nx-ray: id-15\r\ncontent-length: 4000000\r\n\r\n";
+    upload.write_all(head.as_bytes()).await.unwrap();
+    upload.write_all(&[b'a'; 100_000]).await.unwrap();
+    only(&lines, "upload begins", soon).await;
+    drop(upload);
+    only(&lines, "upload is over", soon).await;
+    let all = lines.lock().unwrap().clone();
+    let failed = |line: &&Value| line["request_id"] == "id-15" && line["severity"] == "ERROR";
+    let failed: Vec<_> = all.iter().filter(failed).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    // Fields of the application stay as they are, and a request without an id has none.
+    for id in ["id-14", "has a space"] {
+        lines.lock().unwrap().clear();
+        get(&second, "forms", id).await;
+        let said = only(&lines, "said Error: as an argument", soon).await;
+        assert!(
+            said["message"].as_str().unwrap().ends_with(r#"{"a":1}"#),
+            "{said}"
+        );
+        let all = lines.lock().unwrap().clone();
+        let structured = all.iter().find(|line| line["tag"] == "structured").unwrap();
+        assert_eq!(structured["severity"], "WARNING");
+        assert!(
+            structured.to_string().contains("1.2345678901234568e"),
+            "{structured}"
+        );
+        for line in [&said, structured] {
+            let expected = if id == "id-14" {
+                json!(id)
+            } else {
+                Value::Null
+            };
+            assert_eq!(line["request_id"], expected, "{line}");
+        }
+    }
+    lines.lock().unwrap().clear();
 
     // Nobody awaits two promises. One that is awaited late is no error.
     assert_eq!(get(&second, "lost", "id-11").await.1, "awaited late");

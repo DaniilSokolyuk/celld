@@ -61,8 +61,9 @@ An error that an RPC method throws is an answer to its caller, as in
 [workerd](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/worker-rpc.c%2B%2B),
 and the event of the method does not fail. So the method has no line, and if the caller does
 not catch the error, its line with `"remote":true` is the only one. To show each error once,
-drop a line with `remote` only when another line has the same `request_id` and the same
-first line of `message`.
+drop a line with `remote` only when the first line of its `message` contains what another
+`Uncaught` line with the same `request_id` says after that word. The text of an error of an
+object's `fetch()` has more around it when it reaches the caller.
 
 As text (`CELLD_CONSOLE_JSON=0`) the errors are there too, without the id and the event.
 

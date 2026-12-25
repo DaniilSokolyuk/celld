@@ -390,6 +390,19 @@ pub(crate) fn marked_as_cut(text: &str) -> String {
     format!("{CUT_BY_STOP_MARK}{text}")
 }
 
+const CALLER_GONE_MARK: &str = "\0celld-caller-gone\0";
+
+/// The text of an error of a request body whose sender went away in the middle.
+pub fn caller_gone(text: &str) -> String {
+    format!("{CALLER_GONE_MARK}{text}")
+}
+
+/// The text without the mark of [`caller_gone`], if it has one. What reads the body can have
+/// put its own words before it.
+pub(crate) fn text_of_a_caller_gone(error: &str) -> Option<String> {
+    (error.contains(CALLER_GONE_MARK)).then(|| error.replace(CALLER_GONE_MARK, ""))
+}
+
 /// The text without the mark of a cut, and whether it had one.
 pub(crate) fn take_mark(text: &str) -> (String, bool) {
     let cut = text.contains(CUT_BY_STOP_MARK);

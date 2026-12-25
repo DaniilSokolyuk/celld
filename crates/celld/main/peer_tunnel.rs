@@ -420,7 +420,12 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 http_body_util::BodyStream::new(limited)
                     .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
                     .map_ok(|data: Bytes| data.to_vec())
-                    .map_err(|error| error.to_string()),
+                    .map_err(
+                        |error| match error.is::<http_body_util::LengthLimitError>() {
+                            true => error.to_string(),
+                            false => celld::engine_api::caller_gone(&error.to_string()),
+                        },
+                    ),
             );
             let stream_id = match celld::js::register_body_stream(read.watch(chunks)) {
                 Ok(stream_id) => stream_id,

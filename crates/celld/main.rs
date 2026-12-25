@@ -2196,7 +2196,7 @@ fn ingress_payload_parts(
                 {
                     BODY_LIMIT_STREAM_ERROR.to_string()
                 } else {
-                    error.to_string()
+                    celld::engine_api::caller_gone(&error.to_string())
                 }
             })
         });
