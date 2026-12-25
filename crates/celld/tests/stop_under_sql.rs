@@ -77,6 +77,12 @@ export class Room extends DurableObject {
     switch (how) {
       case "select": this.sql.exec(COUNT); break;
       case "cursor": this.sql.exec(ENDLESS + "SELECT x FROM c WHERE x = 1 OR x < 0").toArray(); break;
+      // Neither a catch nor a finally keeps it alive.
+      case "loop": for (;;) { try { for (;;) {} } catch {} finally { continue; } }
+      case "loop-in-transaction":
+        storage.transactionSync(() => { this.put("in"); for (;;) {} });
+      case "again": for (;;) try { this.sql.exec(COUNT); } catch {}
+      case "short": for (;;) this.sql.exec("SELECT count(*) FROM kept").one();
       case "ingest": this.sql.ingest(FILL + ";"); break;
       case "sync": storage.transactionSync(fill); break;
       case "async": await storage.transaction(async () => fill()); break;
@@ -381,6 +387,24 @@ fn a_stop_undoes_the_transaction_of_the_statement() {
             assert_cut("room", "caught-in-transaction", "before,own"),
         );
     });
+}
+
+/// The turn goes on between two statements, or without one.
+#[test]
+fn a_stop_ends_a_loop() {
+    run(async {
+        tokio::join!(
+            assert_mark("loop"),
+            assert_mark("loop-in-transaction"),
+            assert_mark("again"),
+            assert_mark("short"),
+        );
+    });
+}
+
+async fn assert_mark(how: &str) {
+    let (mark, body) = stopped_under("room", how, "before,own").await;
+    assert_eq!(mark.as_deref(), Some("stopped"), "{how}: {body}");
 }
 
 /// A caller can tell the stop from a fault of the application, which stays one.

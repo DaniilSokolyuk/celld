@@ -49,6 +49,21 @@ impl Dev {
         panic!("ten ports in a row were taken");
     }
 
+    /// Kill the node in the middle of its work, and start one on the same files.
+    #[allow(dead_code)]
+    pub async fn kill_and_start_again(self, env: &[(&str, &str)]) -> Self {
+        let Self {
+            _child, project, ..
+        } = self;
+        // The node first: without its supervisor it would stop in good order.
+        let node = Command::new("pkill")
+            .args(["-KILL", "-P", &_child.0.id().to_string()])
+            .status();
+        assert!(node.unwrap().success());
+        drop(_child);
+        Self::start_in(project, env).await
+    }
+
     /// The project again when another process has the port.
     async fn start_on_a_port(
         project: tempfile::TempDir,

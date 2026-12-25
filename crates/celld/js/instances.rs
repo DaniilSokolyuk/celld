@@ -71,6 +71,14 @@ impl Instances {
             .unwrap_or(0)
     }
 
+    /// The object whose running instance has the event `id`.
+    pub(super) fn scope_of(&self, id: u64) -> Option<String> {
+        let serial = serial_of(id)?;
+        let mut all = self.of_scope.iter();
+        all.find(|(_, instance)| instance.serials.contains(&serial))
+            .map(|(scope, _)| scope.clone())
+    }
+
     /// Whether code of the event context `id` runs for an instance that has not ended.
     fn runs(&self, id: u64) -> bool {
         serial_of(id).is_none_or(|serial| self.running.contains(&serial))

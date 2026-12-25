@@ -126,6 +126,7 @@ fn watch(runtime: &Handle, stop: &Sleep) {
             break;
         }
         crate::long_turn::ask();
+        crate::js::turn_limit::look();
         if let Some(asleep) = &sleep {
             if answered.swap(false, Ordering::Relaxed) {
                 unanswered_looks = 0;

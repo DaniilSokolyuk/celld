@@ -167,6 +167,20 @@ The `tail` and `email` handlers are unavailable.
 - An alarm within the next hour keeps the object in memory, because its next start costs
   requests to the bucket. `CELLD_ALARM_RESIDENT_MS=0` lets it sleep, as on Cloudflare.
 
+- No turn, which is the JavaScript between two waits, runs longer than
+  `CELLD_HANDLER_BUDGET_S` (300 seconds), also after the answer and without a request.
+  The time in an SQL statement counts. The caller gets `handler exceeded 300s budget`.
+  No `catch` or `finally` of the turn runs, its open transaction is undone, and a Durable
+  Object starts again from its storage with an end of its other calls. The other objects
+  of the isolate go on. An application whose top level runs that long does not load.
+  Cloudflare limits the CPU time of an invocation instead, to 30 seconds by default.
+- On Cloudflare the writes of a Durable Object between two waits are kept or lost
+  together. In celld `sql.exec()` and `storage.kv` commit at once, and
+  `storage.put()` at the end of the turn. When a turn ends in the middle, because the
+  process is killed or the power fails, or through the limit of a statement, of the CPU
+  time, of the heap or of the turn, a part of its writes can be kept, so put writes that
+  belong together into one `transactionSync()`. The caller gets an error or no answer.
+
 ### [Memory](https://developers.cloudflare.com/workers/platform/limits/#memory)
 
 JavaScript that takes the V8 heap of its isolate over twice `CELLD_V8_HEAP_LIMIT_MB` ends,
