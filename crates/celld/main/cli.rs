@@ -411,6 +411,7 @@ TUNING:
                                   the answer (default: 1000; 0 closes at once)
   CELLD_MAX_ASSET_FILE_BYTES      Per-file asset limit (default: 25 MiB)
   CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES  Loaded module total (default: 64 MiB)
+  CELLD_MAX_LOADED_WORKERS        Dynamic Workers loaded at once (default: 256)
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
   CELLD_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
   CELLD_SQLITE_CACHE_MAX_MB       Page caches of all databases together

@@ -96,13 +96,35 @@ celld drops every loaded Worker when its host isolate retires, after in-flight
 calls finish. A loaded Worker never outlives its loader, and a redeploy
 compiles the code again.
 
+## The places of a node
+
+A node holds at most `CELLD_MAX_LOADED_WORKERS` loaded Workers (default: 256). All
+loaders and scripts share them, and one version of a script can have all but one.
+`loaded_workers` in `GET /state` says how many there are.
+
+A load without a free place unloads the Worker that was not called for the longest
+time and has no work. The next call to that Worker loads it again, also through a stub
+that the application kept, from `get()` or from `load()`. Its module scope starts anew.
+workerd [permits the same](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/worker-loader.c%2B%2B):
+an isolate can go while a stub exists, if no request runs on it.
+
+- Work is a call that runs, `waitUntil()`, a timer or a `fetch()` that goes on, an answer
+  that is still read, and an open WebSocket. When every Worker has work, a load throws
+  `worker loader: too many loaded workers`, and the others go on.
+- A facet without work closes with its Worker. Its next call opens it again, with its
+  database and without what it had in memory.
+- The node keeps the code of unloaded Workers in up to 1/16 of its memory, at most
+  128 MiB. Above that it forgets the one that was not called for the longest time. `get()`
+  then calls `getCode` again, and a call through an older stub throws an error that says so.
+  An application that calls `get()` before each use does not see it. The code of a Worker
+  that had a facet is kept for as long as something refers to it.
+
 ## Differences from Cloudflare
 
-- The process limit is 256 live Dynamic Workers, and each script generation can
-  use 255 slots, so one loader cannot take the whole process. Every loader and
-  script shares the process limit, and a load over either limit throws.
-- The process rejects the removed `CELLD_MAX_LOADED_WORKERS` environment
-  variable.
+- The number of loaded Workers has [a limit for each node](#the-places-of-a-node), and a
+  stub can lose the code of its Worker, as that section says. Cloudflare limits
+  [the Dynamic Workers with a request in progress](https://developers.cloudflare.com/dynamic-workers/platform/limits/)
+  for each request and each Durable Object instead. celld does not have those limits.
 - `getEntrypoint()` supports `props` and `limits` options, while
   `getDurableObjectClass()` supports only `props`. A structured-clone encoded
   `props` value can be at most 1 MiB.

@@ -692,6 +692,11 @@ impl Slot {
         true
     }
 
+    /// Whether no event lives in the isolate and no turn runs or waits.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.requests.load(Ordering::Relaxed) == 0 && self.turns.load(Ordering::Relaxed) == 0
+    }
+
     /// See [`js::HeapLimitState::full`].
     pub(crate) fn heap_full(&self) -> bool {
         self.heap.as_ref().is_some_and(|heap| heap.full())

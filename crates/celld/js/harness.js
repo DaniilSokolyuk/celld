@@ -3761,7 +3761,10 @@ __celld.__makeLoader = () => {
     // Register before settlement, so failed loads also release their names.
     const held = { id: undefined, name, ref };
     finalizer.register(loadPromise, held, loadPromise);
-    loadPromise.then(({ id }) => { held.id = id; }, () => {});
+    loadPromise.then(({ id }) => {
+      held.id = id;
+      if (ref !== undefined) ref.id = id;
+    }, () => {});
     return loadPromise;
   };
   const makeStub = (loadPromise, name, ref) => {
@@ -3949,7 +3952,10 @@ __celld.__makeLoader = () => {
     load(code) { return makeStub(track(loadFrom(() => code))); },
     get(name, getCode) {
       let ref = byName.get(name);
-      let loadPromise = ref?.deref();
+      // The host unloads a Worker without work when it needs the place, and keeps the
+      // code of some of them only. It asks for the code again, as Cloudflare does.
+      let loadPromise = ref?.id === undefined || __loader_has(ref.id)
+        ? ref?.deref() : undefined;
       if (loadPromise === undefined) {
         loadPromise = loadFrom(getCode);
         ref = new WeakRef(loadPromise);
