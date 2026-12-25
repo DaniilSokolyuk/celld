@@ -226,9 +226,9 @@ is the state of now. The request writes nothing and does not open a cell. It cos
 database or a Durable Object back to a point of its history. [Its
 history](#find-a-point-of-a-cell) has the bookmarks. The caller chooses the id, 1 to 100
 visible ASCII characters, and a new one for each restore. `seen` is the last bookmark of the
-history that it knows. If the cell was restored or opened anew and written since, the answer
-is 409 and nothing runs. So a request that comes late does not throw away what was written
-after it.
+history that it knows. If the cell was restored or went to another node since, the answer is
+409 and nothing runs. So a request that comes late does not throw away what was written after
+it. A cell that nobody wrote to can give a 409 as well: read its history again.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -X POST \
