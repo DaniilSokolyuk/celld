@@ -2336,6 +2336,7 @@ pub struct CellStorage<'a> {
     /// A runtime before this one left a commit in the database that no proof
     /// covers.
     pub unproven: bool,
+    pub(crate) commits: Option<Arc<crate::commit_signal::CommitSignal>>,
 }
 
 pub struct Worker {
@@ -8515,6 +8516,7 @@ async fn open_facet_file(
             path: root.with_file_name(format!("{file}.{facet}.sqlite")),
             restored: false,
             vfs: None,
+            commits: None,
         });
     };
     let (reply, receive) = tokio::sync::oneshot::channel();

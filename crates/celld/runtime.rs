@@ -1403,6 +1403,8 @@ impl RuntimeManager {
                     replicated_wake: self.wake.is_some(),
                     vfs: paged_vfs.as_deref(),
                     unproven,
+                    commits: (self.replication.as_ref())
+                        .and_then(|replication| replication.ltx().commit_signal(&cell, epoch)),
                 },
             )
             .await;

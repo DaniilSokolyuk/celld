@@ -87,6 +87,7 @@ export class Child extends DurableObject {
   put(value) {
     this.ctx.storage.kv.put("value", value);
   }
+  get() { return this.ctx.storage.kv.get("value"); }
 }
 
 export class Room extends DurableObject {
@@ -124,6 +125,18 @@ export class Room extends DurableObject {
       this.ctx.acceptWebSocket(server);
       return new Response(null, { status: 101, webSocket: client });
     }
+    // A write that comes after the answer.
+    const later = params.get("later");
+    const write = () => this.sql.exec("INSERT INTO kept VALUES (?)", later);
+    const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+    const child = () => this.ctx.facets.get("f", () => ({ class: this.ctx.exports.Child }));
+    switch (params.get("from")) {
+      case "work": this.ctx.waitUntil(pause(200).then(write)); break;
+      case "facet": this.ctx.waitUntil(pause(200).then(() => child().put(later))); break;
+      case "alarm": this.later = write; await this.ctx.storage.setAlarm(Date.now()); break;
+      case "interval": setInterval(write, 50); break;
+    }
+    if (params.has("child")) return new Response(await child().get());
     const after = params.get("after");
     if (after) setTimeout(() => this.sql.exec("INSERT INTO kept VALUES (?)", after), 200);
     if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
@@ -140,6 +153,13 @@ export class Room extends DurableObject {
     socket.send("kept");
   }
   async alarm() {
+    // It sets its next time first, and its work takes long.
+    if (this.later) {
+      await this.ctx.storage.setAlarm(Date.now() + 3600000);
+      this.later();
+      await new Promise((done) => setTimeout(done, 60000));
+      return;
+    }
     await new Promise((done) => setTimeout(done, 6000));
     this.rang();
   }
@@ -3647,5 +3667,96 @@ fn an_answer_that_a_stop_has_cut_says_so() {
             }
         }
         assert!(wrong.is_empty(), "{}\n{log}", wrong.join("\n\n"));
+    });
+}
+
+/// Each object writes a row after its answer, and nobody asks it again. The node
+/// is killed three seconds later, and the other one has the rows: from the
+/// bucket, or from its own disk when the bucket took none.
+async fn writes_after_the_answer(durability: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let store = deploy(root.path()).await;
+    let mut env = KEEP_FOLLOWER.to_vec();
+    env.push(("CELLD_DURABILITY", durability));
+    let first = Node::start_with(root.path(), "first", &env).await;
+    let fleet = durability == "fleet";
+    let mut second = None;
+    if fleet {
+        second = Some(Node::start_with(root.path(), "second", &env).await);
+        first.wait_for("fleet acks enabled").await;
+        store.refuse_rows();
+    }
+    let writes = [
+        ("work", "/1?from=work&later=a", "/1"),
+        ("timer", "/2?after=a", "/2"),
+        ("facet", "/3?from=facet&later=a", "/3?child"),
+        ("alarm", "/4?from=alarm&later=a", "/4"),
+    ];
+    for (name, write, _) in writes {
+        let reply = first.get(write).await.unwrap();
+        assert_eq!(reply, (200, String::new()), "{name}");
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    first.kill().await;
+    if fleet {
+        store.accept_rows();
+    }
+    store.end_lease("first", 0);
+    let second = match second {
+        Some(second) => second,
+        None => Node::start_with(root.path(), "second", &env).await,
+    };
+    let mut lost = Vec::new();
+    for (name, _, read) in writes {
+        let started = Instant::now();
+        let row = loop {
+            match second.get(read).await {
+                Ok((200, row)) => break row,
+                reply => assert!(started.elapsed() < RECOVERY_LIMIT, "{name}: {reply:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        if row != "a" {
+            lost.push((name, row));
+        }
+    }
+    assert!(lost.is_empty(), "lost {lost:?}");
+}
+
+#[test]
+fn a_write_after_the_answer_is_in_the_bucket_without_another_request() {
+    run(writes_after_the_answer("bucket"));
+}
+
+#[test]
+fn a_write_after_the_answer_is_on_the_follower_without_another_request() {
+    run(writes_after_the_answer("fleet"));
+}
+
+/// While the bucket refuses a write that nobody waits for, the node tries again
+/// with longer and longer pauses. A request does not wait for such a pause.
+#[test]
+fn a_write_after_the_answer_is_tried_again_without_a_loop() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [("CELLD_DURABILITY", "bucket")];
+        let node = Node::start_with(root.path(), "node", &env).await;
+        // The first request creates the table.
+        assert_eq!(node.get("/1").await.unwrap(), (200, String::new()));
+        store.refuse_rows();
+        let reply = node.get("/1?from=work&later=a").await.unwrap();
+        assert_eq!(reply, (200, String::new()));
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let log = node.log.lock().unwrap().clone();
+        let tries = (log.matches("a write that nobody waits for is not durable yet")).count();
+        // After 1, 2, 4 and 8 seconds. Without the pauses it is one each 50 ms.
+        assert!((2..=5).contains(&tries), "{tries} tries: {log}");
+
+        store.accept_rows();
+        let started = Instant::now();
+        let reply = node.get("/1?put=b").await.unwrap();
+        assert_eq!(reply, (200, "a,b".into()));
+        assert!(started.elapsed() < Duration::from_secs(3));
     });
 }
