@@ -318,7 +318,7 @@ pub struct SyncTiming {
 pub type Progress = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// What is written counts for more than what is read before that.
-const WRITTEN: u64 = 1 << 62;
+pub const WRITTEN: u64 = 1 << 62;
 
 pub struct Db {
     host: crate::LtxHost,

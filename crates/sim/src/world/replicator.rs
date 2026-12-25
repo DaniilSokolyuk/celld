@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use celld_logic::durability::{proof_deadline, Furthest, ProofProgress, ProofWait};
+use celld_logic::durability::{Furthest, ProofProgress, ProofWait};
 use celld_logic::restore::previous_epoch_reusable;
 use celld_logic::{
     Epoch, Event, Failure, LocalCell, OpId, ProofSource, RestoreOutcome, RestoreSpec,
@@ -21,7 +21,7 @@ use celld_logic::{
 use super::bucket::StoreReq;
 use super::node_log::{FollowerDisk, Upload};
 use super::stop::Stop;
-use super::{AgendaKey, Work, World};
+use super::{AgendaKey, Work, World, OPERATION_DEADLINE_MS};
 use crate::store::{Chain, Row};
 use crate::{Mutation, WriteId};
 
@@ -139,6 +139,8 @@ struct Waiter {
     op: OpId,
     /// Its ticket is the position to prove.
     wait: ProofWait,
+    /// The same without the planted bugs, for the judge.
+    truly: ProofWait,
     asker: Asker,
 }
 
@@ -626,13 +628,19 @@ impl World {
 
     /// A proof of `position` asked for now, with one budget.
     fn waiter(&self, node: usize, op: OpId, position: u64, asker: Asker) -> Waiter {
-        let wait = ProofWait {
-            started_ms: self.mono(node),
-            ticket: position,
-            budget_ms: PROOF_BUDGET_MS,
-            fixed: asker == Asker::Evict,
-        };
-        Waiter { op, wait, asker }
+        let wait = ProofWait::new(
+            self.mono(node),
+            position,
+            PROOF_BUDGET_MS,
+            OPERATION_DEADLINE_MS,
+            asker == Asker::Evict,
+        );
+        Waiter {
+            op,
+            wait,
+            truly: wait,
+            asker,
+        }
     }
 
     fn wait_for_upload(&mut self, node: usize, cell: &str, epoch: Epoch, waiter: Waiter) {
@@ -685,27 +693,30 @@ impl World {
         };
         let event = if let Some(i) = replica.waiters.iter().position(|w| w.op == op) {
             replica.deadlines.remove(&op);
-            let wait = &replica.waiters[i].wait;
             // As production does on every wake: recompute, and fail only
             // a deadline still in the past.
             let progress = ProofProgress {
                 node_proof_ms,
                 capture_seq: replica.capture_len,
                 capture_started_ms: replica.capture_started_ms,
-                moved_ms: replica.moved_ms,
+                packed_seq: replica.capture_len,
+                captures_ms: 0,
+                uploads_ms: replica.moved_ms,
             };
-            let deadline = proof_deadline(wait, &progress);
-            let truly = ProofProgress {
-                moved_ms: replica.truly_moved_ms,
+            let truth = ProofProgress {
+                uploads_ms: replica.truly_moved_ms,
                 ..progress
             };
-            let late = mono >= proof_deadline(wait, &truly);
+            let resting = ProofProgress {
+                uploads_ms: 0,
+                ..progress
+            };
+            let waiter = &mut replica.waiters[i];
+            let mut still = waiter.truly;
+            let deadline = waiter.wait.deadline(&progress);
+            let late = mono >= waiter.truly.deadline(&truth);
             if mono < deadline {
-                let resting = ProofProgress {
-                    moved_ms: 0,
-                    ..progress
-                };
-                self.stats.long_proofs += u64::from(mono >= proof_deadline(wait, &resting));
+                self.stats.long_proofs += u64::from(mono >= still.deadline(&resting));
                 if late {
                     let who = self.who(node);
                     self.checker.waits_without_progress(self.t, &who, &cell);
@@ -749,6 +760,21 @@ impl World {
             // A retry of the same writes keeps the budget it already spent.
             replica.capture_len = len;
             replica.capture_started_ms = mono;
+            let forgets = self.config.mutation == Some(Mutation::LaterWriteMoves);
+            for waiter in &mut replica.waiters {
+                let progress = ProofProgress {
+                    capture_seq: len,
+                    capture_started_ms: mono,
+                    ..ProofProgress::default()
+                };
+                waiter.truly.deadline(&progress);
+                if forgets {
+                    let of = &waiter.wait;
+                    let (ticket, fixed) = (of.ticket, of.fixed);
+                    waiter.wait = ProofWait::new(mono, ticket, PROOF_BUDGET_MS, u64::MAX, fixed);
+                }
+                waiter.wait.deadline(&progress);
+            }
         }
         let known = replica.large;
         if self.config.large_uploads > 0.0 {

@@ -3222,7 +3222,7 @@ impl State {
                 // The read that follows the proof of a held response. The proof
                 // itself has no deadline here: how long it may take depends on
                 // whether it moves, which only the shell sees, and the shell
-                // always answers (`durability::proof_deadline`).
+                // always answers (`durability::ProofWait::deadline`).
                 | Effect::VerifyOwnership { op, .. } => Some(*op),
                 _ => None,
             })

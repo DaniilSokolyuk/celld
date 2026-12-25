@@ -611,7 +611,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::StopGivesUp => &["request-lost"],
         Mutation::StopWaitsForTurn => &["evictions-held-by-a-turn"],
         Mutation::PlaceNotReturned | Mutation::IdleForgotten => &["idle-not-evicted"],
-        Mutation::RepeatedPartMoves => &["proof-without-progress"],
+        Mutation::RepeatedPartMoves | Mutation::LaterWriteMoves => &["proof-without-progress"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -932,7 +932,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             failing_stops: 0.95,
             ..sleeping()
         },
-        Mutation::RepeatedPartMoves => large_uploads(),
+        Mutation::RepeatedPartMoves | Mutation::LaterWriteMoves => large_uploads(),
         // Without the known failure, which is about alarms.
         Mutation::IdleClockAhead => SimConfig {
             alarm_probability: 0.0,

@@ -96,6 +96,7 @@ impl WalPages {
             }
             cursor = offset as u64;
         }
+        let from = cursor;
         let salts = chain.salts();
         let file_len = end.map_or(file_len, |end| end.min(file_len));
 
@@ -141,7 +142,7 @@ impl WalPages {
                 }
                 cursor += frame_size as u64;
             }
-            moved(cursor);
+            moved(cursor - from);
             wanted = (wanted * 2).min(most);
         }
 
