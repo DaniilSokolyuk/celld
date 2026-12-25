@@ -292,8 +292,6 @@ fn a_string_in_a_stream_goes_out_as_utf8() {
                     ("fixed 6", _) => got.contains("Error: "),
                     ("cancelled", _) => got != "0",
                     (_, Some((_, sent))) if !cell.starts_with("whole") => got == sent,
-                    // From another node the error is that of a body that broke off.
-                    _ if cell.starts_with("from cell") => got.contains("Error: "),
                     _ => got.contains("TypeError: ") && got.contains(REFUSED),
                 };
                 if !right {
