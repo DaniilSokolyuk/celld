@@ -1365,10 +1365,10 @@ pub(crate) async fn read_free_owner(bucket: &Bucket, cell: &str) -> anyhow::Resu
     })
 }
 
-/// Takes `epoch` for the caller, if the record is still the one that `etag` names. The
-/// cell belongs to `node` then, or to nobody if that is
-/// empty. The answer is the etag of the new record. A claim never uses an epoch at or below the
-/// record's, so no owner writes in this one.
+/// Takes `epoch` for the caller, if the record is still the one that `etag` names. The cell
+/// then belongs to `node`, or to nobody if that is empty. The answer is the etag of the new
+/// record. A claim never uses an epoch at or below the record's, so no owner writes in this
+/// one.
 pub(crate) async fn take_free_epoch(
     bucket: &Bucket,
     cell: &str,
