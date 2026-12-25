@@ -128,7 +128,7 @@ export class Room extends Base {
     return this.ctx.facets.get("inner", () => ({ class: this.loaded().getDurableObjectClass("Inner") }));
   }
   child() { return this.ctx.facets.get("child", () => ({ class: this.ctx.exports.Child })); }
-  async alarm() { this.add("alarm"); }
+  async alarm() { console.log("rang for " + this.me); this.add("alarm"); }
   async fetch(request) {
     const url = new URL(request.url);
     const ms = Number(url.searchParams.get("ms"));
@@ -1161,28 +1161,42 @@ fn a_facet_sleeps_and_wakes_with_its_object() {
 
 /// With the default window an alarm within the hour keeps its object awake. With a
 /// small one the object sleeps, and the alarm wakes it once.
+///
+/// To set an alarm waits for the bucket, some seconds when the disk is busy with other
+/// tests. So nothing here counts on a time from then to the alarm: an object whose alarm
+/// has rung sleeps in any window.
 #[test]
 fn an_alarm_that_an_object_set_wakes_it() {
     const OBJECTS: usize = 20;
     run(async {
-        for (window, awake) in [("3600000", OBJECTS), ("1000", 0)] {
-            let node = Node::start(&[("CELLD_ALARM_RESIDENT_MS", window)]).await;
-            let node = &node;
-            let names = (0..OBJECTS).map(|object| format!("alarm-{object}"));
-            let arm = names.clone().map(|name| async move {
-                node.json::<State>(&format!("{name}/arm?ms=12000")).await;
-            });
-            join_all(arm).await;
-            sleep(ASLEEP).await;
-            assert_eq!(node.awake().await, awake, "with {window}");
-            sleep(Duration::from_secs(12)).await;
-            for name in names {
-                assert_eq!(
-                    node.state(&name).await.rows,
-                    ["alarm"],
-                    "{name} with {window}"
-                );
-            }
+        let names = || (0..OBJECTS).map(|object| format!("alarm-{object}"));
+        let arm = async |node: &Node, ms: u64| {
+            join_all(names().map(|name| async move {
+                node.json::<State>(&format!("{name}/arm?ms={ms}")).await;
+            }))
+            .await;
+        };
+        // The log says what took an object out of memory, or woke it.
+        let node = Node::start(&[("CELLD_ALARM_RESIDENT_MS", "3600000")]).await;
+        arm(&node, 600_000).await;
+        sleep(ASLEEP).await;
+        let awake = node.awake().await;
+        assert_eq!(awake, OBJECTS, "with the window\n{}", node.log());
+
+        let node = Node::start(&[("CELLD_ALARM_RESIDENT_MS", "1000")]).await;
+        arm(&node, 25_000).await;
+        node.all_asleep().await;
+        assert_eq!(node.logged("rang for "), 0, "too late\n{}", node.log());
+        let started = Instant::now();
+        while node.logged("rang for ") < OBJECTS {
+            let waited = started.elapsed();
+            assert!(waited < Duration::from_secs(60), "{}", node.log());
+            sleep(Duration::from_millis(100)).await;
+        }
+        for name in names() {
+            let state = node.state(&name).await;
+            assert_eq!(state.rows, ["alarm"], "{name}\n{}", node.log());
+            assert!(state.births >= 2, "{name} did not sleep\n{}", node.log());
         }
     });
 }
