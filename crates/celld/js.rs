@@ -724,16 +724,34 @@ impl CellJob {
     }
 }
 
+/// What every client of `fetch()` has in common.
+///
+/// reqwest sets `TCP_USER_TIMEOUT` to 30 seconds, on Linux alone. The kernel then ends
+/// a connection whose peer has taken no data for so long: one that is gone, and also one
+/// that is alive and does not read. Cloudflare's proxy gives the same time to a write to
+/// an origin. The option also replaces the count of the keepalive probes.
+fn fetch_client() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "linux")]
+    let builder = {
+        let seconds = crate::env_vars::optional::<u64>("CELLD_FETCH_WRITE_TIMEOUT_S")
+            .expect("validated CELLD_FETCH_WRITE_TIMEOUT_S")
+            .unwrap_or(30);
+        builder.tcp_user_timeout((seconds > 0).then(|| Duration::from_secs(seconds)))
+    };
+    builder
+}
+
 thread_local! {
     // One outbound HTTP client per JS thread — building it per fetch rebuilds
     // the TLS stack every call (async-op-hazards.md).
-    static HTTP: reqwest::Client = reqwest::Client::new();
-    static HTTP_MANUAL: reqwest::Client = reqwest::Client::builder()
+    static HTTP: reqwest::Client = fetch_client().build().unwrap();
+    static HTTP_MANUAL: reqwest::Client = fetch_client()
         .redirect(reqwest::redirect::Policy::none()).build().unwrap();
     // A separate policy stops an `error` request before reqwest can replay it
     // at the destination. Inspecting the final response would be too late:
     // the method, body, and credentials could already have left the process.
-    static HTTP_ERROR: reqwest::Client = reqwest::Client::builder()
+    static HTTP_ERROR: reqwest::Client = fetch_client()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             attempt.error("fetch redirect mode is error")
         })).build().unwrap();
@@ -12017,7 +12035,7 @@ impl IoContext {
         self.redirect_client
             .get_or_init(|| {
                 let context = Arc::downgrade(self);
-                reqwest::Client::builder()
+                fetch_client()
                     .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                         if attempt.previous().len() >= 10 {
                             return attempt.error("too many redirects");

@@ -398,6 +398,8 @@ TUNING:
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
   CELLD_FETCH_TIMEOUT_S           Outbound fetch: the wait for the response, and
                                   for more of its body (default: 120)
+  CELLD_FETCH_WRITE_TIMEOUT_S     Outbound fetch on Linux: how long the server may
+                                  take no data (default: 30; 0 for no limit)
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
   CELLD_SQL_STATEMENT_TIMEOUT_MS  Time limit of one SQL statement of an application
                                   (default and maximum: the handler budget)
