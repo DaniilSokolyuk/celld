@@ -380,7 +380,7 @@ fn a_bounded_scan_finds_what_superseded_its_last_epoch() {
                 };
                 ObjectStoreClient::with_store(config, fleet.bucket.store.clone())
             };
-            let scan = scan_epochs(fleet.bucket.store.as_ref(), "", CELL, bound, client);
+            let scan = scan_epochs(fleet.bucket.store.as_ref(), "", CELL, bound, None, client);
             let scan = scan.await.unwrap().unwrap();
             assert_eq!(scan.chain, [5]);
             scan.below

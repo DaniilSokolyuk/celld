@@ -80,6 +80,15 @@ impl Grace {
             replaced_ms: REPLACED_GRACE_MS,
         }
     }
+
+    /// May an epoch go that no upload and no successor has touched since `at_ms`?
+    pub fn is_over(&self, above_base: bool, at_ms: u64, now_ms: u64) -> bool {
+        let grace_ms = match above_base {
+            true => self.below_ms.max(self.replaced_ms),
+            false => self.below_ms,
+        };
+        now_ms.saturating_sub(at_ms) >= grace_ms
+    }
 }
 
 /// Plans one stream's epoch GC, or `None` when nothing may be decided yet.
@@ -120,13 +129,7 @@ pub fn plan(
     let delete: Vec<Epoch> = listed
         .iter()
         .filter(|l| !chain.contains(&l.epoch) && l.epoch + 1 < own_epoch)
-        .filter(|l| {
-            let grace_ms = match l.epoch > base {
-                true => grace.below_ms.max(grace.replaced_ms),
-                false => grace.below_ms,
-            };
-            now_ms.saturating_sub(l.newest_ms.max(l.superseded_ms)) >= grace_ms
-        })
+        .filter(|l| grace.is_over(l.epoch > base, l.newest_ms.max(l.superseded_ms), now_ms))
         .map(|l| l.epoch)
         .collect();
     let above = delete.iter().filter(|epoch| **epoch > base).max();

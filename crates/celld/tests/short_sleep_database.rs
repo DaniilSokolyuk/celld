@@ -988,43 +988,72 @@ async fn keep_waking(node: &Node, rooms: &[String], time: Duration) -> Vec<u64> 
     futures_util::future::join_all(work).await
 }
 
-/// Epoch GC runs every 30 seconds and looks at the objects that are awake then. One that
-/// sleeps in between keeps its place in the queue.
-#[test]
-#[ignore = "a defect: with more than 32 objects awake the last ones by name wait for as long as that lasts"]
-fn database_epoch_gc_reaches_every_object_that_sleeps_often() {
-    run(async {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path();
-        let s3 = deploy(root).await;
-        let env = [SLEEPY[0], ("CELLD_LTX_RETENTION_SECS", "1")];
-        let node = Node::start(root, &s3, "node", &env).await;
-        let mut rooms = Vec::new();
-        for n in 0..90 {
-            let room = format!("room{n}");
-            let reply = node.ask(&format!("/{room}")).await;
-            rooms.push((reply.cell(), room));
+/// Wake `count` rooms again and again until epoch GC has deleted something of each.
+async fn epochs_go(pair: bool, count: usize, within: Duration) {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let s3 = deploy(root).await;
+    // The first turn of an object must find something to delete.
+    let node = Node::start(root, &s3, "node", &SLEEPY).await;
+    let names: Vec<String> = (0..count).map(|n| format!("room{n}")).collect();
+    let mut wakes = keep_waking(&node, &names, Duration::from_secs(12)).await;
+    node.stop().await;
+    let env = [SLEEPY[0], ("CELLD_LTX_RETENTION_SECS", "1")];
+    let node = Node::start(root, &s3, "node", &env).await;
+    let second = match pair {
+        true => Some(Node::start(root, &s3, "second", &env).await),
+        false => None,
+    };
+    if second.is_some() {
+        node.logs("fleet acks enabled").await;
+    }
+    let mut rooms = Vec::new();
+    for name in &names {
+        let reply = node.ask(&format!("/{name}")).await;
+        rooms.push((reply.cell(), name.clone()));
+    }
+    let started = Instant::now();
+    loop {
+        // An object can be asleep at a pass, so nobody knows how many it takes.
+        let more = keep_waking(&node, &names, Duration::from_secs(20)).await;
+        for (all, more) in wakes.iter_mut().zip(more) {
+            *all += more;
         }
-        rooms.sort();
-        let names: Vec<String> = rooms.iter().map(|(_, name)| name.clone()).collect();
-        // Seven passes have 224 places.
-        let wakes = keep_waking(&node, &names, Duration::from_secs(200)).await;
-        let mut reached = String::new();
-        for ((cell, _), wakes) in rooms.iter().zip(&wakes) {
+        let reached = rooms.iter().zip(&wakes).map(|((cell, _), wakes)| {
             let left = epochs_of(&s3, cell.trim_end_matches('/'));
-            reached.push(if (left as u64) < *wakes { 'x' } else { '-' });
+            if (left as u64) < *wakes {
+                'x'
+            } else {
+                '-'
+            }
+        });
+        let reached: String = reached.collect();
+        eprintln!("{:?}, x had a turn: {reached}", started.elapsed());
+        if !reached.contains('-') {
+            break;
         }
-        eprintln!("wakes {:?}..{:?}", wakes.iter().min(), wakes.iter().max());
-        eprintln!("{} passes deleted something", node.logged("ltx_epoch_gc"));
-        eprintln!("by name, x had a turn: {reached}");
-        assert!(!reached.contains('-'), "{reached}");
-    });
+        assert!(started.elapsed() < within, "{reached}");
+    }
 }
 
-/// Epoch GC lists each epoch that waits for its grace, up to 64 in a pass. It waits five
-/// minutes before it does so again, but a cell that has slept since is a new one to it.
+/// Epoch GC runs every five seconds and looks at the objects that are awake then. One that
+/// sleeps in between keeps its place in the queue.
 #[test]
-#[ignore = "a defect: a pass every 30 seconds with 64 listings, for as long as an object sleeps often"]
+fn database_epoch_gc_reaches_every_object_that_sleeps_often() {
+    // The passes of 90 seconds have a hundred places.
+    run(epochs_go(false, 90, Duration::from_secs(200)));
+}
+
+/// The rows of a pair are in bundles until an object sleeps, and epoch GC needs an object
+/// of the epoch that is awake. The pass that makes it is also the one that uses it.
+#[test]
+fn database_epoch_gc_in_a_pair_reaches_objects_that_sleep_often() {
+    run(epochs_go(true, 8, Duration::from_secs(120)));
+}
+
+/// Epoch GC lists the epochs that wait for their grace once in a pass, and it waits five
+/// minutes before it does so again, also when the cell has slept since.
+#[test]
 fn database_epoch_gc_of_an_object_that_sleeps_often_lists_little() {
     run(async {
         let root = tempfile::tempdir().unwrap();
@@ -1049,7 +1078,7 @@ fn database_epoch_gc_of_an_object_that_sleeps_often_lists_little() {
         let listings = of.filter(|call| call.op == "LIST").count() as u64;
         eprintln!("{wakes} wakes in {time:?}: {listings} listings");
         // A sleep has two. One look at each object, and no other within five minutes.
-        let most = 2 * wakes + 70 * rooms.len() as u64;
+        let most = 2 * wakes + 4 * rooms.len() as u64;
         assert!(listings < most, "{listings} listings for {wakes} wakes");
     });
 }
