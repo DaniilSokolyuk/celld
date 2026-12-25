@@ -14,6 +14,9 @@ use subtle::ConstantTimeEq as _;
 
 use super::*;
 
+#[path = "data_api/services.rs"]
+mod services;
+
 const TOKEN_FILE: &str = "CELLD_DATA_TOKEN_FILE";
 
 struct Api {
@@ -36,7 +39,7 @@ pub(crate) fn install(ownership: Option<Arc<BucketOwnership>>) -> anyhow::Result
         file,
     };
     anyhow::ensure!(API.set(api).is_ok(), "the data paths are already open");
-    Ok(())
+    services::install()
 }
 
 /// Read the token file again. The old token stays if that fails.
@@ -96,6 +99,9 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
         return refuse(StatusCode::UNAUTHORIZED, State::NotRun, error);
     }
     let path = request.uri().path().strip_prefix("/data/").unwrap_or("");
+    if services::has(path) {
+        return services::handle(request, app).await;
+    }
     let (cell, action) = path.split_once('/').unwrap_or((path, ""));
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, "malformed cell");

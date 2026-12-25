@@ -343,6 +343,10 @@ ENVIRONMENT:
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
   CELLD_DATA_TOKEN_FILE           File with the token of /data/ on the internal
                                   listener (default: no such paths)
+  CELLD_DATA_SERVICES_MEMORY_MB   Memory of all large requests to /data/kv and
+                                  /data/r2 together (default: 64)
+  CELLD_DATA_SERVICES_WAIT_MS     How long such a request waits for memory, and
+                                  how long its body may pause (default: 30000)
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
                                   CELLD_ADVERTISE; it does not resolve hostnames
                                   or restrict CELLD_INTERNAL_ADDR

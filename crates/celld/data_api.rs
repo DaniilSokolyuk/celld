@@ -12,6 +12,9 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::runtime::RuntimeManager;
 
+pub mod items;
+pub mod r2;
+
 /// One state of a database. The writes that come after it do not change it.
 pub struct Snapshot {
     connection: Connection,

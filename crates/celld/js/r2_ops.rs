@@ -480,24 +480,19 @@ pub(super) fn op_r2_mp_begin(
         let request = request?;
         await_egress_gate(gate).await?;
         reap_uploads();
-        // A multipart object carries no md5, on R2 or here, so nothing is
-        // computed over parts that were never seen whole.
-        let upload_id = new_upload_id();
         let store = store()?;
+        if store.uploads.is_some() {
+            return open_in_store(&bucket_name, &key, request).await;
+        }
+        let upload_id = new_upload_id();
         let envelope = Envelope {
             custom: request.custom,
             http: request.http,
             checksums: BTreeMap::new(),
             storage_class: request.storage_class,
-            upload: store.uploads.is_some().then(|| upload_id.clone()),
+            upload: None,
         };
         let blob = blob_key(&bucket_name, &key);
-        if store.uploads.is_some() {
-            let opened = store.open_upload(&blob, &envelope.write(), upload_id).await;
-            return opened
-                .map(|upload| upload.to_string())
-                .map_err(|error| format!("{error:#}"));
-        }
         let upload = store
             .begin_multipart(&blob, &envelope.write())
             .await
@@ -506,6 +501,29 @@ pub(super) fn op_r2_mp_begin(
         Ok(upload_id)
     });
     rv.set(promise_for(scope, id));
+}
+
+/// Open an upload that lives in the store, and answer its id. A multipart object
+/// carries no md5, on R2 or here, so nothing is computed over parts that were never seen
+/// whole.
+pub(crate) async fn open_in_store(
+    bucket_name: &str,
+    key: &str,
+    request: PutRequest,
+) -> Result<String, String> {
+    let mark = new_upload_id();
+    let envelope = Envelope {
+        custom: request.custom,
+        http: request.http,
+        checksums: BTreeMap::new(),
+        storage_class: request.storage_class,
+        upload: Some(mark.clone()),
+    };
+    let blob = blob_key(bucket_name, key);
+    let opened = store()?.open_upload(&blob, &envelope.write(), mark).await;
+    opened
+        .map(|upload| upload.to_string())
+        .map_err(|error| format!("{error:#}"))
 }
 
 fn hold_upload(
@@ -686,7 +704,7 @@ pub(super) fn op_r2_mp_complete(
 /// is a success. No node knows the size of the parts, so the record comes from the store
 /// in any case. A write that came right after the completion is there then, as for any
 /// reader.
-async fn complete_in_store(
+pub(crate) async fn complete_in_store(
     bucket_name: &str,
     key: &str,
     upload_id: &str,

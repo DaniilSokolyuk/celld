@@ -7901,7 +7901,17 @@ class __QueueCell {
     return limit;
   }
 
-  _peek(limit) {
+  // The first messages of a query with `seq`, `visible_at` and `size`, up to a number of
+  // bytes and at least one.
+  _within(rows) {
+    return `SELECT seq FROM (
+              SELECT seq, SUM(size) OVER (ORDER BY visible_at, seq
+                                          ROWS UNBOUNDED PRECEDING) - size AS before
+                FROM (${rows}))
+             WHERE before < ?`;
+  }
+
+  _peek(limit, maxBytes) {
     const now = Date.now();
     const cutoff = now - __queueLimits().retentionMs;
     const rows = this._open().exec(
@@ -7909,11 +7919,16 @@ class __QueueCell {
               lease_id, leased_until, purge_on_settle, dlq_target,
               dead_letter_source
          FROM ${__QUEUE_MESSAGES}
-        WHERE enqueued_at > ?
-        ORDER BY visible_at, seq
-        LIMIT ?`,
+        WHERE seq IN (${this._within(
+          `SELECT seq, visible_at, size FROM ${__QUEUE_MESSAGES}
+            WHERE enqueued_at > ?
+            ORDER BY visible_at, seq
+            LIMIT ?`,
+        )})
+        ORDER BY visible_at, seq`,
       cutoff,
       limit,
+      maxBytes ?? Number.MAX_SAFE_INTEGER,
     ).toArray();
     return {
       messages: rows.map((row) => ({
@@ -7942,6 +7957,110 @@ class __QueueCell {
         deadLetterSource: row.dead_letter_source,
       })),
     };
+  }
+
+  async _sendFromOutside(messages) {
+    const entries = messages.map(({ bodyBase64, contentType, delaySeconds }) => {
+      const body = $$atob(bodyBase64, true);
+      return { body, contentType, size: body.byteLength, delaySeconds };
+    });
+    const metrics = await this.__queueSend({ entries });
+    return { sent: entries.length, ...metrics };
+  }
+
+  // Lease messages to a caller outside, as a pull consumer of Cloudflare gets them. Only
+  // a queue without a Worker consumer comes here, so no batch and no retry limit is
+  // concerned. A lease that ran out is one attempt, and the message comes again.
+  _pull(limit, visibilityMs, maxBytes) {
+    const now = Date.now();
+    if (this._paused()) return { messages: [], ...this._metrics(now) };
+    const sql = this._open();
+    const leaseId = crypto.randomUUID();
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(
+        `DELETE FROM ${__QUEUE_MESSAGES}
+          WHERE purge_on_settle = 1 AND lease_id IS NOT NULL AND leased_until <= ?`,
+        now,
+      );
+      sql.exec(
+        `UPDATE ${__QUEUE_MESSAGES}
+            SET attempts = attempts + (lease_id IS NOT NULL),
+                lease_id = ?, lease_generation = lease_generation + 1, leased_until = ?
+          WHERE seq IN (${this._within(
+            `SELECT seq, visible_at, size FROM ${__QUEUE_MESSAGES}
+              WHERE purge_on_settle = 0 AND dlq_target IS NULL AND visible_at <= ?
+                AND (lease_id IS NULL OR leased_until <= ?) AND enqueued_at > ?
+              ORDER BY visible_at, seq
+              LIMIT ?`,
+          )})`,
+        leaseId,
+        now + visibilityMs,
+        now,
+        now,
+        now - __queueLimits().retentionMs,
+        limit,
+        maxBytes,
+      );
+    });
+    const rows = sql.exec(
+      `SELECT id, body, content_type, enqueued_at, attempts, lease_generation
+         FROM ${__QUEUE_MESSAGES} WHERE lease_id = ? ORDER BY visible_at, seq`,
+      leaseId,
+    ).toArray();
+    return {
+      messages: rows.map((row) => ({
+        id: row.id,
+        leaseId: `${row.id}.${row.lease_generation}`,
+        bodyBase64: $$btoa(
+          row.body instanceof Uint8Array ? row.body : new Uint8Array(row.body),
+        ),
+        contentType: row.content_type,
+        enqueuedAt: row.enqueued_at,
+        attempts: row.attempts + 1,
+      })),
+      ...this._metrics(now),
+    };
+  }
+
+  // As at Cloudflare, an acknowledgement counts also after the lease ran out. It does not
+  // when another caller has the message by then.
+  async _ackFromOutside({ acks, retries }) {
+    const now = Date.now();
+    const sql = this._open();
+    let acked = 0;
+    let retried = 0;
+    this.ctx.storage.transactionSync(() => {
+      for (const { id, generation } of acks) {
+        acked += sql.exec(
+          `DELETE FROM ${__QUEUE_MESSAGES}
+            WHERE id = ? AND lease_generation = ? AND dlq_target IS NULL
+            RETURNING seq`,
+          id,
+          generation,
+        ).toArray().length;
+      }
+      for (const { id, generation, delaySeconds } of retries) {
+        sql.exec(
+          `DELETE FROM ${__QUEUE_MESSAGES}
+            WHERE id = ? AND lease_generation = ? AND purge_on_settle = 1`,
+          id,
+          generation,
+        );
+        retried += sql.exec(
+          `UPDATE ${__QUEUE_MESSAGES}
+              SET attempts = attempts + 1, visible_at = ?,
+                  lease_id = NULL, leased_until = NULL
+            WHERE id = ? AND lease_generation = ? AND lease_id IS NOT NULL
+              AND dlq_target IS NULL
+            RETURNING seq`,
+          now + delaySeconds * 1000,
+          id,
+          generation,
+        ).toArray().length;
+      }
+    });
+    await this._rearm(now);
+    return { acked, retried, ...this._metrics(now) };
   }
 
   async _redrive(limit) {
@@ -8038,8 +8157,17 @@ class __QueueCell {
       }
       if (body.op === "peek") {
         return Response.json({
-          result: this._peek(this._operatorLimit(body.limit, 10)),
+          result: this._peek(this._operatorLimit(body.limit, 10), body.maxBytes),
         });
+      }
+      if (body.op === "send") {
+        return Response.json({ result: await this._sendFromOutside(body.messages) });
+      }
+      if (body.op === "pull") {
+        return Response.json({ result: this._pull(body.limit, body.visibilityMs, body.maxBytes) });
+      }
+      if (body.op === "ack") {
+        return Response.json({ result: await this._ackFromOutside(body) });
       }
       if (body.op === "redrive") {
         return Response.json({
