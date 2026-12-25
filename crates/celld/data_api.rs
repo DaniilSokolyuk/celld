@@ -446,18 +446,20 @@ impl Snapshot {
         cell: &str,
         options: sql::Options,
         mut statements: mpsc::Receiver<Piece>,
-        place: Place,
+        held: impl Send + 'static,
     ) -> Text {
         self.limit.allow(options.timeout_ms);
         let scope = cell.to_owned();
         let limit = self.limit.clone();
         let (chunks, mut taken) = mpsc::channel(CHUNKS);
         let ran = crate::asyncrt::blocking(move || {
-            let _place = place;
+            // As in an export.
+            let _held = held;
+            let mut snapshot = self;
             let mut chunks = Chunks {
                 text: String::new(),
                 to: chunks,
-                limit: self.limit.clone(),
+                limit: snapshot.limit.clone(),
             };
             let (to, limit) = (chunks.to.clone(), chunks.limit.clone());
             let over = move || match to.is_closed() {
@@ -466,11 +468,11 @@ impl Snapshot {
             };
             let waits = over.clone();
             let over = move || over().is_some();
-            let guard = crate::storage::guard_reads(&mut self.connection);
+            let guard = crate::storage::guard_reads(&mut snapshot.connection);
             guard.map_err(|error| sql::Error::Request(format!("{error:#}")))?;
-            let handler = self.connection.progress_handler(10_000, Some(over));
+            let handler = snapshot.connection.progress_handler(10_000, Some(over));
             handler.map_err(sql::Error::Database)?;
-            let db = &self.connection;
+            let db = &snapshot.connection;
             let pieces = std::iter::from_fn(move || next_piece(&mut statements, &waits));
             let mut lines = sql::Lines::new(pieces);
             let total = sql::run(db, &scope, &mut lines, options.summary, &mut chunks)?;

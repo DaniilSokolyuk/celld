@@ -813,7 +813,7 @@ async fn run_sql(
     };
     let text = match options.write {
         false => match Snapshot::take_for_sql(runtime, cell, epoch).await {
-            Ok(snapshot) => snapshot.sql(cell, options, statements, place),
+            Ok(snapshot) => snapshot.sql(cell, options, statements, (activity, place)),
             Err(error) => return not_run(error),
         },
         true => {
@@ -860,12 +860,7 @@ async fn run_sql(
             });
         }
     };
-    ndjson(
-        text.inspect(move |_| {
-            let _ = &activity;
-        })
-        .boxed(),
-    )
+    ndjson(text)
 }
 
 fn ndjson(text: data::Text) -> HttpReply {

@@ -701,8 +701,21 @@ async fn a_node_without_its_application_serves_data_only() {
         (503, r#"{"ok":false,"reason":"data_only"}"#.to_owned())
     );
     let path = format!("/data/{scope}");
-    let (status, answer) = fleet.get(&node, &path, Some("first")).await;
-    assert_eq!(status, 200, "{answer}");
+    let begun = tokio::time::Instant::now();
+    loop {
+        let (status, answer) = fleet.get(&node, &path, Some("first")).await;
+        if status == 200 {
+            break;
+        }
+        // A node that has just started may not have its lease yet, and says so.
+        assert_eq!(
+            (status, &answer["state"]),
+            (503, &"not_run".into()),
+            "{answer}"
+        );
+        assert!(begun.elapsed().as_secs() < 5, "{answer}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let queues = fleet.s3.keys("cells/__Queue:");
     let queue = queues[0].split('/').nth(1).unwrap();
     let path = format!("/data/{queue}");
