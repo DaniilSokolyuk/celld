@@ -1,6 +1,7 @@
 // Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
 
-//! `/data/workflows/<script>/<workflow>/runs…`: the runs of a Workflow for a control plane.
+//! `/data/workflows/<script>/<workflow>/instances…`: the runs of a Workflow for a control
+//! plane. The paths under it, the fields and the limits are those of Cloudflare's REST API.
 //!
 //! Each request is a call to one object: to the list of the Workflow, or to the run. Both
 //! say with a code what they refuse (`__wfOutside` in the harness).
@@ -13,11 +14,13 @@ use super::*;
 const MAX_BATCH: usize = 100;
 /// The parameters of a run have at most 1 MiB, and JSON can take six bytes for one.
 const MAX_BODY_BYTES: usize = 8 << 20;
-const DEFAULT_PAGE: u64 = 100;
-const MAX_PAGE: u64 = 1_000;
+/// The default and the most of `per_page`.
+const PAGE: (u64, u64) = (50, 100);
+/// Cloudflare gives all steps at once, up to 25,000 of them.
+const PAGE_OF_STEPS: (u64, u64) = (100, 1_000);
 /// Batches go in parallel, but not all at once: each run can start an object.
 const AT_ONCE: usize = 8;
-const STATUSES: [&str; 8] = [
+const STATUSES: [&str; 9] = [
     "queued",
     "running",
     "waiting",
@@ -26,6 +29,8 @@ const STATUSES: [&str; 8] = [
     "complete",
     "errored",
     "terminated",
+    // celld has no rollback, so no run has this.
+    "rollingBack",
 ];
 
 /// Why a request ends without what it asked for.
@@ -43,27 +48,47 @@ impl Refusal {
         Self {
             status: StatusCode::BAD_REQUEST,
             state: State::NotRun,
-            code: "invalid",
+            code: "body",
             error: error.to_string(),
             run: Value::Null,
         }
     }
 
-    fn no_such_run() -> Self {
+    fn not_found() -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
-            code: "no_such_run",
-            ..Self::invalid("there is no such run")
+            code: "instance.not_found",
+            ..Self::invalid("instance does not exist")
+        }
+    }
+
+    fn invalid_id(id: &str) -> Self {
+        Self {
+            code: "instance.invalid_id",
+            ..Self::invalid(format!(
+                "invalid instance id {id:?}: use letters, digits, \"-\" and \"_\" \
+                 (not starting with \"-\"), at most 100 characters"
+            ))
         }
     }
 
     /// What an object has refused, in its own words.
     fn of(answer: &Value) -> Self {
-        let (status, code) = match answer["code"].as_str() {
-            Some("no_such_run") => return Self::no_such_run(),
-            Some("wrong_state") => (StatusCode::CONFLICT, "wrong_state"),
-            Some("exists") => (StatusCode::CONFLICT, "exists"),
-            _ => (StatusCode::BAD_REQUEST, "invalid"),
+        const CONFLICTS: [&str; 5] = [
+            "instance.already_exists",
+            "instance.cannot_restart",
+            "instance.cannot_resume",
+            "instance.cannot_send_event",
+            "instance.cannot_terminate",
+        ];
+        let code = answer["code"].as_str().unwrap_or_default();
+        if code == "instance.not_found" {
+            return Self::not_found();
+        }
+        let conflict = CONFLICTS.into_iter().find(|conflict| *conflict == code);
+        let (status, code) = match conflict {
+            Some(code) => (StatusCode::CONFLICT, code),
+            None => (StatusCode::BAD_REQUEST, "body"),
         };
         Self {
             status,
@@ -100,6 +125,16 @@ impl Refusal {
             body["status"] = self.run.clone();
         }
         body
+    }
+
+    /// The same for one run of a batch, as Cloudflare has it.
+    fn of_batch(&self, id: &str) -> Value {
+        json!({
+            "id": id,
+            "code": self.code,
+            "message": self.error,
+            "state": self.state.name(),
+        })
     }
 }
 
@@ -147,10 +182,10 @@ async fn answer(
     path: &str,
 ) -> Result<Value, Refusal> {
     let parts: Vec<&str> = path.split('/').collect();
-    let [script, name, "runs", rest @ ..] = parts[..] else {
+    let [script, name, "instances", rest @ ..] = parts[..] else {
         return Err(Refusal {
             status: StatusCode::NOT_FOUND,
-            ..Refusal::invalid("the path is /data/workflows/<script>/<workflow>/runs")
+            ..Refusal::invalid("the path is /data/workflows/<script>/<workflow>/instances")
         });
     };
     let generation = app.runtime.as_ref().map(|runtime| runtime.generation());
@@ -161,7 +196,7 @@ async fn answer(
     if !known {
         return Err(Refusal {
             status: StatusCode::NOT_FOUND,
-            code: "no_such_workflow",
+            code: "workflow.not_found",
             ..Refusal::invalid(format!("the deployment has no workflow {name} in {script}"))
         });
     }
@@ -177,26 +212,38 @@ async fn answer(
         ("GET", []) => runs.page(&query).await,
         ("GET", [id]) => runs.run(id, "status", Value::Null, reads).await,
         ("GET", [id, "steps"]) => {
-            let options = page_options(&query, |name, value| match name {
+            let options = page_options(&query, PAGE_OF_STEPS, |name, value| match name {
                 "cursor" => value.parse::<u64>().ok().map(Value::from),
+                "order" => ["asc", "desc"].contains(&value).then(|| value.into()),
                 _ => None,
             })?;
             runs.run(id, "steps", options, reads).await
         }
-        ("DELETE", [id]) => runs.delete(id).await,
         ("POST", []) => runs.create(body(request).await?).await,
-        // An id can be "delete" too, but no action is a POST to a run alone.
-        ("POST", ["delete"]) => runs.delete_all(body(request).await?).await,
-        ("POST", [id, action @ ("pause" | "resume" | "terminate")]) => {
-            runs.run(id, action, Value::Null, reads).await
-        }
-        ("POST", [id, action @ ("restart" | "event")]) => {
-            let options = body(request).await?;
-            // The harness reads nothing from a restart without options.
-            let options = Some(options).filter(|options| !options.is_null());
-            let options = options.unwrap_or_else(|| json!({}));
+        ("POST", ["batch"]) => runs.create_batch(body(request).await?).await,
+        ("POST", ["batch", "delete"]) => runs.delete_batch(body(request).await?).await,
+        ("PATCH", [id, "status"]) => {
+            let mut options = body(request).await?;
+            let action = options["status"].take();
+            let action = match action.as_str() {
+                Some(action @ ("pause" | "resume" | "terminate" | "restart")) => action,
+                _ => {
+                    let known = "status is one of pause, resume, terminate, restart";
+                    return Err(Refusal::invalid(known));
+                }
+            };
+            let options = match (action, options["from"].take()) {
+                ("restart", Value::Null) => json!({}),
+                ("restart", from) => json!({ "from": from }),
+                _ => options,
+            };
             runs.run(id, action, options, reads).await
         }
+        ("POST", [id, "events", kind]) => {
+            let event = json!({"type": kind, "payload": body(request).await?});
+            runs.run(id, "event", event, reads).await
+        }
+        ("DELETE", [id]) => runs.delete(id).await,
         _ => Err(Refusal {
             status: StatusCode::METHOD_NOT_ALLOWED,
             ..Refusal::invalid("no such action")
@@ -222,18 +269,19 @@ async fn body(request: Request<Incoming>) -> Result<Value, Refusal> {
         .map_err(|error| Refusal::invalid(format!("the body is not JSON: {error}")))
 }
 
-/// `limit=`, and what else `option` knows, which gives nothing for a wrong value.
+/// `per_page=`, and what else `option` knows, which gives nothing for a wrong value.
 fn page_options(
     query: &str,
+    (default, most): (u64, u64),
     option: impl Fn(&str, &str) -> Option<Value>,
 ) -> Result<Value, Refusal> {
-    let mut options = json!({"limit": DEFAULT_PAGE});
+    let mut options = json!({"per_page": default});
     for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
         let known = match &*name {
-            "limit" => value
+            "per_page" => value
                 .parse::<u64>()
                 .ok()
-                .filter(|limit| (1..=MAX_PAGE).contains(limit))
+                .filter(|limit| (1..=most).contains(limit))
                 .map(Value::from),
             name => option(name, &value),
         };
@@ -246,7 +294,9 @@ fn page_options(
 fn list_option(name: &str, value: &str) -> Option<Value> {
     match name {
         "status" => STATUSES.contains(&value).then(|| value.into()),
-        "from" | "to" => value.parse::<u64>().ok().map(Value::from),
+        // The list reads the times.
+        "date_start" | "date_end" => Some(value.into()),
+        "direction" => ["asc", "desc"].contains(&value).then(|| value.into()),
         // `<created_ms>.<id>` of the last run of the page before.
         "cursor" => {
             let (created, id) = value.split_once('.')?;
@@ -262,10 +312,68 @@ fn valid_id(id: &str) -> bool {
     (1..=100).contains(&id.len()) && !id.starts_with('-') && id.bytes().all(known)
 }
 
+/// As `crypto.randomUUID()`.
 fn random_id() -> String {
     let mut bytes = [0; 16];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let part = |from, to| &hex[from..to];
+    let parts = [
+        part(0, 8),
+        part(8, 12),
+        part(12, 16),
+        part(16, 20),
+        part(20, 32),
+    ];
+    parts.join("-")
+}
+
+/// A run to create, `{"instance_id", "params", "instance_retention", "location_hint"}`, as
+/// the options of `create()`.
+fn checked_run(run: Value, workflow: &str) -> Result<(String, Value), Refusal> {
+    let run = match run {
+        Value::Null => Default::default(),
+        Value::Object(run) => run,
+        _ => return Err(Refusal::invalid("an instance is an object")),
+    };
+    let mut id = None;
+    let mut options = json!({"workflowName": workflow});
+    for (field, value) in run {
+        match field.as_str() {
+            "instance_id" => match value {
+                Value::String(own) if valid_id(&own) => id = Some(own),
+                Value::String(own) => return Err(Refusal::invalid_id(&own)),
+                _ => return Err(Refusal::invalid("instance_id is no text")),
+            },
+            // null is the same as nothing.
+            "params" if value.is_null() => {}
+            "params" => options["params"] = value,
+            "location_hint" => options["locationHint"] = value,
+            "instance_retention" => {
+                let Value::Object(fields) = value else {
+                    return Err(Refusal::invalid("instance_retention is no object"));
+                };
+                options["retention"] = json!({});
+                for (field, value) in fields {
+                    let own = match field.as_str() {
+                        "success_retention" => "successRetention",
+                        "error_retention" => "errorRetention",
+                        _ => {
+                            let error = format!("instance_retention has no field {field:?}");
+                            return Err(Refusal::invalid(error));
+                        }
+                    };
+                    options["retention"][own] = value;
+                }
+            }
+            _ => return Err(Refusal::invalid(format!("unknown field {field:?}"))),
+        }
+    }
+    let id = id.unwrap_or_else(random_id);
+    options["id"] = id.clone().into();
+    Ok((id, options))
 }
 
 /// A deleted run resets its object, and that is the error of the call then. It is no answer
@@ -293,10 +401,10 @@ impl Runs<'_> {
     ) -> Result<Value, Refusal> {
         let (scope, name) = celld::engine_api::workflow_cell(self.script, self.name, id);
         // A call would create the object, so a wrong id would leave one behind.
-        if action != "create" {
+        if !["create", "check"].contains(&action) {
             match exists(self.api, self.app, &scope).await {
                 Ok(true) => {}
-                Ok(false) => return Err(Refusal::no_such_run()),
+                Ok(false) => return Err(Refusal::not_found()),
                 Err(error) => return Err(Refusal::unanswered(&error, true)),
             }
         }
@@ -320,8 +428,7 @@ impl Runs<'_> {
             Err(error) if action == "delete" && has_deleted(&error) => return Ok(Value::Null),
             Err(error) => return Err(Refusal::unanswered(&error, reads)),
         };
-        // The answer to `create` has a code for an id that is taken, which is no refusal.
-        match answer.get("error").is_some() && answer.get("code").is_some() {
+        match answer.get("code").is_some() {
             true => Err(Refusal::of(&answer)),
             false => Ok(answer),
         }
@@ -335,17 +442,17 @@ impl Runs<'_> {
         reads: bool,
     ) -> Result<Value, Refusal> {
         if !valid_id(id) {
-            return Err(Refusal::no_such_run());
+            return Err(Refusal::not_found());
         }
         self.call(Some(id), action, options, reads).await
     }
 
     async fn page(&self, query: &str) -> Result<Value, Refusal> {
-        let options = page_options(query, list_option)?;
+        let options = page_options(query, PAGE, list_option)?;
         let mut page = match self.call(None, "page", options, true).await {
             // Nothing has run yet.
-            Err(refusal) if refusal.code == "no_such_run" => {
-                json!({"runs": [], "cursor": null, "complete_since_ms": null})
+            Err(refusal) if refusal.code == "instance.not_found" => {
+                json!({"instances": [], "cursor": null, "complete_since": null})
             }
             page => page?,
         };
@@ -360,76 +467,96 @@ impl Runs<'_> {
         self.run(id, "delete", Value::Null, false).await?;
         // The run is gone, whatever comes of this: its object also tells the list by itself.
         let _ = self.call(Some(id), "told", Value::Null, true).await;
-        Ok(json!({"deleted": [id], "errors": []}))
+        let now = chrono::DateTime::from_timestamp_millis(celld::asyncrt::wall_ms());
+        let now = now.map(|now| now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        Ok(json!({"instanceId": id, "timestamp": now}))
     }
 
-    async fn delete_all(&self, body: Value) -> Result<Value, Refusal> {
-        let ids: Option<Vec<String>> = serde_json::from_value(body["ids"].clone()).ok();
+    /// `{"instances": [ids]}`. An id that comes twice counts twice, and has two answers.
+    async fn delete_batch(&self, mut body: Value) -> Result<Value, Refusal> {
+        let ids: Option<Vec<String>> = serde_json::from_value(body["instances"].take()).ok();
         let ids = ids.filter(|ids| (1..=MAX_BATCH).contains(&ids.len()));
         let ids = ids.ok_or_else(|| {
-            Refusal::invalid(format!("the body is {{\"ids\": [1 to {MAX_BATCH} ids]}}"))
+            Refusal::invalid(format!(
+                "the body is {{\"instances\": [1 to {MAX_BATCH} ids]}}"
+            ))
         })?;
-        let ids: std::collections::BTreeSet<String> = ids.into_iter().collect();
+        if let Some(wrong) = ids.iter().find(|id| !valid_id(id)) {
+            return Err(Refusal::invalid_id(wrong));
+        }
+        let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
+        let results: HashMap<&String, Result<Value, Refusal>> = futures_util::stream::iter(unique)
+            .map(|id| async move { (id, self.delete(id).await) })
+            .buffer_unordered(AT_ONCE)
+            .collect()
+            .await;
         let (mut deleted, mut errors) = (Vec::new(), Vec::new());
-        let mut results = futures_util::stream::iter(ids)
-            .map(|id| async move { (self.delete(&id).await, id) })
-            .buffered(AT_ONCE);
-        while let Some((result, id)) = results.next().await {
-            match result {
-                Ok(_) => deleted.push(id),
-                Err(refusal) => {
-                    let mut error = refusal.body();
-                    error["id"] = id.into();
-                    errors.push(error);
-                }
+        for id in &ids {
+            match &results[id] {
+                Ok(_) => deleted.push(json!({ "id": id })),
+                Err(refusal) => errors.push(refusal.of_batch(id)),
             }
         }
         Ok(json!({"deleted": deleted, "errors": errors}))
     }
 
     async fn create(&self, body: Value) -> Result<Value, Refusal> {
-        let wrong = |what| {
-            let shape = "[{\"id\": \"<id>\", \"params\": …}, …]";
-            Refusal::invalid(format!(
-                "the body is {shape} with 1 to {MAX_BATCH} runs: {what}"
-            ))
-        };
-        let Value::Array(runs) = body else {
-            return Err(wrong("it is no array".to_owned()));
-        };
-        if !(1..=MAX_BATCH).contains(&runs.len()) {
-            return Err(wrong(format!("it has {}", runs.len())));
-        }
-        // Nothing is created when one of them cannot be.
-        let mut checked = Vec::with_capacity(runs.len());
-        for mut run in runs {
-            let Some(fields) = run.as_object_mut() else {
-                return Err(wrong("a run is no object".to_owned()));
-            };
-            if let Some(field) = (fields.keys()).find(|key| !["id", "params"].contains(&&***key)) {
-                return Err(wrong(format!("unknown field {field:?}")));
+        let (id, options) = checked_run(body, self.name)?;
+        self.call(Some(&id), "create", options, false).await
+    }
+
+    /// What was created and what was not, as `createBatch({instances})` says it.
+    async fn create_batch(&self, body: Value) -> Result<Value, Refusal> {
+        let runs = match body {
+            Value::Array(runs) if (1..=MAX_BATCH).contains(&runs.len()) => runs,
+            _ => {
+                let error = format!("the body is an array of 1 to {MAX_BATCH} instances");
+                return Err(Refusal::invalid(error));
             }
-            let id = match fields.get("id") {
-                None => random_id(),
-                Some(Value::String(id)) if valid_id(id) => id.clone(),
-                Some(id) => return Err(wrong(format!("wrong id {id}"))),
-            };
-            fields.insert("id".to_owned(), id.clone().into());
-            fields.insert("workflowName".to_owned(), self.name.into());
-            checked.push((id, run));
+        };
+        // Nothing is created when the options of one are wrong.
+        let runs = runs.into_iter().map(|run| checked_run(run, self.name));
+        let runs: Vec<(String, Value)> = runs.collect::<Result<_, _>>()?;
+        let more = |run: &&(String, Value)| {
+            run.1.get("retention").is_some() || run.1.get("locationHint").is_some()
+        };
+        let mut check: Vec<Value> = runs.iter().filter(more).map(|run| run.1.clone()).collect();
+        if !check.is_empty() {
+            for options in &mut check {
+                options["params"] = Value::Null;
+            }
+            self.call(None, "check", check.into(), true).await?;
         }
-        let results = futures_util::stream::iter(checked).map(|(id, run)| async move {
-            match self.call(Some(&id), "create", run, false).await {
-                Ok(created) => created,
+        let mut seen = std::collections::BTreeSet::new();
+        let runs = runs.into_iter().map(|(id, options)| {
+            let first = seen.insert(id.clone());
+            (id, first.then_some(options))
+        });
+        let runs: Vec<_> = runs.collect();
+        let mut results = futures_util::stream::iter(runs)
+            .map(|(id, options)| async move {
+                let result = match options {
+                    Some(options) => self.call(Some(&id), "create", options, false).await,
+                    None => Err(Refusal {
+                        code: "instance.duplicate_in_batch",
+                        ..Refusal::invalid("an earlier entry of the batch has this id")
+                    }),
+                };
+                (id, result)
+            })
+            .buffered(AT_ONCE)
+            .enumerate();
+        let (mut created, mut errors) = (Vec::new(), Vec::new());
+        while let Some((index, (id, result))) = results.next().await {
+            match result {
+                Ok(run) => created.push(run),
                 Err(refusal) => {
-                    let mut error = refusal.body();
-                    error["id"] = id.into();
-                    error["created"] = false.into();
-                    error
+                    let mut error = refusal.of_batch(&id);
+                    error["index"] = index.into();
+                    errors.push(error);
                 }
             }
-        });
-        let runs: Vec<Value> = results.buffered(AT_ONCE).collect().await;
-        Ok(json!({"runs": runs}))
+        }
+        Ok(json!({"created": created, "errors": errors}))
     }
 }

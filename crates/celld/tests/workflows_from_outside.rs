@@ -36,6 +36,13 @@ export class Job extends WorkflowEntrypoint {
       if (kind === "again" && attempt === 1) throw new Error("not yet");
       return { n: 1, attempt };
     });
+    if (kind === "tries") {
+      const until = (last) => async ({ attempt }) => {
+        if (attempt < last) throw new Error("no " + attempt);
+      };
+      await step.do("some", { retries: { limit: 5, delay: 100, backoff: "constant" } }, until(3));
+      await step.do("none", { retries: { limit: 1, delay: () => 100 } }, until(9));
+    }
     if (kind === "fail") throw new NonRetryableError("as asked");
     if (kind === "same") return event.payload;
     if (kind === "values") {
@@ -93,7 +100,7 @@ export default { async fetch(request, env) {
 } };
 "#;
 
-const JOBS: &str = "/data/workflows/flows/jobs/runs";
+const JOBS: &str = "/data/workflows/flows/jobs/instances";
 
 struct Fleet {
     root: tempfile::TempDir,
@@ -203,6 +210,25 @@ impl Fleet {
         self.ask(node, Method::POST, path, body).await
     }
 
+    /// Create runs, which must all be new.
+    async fn create(&self, node: &Node, new: Value) {
+        let count = new.as_array().unwrap().len();
+        let (status, made) = self.post(node, &format!("{JOBS}/batch"), new).await;
+        assert_eq!(status, 200, "{made}");
+        let made = made["created"].as_array().unwrap().len();
+        assert_eq!(made, count);
+    }
+
+    /// `pause`, `resume`, `terminate`, or `restart` with a step.
+    async fn change(&self, node: &Node, id: &str, status: &str, from: Value) -> (u16, Value) {
+        let mut body = json!({ "status": status });
+        if !from.is_null() {
+            body["from"] = from;
+        }
+        let path = format!("{JOBS}/{id}/status");
+        self.ask(node, Method::PATCH, &path, body).await
+    }
+
     async fn public(&self, node: &Node, path: &str) -> (u16, String) {
         let answer = self.http.get(format!("{}{path}", node.public)).send();
         let answer = answer.await.unwrap();
@@ -224,15 +250,28 @@ impl Fleet {
     }
 
     async fn listed(&self, node: &Node, id: &str) -> Option<String> {
-        let page = self.get(node, &format!("{JOBS}?limit=1000")).await;
-        let runs = page["runs"].as_array().unwrap();
+        let runs = self.all(node, "").await;
         let run = runs.iter().find(|run| run["id"] == id)?;
         Some(run["status"].as_str().unwrap().to_owned())
+    }
+
+    /// The runs of all pages of the list, with this option, as `&status=…`.
+    async fn all(&self, node: &Node, option: &str) -> Vec<Value> {
+        let (mut runs, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let path = format!("{JOBS}?per_page=100{option}{cursor}");
+            let mut page = self.get(node, &path).await;
+            runs.append(page["instances"].as_array_mut().unwrap());
+            match page["cursor"].as_str() {
+                Some(next) => cursor = format!("&cursor={next}"),
+                None => return runs,
+            }
+        }
     }
 }
 
 fn ids(page: &Value) -> Vec<&str> {
-    let runs = page["runs"].as_array().unwrap().iter();
+    let runs = page["instances"].as_array().unwrap().iter();
     runs.map(|run| run["id"].as_str().unwrap()).collect()
 }
 
@@ -240,92 +279,170 @@ fn ids(page: &Value) -> Vec<&str> {
 async fn a_control_plane_drives_a_run() {
     let fleet = Fleet::deployed().await;
     let node = fleet.node("node").await;
-    let empty = json!({"runs": [], "cursor": null, "complete_since_ms": null});
+    let empty = json!({"instances": [], "cursor": null, "complete_since": null});
     assert_eq!(fleet.get(&node, JOBS).await, empty);
 
     let new = json!([
-        {"id": "a", "params": {"kind": "event"}},
-        {"id": "again", "params": {"kind": "fail"}},
-        {"id": "long", "params": {"kind": "long"}}
+        {"instance_id": "a", "params": {"kind": "event"}},
+        {"instance_id": "failed", "params": {"kind": "fail"}},
+        {"instance_id": "long", "params": {"kind": "long"}}
     ]);
-    let (status, made) = fleet.post(&node, JOBS, new).await;
+    fleet.create(&node, new).await;
+    // An id that is taken is an error of its own, and the rest of the batch begins.
+    let (status, refused) = fleet.post(&node, JOBS, json!({"instance_id": "a"})).await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["code"], "instance.already_exists");
+    let new = json!([{"instance_id": "a"}, {}, {"instance_id": "b"}, {"instance_id": "b"}]);
+    let (status, made) = fleet.post(&node, &format!("{JOBS}/batch"), new).await;
     assert_eq!(status, 200, "{made}");
-    assert!(made["runs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|run| run["created"] == true));
-    let (_, made) = fleet.post(&node, JOBS, json!([{"id": "a"}, {}])).await;
-    assert_eq!(made["runs"][0]["code"], "exists");
-    assert_eq!(made["runs"][0]["created"], false);
-    let own = made["runs"][1]["id"].as_str().unwrap().to_owned();
-    fleet.reaches(&node, &own, "complete").await;
+    assert_eq!(made["created"].as_array().unwrap().len(), 2, "{made}");
+    assert_eq!(made["created"][1], json!({"id": "b", "status": "queued"}));
+    let errors = made["errors"].as_array().unwrap().iter();
+    let errors: Vec<_> = errors
+        .map(|error| json!([error["index"], error["id"], error["code"]]))
+        .collect();
+    let expected = [
+        json!([0, "a", "instance.already_exists"]),
+        json!([3, "b", "instance.duplicate_in_batch"]),
+    ];
+    assert_eq!(errors, expected);
+    let own = made["created"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(own.len(), 36, "{own}");
+    let own = fleet.reaches(&node, &own, "complete").await;
+    // Without parameters a run gets an empty object, as on Cloudflare.
+    assert_eq!(own["params"], json!({}));
+    assert_eq!(own["trigger"], json!({"source": "api"}));
+    assert_eq!(
+        (&own["success"], &own["step_count"]),
+        (&json!(true), &json!(1))
+    );
 
-    let failed = fleet.reaches(&node, "again", "errored").await;
+    let failed = fleet.reaches(&node, "failed", "errored").await;
     assert_eq!(failed["error"]["message"], "as asked");
+    assert_eq!(
+        (&failed["success"], &failed["output"]),
+        (&json!(false), &Value::Null)
+    );
 
     // Each state that a run can be brought into, and each that forbids it.
-    let act = |action: &'static str, body: Value| {
-        let (fleet, node) = (&fleet, &node);
-        async move { fleet.post(node, &format!("{JOBS}/a/{action}"), body).await }
-    };
+    let act = |status: &'static str, from: Value| fleet.change(&node, "a", status, from);
+    let events = format!("{JOBS}/a/events/word");
+    let word = json!({"said": "hello"});
     fleet.reaches(&node, "a", "waiting").await;
-    assert_eq!(act("pause", Value::Null).await.1["status"], "paused");
+    let (_, paused) = act("pause", Value::Null).await;
+    assert_eq!(paused["status"], "paused");
+    assert!(paused["timestamp"].as_str().unwrap().ends_with('Z'));
     fleet.reaches(&node, "a", "paused").await;
     assert_eq!(act("resume", Value::Null).await.0, 200);
-    fleet.reaches(&node, "a", "waiting").await;
+    let waiting = fleet.reaches(&node, "a", "waiting").await;
+    assert_eq!(
+        (&waiting["success"], &waiting["end"]),
+        (&Value::Null, &Value::Null)
+    );
     let (status, refused) = act("resume", Value::Null).await;
-    assert_eq!((status, &refused["code"]), (409, &json!("wrong_state")));
+    assert_eq!(
+        (status, &refused["code"]),
+        (409, &json!("instance.cannot_resume"))
+    );
     assert_eq!(refused["status"], "waiting");
     assert_eq!(refused["state"], "not_run");
-    let word = json!({"type": "word", "payload": {"said": "hello"}});
-    assert_eq!(act("event", word.clone()).await.0, 200);
+    let (status, sent) = fleet.post(&node, &events, word.clone()).await;
+    assert_eq!((status, &sent["instanceId"]), (200, &json!("a")), "{sent}");
     let done = fleet.reaches(&node, "a", "complete").await;
-    assert_eq!(done["output"], json!({"got": {"said": "hello"}}));
-    assert!(done["ended_ms"].as_u64() >= done["created_ms"].as_u64());
-    for (action, body) in [
-        ("pause", Value::Null),
-        ("terminate", Value::Null),
-        ("event", word),
-    ] {
-        let (status, refused) = act(action, body).await;
-        assert_eq!(
-            (status, &refused["code"]),
-            (409, &json!("wrong_state")),
-            "{action}"
-        );
-    }
+    assert_eq!(done["output"], json!({"got": word}));
+    assert_eq!(done["params"], json!({"kind": "event"}));
+    let times = ["queued", "start", "end"].map(|time| done[time].as_str().unwrap());
+    assert!(times.is_sorted(), "{times:?}");
+    // The binding of Cloudflare says nothing of a pause that comes too late.
+    let (status, late) = act("pause", Value::Null).await;
+    assert_eq!((status, &late["status"]), (200, &json!("complete")));
+    let (status, refused) = act("terminate", Value::Null).await;
+    assert_eq!(
+        (status, &refused["code"]),
+        (409, &json!("instance.cannot_terminate"))
+    );
+    let (status, refused) = fleet.post(&node, &events, word.clone()).await;
+    assert_eq!(
+        (status, &refused["code"]),
+        (409, &json!("instance.cannot_send_event"))
+    );
 
-    let steps = fleet.get(&node, &format!("{JOBS}/a/steps")).await;
-    let steps = steps["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 2);
-    assert_eq!(steps[0]["name"], "first");
-    assert_eq!(steps[0]["attempts"], 1);
+    let page = fleet.get(&node, &format!("{JOBS}/a/steps")).await;
+    let steps = page["steps"].as_array().unwrap();
+    assert_eq!((steps.len(), &page["complete"]), (2, &json!(true)));
+    assert_eq!(
+        (&steps[0]["name"], &steps[0]["type"]),
+        (&json!("first-1"), &json!("step"))
+    );
+    assert_eq!(steps[0]["success"], true);
     assert_eq!(steps[0]["output"], json!({"n": 1, "attempt": 1}));
-    assert_eq!(steps[1]["type"], "waitForEvent");
-    assert!(steps.iter().all(|step| step["status"] == "completed"
-        && step["ended_ms"].as_u64() >= step["started_ms"].as_u64()
-        && step["started_ms"].is_u64()));
-    let page = fleet.get(&node, &format!("{JOBS}/a/steps?limit=1")).await;
-    let next = format!("{JOBS}/a/steps?limit=1&cursor={}", page["cursor"]);
-    assert_eq!(fleet.get(&node, &next).await["steps"][0]["name"], "word");
+    let config = json!({
+        "retries": {"limit": 5, "delay": 10000, "backoff": "exponential"},
+        "timeout": "10 minutes",
+    });
+    assert_eq!(steps[0]["config"], config);
+    let attempts = steps[0]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        (&attempts[0]["success"], &attempts[0]["error"]),
+        (&json!(true), &Value::Null)
+    );
+    assert_eq!(
+        (&steps[1]["name"], &steps[1]["type"]),
+        (&json!("word-1"), &json!("waitForEvent"))
+    );
+    assert_eq!(
+        (&steps[1]["event_type"], &steps[1]["finished"]),
+        (&json!("word"), &json!(true))
+    );
+    assert_eq!(steps[1]["output"]["payload"], word);
+    assert!(steps
+        .iter()
+        .all(|step| step["end"].as_str() >= step["start"].as_str() && step["start"].is_string()));
+    for (order, names) in [
+        ("asc", ["first-1", "word-1"]),
+        ("desc", ["word-1", "first-1"]),
+    ] {
+        let path = format!("{JOBS}/a/steps?per_page=1&order={order}");
+        let page = fleet.get(&node, &path).await;
+        assert_eq!(page["steps"][0]["name"], names[0]);
+        let next = fleet
+            .get(&node, &format!("{path}&cursor={}", page["cursor"]))
+            .await;
+        assert_eq!(next["steps"][0]["name"], names[1], "{next}");
+        assert_eq!(next["cursor"], Value::Null);
+    }
+    let steps = fleet.get(&node, &format!("{JOBS}/long/steps")).await;
+    let nap = &steps["steps"][1];
+    assert_eq!(
+        (&nap["type"], &nap["finished"]),
+        (&json!("sleep"), &json!(false))
+    );
+    assert!(nap["end"].as_str() > nap["start"].as_str(), "{nap}");
 
     // A restart that is refused leaves the list as it was.
-    let nowhere = json!({"from": {"name": "nowhere", "type": "do"}});
+    let nowhere = json!({"name": "nowhere", "type": "do"});
     let (status, refused) = act("restart", nowhere).await;
-    assert_eq!((status, &refused["code"]), (400, &json!("invalid")));
+    assert_eq!(
+        (status, &refused["code"]),
+        (409, &json!("instance.cannot_restart"))
+    );
     assert_eq!(fleet.listed(&node, "a").await.as_deref(), Some("complete"));
 
     // From the second step on: the first one keeps its result.
-    let from = json!({"from": {"name": "word", "type": "waitForEvent"}});
+    let from = json!({"name": "word", "type": "waitForEvent"});
     assert_eq!(act("restart", from).await.0, 200);
     let waiting = fleet.reaches(&node, "a", "waiting").await;
-    assert_eq!(waiting["ended_ms"], Value::Null, "{waiting}");
+    assert_eq!(waiting["end"], Value::Null, "{waiting}");
+    assert!(
+        waiting["start"].as_str() > done["start"].as_str(),
+        "{waiting}"
+    );
     let steps = fleet.get(&node, &format!("{JOBS}/a/steps")).await;
     assert_eq!(steps["steps"][0]["output"], json!({"n": 1, "attempt": 1}));
     assert_eq!(
-        (&steps["steps"][1]["status"], &steps["complete"]),
-        (&json!("waiting"), &json!(true))
+        (&steps["steps"][1]["finished"], &steps["complete"]),
+        (&json!(false), &json!(true))
     );
     assert_eq!(
         act("terminate", Value::Null).await.1["status"],
@@ -335,67 +452,137 @@ async fn a_control_plane_drives_a_run() {
 
     // What is not there stays that way.
     let unknown = format!("{JOBS}/nobody");
-    for (method, path) in [
-        (Method::GET, unknown.clone()),
-        (Method::GET, format!("{unknown}/steps")),
-        (Method::POST, format!("{unknown}/pause")),
-        (Method::DELETE, unknown),
+    let pause = json!({"status": "pause"});
+    for (method, path, body) in [
+        (Method::GET, unknown.clone(), Value::Null),
+        (Method::GET, format!("{unknown}/steps"), Value::Null),
+        (Method::PATCH, format!("{unknown}/status"), pause),
+        (Method::DELETE, unknown, Value::Null),
     ] {
-        let (status, body) = fleet.ask(&node, method, &path, Value::Null).await;
+        let (status, body) = fleet.ask(&node, method, &path, body).await;
         assert_eq!(
             (status, &body["code"]),
-            (404, &json!("no_such_run")),
+            (404, &json!("instance.not_found")),
             "{path}"
         );
     }
     let (scope, _) = celld::engine_api::workflow_cell("flows", "jobs", Some("nobody"));
     assert_eq!(fleet.s3.keys(&format!("cells/{scope}")), [""; 0]);
-    let other = "/data/workflows/flows/nothing/runs";
+    let other = "/data/workflows/flows/nothing/instances";
     let (status, body) = fleet.ask(&node, Method::GET, other, Value::Null).await;
-    assert_eq!((status, &body["code"]), (404, &json!("no_such_workflow")));
-    for wrong in [
-        json!([]),
-        json!({}),
-        json!([{"id": "a b"}]),
-        json!([{"name": "a"}]),
+    assert_eq!((status, &body["code"]), (404, &json!("workflow.not_found")));
+    // One that is wrong keeps the whole batch from being created.
+    let batch = format!("{JOBS}/batch");
+    for (wrong, code) in [
+        (json!([]), "body"),
+        (json!({}), "body"),
+        (
+            json!([{"instance_id": "never"}, {"instance_id": "a b"}]),
+            "instance.invalid_id",
+        ),
+        (json!([{"instance_id": "never"}, {"id": "a"}]), "body"),
+        (
+            json!([{"instance_id": "never"}, {"instance_retention": {"success_retention": "x"}}]),
+            "body",
+        ),
     ] {
-        let (status, body) = fleet.post(&node, JOBS, wrong.clone()).await;
-        assert_eq!((status, &body["code"]), (400, &json!("invalid")), "{wrong}");
-    }
-    for wrong in [
-        "status=done",
-        "limit=0",
-        "limit=1001",
-        "cursor=x",
-        "from=x",
-        "order=up",
-    ] {
-        let path = format!("{JOBS}?{wrong}");
+        let (status, body) = fleet.post(&node, &batch, wrong.clone()).await;
         assert_eq!(
-            fleet.ask(&node, Method::GET, &path, Value::Null).await.0,
-            400,
-            "{wrong}"
+            (status, &body["code"]),
+            (400, &json!(code)),
+            "{wrong}: {body}"
         );
     }
-
-    // Deleted runs leave the list.
-    let path = format!("{JOBS}/delete");
-    let (_, gone) = fleet
-        .post(&node, &path, json!({"ids": ["a", "nobody"]}))
+    assert_eq!(fleet.listed(&node, "never").await, None);
+    let rollback = json!({"status": "terminate", "rollback": true});
+    let long = format!("{JOBS}/long");
+    let (status, _) = fleet
+        .ask(&node, Method::PATCH, &format!("{long}/status"), rollback)
         .await;
-    assert_eq!(gone["deleted"], json!(["a"]));
-    assert_eq!(gone["errors"][0]["code"], "no_such_run");
-    assert_eq!(fleet.listed(&node, "a").await, None);
-    let path = format!("{JOBS}/long");
-    let (status, _) = fleet.ask(&node, Method::DELETE, &path, Value::Null).await;
-    assert_eq!(status, 200);
-    assert_eq!(fleet.listed(&node, "long").await, None);
-    let again = json!([{"id": "a"}]);
+    assert_eq!(status, 400);
+    for wrong in [
+        "status=done",
+        "per_page=0",
+        "per_page=101",
+        "cursor=x",
+        "date_start=x",
+        "date_start=2026-01-02T00:00:00Z&date_end=2026-01-01T00:00:00Z",
+        "direction=up",
+    ] {
+        let path = format!("{JOBS}?{wrong}");
+        let (status, body) = fleet.ask(&node, Method::GET, &path, Value::Null).await;
+        assert_eq!((status, &body["code"]), (400, &json!("body")), "{wrong}");
+    }
+
+    // Deleted runs leave the list. An id that comes twice has two answers.
+    let path = format!("{JOBS}/batch/delete");
+    let wrong = json!({"instances": ["a", "a b"]});
+    let (status, refused) = fleet.post(&node, &path, wrong).await;
     assert_eq!(
-        fleet.post(&node, JOBS, again).await.1["runs"][0]["created"],
-        true
+        (status, &refused["code"]),
+        (400, &json!("instance.invalid_id"))
     );
-    fleet.reaches(&node, "a", "complete").await;
+    let both = json!({"instances": ["a", "nobody", "a"]});
+    let (_, gone) = fleet.post(&node, &path, both).await;
+    assert_eq!(gone["deleted"], json!([{"id": "a"}, {"id": "a"}]));
+    assert_eq!(gone["errors"][0]["code"], "instance.not_found");
+    assert_eq!(fleet.listed(&node, "a").await, None);
+    let (status, gone) = fleet.ask(&node, Method::DELETE, &long, Value::Null).await;
+    assert_eq!(
+        (status, &gone["instanceId"]),
+        (200, &json!("long")),
+        "{gone}"
+    );
+    assert_eq!(fleet.listed(&node, "long").await, None);
+    // How long the state stays is the choice of who creates the run.
+    let again = json!({
+        "instance_id": "a", "instance_retention": {"success_retention": "2 seconds"},
+    });
+    assert_eq!(fleet.post(&node, JOBS, again).await.0, 200);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fleet.listed(&node, "a").await.is_some()
+        || fleet
+            .ask(&node, Method::GET, &format!("{JOBS}/a"), Value::Null)
+            .await
+            .0
+            != 404
+    {
+        assert!(Instant::now() < deadline, "the run stays");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Each attempt of a step is there with its own error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_shows_its_attempts() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let new = json!([{"instance_id": "a", "params": {"kind": "tries"}}]);
+    fleet.create(&node, new).await;
+    fleet.reaches(&node, "a", "errored").await;
+    let page = fleet.get(&node, &format!("{JOBS}/a/steps")).await;
+    let shown = |step: &Value| -> Vec<Value> {
+        let attempts = step["attempts"].as_array().unwrap().iter();
+        attempts
+            .map(|attempt| json!([attempt["success"], attempt["error"]["message"]]))
+            .collect()
+    };
+    let steps = page["steps"].as_array().unwrap();
+    assert_eq!(steps[1]["success"], true);
+    let expected = [
+        json!([false, "no 1"]),
+        json!([false, "no 2"]),
+        json!([true, null]),
+    ];
+    assert_eq!(shown(&steps[1]), expected);
+    assert_eq!(steps[2]["success"], false);
+    assert_eq!(steps[2]["config"]["retries"]["delay"], "[dynamic]");
+    assert_eq!(
+        shown(&steps[2]),
+        [json!([false, "no 1"]), json!([false, "no 2"])]
+    );
+    let attempts = steps[1]["attempts"].as_array().unwrap();
+    assert!(attempts[0]["end"].as_str() <= attempts[1]["start"].as_str());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -405,11 +592,12 @@ async fn the_list_has_every_run_in_pages() {
     let since = fleet.public(&owner, "/make/by-another").await;
     assert_eq!(since.0, 200, "{since:?}");
     fleet.reaches(&owner, "by-another", "complete").await;
-    let first = fleet.get(&owner, &format!("{JOBS}/by-another")).await["created_ms"].clone();
+    let first = fleet.get(&owner, &format!("{JOBS}/by-another")).await["queued"].clone();
+    let first = first.as_str().unwrap();
     for n in 0..24 {
         let kind = if n % 4 == 0 { "long" } else { "quick" };
-        let run = json!([{"id": format!("r{n:02}"), "params": {"kind": kind}}]);
-        assert_eq!(fleet.post(&owner, JOBS, run).await.0, 200);
+        let run = json!([{"instance_id": format!("r{n:02}"), "params": {"kind": kind}}]);
+        fleet.create(&owner, run).await;
     }
     for n in 0..24 {
         let status = if n % 4 == 0 { "waiting" } else { "complete" };
@@ -422,8 +610,10 @@ async fn the_list_has_every_run_in_pages() {
     let mut found: Vec<String> = Vec::new();
     let mut cursor = String::new();
     loop {
-        let page = fleet.get(&node, &format!("{JOBS}?limit=10{cursor}")).await;
-        assert!(page["complete_since_ms"].is_u64(), "{page}");
+        let page = fleet
+            .get(&node, &format!("{JOBS}?per_page=10{cursor}"))
+            .await;
+        assert!(page["complete_since"].is_string(), "{page}");
         found.extend(ids(&page).iter().map(|id| id.to_string()));
         match page["cursor"].as_str() {
             Some(next) => cursor = format!("&cursor={next}"),
@@ -433,18 +623,33 @@ async fn the_list_has_every_run_in_pages() {
     // Two of one millisecond stand in the order of their ids.
     assert_eq!(found, expected);
     let waiting = fleet
-        .get(&node, &format!("{JOBS}?status=waiting&limit=3"))
+        .get(&node, &format!("{JOBS}?status=waiting&per_page=3"))
         .await;
     assert_eq!(ids(&waiting), ["r20", "r16", "r12"]);
     let cursor = waiting["cursor"].as_str().unwrap();
-    let rest = format!("{JOBS}?status=waiting&limit=3&cursor={cursor}");
+    let rest = format!("{JOBS}?status=waiting&per_page=3&cursor={cursor}");
     let rest = fleet.get(&node, &rest).await;
     assert_eq!(
         (ids(&rest), &rest["cursor"]),
         (vec!["r08", "r04", "r00"], &Value::Null)
     );
-    let oldest = fleet.get(&node, &format!("{JOBS}?to={first}")).await;
+    let oldest = fleet.get(&node, &format!("{JOBS}?date_end={first}")).await;
     assert_eq!(ids(&oldest), ["by-another"]);
+    let row = &oldest["instances"][0];
+    assert_eq!(row["created_on"], first);
+    let times = ["created_on", "started_on", "ended_on"].map(|time| row[time].as_str());
+    assert!(times.is_sorted() && times[0].is_some(), "{row}");
+    assert_eq!(row["modified_on"], row["ended_on"]);
+    // The other way round, from the second one on.
+    let up = format!("{JOBS}?direction=asc&per_page=2");
+    let page = fleet.get(&node, &up).await;
+    assert_eq!(ids(&page), ["by-another", "r00"]);
+    let cursor = page["cursor"].as_str().unwrap();
+    let page = fleet.get(&node, &format!("{up}&cursor={cursor}")).await;
+    assert_eq!(ids(&page), ["r01", "r02"]);
+    // The one that a Workflow has created was not created from outside.
+    let run = fleet.get(&node, &format!("{JOBS}/by-another")).await;
+    assert_eq!(run["trigger"], json!({"source": "binding"}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -453,7 +658,8 @@ async fn odd_names_and_values() {
     let node = fleet.node("node").await;
     // Names of actions and prototypes are ids like others.
     let odd = [
-        "delete",
+        "batch",
+        "status",
         "steps",
         "constructor",
         "__proto__",
@@ -461,16 +667,8 @@ async fn odd_names_and_values() {
         "_",
         &"a".repeat(100),
     ];
-    let new: Vec<Value> = odd.iter().map(|id| json!({"id": id})).collect();
-    let (_, made) = fleet.post(&node, JOBS, new.into()).await;
-    assert!(
-        made["runs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|run| run["created"] == true),
-        "{made}"
-    );
+    let new: Vec<Value> = odd.iter().map(|id| json!({"instance_id": id})).collect();
+    fleet.create(&node, new.into()).await;
     for id in odd {
         fleet.reaches(&node, id, "complete").await;
     }
@@ -479,7 +677,7 @@ async fn odd_names_and_values() {
         let (status, body) = fleet.ask(&node, Method::GET, &path, Value::Null).await;
         assert_eq!(
             (status, &body["code"]),
-            (404, &json!("no_such_run")),
+            (404, &json!("instance.not_found")),
             "{id}: {body}"
         );
     }
@@ -499,29 +697,35 @@ async fn odd_names_and_values() {
             json!({"kind": "same", "a": {"b": [[], {}, null, true]}}),
         ),
     ] {
-        let new = json!([{"id": id, "params": params}]);
-        assert_eq!(fleet.post(&node, JOBS, new).await.0, 200);
+        let new = json!([{"instance_id": id, "params": params}]);
+        fleet.create(&node, new).await;
         assert_eq!(
             fleet.reaches(&node, id, "complete").await["output"],
             params,
             "{id}"
         );
     }
-    let values = json!([{"id": "values", "params": {"kind": "values"}}]);
-    fleet.post(&node, JOBS, values).await;
+    let values = json!([{"instance_id": "values", "params": {"kind": "values"}}]);
+    fleet.create(&node, values).await;
     let values = fleet.reaches(&node, "values", "complete").await;
     let expected = json!({
         "big": "9223372036854775808", "at": "1970-01-01T00:00:00.000Z", "map": {}, "null": null,
     });
     assert_eq!(values["output"], expected);
     let steps = fleet.get(&node, &format!("{JOBS}/values/steps")).await;
-    assert_eq!(steps["steps"][1]["name"], "a \"step\" with \u{2028} and ä");
+    assert_eq!(
+        steps["steps"][1]["name"],
+        "a \"step\" with \u{2028} and ä-1"
+    );
 
     // Parameters over 1 MiB are refused, and leave no run behind.
-    let large = json!([{"id": "large", "params": "x".repeat(1 << 20)}]);
-    let (_, made) = fleet.post(&node, JOBS, large).await;
-    assert_eq!(made["runs"][0]["created"], false, "{made}");
-    assert_eq!(made["runs"][0]["code"], "invalid", "{made}");
+    let large = json!({"instance_id": "large", "params": "x".repeat(1 << 20)});
+    let (status, refused) = fleet.post(&node, JOBS, large).await;
+    assert_eq!(
+        (status, &refused["code"]),
+        (400, &json!("body")),
+        "{refused}"
+    );
     let path = format!("{JOBS}/large");
     assert_eq!(
         fleet.ask(&node, Method::GET, &path, Value::Null).await.0,
@@ -531,25 +735,20 @@ async fn odd_names_and_values() {
     assert_eq!(status, 413);
 
     // Twelve steps of one name with a result of 1 MB each come in pages of about 4 MiB.
-    fleet
-        .post(
-            &node,
-            JOBS,
-            json!([{"id": "many", "params": {"kind": "steps"}}]),
-        )
-        .await;
+    let new = json!([{"instance_id": "many", "params": {"kind": "steps"}}]);
+    fleet.create(&node, new).await;
     fleet.reaches(&node, "many", "complete").await;
-    let (mut counts, mut pages, mut cursor) = (Vec::new(), 0, String::new());
+    let (mut names, mut pages, mut cursor) = (Vec::new(), 0, String::new());
     loop {
         let page = fleet
-            .get(&node, &format!("{JOBS}/many/steps?limit=1000{cursor}"))
+            .get(&node, &format!("{JOBS}/many/steps?per_page=1000{cursor}"))
             .await;
         assert!(page.to_string().len() < 6 << 20);
         let steps = page["steps"].as_array().unwrap();
-        counts.extend(
+        names.extend(
             steps
                 .iter()
-                .map(|step| (step["name"].clone(), step["count"].clone())),
+                .map(|step| step["name"].as_str().unwrap().to_owned()),
         );
         pages += 1;
         match page["cursor"].as_u64() {
@@ -557,30 +756,24 @@ async fn odd_names_and_values() {
             None => break,
         }
     }
-    let mut expected = vec![(json!("first"), json!(1))];
-    expected.extend((1..=12).map(|count| (json!("same name"), json!(count))));
-    assert_eq!(counts, expected);
+    let mut expected = vec!["first-1".to_owned()];
+    expected.extend((1..=12).map(|count| format!("same name-{count}")));
+    assert_eq!(names, expected);
     assert!((3..=5).contains(&pages), "{pages}");
 
     // A state that is there already is no error, and of two at a time one creates the run.
-    fleet
-        .post(
-            &node,
-            JOBS,
-            json!([{"id": "long", "params": {"kind": "long"}}]),
-        )
-        .await;
+    let new = json!([{"instance_id": "long", "params": {"kind": "long"}}]);
+    fleet.create(&node, new).await;
     fleet.reaches(&node, "long", "waiting").await;
     for _ in 0..2 {
-        let (status, paused) = fleet
-            .post(&node, &format!("{JOBS}/long/pause"), Value::Null)
-            .await;
+        let (status, paused) = fleet.change(&node, "long", "pause", Value::Null).await;
         assert_eq!((status, &paused["status"]), (200, &json!("paused")));
     }
-    let twice = || fleet.post(&node, JOBS, json!([{"id": "twice"}]));
+    let twice = || fleet.post(&node, JOBS, json!({"instance_id": "twice"}));
     let (one, two) = tokio::join!(twice(), twice());
-    let created = [one, two].map(|(_, made)| made["runs"][0]["created"] == true);
-    assert_ne!(created[0], created[1]);
+    let mut statuses = [one.0, two.0];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
 }
 
 /// After the sleep the replay counts its calls again, and a new step gets a number that one of
@@ -589,16 +782,15 @@ async fn odd_names_and_values() {
 async fn steps_of_two_branches_are_all_there() {
     let fleet = Fleet::deployed().await;
     let node = fleet.node("node").await;
-    let new = json!([{"id": "a", "params": {"kind": "parallel"}}]);
-    fleet.post(&node, JOBS, new).await;
+    let new = json!([{"instance_id": "a", "params": {"kind": "parallel"}}]);
+    fleet.create(&node, new).await;
     fleet.reaches(&node, "a", "complete").await;
-    let (mut names, mut ordinals, mut cursor) = (Vec::new(), Vec::new(), String::new());
+    let (mut names, mut cursor) = (Vec::new(), String::new());
     loop {
-        let path = format!("{JOBS}/a/steps?limit=2{cursor}");
+        let path = format!("{JOBS}/a/steps?per_page=2{cursor}");
         let page = fleet.get(&node, &path).await;
         for step in page["steps"].as_array().unwrap() {
             names.push(step["name"].as_str().unwrap().to_owned());
-            ordinals.push(step["ordinal"].as_u64().unwrap());
         }
         match page["cursor"].as_u64() {
             Some(next) => cursor = format!("&cursor={next}"),
@@ -606,8 +798,9 @@ async fn steps_of_two_branches_are_all_there() {
         }
     }
     let expected = ["first", "nap", "b0", "b1", "b2", "b3", "b4", "b5", "after"];
-    assert_eq!(names, expected);
-    assert_eq!(ordinals, (1..=9).collect::<Vec<_>>());
+    assert_eq!(names, expected.map(|name| format!("{name}-1")));
+    let run = fleet.get(&node, &format!("{JOBS}/a")).await;
+    assert_eq!(run["step_count"], 9);
 }
 
 /// Values that structured clone takes, and that have no JSON or too much of it.
@@ -615,18 +808,21 @@ async fn steps_of_two_branches_are_all_there() {
 async fn a_result_without_json_does_not_hide_the_rest() {
     let fleet = Fleet::deployed().await;
     let node = fleet.node("node").await;
-    let new = json!([{"id": "a", "params": {"kind": "hostile"}}]);
-    fleet.post(&node, JOBS, new).await;
+    let new = json!([{"instance_id": "a", "params": {"kind": "hostile"}}]);
+    fleet.create(&node, new).await;
     let run = fleet.reaches(&node, "a", "errored").await;
     assert_eq!(run["error"]["message"], "no \u{fffd}");
     let page = fleet.get(&node, &format!("{JOBS}/a/steps")).await;
     let steps = page["steps"].as_array().unwrap();
-    let step = |name: &str| steps.iter().find(|step| step["name"] == name).unwrap();
+    let step = |name: &str| {
+        let name = format!("{name}-1");
+        steps.iter().find(|step| step["name"] == name).unwrap()
+    };
     assert_eq!(steps.len(), 7);
     let half = json!({"k\u{fffd}": "ok \u{fffd}"});
     assert_eq!(step("half")["output"], half);
     for name in ["circle", "twice"] {
-        assert_eq!(step(name)["status"], "completed", "{name}");
+        assert_eq!(step(name)["success"], true, "{name}");
         assert_eq!(step(name)["output"], Value::Null, "{name}");
         assert!(step(name)["output_omitted"].is_string(), "{name}");
     }
@@ -634,7 +830,10 @@ async fn a_result_without_json_does_not_hide_the_rest() {
     assert_eq!(step("bytes")["output"], bytes);
     let large = step("large")["output"]["base64"].as_str().unwrap();
     assert_eq!(large.len(), ((1_usize << 20) - 100).div_ceil(3) * 4);
-    assert_eq!(step("wrong")["error"]["message"], "no \u{fffd}");
+    assert_eq!(
+        step("wrong")["attempts"][0]["error"]["message"],
+        "no \u{fffd}"
+    );
 }
 
 /// The bucket refuses the writes of runs at rest, and what was asked of them is not kept. No
@@ -650,12 +849,12 @@ async fn what_is_not_proven_is_not_told() {
     let runs = ["deleted", "ended", "resumed", "again"];
     for id in runs {
         let kind = if id == "again" { "quick" } else { "event" };
-        let new = json!([{"id": id, "params": {"kind": kind}}]);
-        assert_eq!(fleet.post(&node, JOBS, new).await.0, 200);
+        let new = json!([{"instance_id": id, "params": {"kind": kind}}]);
+        fleet.create(&node, new).await;
         if kind == "event" {
             fleet.reaches(&node, id, "waiting").await;
-            let path = format!("{JOBS}/{id}/pause");
-            assert_eq!(fleet.post(&node, &path, Value::Null).await.0, 200);
+            let paused = fleet.change(&node, id, "pause", Value::Null).await;
+            assert_eq!(paused.0, 200);
             fleet.reaches(&node, id, "paused").await;
         } else {
             fleet.reaches(&node, id, "complete").await;
@@ -671,14 +870,17 @@ async fn what_is_not_proven_is_not_told() {
             false => s3::Fault::None,
         }
     });
-    for (method, path) in [
-        (Method::DELETE, "deleted"),
-        (Method::POST, "ended/terminate"),
-        (Method::POST, "resumed/resume"),
-        (Method::POST, "again/restart"),
+    for (id, action) in [
+        ("deleted", "delete"),
+        ("ended", "terminate"),
+        ("resumed", "resume"),
+        ("again", "restart"),
     ] {
-        let path = format!("{JOBS}/{path}");
-        let (status, body) = fleet.ask(&node, method, &path, Value::Null).await;
+        let path = format!("{JOBS}/{id}");
+        let (status, body) = match action {
+            "delete" => fleet.ask(&node, Method::DELETE, &path, Value::Null).await,
+            action => fleet.change(&node, id, action, Value::Null).await,
+        };
         assert_eq!(
             (status, &body["state"]),
             (502, &json!("unknown")),
@@ -716,9 +918,9 @@ async fn a_node_that_dies_loses_no_run() {
     let mut first = fleet.node("node").await;
     let kind = |n: usize| ["busy", "event", "quick"][n % 3];
     let new: Vec<Value> = (0..12)
-        .map(|n| json!({"id": format!("r{n}"), "params": {"kind": kind(n)}}))
+        .map(|n| json!({"instance_id": format!("r{n}"), "params": {"kind": kind(n)}}))
         .collect();
-    assert_eq!(fleet.post(&first, JOBS, new.into()).await.0, 200);
+    fleet.create(&first, new.into()).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     first._process.kill().await.unwrap();
     let node = fleet.node("node").await;
@@ -751,7 +953,7 @@ async fn a_node_that_dies_loses_no_run() {
     let steps = steps["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 21);
     assert!(
-        steps.iter().all(|step| step["status"] == "completed"),
+        steps.iter().all(|step| step["success"] == true),
         "{steps:?}"
     );
 }
@@ -761,7 +963,9 @@ async fn a_node_that_dies_loses_no_run() {
 async fn runs_do_not_wait_for_their_list() {
     let fleet = Fleet::deployed().await;
     let node = fleet.node("node").await;
-    fleet.post(&node, JOBS, json!([{"id": "before"}])).await;
+    fleet
+        .create(&node, json!([{"instance_id": "before"}]))
+        .await;
     fleet.reaches(&node, "before", "complete").await;
     let (list, _) = celld::engine_api::workflow_cell("flows", "jobs", None);
     let list = format!("cells/{list}");
@@ -772,8 +976,10 @@ async fn runs_do_not_wait_for_their_list() {
         },
     );
     let began = Instant::now();
-    let new: Vec<Value> = (0..20).map(|n| json!({"id": format!("r{n}")})).collect();
-    assert_eq!(fleet.post(&node, JOBS, new.into()).await.0, 200);
+    let new: Vec<Value> = (0..20)
+        .map(|n| json!({"instance_id": format!("r{n}")}))
+        .collect();
+    fleet.create(&node, new.into()).await;
     for n in 0..20 {
         let path = format!("{JOBS}/r{n}");
         while fleet.get(&node, &path).await["status"] != "complete" {
@@ -792,16 +998,13 @@ async fn runs_do_not_wait_for_their_list() {
         fleet.ask(&node, Method::DELETE, &path, Value::Null).await.0,
         200
     );
-    let again = json!([{"id": "r4", "params": {"kind": "long"}}]);
-    assert_eq!(
-        fleet.post(&node, JOBS, again).await.1["runs"][0]["created"],
-        true
-    );
+    let again = json!([{"instance_id": "r4", "params": {"kind": "long"}}]);
+    fleet.create(&node, again).await;
     fleet.s3.behave();
     let deadline = Instant::now() + Duration::from_secs(200);
     loop {
         let page = fleet.get(&node, &format!("{JOBS}?status=complete")).await;
-        if page["runs"].as_array().unwrap().len() == 19 {
+        if page["instances"].as_array().unwrap().len() == 19 {
             break;
         }
         assert!(Instant::now() < deadline, "{page}");
@@ -811,7 +1014,7 @@ async fn runs_do_not_wait_for_their_list() {
     // The last alarm rings two minutes after the last silence.
     tokio::time::sleep(Duration::from_secs(120).saturating_sub(began.elapsed())).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let page = fleet.get(&node, &format!("{JOBS}?limit=1000")).await;
+    let page = fleet.get(&node, &format!("{JOBS}?per_page=100")).await;
     let found = ids(&page);
     // Of the two lives of the one, the list has the second.
     assert_eq!(found.len(), 20, "{page}");
@@ -837,10 +1040,7 @@ async fn a_thousand_runs_together() {
             calls.iter().filter(|call| call.is_class_a()).count(),
             of_list.filter(|call| call.is_class_a()).count(),
         );
-        let page = fleet
-            .get(&node, &format!("{JOBS}?status=complete&limit=1000"))
-            .await;
-        if page["runs"].as_array().unwrap().len() == 1000 {
+        if fleet.all(&node, "&status=complete").await.len() == 1000 {
             break;
         }
         assert!(began.elapsed() < Duration::from_secs(300));
@@ -851,6 +1051,6 @@ async fn a_thousand_runs_together() {
         began.elapsed()
     );
     let began = Instant::now();
-    fleet.get(&node, &format!("{JOBS}?limit=100")).await;
+    fleet.get(&node, &format!("{JOBS}?per_page=100")).await;
     eprintln!("a page of 100 in {:?}", began.elapsed());
 }

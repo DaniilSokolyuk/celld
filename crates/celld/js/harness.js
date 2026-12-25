@@ -8581,7 +8581,7 @@ const __WF_VALUE_CAP = 1 << 20;
 const __WF_NAME_RE = /^[a-zA-Z0-9_][a-zA-Z0-9-_]*$/;
 // What went wrong for a caller from outside, by its error. The application sees the text only.
 const __wfCodes = new WeakMap();
-const __wfError = (message, code = "invalid", status = undefined) => {
+const __wfError = (message, code = "body", status = undefined) => {
   const error = new Error("WORKFLOW_ERROR: " + message);
   __wfCodes.set(error, { code, status });
   return error;
@@ -9165,10 +9165,26 @@ const __wfMakeStep = (driver) => {
         attempt,
         config: { retries: contextRetries, timeout },
       };
+      // The attempts before, and the one that a node or a limit has ended, if there is one.
+      const attempts = (record?.attempts ?? []).slice(1 - __WF_ATTEMPTS_KEPT);
+      let current = attempts.at(-1)?.endedMs === undefined ? attempts.pop() : undefined;
+      const ended = (error) => [...attempts, {
+        startedMs: current?.startedMs ?? startedMs,
+        endedMs: Date.now(),
+        ...(error === undefined ? {} : { error: __wfErrorShown(__wfErrorRecord(error), 1024) }),
+      }];
+      const shownConfig = {
+        retries: {
+          ...contextRetries,
+          delay: typeof retries.delay === "function" ? "[dynamic]" : retries.delay,
+        },
+        timeout,
+      };
       try {
         if (record?.status === "running" && driver.lastRun !== undefined) {
           throw driver.lastRun;
         }
+        current = { startedMs: Date.now() };
         // Persist the history entry before the callback starts. A concurrent
         // selected restart can therefore name an in-flight occurrence, and
         // its new generation fences the callback's eventual old-ledger write.
@@ -9178,6 +9194,8 @@ const __wfMakeStep = (driver) => {
           attempt: attempt - 1,
           ordinal: historyOrdinal,
           startedMs,
+          attempts: [...attempts, current],
+          config: shownConfig,
         };
         if (record === undefined) await begin(key, running);
         else await storage.put(key, running);
@@ -9196,6 +9214,8 @@ const __wfMakeStep = (driver) => {
           value,
           ordinal: historyOrdinal,
           attempt,
+          attempts: ended(),
+          config: shownConfig,
           startedMs,
           endedMs: Date.now(),
         });
@@ -9215,6 +9235,8 @@ const __wfMakeStep = (driver) => {
             error: __wfErrorRecord(error),
             ordinal: historyOrdinal,
             attempt,
+            attempts: ended(error),
+            config: shownConfig,
             startedMs,
             endedMs: Date.now(),
           });
@@ -9245,6 +9267,8 @@ const __wfMakeStep = (driver) => {
           kind: "do",
           status: "retrying",
           attempt,
+          attempts: ended(error),
+          config: shownConfig,
           nextAt,
           ordinal: historyOrdinal,
           startedMs,
@@ -9369,6 +9393,7 @@ const __wfMakeStep = (driver) => {
           await storage.put(key, {
             kind: "event",
             status: "failed",
+            type: record.type,
             error: __wfErrorRecord(error),
             ordinal: record.ordinal,
             startedMs: record.startedMs,
@@ -9445,6 +9470,19 @@ const __WF_LATE_MS = 86400000;
 // Outside "__wf.", which goes with the run. `rows` are of this id, one for each life of it.
 // `runAt` is when the run itself wants to wake, `at` when the rows are told again.
 const __WF_OWED = "__wfowed";
+// As many attempts of a step are kept, the last ones, because all are in one record.
+const __WF_ATTEMPTS_KEPT = 100;
+const __wfDate = (ms) => typeof ms === "number" ? new Date(ms).toISOString() : null;
+const __wfTime = (text, what) => {
+  if (text === undefined) return undefined;
+  const ms = Date.parse(text);
+  if (Number.isNaN(ms)) throw __wfError(`${what} is no time as 2026-01-01T00:00:00Z`);
+  return ms;
+};
+const __wfErrorShown = (error, room = 65536) => error === undefined ? null
+  : { name: error.name.slice(0, 256), message: error.message.slice(0, room) };
+const __wfSuccess = (status) => status === "complete" || status === "completed" ? true
+  : __wfTerminal(status) || status === "failed" ? false : null;
 class __WfList {
   constructor(storage) {
     this._storage = storage;
@@ -9455,12 +9493,13 @@ class __WfList {
   }
   // Each row of a run has a higher `seq` than the one before it, or it is late. Gives the
   // one that is there.
-  tell({ id, createdMs, seq, status, modifiedMs, expiresMs = null }) {
+  tell({ id, createdMs, seq, status, modifiedMs, startedMs = null, expiresMs = null }) {
     return this._storage.transactionSync(() => {
       if (this._began === undefined) {
         this._sql.exec(`CREATE TABLE runs (
           created_ms INTEGER NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
-          status TEXT NOT NULL, modified_ms INTEGER NOT NULL, expires_ms INTEGER,
+          status TEXT NOT NULL, modified_ms INTEGER NOT NULL, started_ms INTEGER,
+          expires_ms INTEGER,
           PRIMARY KEY (created_ms, id)) WITHOUT ROWID`);
         this._sql.exec("CREATE INDEX runs_status ON runs (status, created_ms, id)");
         this._sql.exec(
@@ -9471,8 +9510,8 @@ class __WfList {
         "SELECT seq FROM runs WHERE created_ms = ? AND id = ?", createdMs, id).toArray();
       if (row !== undefined && row.seq >= seq) return row.seq;
       this._sql.exec(
-        "INSERT OR REPLACE INTO runs VALUES (?, ?, ?, ?, ?, ?)",
-        createdMs, id, seq, status, modifiedMs, expiresMs);
+        "INSERT OR REPLACE INTO runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+        createdMs, id, seq, status, modifiedMs, startedMs, expiresMs);
       this._sql.exec(
         `DELETE FROM runs WHERE (created_ms, id) IN (
           SELECT created_ms, id FROM runs WHERE expires_ms <= ? LIMIT 100)`,
@@ -9480,31 +9519,44 @@ class __WfList {
       return undefined;
     });
   }
-  // Newest first. The cursor is the last row of the page before. What has expired is
-  // hidden, because it leaves only with the next row that comes.
-  page({ limit, status, from, to, cursor }) {
+  // Newest first, if not asked otherwise. The cursor is the last row of the page before.
+  // What has expired is hidden, because it leaves only with the next row that comes.
+  page({ per_page: limit, status, date_start, date_end, cursor, direction = "desc" }) {
+    const from = __wfTime(date_start, "date_start");
+    const to = __wfTime(date_end, "date_end");
+    if (from > to) throw __wfError("date_start must not be after date_end");
     const list = this._began;
-    if (list === undefined) return { runs: [], cursor: null, complete_since_ms: null };
+    if (list === undefined) return { instances: [], cursor: null, complete_since: null };
     const where = ["(expires_ms IS NULL OR expires_ms > ?)"];
     const values = [Date.now()];
     const only = (condition, ...added) => {
       where.push(condition);
       values.push(...added);
     };
+    const [after, order] = direction === "asc" ? [">", "ASC"] : ["<", "DESC"];
     if (status !== undefined) only("status = ?", status);
     if (from !== undefined) only("created_ms >= ?", from);
     if (to !== undefined) only("created_ms <= ?", to);
-    if (cursor !== undefined) only("(created_ms, id) < (?, ?)", cursor[0], cursor[1]);
-    const runs = this._sql.exec(
-      `SELECT id, status, created_ms, modified_ms FROM runs WHERE ${where.join(" AND ")}
-        ORDER BY created_ms DESC, id DESC LIMIT ?`, ...values, limit + 1).toArray();
-    const more = runs.length > limit;
-    if (more) runs.pop();
-    const last = runs[runs.length - 1];
+    if (cursor !== undefined) only(`(created_ms, id) ${after} (?, ?)`, cursor[0], cursor[1]);
+    const rows = this._sql.exec(
+      `SELECT id, status, created_ms, modified_ms, started_ms FROM runs
+        WHERE ${where.join(" AND ")} ORDER BY created_ms ${order}, id ${order} LIMIT ?`,
+      ...values, limit + 1).toArray();
+    const more = rows.length > limit;
+    if (more) rows.pop();
+    const last = rows[rows.length - 1];
     return {
-      runs,
+      instances: rows.map((row) => ({
+        id: row.id,
+        status: row.status,
+        created_on: __wfDate(row.created_ms),
+        modified_on: __wfDate(row.modified_ms),
+        started_on: __wfDate(row.started_ms),
+        // The last change of a run that has ended is its end.
+        ended_on: __wfTerminal(row.status) ? __wfDate(row.modified_ms) : null,
+      })),
       cursor: more ? [last.created_ms, last.id] : null,
-      complete_since_ms: list.sinceMs,
+      complete_since: __wfDate(list.sinceMs),
     };
   }
 }
@@ -9538,18 +9590,21 @@ const __wfText = (answer) => {
   return text.replace(/\\(ud[89a-f][0-9a-f]{2}|[^])/g, (escape, what) =>
     what.length > 1 ? "\ufffd" : escape);
 };
-// The text of `answer` with a result. One that has no JSON does not hide the rest.
-const __wfTextWith = ({ error, ...answer }, output) => {
-  if (error !== undefined) {
-    const { name, message } = error;
-    answer.error = { name: name.slice(0, 256), message: message.slice(0, 65536) };
+// The text of `answer` with `values` of the application. One without JSON is null, and
+// `<name>_omitted` says why, so that it does not hide the rest.
+const __wfTextWith = (answer, values) => {
+  let text = __wfText(answer).slice(0, -1);
+  for (const [name, value] of Object.entries(values)) {
+    let json;
+    try {
+      json = __wfText(value) ?? "null";
+    } catch (failure) {
+      const why = String(failure?.message ?? failure).split("\n")[0];
+      json = `null,"${name}_omitted":${__wfText(why)}`;
+    }
+    text += `,"${name}":${json}`;
   }
-  try {
-    return __wfText({ ...answer, output });
-  } catch (failure) {
-    const why = String(failure?.message ?? failure).split("\n")[0];
-    return __wfText({ ...answer, output: null, output_omitted: why });
-  }
+  return text + "}";
 };
 
 const __WorkflowCell = (() => {
@@ -9685,8 +9740,10 @@ const __WorkflowCell = (() => {
     const modifiedMs = Date.now();
     const expiresMs = status === "deleted" ? modifiedMs
       : __wfTerminal(status) ? modifiedMs + __wfRetentionMs(meta, status) : undefined;
-    const { instanceId: id, createdMs } = meta;
-    return { meta, status, row: { id, createdMs, status, modifiedMs, expiresMs } };
+    const { instanceId: id, createdMs, startedMs } = meta;
+    return {
+      meta, status, row: { id, createdMs, status, modifiedMs, startedMs, expiresMs },
+    };
   }
   // Tell the list what the status becomes, `next(meta)`, and then `commit`. The commit
   // calls `note(meta, transaction)` on the metadata that it stores, after its alarm.
@@ -9725,6 +9782,7 @@ const __WorkflowCell = (() => {
           return;
         }
         owes = true;
+        row.startedMs = current.startedMs;
         current.listed = undefined;
         const { workflowName } = meta;
         transaction.owe({ ...row, workflowName }, deletes ? Date.now() : undefined);
@@ -9749,10 +9807,10 @@ const __WorkflowCell = (() => {
     if (meta.status !== "paused" && !__wfTerminal(meta.status)) return;
     const { storage } = this._state;
     if (storage.kv.get(__WF_OWED) !== undefined) return;
-    const { instanceId: id, workflowName, createdMs, status, expiresMs } = meta;
+    const { instanceId: id, workflowName, createdMs, startedMs, status, expiresMs } = meta;
     const modifiedMs = meta.endedMs ?? meta.pausedMs ?? Date.now();
     transactionSync(storage, (transaction) => transaction.owe(
-      { id, workflowName, createdMs, status, modifiedMs, expiresMs }, Date.now()));
+      { id, workflowName, createdMs, startedMs, status, modifiedMs, expiresMs }, Date.now()));
   }
   // Bring the rows that are owed, if their time has come. Gives whether the run is due.
   async _payOwed() {
@@ -9803,6 +9861,7 @@ const __WorkflowCell = (() => {
     retention,
     locationHint,
     skipExisting = false,
+    trigger = "binding",
   }) {
     const storage = this._state.storage;
     if (params !== undefined) __wfCheckValue(params, "the workflow params");
@@ -9816,7 +9875,7 @@ const __WorkflowCell = (() => {
         throw __wfError(
           `instance ${JSON.stringify(instanceId)} already exists with status ` +
             JSON.stringify(meta.status),
-          "exists",
+          "instance.already_exists",
         );
       }
       const generation = crypto.randomUUID();
@@ -9826,6 +9885,7 @@ const __WorkflowCell = (() => {
         params,
         retention,
         ...(locationHint === undefined ? {} : { locationHint }),
+        trigger,
         generation,
         createdMs: Date.now(),
         status: "queued",
@@ -9846,7 +9906,7 @@ const __WorkflowCell = (() => {
       if (current === undefined) return undefined;
       return expireTerminal(transaction, current, Date.now()) ? undefined : current;
     });
-    if (meta === undefined) throw __wfError("instance does not exist", "no_such_run");
+    if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
     return meta;
   }
   async __wfStatus() {
@@ -9859,94 +9919,134 @@ const __WorkflowCell = (() => {
     if (meta.output !== undefined) status.output = meta.output;
     return status;
   }
-  // One run, or the list, for a caller that is not the application. It gives a code for
-  // what it refuses, because an error keeps only its text on the way out.
+  // One run, or the list, for a caller that is not the application, with the names that the
+  // REST API of Cloudflare has. It gives a code for what it refuses, because an error keeps
+  // only its text on the way out.
   async __wfOutside(action, options) {
     try {
       let run;
       switch (action) {
         case "page": return new __WfList(this._state.storage).page(options);
         case "steps": return this._steps(options);
+        case "status": return this._describe();
+        // No run of a batch begins when the options of one are wrong.
+        case "check":
+          for (const run of options) __wfCreateOptions(run, "create()", false);
+          return {};
         case "create": {
           const checked = __wfCreateOptions(options, "create()");
-          const { created } = await this.__wfCreate({
-            workflowName: options.workflowName, instanceId: checked.id,
-            params: checked.params, retention: checked.retention, skipExisting: true,
+          await this.__wfCreate({
+            ...checked, instanceId: checked.id, params: checked.params ?? {},
+            workflowName: options.workflowName, trigger: "api",
           });
-          return { id: checked.id, created, ...(created ? {} : { code: "exists" }) };
+          return { id: checked.id, status: "queued" };
         }
         case "delete": return await this.__wfDelete();
         // After a delete, so that its caller does not see the run in the list any more.
         case "told":
           if (this._state.storage.kv.get("__wf.meta") === undefined) await this._payOwed();
           return {};
-        case "status": run = this._current(); break;
-        case "pause":
-          // The binding says nothing of a run that has ended, as on Cloudflare.
-          run = await this._pause();
-          if (__wfTerminal(run.status)) {
-            throw __wfError(
-              `cannot pause an instance with status ${JSON.stringify(run.status)}`,
-              "wrong_state", run.status);
-          }
-          break;
+        case "pause": run = await this._pause(); break;
         case "resume": run = await this._resume(); break;
-        case "terminate": run = await this._terminate(); break;
+        case "terminate":
+          if (options?.rollback) throw __wfNoRollback();
+          run = await this._terminate();
+          break;
         case "restart": run = await this._restart(options); break;
-        case "event": run = await this._sendEvent(options); break;
+        case "event":
+          run = await this._sendEvent(options);
+          return { instanceId: run.instanceId, timestamp: __wfDate(Date.now()) };
         default: throw __wfError(`there is no action ${action}`);
       }
-      const { instanceId: id, status, createdMs, endedMs } = run;
-      const answer = { id, status, created_ms: createdMs, ended_ms: endedMs };
-      if (action !== "status") return answer;
-      this._putListRight(run);
-      return __wfTextWith({ ...answer, error: run.error }, run.output);
+      return { status: run.status, timestamp: __wfDate(Date.now()) };
     } catch (error) {
       const refused = __wfCodes.get(error);
       if (refused === undefined) throw error;
       return { ...refused, error: error.message.replace("WORKFLOW_ERROR: ", "") };
     }
   }
-  // The steps of the run in the order in which they began. A page ends with `limit` steps
-  // or before 4 MiB of JSON, but has one step at least; the cursor is the last one in it.
-  _steps({ limit, cursor = 0 }) {
+  _describe() {
+    const { kv } = this._state.storage;
+    const run = this._current();
+    this._putListRight(run);
+    // The steps are numbered from one on.
+    const prefix = __wfLedgerPrefix(run.generation) + "order.";
+    const [last] = kv.list({ prefix, reverse: true, limit: 1 });
+    return __wfTextWith({
+      id: run.instanceId,
+      status: run.status,
+      queued: __wfDate(run.createdMs),
+      start: __wfDate(run.startedMs),
+      end: __wfDate(run.endedMs),
+      success: __wfSuccess(run.status),
+      error: __wfErrorShown(run.error),
+      rollback: null,
+      trigger: { source: run.trigger ?? "unknown" },
+      step_count: last === undefined ? 0 : __wfOrderOf(last[0]),
+    }, { params: run.params, output: run.output });
+  }
+  // The steps of the run in the order in which they began, or the other way round. A page
+  // ends with `per_page` steps or before 4 MiB of JSON, but has one step at least; the
+  // cursor is the last one in it.
+  _steps({ per_page: limit, cursor, order = "asc" }) {
     const { kv } = this._state.storage;
     const meta = this._current();
     const ledger = __wfLedgerPrefix(meta.generation);
-    const order = [...kv.list({
-      prefix: ledger + "order.", startAfter: __wfOrderKey(ledger, cursor), limit: limit + 1,
+    const last = cursor === undefined ? undefined : __wfOrderKey(ledger, cursor);
+    const orders = [...kv.list({
+      prefix: ledger + "order.",
+      limit: limit + 1,
+      ...(order === "desc" ? { reverse: true, end: last } : { startAfter: last }),
     })];
     const steps = [];
     let bytes = 0;
-    let last = null;
+    let next = null;
     const page = (cursor) =>
       `{"steps":[${steps.join()}],"cursor":${cursor},"complete":${meta.ordered === true}}`;
-    for (const [orderKey, key] of order) {
-      if (steps.length === limit) return page(last);
-      const record = kv.get(key);
-      const suffix = key.slice((ledger + "step.").length);
-      const dot = suffix.indexOf(".");
-      const ordinal = __wfOrderOf(orderKey);
-      const step = __wfTextWith({
-        ordinal,
-        name: suffix.slice(dot + 1),
-        count: Number(suffix.slice(0, dot)),
-        type: record.kind === "event" ? "waitForEvent" : record.kind,
-        status: record.status,
-        // The attempt that runs is not in the record yet.
-        attempts: record.kind !== "do" || record.attempt === undefined ? undefined
-          : record.status === "running" ? record.attempt + 1 : record.attempt,
-        started_ms: record.startedMs,
-        ended_ms: record.endedMs,
-        next_ms: record.nextAt ?? record.deadline,
-        error: record.error,
-      }, record.value);
+    for (const [orderKey, key] of orders) {
+      if (steps.length === limit) return page(next);
+      const step = this._step(key.slice((ledger + "step.").length), kv.get(key));
       bytes += step.length;
-      if (steps.length > 0 && bytes > __WF_PAGE_BYTES) return page(last);
+      if (steps.length > 0 && bytes > __WF_PAGE_BYTES) return page(next);
       steps.push(step);
-      last = ordinal;
+      next = __wfOrderOf(orderKey);
     }
     return page(null);
+  }
+  // `suffix` is `<count>.<name>`; the name in the answer has the count behind it.
+  _step(suffix, record) {
+    const dot = suffix.indexOf(".");
+    const { kind, status, error } = record;
+    const step = {
+      name: `${suffix.slice(dot + 1)}-${suffix.slice(0, dot)}`,
+      type: kind === "do" ? "step" : kind === "event" ? "waitForEvent" : kind,
+      start: __wfDate(record.startedMs),
+      end: __wfDate(record.endedMs),
+    };
+    if (kind === "do") {
+      // The records of an older celld have the last error only.
+      const attempts = (record.attempts ?? []).map((attempt) => ({
+        start: __wfDate(attempt.startedMs),
+        end: __wfDate(attempt.endedMs),
+        success: attempt.endedMs === undefined ? null : attempt.error === undefined,
+        error: attempt.error ?? null,
+      }));
+      if (status === "failed" && attempts.length > 0) {
+        attempts.at(-1).error = __wfErrorShown(error);
+      }
+      return __wfTextWith(
+        { ...step, success: __wfSuccess(status), config: record.config ?? null, attempts },
+        { output: record.value });
+    }
+    step.finished = record.endedMs !== undefined;
+    step.error = __wfErrorShown(error);
+    if (kind === "sleep") {
+      // When it will end, as long as it sleeps.
+      step.end ??= __wfDate(record.deadline);
+      return __wfText(step);
+    }
+    return __wfTextWith(
+      { ...step, event_type: record.type ?? record.value?.type }, { output: record.value });
   }
   async __wfDelete() {
     const storage = this._state.storage;
@@ -9961,7 +10061,7 @@ const __WorkflowCell = (() => {
       }));
     // Throw after the transaction commits. An expiry discovered here must
     // keep its cleanup even though delete() reports that the instance is gone.
-    if (!deleted) throw __wfError("instance does not exist", "no_such_run");
+    if (!deleted) throw __wfError("instance does not exist", "instance.not_found");
     // A callback can still be awaiting application I/O when deletion lands.
     // Reset the object after the deletion commit so that callback cannot
     // recreate an old-generation ledger entry after delete() reports success.
@@ -9979,7 +10079,7 @@ const __WorkflowCell = (() => {
       return meta.status === "running" ? "waitingForPause" : "paused";
     }, (note) => transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist", "no_such_run");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
       if (__wfTerminal(meta.status) || meta.status === "paused" ||
           meta.status === "waitingForPause") return meta;
       if (meta.status === "running") {
@@ -10005,7 +10105,7 @@ const __WorkflowCell = (() => {
       : meta.status === "paused" ? "queued" : undefined,
     (note) => transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist", "no_such_run");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
       if (meta.status === "waitingForPause") {
         meta.status = "running";
         transaction.setAlarm(Date.now());
@@ -10016,7 +10116,7 @@ const __WorkflowCell = (() => {
       if (meta.status !== "paused") {
         throw __wfError(
           `cannot resume an instance with status ${JSON.stringify(meta.status)}`,
-          "wrong_state", meta.status,
+          "instance.cannot_resume", meta.status,
         );
       }
       const offset = Math.max(0, Date.now() - (meta.pausedMs ?? Date.now()));
@@ -10072,13 +10172,14 @@ const __WorkflowCell = (() => {
           throw __wfError(
             `restart() could not find ${checked.from.type} step ` +
               `${JSON.stringify(checked.from.name)} occurrence ${checked.from.count}`,
+            "instance.cannot_restart",
           );
         }
       }
       return "queued";
     }, (note) => transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist", "no_such_run");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
       const oldPrefix = __wfLedgerPrefix(meta.generation);
       const generation = crypto.randomUUID();
       const newPrefix = __wfLedgerPrefix(generation);
@@ -10105,6 +10206,7 @@ const __WorkflowCell = (() => {
       meta.ordered = true;
       meta.status = "queued";
       delete meta.pausedMs;
+      delete meta.startedMs;
       delete meta.endedMs;
       delete meta.expiresMs;
       delete meta.output;
@@ -10123,11 +10225,11 @@ const __WorkflowCell = (() => {
     return await this._act((meta) => __wfTerminal(meta.status) ? undefined : "terminated",
     (note) => transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist", "no_such_run");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
       if (__wfTerminal(meta.status)) {
         throw __wfError(
           `cannot terminate an instance with status ${JSON.stringify(meta.status)}`,
-          "wrong_state", meta.status,
+          "instance.cannot_terminate", meta.status,
         );
       }
       meta.status = "terminated";
@@ -10149,11 +10251,11 @@ const __WorkflowCell = (() => {
     const { type, payload } = __wfEventOptions(options);
     return transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist", "no_such_run");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
       if (__wfTerminal(meta.status)) {
         throw __wfError(
           `cannot send an event to an instance with status ${JSON.stringify(meta.status)}`,
-          "wrong_state", meta.status,
+          "instance.cannot_send_event", meta.status,
         );
       }
       const sequenceKey = __wfLedgerPrefix(meta.generation) + "eventSeq";
@@ -10391,6 +10493,7 @@ const __WorkflowCell = (() => {
       meta.status !== "running" &&
       !(await settle((current) => {
         current.status = "running";
+        current.startedMs ??= Date.now();
         // The list can hear "running" from now on, and no commit will say so.
         delete current.listed;
       }))
@@ -10541,6 +10644,10 @@ __celld.__pythonHost = {
   condemnIsolate: (reason) => __isolate_condemn(String(reason)),
 };
 
+const __wfNoRollback = () => __wfError(
+  "terminate({rollback: true}) is not implemented in celld; step " +
+    "rollbackOptions are not implemented, so no handler could run",
+);
 const __wfValidInstanceId = (id) =>
   typeof id === "string" && id.length >= 1 && id.length <= 100 &&
   __WF_NAME_RE.test(id);
@@ -10585,10 +10692,7 @@ class WorkflowInstance {
   }
   async terminate(options) {
     if (options && options.rollback) {
-      throw __wfError(
-        "terminate({rollback: true}) is not implemented in celld; step " +
-          "rollbackOptions are not implemented, so no handler could run",
-      );
+      throw __wfNoRollback();
     }
     await this._stub.__wfTerminate();
   }

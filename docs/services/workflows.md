@@ -81,8 +81,10 @@ resident-cell cap bound it.
   unavailable.
 - A `workflows` entry cannot carry `schedules`, `limits`, or a `script_name`
   that names another script.
-- The Workflows REST API and the `wrangler workflows` commands are
-  unavailable. Drive an instance through the binding.
+- The `wrangler workflows` commands are unavailable, because they need the API of an
+  account. The internal listener has [its requests for
+  instances](../data-api.md#workflows), with the differences
+  [here](../cloudflare-compat.md#workflows).
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page lists
 the runtime APIs and the unsupported services.
