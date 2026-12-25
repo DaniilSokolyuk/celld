@@ -28,7 +28,7 @@ import { DurableObject } from "cloudflare:workers";
 const child = `import { DurableObject } from "cloudflare:workers";
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 let id, calls = 0;
-const look = () => ({ isolate: id ??= crypto.randomUUID(), calls: ++calls });
+const look = () => ({ isolate: id ??= crypto.randomUUID(), calls: ++calls, mark: "MARK" });
 export class Child extends DurableObject {
   sql = this.ctx.storage.sql;
   constructor(ctx, env) {
@@ -62,11 +62,11 @@ export default { async fetch(request, env, ctx) {
 } };`;
 
 let asked = 0, held;
-const code = (bytes = 0) => {
+const code = (bytes = 0, mark = "") => {
   asked++;
   return {
     compatibilityDate: "2026-01-01", mainModule: "child.js",
-    modules: { "child.js": child + "//" + "x".repeat(bytes) },
+    modules: { "child.js": child.replace("MARK", mark) + "//" + "x".repeat(bytes) },
   };
 };
 const kept = new Map();
@@ -83,6 +83,12 @@ export class Room extends DurableObject {
     return this.ctx.facets.get("child", start);
   }
   async add(name) { return await this.child(name).add(); }
+  async facet(name, worker, abort) {
+    if (abort) this.ctx.facets.abort(name, new Error("new code"));
+    const load = () => this.env.LOADER.get(worker, () => code(0, worker));
+    const start = () => ({ class: load().getDurableObjectClass("Child") });
+    return await this.ctx.facets.get(name, start).add();
+  }
   fetch(request) { return this.child(new URL(request.url).pathname.split("/")[3]).fetch(request); }
 }
 
@@ -119,6 +125,10 @@ export default { async fetch(request, env, ctx) {
     return Response.json(errors);
   }
   const room = env.ROOM.getByName(kind);
+  if (what === "facet") {
+    const worker = url.searchParams.get("worker");
+    return Response.json(await room.facet(name, worker, url.searchParams.has("abort")));
+  }
   if (what === "room") return Response.json(await room.add(name));
   if (what === "socket") return room.fetch(request);
   return new Response("what?", { status: 404 });
@@ -251,6 +261,49 @@ async fn a_facet_goes_on_after_its_worker_was_unloaded() {
         ask(&dev, "/room/one/app").await["isolate"],
         again["isolate"]
     );
+}
+
+/// Each facet has a Worker of its own: many in one object, and one in each of many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facets_of_more_workers_than_places() {
+    let dev = start(Some("5")).await;
+    for rows in 1..=2 {
+        for n in 0..12 {
+            for path in [format!("/facet/one/f{n}"), format!("/facet/o{n}/only")] {
+                let answer = ask(&dev, &format!("{path}?worker=w{n}")).await;
+                assert_eq!(answer["rows"], rows, "{path}: {answer}");
+                assert_eq!(answer["mark"], format!("w{n}"), "{path}");
+            }
+        }
+    }
+    assert_eq!(places(&dev).await, json!({ "loaded": 4, "limit": 5 }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_facet_gets_new_code_after_an_abort() {
+    let dev = start(Some("3")).await;
+    let unload = || async {
+        for other in ["x", "y"] {
+            assert!(ask(&dev, &format!("/get/look/{other}")).await["calls"].is_u64());
+        }
+    };
+    let ask_for = |path: &'static str, mark: &'static str, rows: u64| {
+        let dev = &dev;
+        async move {
+            let answer = ask(dev, path).await;
+            assert_eq!(answer["mark"], mark, "{path}: {answer}");
+            assert_eq!(answer["rows"], rows, "{path}: {answer}");
+        }
+    };
+    ask_for("/facet/one/f?worker=old", "old", 1).await;
+    // A facet that runs keeps its class, also when its Worker was unloaded meanwhile.
+    ask_for("/facet/one/f?worker=new", "old", 2).await;
+    unload().await;
+    ask_for("/facet/one/f?worker=new", "old", 3).await;
+    ask_for("/facet/one/f?worker=new&abort", "new", 4).await;
+    // The abort of a facet whose Worker is not loaded has nothing to close.
+    unload().await;
+    ask_for("/facet/one/f?worker=last&abort", "last", 5).await;
 }
 
 /// Calls come for Workers in the moment in which they leave.
