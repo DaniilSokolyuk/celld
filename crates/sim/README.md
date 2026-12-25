@@ -49,6 +49,12 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
   with fleet durability: the replacement claims nothing, and a peer can already
   own the cell.
 
+- `dead-call-in-place`, only watched: code of a stopped instance goes on, and when the cell
+  starts again at the same epoch, the core cannot tell its calls from those of the new one.
+- `evictions-held-by-a-turn`, only watched: a stop that waits for a long turn of its
+  isolate holds a place for evictions, and idle cells of other isolates stay in memory
+  (`crates/celld/tests/stop_beside_a_long_turn.rs`).
+
 ## What it cannot see
 
 The code between the core and the outside: real SQLite and LTX files, HTTP,

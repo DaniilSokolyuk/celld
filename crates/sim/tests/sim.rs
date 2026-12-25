@@ -507,6 +507,10 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::IdleClockAhead => &["slept-early"],
         Mutation::SleepClosesSockets => &["socket-forgotten"],
         Mutation::DrainWindowOver => &["cut-in-window"],
+        Mutation::BackgroundUnreported => &["work-cut-by-sleep"],
+        Mutation::DeadCallWithoutEpoch => &["dead-call"],
+        Mutation::MailboxLost => &["request-lost"],
+        Mutation::StopGivesUp => &["request-lost"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -743,14 +747,33 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::RequestLostInEviction
         | Mutation::KeepWakeEntries
         | Mutation::SleepClosesSockets => sleeping(),
-        // Only work that lasts is still there when the handoff begins.
+        // Only a handler that lasts is still there when the handoff begins.
         Mutation::DrainWindowOver => SimConfig {
-            long_tasks: 0.5,
-            max_task_ms: 10_000,
+            long_handlers: 0.5,
+            max_handler_ms: 10_000,
             operator: Operator {
                 drains: 4.0,
                 ..Operator::default()
             },
+            ..sleeping()
+        },
+        Mutation::BackgroundUnreported | Mutation::DeadCallWithoutEpoch => SimConfig {
+            long_tasks: 0.3,
+            max_task_ms: 15_000,
+            // Its instance ends before the work.
+            pending_hold_ms: match mutation {
+                Mutation::DeadCallWithoutEpoch => 2_000,
+                _ => 900_000,
+            },
+            ..sleeping()
+        },
+        Mutation::MailboxLost => SimConfig {
+            stalls: 20.0,
+            max_stall_ms: 2_000,
+            ..sleeping()
+        },
+        Mutation::StopGivesUp => SimConfig {
+            failing_stops: 0.8,
             ..sleeping()
         },
         // Without the known failure, which is about alarms.
@@ -926,6 +949,12 @@ fn sleep_runs(
                     .extend(awake.map(|hit| format!("seed {seed}: {}", hit.detail)));
                 all.1.sleep.add(&outcome.stats.sleep);
                 all.1.long_tasks += outcome.stats.long_tasks;
+                all.1.dead_calls += outcome.stats.dead_calls;
+                all.1.long_turns += outcome.stats.long_turns;
+                all.1.stops_behind_a_turn += outcome.stats.stops_behind_a_turn;
+                all.1.mailbox_waits += outcome.stats.mailbox_waits;
+                let pause = &mut all.1.longest_stop_pause_ms;
+                *pause = (*pause).max(outcome.stats.longest_stop_pause_ms);
                 all.1.alarms_fired += outcome.stats.alarms_fired;
                 all.1.answered += outcome.stats.answered;
             });
@@ -954,6 +983,19 @@ fn objects_that_sleep_after_seconds_lose_nothing() {
     assert!(back.deaths > 50, "{sleep:?}");
     assert!(stats.long_tasks > 3_000, "{}", stats.long_tasks);
     assert!(stats.alarms_fired > 2_000, "{}", stats.alarms_fired);
+    assert!(stats.dead_calls > 300, "{}", stats.dead_calls);
+    assert!(stats.long_turns > 300, "{}", stats.long_turns);
+    assert!(
+        stats.stops_behind_a_turn > 30,
+        "{}",
+        stats.stops_behind_a_turn
+    );
+    assert!(stats.mailbox_waits > 5_000, "{}", stats.mailbox_waits);
+    let pause = stats.longest_stop_pause_ms;
+    assert!(
+        pause >= 5_000,
+        "the pause of a stop grew to {pause} ms only"
+    );
 }
 
 /// Ten seconds and every other setting as it is by default, with an alarm that keeps
@@ -982,4 +1024,24 @@ fn objects_that_sleep_after_ten_seconds_lose_nothing() {
         assert!(sleep.wakes_past_idle > 20, "{alarm_resident_ms}: {sleep:?}");
         assert!(stats.alarms_fired > 100, "{alarm_resident_ms}: {stats:?}");
     }
+}
+
+/// A known defect: a stop holds one of the places for evictions while it waits for a long
+/// turn of its isolate, and the idle cells of the others stay in memory. When it is fixed,
+/// `evictions-held-by-a-turn` becomes a violation, and this test goes.
+#[test]
+fn stops_behind_a_long_turn_hold_every_place() {
+    let config = SimConfig {
+        cells: 10,
+        cells_per_heap: 4,
+        long_turns: 0.05,
+        max_turn_ms: 20_000,
+        ..sleeping()
+    };
+    let seen = (0..40).any(|seed| {
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+        (outcome.watched.iter()).any(|hit| hit.kind == "evictions-held-by-a-turn")
+    });
+    assert!(seen, "no idle cell stayed behind such stops");
 }

@@ -262,7 +262,8 @@ impl World {
         }
     }
 
-    /// Stop a cell's runtime and close its database, as `cause` says.
+    /// Stop a cell's runtime and close its database, as `cause` says, `wait` from now.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn stop_runtime(
         &mut self,
         node: usize,
@@ -271,6 +272,7 @@ impl World {
         epoch: Epoch,
         cause: StopCause,
         bounded: bool,
+        wait: u64,
     ) {
         let key = (cell, epoch);
         if let StopCause::Evict { .. } | StopCause::Cleanup = cause {
@@ -278,15 +280,15 @@ impl World {
             // rebalance keep the closed database as an eviction snapshot
             // (`preserve_local: !rebalance`; a cleanup is `release`).
             if !self.machines[node].proc().replicas.contains_key(&key) {
-                return self.deliver(node, 1, Event::RuntimeStopped { op });
+                return self.deliver(node, 1 + wait, Event::RuntimeStopped { op });
             }
-            return self.begin_stop(node, op, &key.0, epoch, cause, bounded);
+            return self.begin_stop(node, op, &key.0, epoch, cause, bounded, wait);
         }
         if cause == StopCause::Swap {
             // The runtime leaves its isolate; its database stays open, and
             // the core starts it again at the same epoch.
             self.machines[node].proc_mut().swapped.insert(key);
-            let delay = self.net_rng.range(1, 5);
+            let delay = wait + self.net_rng.range(1, 5);
             return self.deliver(node, delay, Event::RuntimeStopped { op });
         }
         if let Some(replica) = self.machines[node].proc_mut().replicas.remove(&key) {
@@ -326,7 +328,7 @@ impl World {
                 StopCause::Evict { .. } | StopCause::Cleanup | StopCause::Swap => unreachable!(),
             }
         }
-        let delay = self.net_rng.range(1, 5);
+        let delay = wait + self.net_rng.range(1, 5);
         self.deliver(node, delay, Event::RuntimeStopped { op });
     }
 
