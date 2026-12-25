@@ -26,6 +26,10 @@ const CONFIG: &str = r#"{
     {"binding":"COPY","database_name":"copy","database_id":"copy"},
     {"binding":"AGAIN","database_name":"again","database_id":"again"}
   ],
+  "queues":{
+    "producers":[{"binding":"QUEUE","queue":"q"}],
+    "consumers":[{"queue":"q","max_batch_timeout":0}]
+  },
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
   "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
 }"#;
@@ -45,16 +49,25 @@ export default {
         return new Response(error.message, { status: 409 });
       }
     }
+    if (new URL(request.url).pathname === "/later") {
+      await env.QUEUE.send("word", { delaySeconds: 5 });
+    }
     return env.ROOM.get(env.ROOM.idFromName("one")).fetch(request);
   },
+  queue: (batch, env) =>
+    env.ROOM.get(env.ROOM.idFromName("one")).fetch("http://room/heard?of=queue"),
 };
 export class Room {
   constructor(state) {
     this.id = state.id.toString();
+    this.storage = state.storage;
     this.sql = state.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS heard (of)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS built (x)");
     this.sql.exec("INSERT INTO built VALUES (1)");
   }
+  heard(of) { this.sql.exec("INSERT INTO heard VALUES (?)", of); }
+  alarm() { this.heard("alarm"); }
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/fill") {
@@ -62,6 +75,12 @@ export class Room {
       this.sql.exec(`INSERT INTO big (body)
         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
         SELECT hex(randomblob(500)) FROM n`, Number(url.searchParams.get("rows")));
+    }
+    if (url.pathname === "/later") await this.storage.setAlarm(Date.now() + 5000);
+    if (url.pathname === "/heard") this.heard(url.searchParams.get("of"));
+    if (url.pathname === "/heard-of") {
+      const heard = this.sql.exec("SELECT of FROM heard ORDER BY of").toArray();
+      return new Response(heard.map(({ of }) => of).join());
     }
     const { n } = this.sql.exec("SELECT count(*) AS n FROM built").one();
     return new Response(`Room:${this.id} ${n}`);
@@ -88,13 +107,17 @@ impl Fleet {
             http: reqwest::Client::new(),
         };
         std::fs::write(fleet.root.path().join("wrangler.json"), CONFIG).unwrap();
-        std::fs::write(fleet.root.path().join("index.js"), WORKER).unwrap();
         fleet.token("first\n");
-        let deployed = fleet.command("cli", &["deploy", "."]).output().await;
+        fleet.deploy(WORKER).await;
+        fleet
+    }
+
+    async fn deploy(&self, worker: &str) {
+        std::fs::write(self.root.path().join("index.js"), worker).unwrap();
+        let deployed = self.command("cli", &["deploy", "."]).output().await;
         let deployed = deployed.unwrap();
         let stderr = String::from_utf8_lossy(&deployed.stderr);
         assert!(deployed.status.success(), "{stderr}");
-        fleet
     }
 
     fn token(&self, text: &str) {
@@ -339,7 +362,7 @@ async fn an_export_is_one_state_while_the_application_writes() {
         sql.extend(chunk);
     }
     let sql = String::from_utf8(sql).unwrap();
-    let end = format!("-- complete: 2 tables, {} rows", MANY + 1);
+    let end = format!("-- complete: 3 tables, {} rows", MANY + 1);
     assert_eq!(sql.lines().last(), Some(&*end));
 
     let copy = rusqlite::Connection::open_in_memory().unwrap();
@@ -350,7 +373,7 @@ async fn an_export_is_one_state_while_the_application_writes() {
         count("SELECT count(*) FROM big WHERE length(body) = 1000"),
         MANY
     );
-    assert_eq!(count("SELECT count(*) FROM sqlite_schema"), 2);
+    assert_eq!(count("SELECT count(*) FROM sqlite_schema"), 3);
 
     let one = fleet.export(&other, &scope, "?table=built&schema=0").await;
     let one = one.text().await.unwrap();
@@ -562,4 +585,152 @@ async fn one_export_too_many_is_refused() {
     let one = running.pop().unwrap().text().await.unwrap();
     assert!(one.contains("-- complete"));
     assert_eq!(fleet.export(&node, &scope, "").await.status(), 200);
+}
+
+const BROKEN: &str = "throw new Error('it does not load')";
+const LOOKS_OFTEN: (&str, &str) = ("CELLD_DEPLOY_POLL_S", "1");
+
+impl Fleet {
+    async fn text(&self, url: String) -> (u16, String) {
+        let answer = self.http.get(url).send().await.unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    }
+
+    /// Start a node with the token file that is expected to exit.
+    async fn exits(&self, mut command: Command) {
+        let ended = tokio::time::timeout(Duration::from_secs(60), command.output()).await;
+        let ended = ended.expect("the node runs").unwrap();
+        let stderr = String::from_utf8_lossy(&ended.stderr);
+        assert!(
+            !ended.status.success() && stderr.contains("it does not load"),
+            "{stderr}"
+        );
+    }
+}
+
+/// The alarm and the message come due while nobody can run them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_without_its_application_serves_data_only() {
+    let fleet = Fleet::deployed().await;
+    let mut node = fleet.node("node").await;
+    let (scope, _) = fleet.visit(&node).await;
+    assert_eq!(fleet.text(format!("{}/later", node.public)).await.0, 200);
+    let due = tokio::time::Instant::now() + Duration::from_secs(8);
+    let stop = fleet.http.post(format!("{}/shutdown", node.internal));
+    stop.send().await.unwrap();
+    node.process.wait().await.unwrap();
+
+    fleet.deploy(BROKEN).await;
+    fleet.exits(fleet.node_command("node")).await;
+    let mut node = fleet.node_with("node", &[LOOKS_OFTEN]).await;
+    let health = fleet
+        .text(format!("{}/.well-known/celld/health", node.public))
+        .await;
+    assert_eq!(
+        health,
+        (503, r#"{"ok":false,"reason":"data_only"}"#.to_owned())
+    );
+    let path = format!("/data/{scope}");
+    assert_eq!(fleet.get(&node, &path, Some("first")).await.0, 200);
+    let queues = fleet.s3.keys("cells/__Queue:");
+    let queue = queues[0].split('/').nth(1).unwrap();
+    let path = format!("/data/{queue}");
+    assert_eq!(fleet.get(&node, &path, Some("first")).await.0, 200);
+
+    tokio::time::sleep_until(due).await;
+    assert_eq!(fleet.text(node.public.clone()).await.0, 503);
+    let id = scope.strip_prefix("Room:").unwrap();
+    assert_eq!(
+        fleet
+            .text(format!("{}/do/Room:{id}", node.internal))
+            .await
+            .0,
+        503
+    );
+    let sql = fleet.export(&node, &scope, "").await.text().await.unwrap();
+    assert!(
+        sql.contains("INSERT INTO \"built\"") && sql.contains("-- complete"),
+        "{sql}"
+    );
+    assert!(!sql.contains("INSERT INTO \"heard\""), "{sql}");
+
+    fleet.deploy(WORKER).await;
+    let left = tokio::time::timeout(Duration::from_secs(30), node.process.wait()).await;
+    assert!(left.expect("the node stays").unwrap().success());
+    let node = fleet.node("node").await;
+    let begun = std::time::Instant::now();
+    loop {
+        let heard = fleet.text(format!("{}/heard-of", node.public)).await.1;
+        if heard == "alarm,queue" {
+            break;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(30), "{heard}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_for_data_only_gives_way_to_a_healthy_one() {
+    let fleet = Fleet::deployed().await;
+    let healthy = fleet.node("healthy").await;
+    let (scope, _) = fleet.visit(&healthy).await;
+    fleet.deploy(BROKEN).await;
+    let mut other = fleet.node_command("other");
+    other.env("CELLD_DATA_TOKEN_FILE", fleet.root.path().join("token"));
+    fleet.exits(other).await;
+    assert_eq!(fleet.visit(&healthy).await.0, scope);
+
+    let bucket = fleet.s3.open();
+    let lease = async |name: &str| -> Value {
+        let lease = bucket.get(&format!("nodes/{name}.json")).await.unwrap();
+        serde_json::from_slice(&lease.unwrap().0).unwrap()
+    };
+    let mut lives = lease("healthy").await;
+    drop(healthy);
+    // Its lease has to end.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let mut other = fleet.node_with("other", &[LOOKS_OFTEN]).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(lease("other").await["load"]["draining"], true);
+    assert!(other.process.try_wait().unwrap().is_none());
+
+    lives["expires_ms"] = json!(u64::MAX / 2);
+    let lives = serde_json::to_vec(&lives).unwrap();
+    bucket.put("nodes/healthy.json", lives).await.unwrap();
+    let left = tokio::time::timeout(Duration::from_secs(30), other.process.wait()).await;
+    left.expect("the node stays").unwrap();
+}
+
+/// The reason passes, and nobody deploys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_for_data_only_tries_its_deployment_again() {
+    let fleet = Fleet::deployed().await;
+    // The deployment keeps its name, and only its files change for a while.
+    let bucket = fleet.s3.open();
+    let files = fleet.s3.keys("deploy/data/");
+    let mut good = Vec::new();
+    for key in files.iter().filter(|key| !key.ends_with("current.json")) {
+        good.push((key, bucket.get(key).await.unwrap().unwrap().0));
+    }
+    let code = files.iter().find(|key| key.ends_with(".js")).unwrap();
+    let manifest = files.iter().find(|key| key.ends_with("manifest.json"));
+    let (body, _) = bucket.get(manifest.unwrap()).await.unwrap().unwrap();
+    let mut body: Value = serde_json::from_slice(&body).unwrap();
+    body["modules"][0]["bytes"] = json!(BROKEN.len());
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(BROKEN);
+    body["modules"][0]["sha256"] = json!(format!("{digest:x}"));
+    bucket.put(code, BROKEN).await.unwrap();
+    let body = serde_json::to_vec(&body).unwrap();
+    bucket.put(manifest.unwrap(), body).await.unwrap();
+
+    let mut node = fleet.node_with("node", &[LOOKS_OFTEN]).await;
+    let health = format!("{}/.well-known/celld/health", node.public);
+    assert!(fleet.text(health).await.1.contains("data_only"));
+    for (key, body) in good {
+        bucket.put(key, body).await.unwrap();
+    }
+    let left = tokio::time::timeout(Duration::from_secs(60), node.process.wait()).await;
+    assert!(left.expect("the node stays").unwrap().success());
+    let node = fleet.node("node").await;
+    assert_eq!(fleet.visit(&node).await.1, 1);
 }
