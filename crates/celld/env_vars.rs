@@ -307,6 +307,7 @@ pub fn validate() -> anyhow::Result<()> {
     shutdown_timing()?;
 
     positive::<usize>("CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES")?;
+    header_name("CELLD_REQUEST_ID_HEADER")?;
 
     if let Some(value) = optional::<u64>("CELLD_PRESENCE_HEARTBEAT_MS")? {
         if !(50..=30_000).contains(&value) {
@@ -418,6 +419,17 @@ where
         bail!("{name} must be greater than zero, not {value}");
     }
     Ok(Some(value))
+}
+
+/// The name of an HTTP header.
+pub fn header_name(name: &str) -> anyhow::Result<Option<String>> {
+    let Some(header) = value(name)? else {
+        return Ok(None);
+    };
+    match hyper::header::HeaderName::from_bytes(header.as_bytes()) {
+        Ok(_) => Ok(Some(header)),
+        Err(_) => bail!("{name} must be the name of an HTTP header, not {header:?}"),
+    }
 }
 
 pub fn positive_or<T>(name: &str, default: T) -> anyhow::Result<T>

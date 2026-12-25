@@ -466,6 +466,9 @@ TUNING:
   CELLD_LTX_PAGED_MEMORY_MB       Memory for its pages while the disk is almost full
                                   (default: 16; 0: none)
   CELLD_CONSOLE_JSON              Worker console as JSON lines (1) or text (0, default)
+  CELLD_REQUEST_ID_HEADER         With CELLD_CONSOLE_JSON: the request header whose
+                                  value goes into the lines of that request
+                                  (default: none)
   RUST_LOG                        Runtime log filter (default: info)
 
 Documentation: https://celld.dev/docs"#,

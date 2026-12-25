@@ -6043,6 +6043,7 @@ __celld.__dispatchEntrypointQueue = async (name, incoming) => {
     // A handler exception retries the batch but keeps explicit acks that the
     // handler made before it threw. The caller needs both facts together.
     outcome = "exception";
+    __log("error", __fmt(["Uncaught", error]));
     try {
       errorText = String(error);
     } catch {
@@ -6399,6 +6400,7 @@ class CelldCronSchedule {
         noRetry() { noRetry = true; },
       };
       const ctx = __beginEvent();
+      __console_cron(cron);
       try {
         if (typeof __cell.selfScheduled !== "function")
           throw new Error(

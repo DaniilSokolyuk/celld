@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing_appender::non_blocking::NonBlocking;
 
 static JSON_WRITER: OnceLock<NonBlocking> = OnceLock::new();
@@ -17,16 +17,168 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 // and script name together leave space for the envelope and newline.
 const PREVIEW_BYTES: usize = 8 * 1024;
 const SCRIPT_PREVIEW_BYTES: usize = 1024;
-const _: () = assert!(6 * (PREVIEW_BYTES + SCRIPT_PREVIEW_BYTES) + 512 <= MAX_LINE_BYTES);
+/// What of the name of an event and of the class of an object a record holds.
+const NAME_PREVIEW_BYTES: usize = 256;
+/// A longer id of a request is none.
+const MAX_REQUEST_ID_BYTES: usize = 128;
+const _: () = assert!(
+    6 * (PREVIEW_BYTES + SCRIPT_PREVIEW_BYTES + 2 * NAME_PREVIEW_BYTES + MAX_REQUEST_ID_BYTES)
+        + 512
+        <= MAX_LINE_BYTES
+);
 
-pub fn enable_json(writer: NonBlocking) {
+/// The id that a proxy gave the public request behind an event.
+pub type RequestId = Arc<str>;
+
+/// The public header with the id, in lower case. Unset without JSON records: only they
+/// carry it, so nothing is spent on it then.
+static REQUEST_ID_HEADER: OnceLock<String> = OnceLock::new();
+
+/// Carries the id on a fetch between isolates and nodes. The ops that call another isolate
+/// set it, empty when they have no id, and the event that begins there takes it out, so an
+/// application neither sees nor sets it.
+pub const INNER_REQUEST_ID_HEADER: &str = "x-cells-console-request-id";
+
+pub fn enable_json(writer: NonBlocking, request_id_header: Option<String>) {
     JSON_WRITER.set(writer).expect("console initialized twice");
+    if let Some(name) = request_id_header {
+        let _ = REQUEST_ID_HEADER.set(name.to_ascii_lowercase());
+    }
 }
 
-pub(crate) fn log(worker: &str, method: &str, body: String) {
+pub(crate) fn writes_json() -> bool {
+    JSON_WRITER.get().is_some()
+}
+
+pub(crate) fn has_request_ids() -> bool {
+    REQUEST_ID_HEADER.get().is_some()
+}
+
+/// `value` as an id, if a header can carry it and it is not too long.
+pub fn request_id(value: &str) -> Option<RequestId> {
+    let fits = (1..=MAX_REQUEST_ID_BYTES).contains(&value.len());
+    (fits && value.bytes().all(|byte| byte.is_ascii_graphic())).then(|| value.into())
+}
+
+/// Take the id out of the headers of a fetch that begins: the one of the calling event, or
+/// for a request from outside the one that its proxy gave it.
+pub(crate) fn take_request_id(headers: &mut Vec<(String, String)>) -> Option<RequestId> {
+    let public = REQUEST_ID_HEADER.get()?;
+    let inner = headers
+        .iter()
+        .position(|(name, _)| name == INNER_REQUEST_ID_HEADER);
+    if let Some(inner) = inner {
+        return request_id(&headers.remove(inner).1);
+    }
+    let (_, value) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(public))?;
+    request_id(value)
+}
+
+/// Give the id of the calling event to a fetch that goes to another isolate.
+pub(crate) fn pass_request_id(headers: &mut Vec<(String, String)>, id: Option<RequestId>) {
+    if has_request_ids() {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case(INNER_REQUEST_ID_HEADER));
+        let id = id.map_or_else(String::new, |id| id.to_string());
+        headers.push((INNER_REQUEST_ID_HEADER.to_string(), id));
+    }
+}
+
+/// The event that a console call or an uncaught error belongs to.
+pub(crate) struct Event {
+    kind: &'static str,
+    /// The method of an RPC, the queue of a batch, or what happened to a WebSocket.
+    name: Option<String>,
+    /// The class of the Durable Object.
+    class: Option<String>,
+    request_id: Option<RequestId>,
+    /// The cron expression that runs now. The alarm of one internal object runs them all.
+    cron: Mutex<Option<String>>,
+    /// What the handler threw, with its stack.
+    thrown: Mutex<Option<String>>,
+}
+
+impl Event {
+    pub(crate) fn new(
+        kind: &'static str,
+        name: Option<String>,
+        request_id: Option<RequestId>,
+    ) -> Self {
+        Self {
+            kind,
+            name,
+            class: None,
+            request_id,
+            cron: Mutex::new(None),
+            thrown: Mutex::new(None),
+        }
+    }
+
+    /// The same event of the Durable Object `scope`.
+    pub(crate) fn of_object(mut self, scope: &str) -> Self {
+        let class = scope.split_once(':').map_or(scope, |(class, _)| class);
+        self.class = Some(class.to_string());
+        self
+    }
+
+    pub(crate) fn request_id(&self) -> Option<RequestId> {
+        self.request_id.clone()
+    }
+
+    pub(crate) fn runs_cron(&self, cron: String) {
+        *self.cron.lock().unwrap() = Some(cron);
+    }
+
+    pub(crate) fn threw(&self, text: String) {
+        *self.thrown.lock().unwrap() = Some(text);
+    }
+
+    pub(crate) fn take_thrown(&self) -> Option<String> {
+        self.thrown.lock().unwrap().take()
+    }
+
+    /// Whether code of celld handles it. What it throws goes to its caller, which is the
+    /// application and can catch it.
+    pub(crate) fn is_internal(&self) -> bool {
+        let class = self.class.as_deref();
+        class.is_some_and(crate::deploy::is_reserved_class)
+    }
+}
+
+/// [`Event`] in a record.
+#[derive(Serialize)]
+struct EventFields {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    class: Option<String>,
+}
+
+impl EventFields {
+    fn of(event: &Event) -> Self {
+        let cut = |text: &str| text[..text.floor_char_boundary(NAME_PREVIEW_BYTES)].to_string();
+        if let Some(cron) = event.cron.lock().unwrap().as_deref() {
+            return Self {
+                kind: "scheduled",
+                name: Some(cut(cron)),
+                class: None,
+            };
+        }
+        Self {
+            kind: event.kind,
+            name: event.name.as_deref().map(cut),
+            class: event.class.as_deref().map(cut),
+        }
+    }
+}
+
+pub(crate) fn log(worker: &str, method: &str, body: String, event: Option<&Event>) {
     if let Some(writer) = JSON_WRITER.get() {
         if tracing::enabled!(target: "cell_console", tracing::Level::INFO) {
-            let line = record(worker, method, &body);
+            let line = record(worker, method, &body, event, has_request_ids());
             // Enqueue the entire record in one write, including the newline.
             let _ = writer.clone().write_all(line.as_bytes());
         }
@@ -47,6 +199,10 @@ struct Record<'a> {
     worker: &'a str,
     severity: &'static str,
     time: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_event: Option<EventFields>,
     #[serde(flatten)]
     fields: Fields<'a>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -85,7 +241,14 @@ fn severity(method: &str, fields: &Fields<'_>) -> &'static str {
     }
 }
 
-fn record(worker: &str, method: &str, body: &str) -> String {
+/// `request_ids`: whether the field `request_id` is one of celld here.
+fn record(
+    worker: &str,
+    method: &str,
+    body: &str,
+    event: Option<&Event>,
+    request_ids: bool,
+) -> String {
     let oversized = body.len() >= MAX_LINE_BYTES || worker.len() >= MAX_LINE_BYTES;
     let (mut fields, message) = if !oversized && body.trim_start().starts_with('{') {
         match serde_json::from_str::<Fields>(body) {
@@ -104,6 +267,7 @@ fn record(worker: &str, method: &str, body: &str) -> String {
             matches!(
                 key.as_str(),
                 "worker"
+                    | "worker_event"
                     | "worker_fields"
                     | "truncated"
                     | "stream"
@@ -113,6 +277,7 @@ fn record(worker: &str, method: &str, body: &str) -> String {
                     | "timestampNanos"
             ) || key.starts_with("logging.googleapis.com/")
                 || (key == "timestamp" && value.get().starts_with('{'))
+                || (request_ids && key == "request_id")
         })
         .collect();
     let mut row = Record {
@@ -121,6 +286,8 @@ fn record(worker: &str, method: &str, body: &str) -> String {
         time: chrono::DateTime::from_timestamp_micros(crate::telemetry::now_unix_us())
             .unwrap_or_default()
             .to_rfc3339(),
+        request_id: event.and_then(|event| event.request_id.as_deref()),
+        worker_event: event.map(EventFields::of),
         fields,
         worker_fields,
         message,
@@ -154,17 +321,21 @@ mod tests {
     #[test]
     fn oversized_messages_stay_bounded_after_json_escaping() {
         for body in ["🦀".repeat(20000), "\0".repeat(20000)] {
-            let line = record("api", "error", &body);
+            let line = record("api", "error", &body, None, false);
             assert!(line.len() <= MAX_LINE_BYTES);
             let row: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(row["truncated"], true);
             assert_eq!(row["severity"], "ERROR");
             assert!(!row["message"].as_str().unwrap().is_empty());
         }
+        let id = request_id(&"\"".repeat(MAX_REQUEST_ID_BYTES));
+        let event = Event::new("rpc", Some("\0".repeat(1000)), id).of_object(&"\0".repeat(1000));
         let line = record(
             &"\0".repeat(MAX_LINE_BYTES),
             "warn",
             &"\0".repeat(MAX_LINE_BYTES),
+            Some(&event),
+            true,
         );
         assert!(line.len() <= MAX_LINE_BYTES);
     }
@@ -172,7 +343,7 @@ mod tests {
     #[test]
     fn pretty_json_retains_large_integers_and_escaped_newlines() {
         let body = "{\n \"data\": {\r\n \"id\": 1234567890123456789012345, \"text\":\"a\\nb\"}}";
-        let line = record("api", "log", body);
+        let line = record("api", "log", body, None, false);
         assert!(!line.strip_suffix('\n').unwrap().contains(['\n', '\r']));
         assert!(line.contains("1234567890123456789012345"));
         assert!(line.contains(r#"a\nb"#));
@@ -187,7 +358,8 @@ mod tests {
                 "httpRequest": {"status": 500}, "timestamp": {"seconds": 1}
             });
             let row: Value =
-                serde_json::from_str(&record("api", "log", &body.to_string())).unwrap();
+                serde_json::from_str(&record("api", "log", &body.to_string(), None, false))
+                    .unwrap();
             assert_eq!(row["severity"], severity);
             for key in [
                 "stream",
@@ -204,15 +376,61 @@ mod tests {
     #[test]
     fn worker_fields_remain_queryable_but_cannot_replace_the_script_name() {
         let body = r#"{"worker":"other","level":"ERROR","request":{"id":"42"}}"#;
-        let row: Value = serde_json::from_str(&record("api", "log", body)).unwrap();
+        let row: Value = serde_json::from_str(&record("api", "log", body, None, false)).unwrap();
         assert_eq!(row["worker"], "api");
         assert_eq!(row["severity"], "ERROR");
         assert_eq!(row["request"]["id"], "42");
     }
 
     #[test]
+    fn a_record_names_its_event_and_no_application_can() {
+        let event = Event::new("fetch", None, request_id("abc-1")).of_object("Room:0123");
+        let body = r#"{"request_id":"mine","worker_event":1,"a":2}"#;
+        let line = record("api", "log", body, Some(&event), true);
+        let named: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(named["request_id"], "abc-1");
+        assert_eq!(
+            named["worker_event"],
+            json!({"type": "fetch", "class": "Room"})
+        );
+        assert_eq!(named["a"], 2);
+        assert_eq!(
+            named["worker_fields"],
+            json!({"request_id": "mine", "worker_event": 1})
+        );
+        // Without the setting the name belongs to the application, as before.
+        let line = record("api", "log", body, None, false);
+        let row: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(row["request_id"], "mine");
+
+        event.runs_cron("* * * * *".into());
+        let line = record(
+            "api",
+            "log",
+            &"x".repeat(MAX_LINE_BYTES),
+            Some(&event),
+            true,
+        );
+        let row: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(row["truncated"], true);
+        assert_eq!(row["request_id"], "abc-1");
+        assert_eq!(
+            row["worker_event"],
+            json!({"type": "scheduled", "name": "* * * * *"})
+        );
+    }
+
+    #[test]
+    fn an_id_is_short_and_fits_a_header() {
+        for wrong in ["", "a b", "a\n", "ä", &"x".repeat(MAX_REQUEST_ID_BYTES + 1)] {
+            assert_eq!(request_id(wrong), None, "{wrong}");
+        }
+        assert_eq!(request_id("8c1f-FRA").as_deref(), Some("8c1f-FRA"));
+    }
+
+    #[test]
     fn multiline_text_is_one_log_record() {
-        let line = record("router", "warn", "first\nsecond");
+        let line = record("router", "warn", "first\nsecond", None, false);
         assert_eq!(line.lines().count(), 1);
         let row: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(row["message"], "first\nsecond");

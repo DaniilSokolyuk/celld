@@ -14,6 +14,50 @@ Celld adds the script name (`worker`), UTC time (`time`) and `severity`.
 `DEBUG`, `WARNING` and `CRITICAL`. Explicit `console.debug`, `console.warn`
 and `console.error` take precedence over fields in the message.
 
+`worker_event` says which event wrote the line. A line of the module scope has none.
+
+| `type` | `name` | other fields |
+| --- | --- | --- |
+| `fetch` | | `class` in a Durable Object |
+| `rpc` | the method | `class` in a Durable Object |
+| `scheduled` | the cron expression | |
+| `queue` | the queue | |
+| `alarm` | | `class` |
+| `websocket` | `open`, `message` or `close` | `class` |
+| `startup` | | the module did not load |
+
+### The id of the request
+
+Set `CELLD_REQUEST_ID_HEADER` to the name of the header in which your proxy sends the id of
+a request, for example `cf-ray`. Each line of that request then has the id in `request_id`:
+after an `await`, in `waitUntil()`, and in each Durable Object, service or Dynamic Worker
+that the request calls, also on another node.
+
+```json
+{"worker":"api","severity":"INFO","time":"2026-12-25T18:35:11.503662+00:00","request_id":"8c1f2a-FRA","worker_event":{"type":"fetch","class":"Room"},"message":"joined"}
+```
+
+A cron, a Queue batch, an alarm and an event of a hibernatable WebSocket have no request,
+so their lines have no id. An id is at most 128 visible ASCII characters; celld ignores
+another value. The proxy must overwrite the header, or a visitor can choose the id.
+
+### Uncaught errors
+
+An error that a handler does not catch is one line with `severity` `ERROR` and a `message`
+that begins with `Uncaught` and has the stack. This holds for `fetch`, `queue`, `alarm`,
+the WebSocket handlers, and a module that does not load. An error of a cron begins with
+`scheduled handler for cron`, and one of `waitUntil()` with `waitUntil rejected`. The answer
+and the retries do not change. A client that disconnects and the stop of a node are no
+errors.
+
+Each event that fails has its own line, as on Cloudflare: when a Durable Object throws in
+`fetch` and the Worker does not catch it, there are two with the same `request_id`. An error
+that an RPC method throws goes to its caller and has no line of its own.
+
+As text (`CELLD_CONSOLE_JSON=0`) the errors are there too, without the id and the event.
+
+### Fields
+
 JSON objects keep their top-level fields. Nested values retain their original
 number precision. Other output, including multiline text, goes in `message`.
 
@@ -25,14 +69,15 @@ console.log({ level: "ERROR", request: { id: "abc" }, message: "Fetch failed" })
 {"worker":"api","severity":"ERROR","time":"2026-12-15T18:35:11.503662+00:00","level":"ERROR","request":{"id":"abc"},"message":"Fetch failed"}
 ```
 
-To avoid collisions, Celld moves `worker`, `worker_fields`, `truncated`,
+To avoid collisions, Celld moves `worker`, `worker_event`, `worker_fields`, `truncated`,
 `stream`, `httpRequest`, `time`, `timestampSeconds`, `timestampNanos`,
-object-valued `timestamp` and `logging.googleapis.com/*` into `worker_fields`.
+object-valued `timestamp` and `logging.googleapis.com/*` into `worker_fields`. With
+`CELLD_REQUEST_ID_HEADER` it moves `request_id` too.
 
 Each JSON line is limited to 64 KiB, including the newline. If the input
 reaches that limit, Celld skips parsing it. If the input or encoded record
 is too large, Celld emits `truncated: true` with up to 8 KiB of the original
-text in `message` and up to 1 KiB of the script name.
+text in `message` and up to 1 KiB of the script name. `request_id` and `worker_event` stay.
 
 On GKE with workload logging enabled, use `jsonPayload.worker="api"` and
 `jsonPayload.request.id="abc"` in Logs Explorer. Cloud Logging promotes

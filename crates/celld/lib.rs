@@ -275,6 +275,7 @@ pub enum WorkerJob {
         /// Service Binding can set it.
         props: Vec<u8>,
         invocation_limits: Option<WorkerInvocationLimits>,
+        console_id: Option<console::RequestId>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
     },
     Queue {
