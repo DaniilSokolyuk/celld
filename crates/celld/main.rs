@@ -2405,10 +2405,10 @@ pub(crate) struct ForwardedFetch {
 pub(crate) enum ForwardedFetchOutcome {
     /// A plain application response, headers truthful — no sidecars.
     Reply(HttpReply),
-    /// The cell accepted a WebSocket, already registered with the core.
-    /// The transport decides how the 101 reaches the caller.
+    /// The cell accepted a WebSocket, already registered with the core, or passes on one
+    /// that it got. The transport decides how the 101 reaches the caller.
     WebSocket {
-        target: celld::js::WsTarget,
+        websocket: HttpResponseWebSocket,
         headers: Vec<(String, String)>,
     },
 }
@@ -2487,15 +2487,10 @@ pub(crate) async fn dispatch_forwarded_fetch(
                     // handler that is still running.
                     abort.handler_answered();
                     let response = result?;
-                    // The object passes on the socket of a Worker that it
-                    // called. That one has no route from another node.
-                    anyhow::ensure!(
-                        !matches!(response.websocket, Some(HttpResponseWebSocket::Worker(_))),
-                        "a WebSocket that another Worker made cannot leave the node of its \
-                         Durable Object"
-                    );
-                    if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
-                        accepted = Some(target.clone());
+                    if let Some(websocket) = &response.websocket {
+                        if let HttpResponseWebSocket::Cell(target) = websocket {
+                            accepted = Some(target.clone());
+                        }
                         // The same object-level check as a local call, so a
                         // caller sees one answer whichever node owns the cell.
                         anyhow::ensure!(upgrade, "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}");
@@ -2543,13 +2538,11 @@ pub(crate) async fn dispatch_forwarded_fetch(
                             )));
                         }
                     }
-                    if let Some(HttpResponseWebSocket::Cell(target)) =
-                        worker_response.websocket.take()
-                    {
+                    if let Some(websocket) = worker_response.websocket.take() {
                         abort.disarm();
                         drop(activity);
                         return ForwardedFetchOutcome::WebSocket {
-                            target,
+                            websocket,
                             headers: worker_response.headers,
                         };
                     }

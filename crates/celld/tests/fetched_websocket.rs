@@ -88,7 +88,8 @@ fn run(test: impl std::future::Future<Output = ()>) {
 
 /// `/chat` takes messages, answers `go` with [`MESSAGES`] and a close, and tells what it
 /// got when the other side closes. It answers `echo` with the same, closes at `close CODE
-/// REASON`, and leaves without a close at `drop`, and at `half` inside of a message.
+/// REASON` and without a code at `empty`, and leaves without a close at `drop`, and at
+/// `half` inside of a message.
 /// `/flood` sends 300 MiB, `/slow` reads nothing for ten seconds and then all, `/large`
 /// gives back what it gets, and `/refuse` is no socket.
 struct Server {
@@ -218,6 +219,9 @@ async fn chat(mut socket: Socket, told: mpsc::UnboundedSender<(usize, String)>) 
                         .write_frame(Frame::text(b"echo".to_vec().into()))
                         .await
                         .unwrap();
+                } else if text == "empty" {
+                    let close = Frame::close_raw(Vec::new().into());
+                    socket.write_frame(close).await.unwrap();
                 } else if text == "drop" {
                     return;
                 } else if text == "half" {
@@ -302,7 +306,13 @@ impl Node {
 
     async fn open(&self, how: &str, server: &Server, path: &str) -> Client {
         let opened = self.try_open(how, &server.address, path).await;
-        opened.unwrap_or_else(|error| panic!("{how}: {error}\n{}", self.log.lock().unwrap()))
+        opened.unwrap_or_else(|error| {
+            let body = match &error {
+                ws_client::Error::Declined(answer) => String::from_utf8_lossy(&answer.body),
+                _ => "".into(),
+            };
+            panic!("{how}: {error} {body}\n{}", self.log.lock().unwrap())
+        })
     }
 
     async fn try_open(&self, how: &str, at: &str, path: &str) -> Result<Client, ws_client::Error> {
@@ -413,9 +423,17 @@ fn many_messages_and_a_close_at_once_arrive_on_the_other_side() {
                 }
                 let close = Frame::close(4001, b"the client has said all");
                 client.0.write_frame(close).await.unwrap();
-                let got = timeout(Duration::from_secs(30), server.got.recv()).await;
+                let got = timeout(Duration::from_secs(30), async {
+                    loop {
+                        let got = server.got.recv().await.unwrap();
+                        // The answer to its own close, of another socket.
+                        if !got.1.starts_with("4002") {
+                            return got;
+                        }
+                    }
+                });
                 let expected = (MESSAGES, "4001 the client has said all".to_string());
-                assert_eq!(got.expect(how), Some(expected), "{how}");
+                assert_eq!(got.await.expect(how), expected, "{how}");
             } else {
                 client.send("go").await;
                 for number in 0..MESSAGES {
@@ -619,7 +637,8 @@ fn a_ping_and_the_largest_message_pass() {
             let data = vec![7; 32 * MIB];
             let frame = Frame::binary(Payload::Borrowed(&data));
             client.0.write_frame(frame).await.unwrap();
-            assert!(client.next().await == Ok(data), "{how}");
+            let back = client.next().await.map(|back| back == data);
+            assert_eq!(back, Ok(true), "{how}\n{}", node.log.lock().unwrap());
         }
     });
 }
@@ -646,8 +665,8 @@ fn a_node_that_stops_closes_the_socket_with_1012() {
     });
 }
 
-/// Every way in which one side can end reaches the other one with its code. A side that
-/// says none is 1000 for the other one, and one that is just gone is 1011.
+/// Every way in which one side can end reaches the other one as it was: with its code,
+/// with none, or as a connection that breaks.
 #[test]
 fn each_end_reaches_the_other_side() {
     run(async {
@@ -662,7 +681,7 @@ fn each_end_reaches_the_other_side() {
                 (Frame::close(1000, b"done"), "1000 done".into()),
                 (Frame::close(1001, b""), "1001 ".into()),
                 (Frame::close(4999, long.as_bytes()), format!("4999 {long}")),
-                (Frame::close_raw(vec![].into()), "1000 ".into()),
+                (Frame::close_raw(vec![].into()), "without a code".into()),
             ] {
                 let mut client = node.open(how, &server, "/chat").await;
                 assert!(client.echoes().await, "{how}");
@@ -674,13 +693,14 @@ fn each_end_reaches_the_other_side() {
             drop(client);
             let got = timeout(Duration::from_secs(30), server.got.recv()).await;
             let (_, end) = got.expect(how).unwrap();
-            assert!(end.starts_with("1011"), "{how}: {end}");
+            assert_eq!(end, "the connection broke", "{how}");
 
             for (ask, here) in [
                 ("close 4001 as you wish", "4001 as you wish"),
                 ("close 1000 ok", "1000 ok"),
                 ("close 1012 service restart", "1012 service restart"),
                 ("close 1013 later", "1013 later"),
+                ("empty", "without a code"),
             ] {
                 let mut client = node.open(how, &server, "/chat").await;
                 client.send(ask).await;
@@ -693,7 +713,10 @@ fn each_end_reaches_the_other_side() {
                 let mut client = node.open(how, &server, "/chat").await;
                 client.send(ask).await;
                 let end = client.next().await.unwrap_err();
-                assert!(end.starts_with("1011"), "{how}, {ask}: {end}");
+                assert!(
+                    end.starts_with("the connection broke"),
+                    "{how}, {ask}: {end}"
+                );
             }
             while server.got.try_recv().is_ok() {}
         }
