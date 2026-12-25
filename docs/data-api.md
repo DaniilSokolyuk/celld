@@ -57,6 +57,8 @@ it stays instead, if no healthy node of the fleet lives, and serves `/data/` onl
 - Cells open with an empty module in place of the code. No event of the application runs:
   requests, alarms, crons, queues and Workflows are refused or stay asleep, and nothing of
   them is lost.
+- [KV, Queues and R2](data-services.md) stay open too, because they need no code of the
+  application. A message that is sent there waits for the consumer.
 - `/.well-known/celld/health` answers 503 with `{"ok":false,"reason":"data_only"}`, and
   every visitor gets 503. The error of the application is in the log of the node.
 - The peers read its lease as that of a node that stops, so they give it no cells and no

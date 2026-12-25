@@ -447,9 +447,19 @@ pub struct ServiceNames {
     pub kv: BTreeSet<String>,
     pub queues: BTreeSet<String>,
     pub r2: BTreeSet<String>,
+    /// The queues that a script consumes.
+    pub consumed: BTreeSet<String>,
 }
 
 impl ServiceNames {
+    fn of<'a>(deployments: impl IntoIterator<Item = &'a LoadedDeployment>) -> Self {
+        let mut names = Self::default();
+        for deployment in deployments {
+            names.add(&deployment.options);
+        }
+        names
+    }
+
     fn add(&mut self, options: &WorkerConfigOptions) {
         let second = |bindings: &[(String, String)]| {
             let names = bindings.iter().map(|(_, name)| name.clone());
@@ -461,6 +471,7 @@ impl ServiceNames {
         self.queues.extend(produced);
         for consumer in &options.queue_consumers {
             self.queues.insert(consumer.queue.clone());
+            self.consumed.insert(consumer.queue.clone());
             self.queues.extend(consumer.dead_letter_queue.clone());
         }
     }
@@ -516,6 +527,8 @@ impl Generation {
         mut graph: DeploymentGraph,
         options: GenerationOptions,
     ) -> anyhow::Result<Self> {
+        let service_names =
+            ServiceNames::of(std::iter::once(&graph.primary).chain(&graph.cohosted));
         for deployment in std::iter::once(&mut graph.primary).chain(&mut graph.cohosted) {
             deployment.options.src = NO_APPLICATION.to_owned();
             deployment.options.modules.clear();
@@ -528,6 +541,7 @@ impl Generation {
         }
         let mut generation = Self::build(FIRST_GENERATION, graph, options)?;
         generation.data_only = true;
+        generation.service_names = service_names;
         Ok(generation)
     }
 
@@ -779,10 +793,7 @@ impl Generation {
         }
         let queue_catalog = queue_catalog.into_values().collect::<Vec<_>>();
 
-        let mut service_names = ServiceNames::default();
-        for deployment in std::iter::once(&primary).chain(&cohosted) {
-            service_names.add(&deployment.options);
-        }
+        let service_names = ServiceNames::of(std::iter::once(&primary).chain(&cohosted));
 
         let node: Arc<str> = Arc::from(node);
         let region: Arc<str> = Arc::from(region);

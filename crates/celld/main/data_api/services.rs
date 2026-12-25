@@ -209,7 +209,7 @@ async fn route(request: Request<Upload>, app: &AppHandle) -> Answer {
     match service {
         "kv" => kv::handle(&name, action, request).await,
         "queue" => {
-            let has_consumer = generation.consumed_queues().contains(&name);
+            let has_consumer = generation.service_names().consumed.contains(&name);
             queues::handle(&name, has_consumer, action, request).await
         }
         _ => r2::handle(&name, action, request).await,

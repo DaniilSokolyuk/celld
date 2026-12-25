@@ -20,6 +20,10 @@ paths need a running node. For a sleeping application, wake a node, or use `cell
 goes to the bucket itself. [R2](services/r2.md#keys-and-storage) describes the keys that the
 objects have there.
 
+The paths also work on [a node whose application does not load](data-api.md#when-the-application-does-not-load).
+A message in a queue waits there until the consumer runs again, and nobody can pull it in
+its place.
+
 Paths and fields have the names of
 [Cloudflare's REST API](https://developers.cloudflare.com/api/). A body is what stands there
 in `result`: `success`, `errors` and `messages` around it are the matter of the control plane.
