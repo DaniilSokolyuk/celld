@@ -129,6 +129,9 @@ object does not wait for them.
   (`CELLD_PENDING_IO_HOLD_S`), as on Cloudflare. All rounds of a `setInterval()` are
   one operation. Memory pressure, a deployment, and a stop of the node do not wait for
   this work.
+- What is left of this work ends with the object: when it leaves memory, after
+  `ctx.abort()`, and after a failed `blockConcurrencyWhile()`. Code of the old instance
+  that something still resumes gets an error from the storage and sends nothing.
 - An open WebSocket of `accept()`, or one that the object opened, keeps the object in
   memory without a limit. Cloudflare evicts an idle object with an accepted socket
   after 70 to 140 seconds, and lets an outbound connection hold it for 15 minutes.
