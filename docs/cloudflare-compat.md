@@ -133,6 +133,15 @@ The `tail` and `email` handlers are unavailable.
   long for each next part of its body. A body that goes on has no limit.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
+- On Linux a `fetch()` fails with `Connection timed out` when the server takes no data
+  of the request for 30 seconds (`CELLD_FETCH_WRITE_TIMEOUT_S`). Cloudflare documents
+  the same time for the traffic that it proxies to an origin, and does not say whether
+  it holds for a Worker's `fetch()`.
+- On Linux a Durable Object on another node may not pause for 30 seconds in the middle
+  of a large request body. The caller then gets `The connection to the Durable Object
+  owner broke before the answer; whether the call ran is not known`. An object that has
+  not begun to read may wait longer. Read the body without a long pause, or send it in
+  several requests.
 - A `fetch()` sends a stream as it is read, and so does a call to a Durable Object,
   a service binding, a facet, or a loaded Worker, also when the object is on another
   node.
