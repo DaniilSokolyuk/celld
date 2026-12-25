@@ -24,6 +24,19 @@ pub struct HostMetadata {
     /// The modification time as Unix milliseconds, or zero when it is not
     /// available from the host filesystem.
     pub modified_unix_millis: i64,
+    /// The bytes that the file has on the disk: less than `len` with holes in it.
+    pub allocated: u64,
+}
+
+#[cfg(unix)]
+fn allocated(metadata: &std::fs::Metadata) -> u64 {
+    // The unit is 512 bytes, whatever the block size of the filesystem is.
+    std::os::unix::fs::MetadataExt::blocks(metadata) * 512
+}
+
+#[cfg(not(unix))]
+fn allocated(metadata: &std::fs::Metadata) -> u64 {
+    metadata.len()
 }
 
 /// One directory entry returned by the injected filesystem.
@@ -284,6 +297,7 @@ impl FileSystem for DirectFileSystem {
             is_dir: metadata.is_dir(),
             is_file: metadata.is_file(),
             modified_unix_millis,
+            allocated: allocated(&metadata),
         })
     }
 

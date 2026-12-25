@@ -6,6 +6,7 @@
 //! `cells/<cell>/ltx/e<epoch>/` in the bucket — epoch-in-prefix is the
 //! data-path fence: a stale owner writes a dead prefix.
 use crate::node_log::scratch::Space;
+use celld_ltx::paged_vfs::Cut;
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -207,8 +208,13 @@ pub struct ActivationResult {
 /// forever without counting them.
 fn is_snapshot(path: &std::path::Path) -> bool {
     path.extension()
-        .is_some_and(|ext| ext == "evicted" || ext == "hibernated")
+        .is_some_and(|ext| ext == "evicted" || ext == "hibernated" || ext == PART)
 }
+
+/// The extension of a paged database that is not whole. Its holes read as zeros, so only
+/// the process that knows them can use it. What an earlier process left is garbage, which
+/// the next wake of the cell or the limit of the cache removes.
+pub(crate) const PART: &str = "part";
 
 /// The preserved-snapshot cache, held in memory so the prune does not have to
 /// walk the data directory to discover it has nothing to do.
@@ -231,6 +237,8 @@ pub(crate) struct PreservedCache {
     /// what is on the disk by then, so it does not change this.
     left: std::collections::BTreeMap<PathBuf, Left>,
     bytes: u64,
+    /// The memory that the cuts of the parts may take together.
+    pub(crate) parts_memory: u64,
     /// Prunes served since the index was last rebuilt from the filesystem.
     /// `None` until the first adoption or while a failed mutation requires a
     /// rescan.
@@ -273,24 +281,33 @@ const RESYNC_EVERY: u32 = 60;
 type DiskOf = Box<dyn Fn(&std::path::Path) -> std::io::Result<Space> + Send>;
 
 struct Left {
-    file: celld_logic::cache::CacheEntry,
+    /// The time and the length of the file.
+    file: (i64, u64),
     end: Option<crate::chain_end::ChainEnd>,
+    /// Which pages the file has, and where the others are, if it is a part.
+    cut: Option<Cut>,
 }
 
 fn cache_entry(meta: &celld_ltx::HostMetadata) -> celld_logic::cache::CacheEntry {
     celld_logic::cache::CacheEntry {
         last_used_ms: meta.modified_unix_millis,
-        bytes: meta.len,
+        // The holes of a part take no room, and its removal gives none for them.
+        bytes: meta.allocated,
     }
 }
 
 impl PreservedCache {
-    pub(crate) fn new(filesystem: Arc<dyn celld_ltx::FileSystem>, watch: PathBuf) -> Self {
+    pub(crate) fn new(
+        filesystem: Arc<dyn celld_ltx::FileSystem>,
+        watch: PathBuf,
+        parts_memory: u64,
+    ) -> Self {
         Self {
             filesystem,
             entries: std::collections::BTreeMap::new(),
             left: std::collections::BTreeMap::new(),
             bytes: 0,
+            parts_memory,
             since_resync: None,
             watch,
             claimed: 0,
@@ -395,11 +412,20 @@ impl PreservedCache {
     /// The size and mtime are read from the file rather than assumed: `rename`
     /// carries the original modification time, so stamping "now" here would
     /// quietly reorder the LRU against what the filesystem actually holds.
-    pub(crate) fn insert(
+    pub(crate) fn insert_with(
         &mut self,
         path: PathBuf,
         end: Option<crate::chain_end::ChainEnd>,
+        cut: Option<Cut>,
     ) -> std::io::Result<()> {
+        if let Some(cut) = &cut {
+            let bytes = cut.memory_bytes();
+            if bytes > self.parts_memory {
+                self.forget(&path);
+                return self.filesystem.remove_file(&path);
+            }
+            self.make_room_in_memory(bytes);
+        }
         self.left.remove(&path);
         let meta = match self.filesystem.metadata(&path) {
             Ok(meta) => meta,
@@ -420,12 +446,64 @@ impl PreservedCache {
             }
         };
         let entry = cache_entry(&meta);
-        self.left.insert(path.clone(), Left { file: entry, end });
+        let file = (meta.modified_unix_millis, meta.len);
+        self.left.insert(path.clone(), Left { file, end, cut });
         if let Some(previous) = self.entries.insert(path, entry) {
             self.bytes = self.bytes.saturating_sub(previous.bytes);
         }
         self.bytes = self.bytes.saturating_add(entry.bytes);
         Ok(())
+    }
+
+    /// Give parts up, the one that sleeps the longest first, until another cut of so many
+    /// bytes fits.
+    fn make_room_in_memory(&mut self, bytes: u64) {
+        loop {
+            let parts = self.left.iter().filter_map(|(path, left)| {
+                let cut = left.cut.as_ref()?;
+                Some((left.file.0, path, cut.memory_bytes()))
+            });
+            let held: u64 = parts.clone().map(|(_, _, bytes)| bytes).sum();
+            let oldest = parts.min().map(|(_, path, _)| path.clone());
+            let Some(oldest) = oldest.filter(|_| held + bytes > self.parts_memory) else {
+                return;
+            };
+            match self.filesystem.remove_file(&oldest) {
+                Ok(()) => self.forget(&oldest),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.forget(&oldest),
+                // It is garbage that still takes room, until a prune can remove it.
+                Err(_) => drop(self.left.remove(&oldest)),
+            }
+        }
+    }
+
+    /// Move the part at `path` to `live`, if it is there and is the one that a close of
+    /// this process left. Any other one is garbage and goes. The cache can give the file
+    /// up at any time before, so the caller holds the lock from the look to the move.
+    pub(crate) fn take_part(
+        &mut self,
+        path: &std::path::Path,
+        live: &std::path::Path,
+    ) -> std::io::Result<Option<(crate::chain_end::ChainEnd, Cut)>> {
+        let end = self.end(path);
+        let cut = self.left.get(path).and_then(|left| left.cut.clone());
+        let part = end.zip(cut);
+        let moved = match &part {
+            Some(_) => self.filesystem.rename(path, live),
+            None => self.filesystem.remove_file(path),
+        };
+        match moved {
+            Ok(()) => {
+                self.forget(path);
+                Ok(part)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.forget(path);
+                Ok(None)
+            }
+            Err(error) if part.is_some() => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Drop a snapshot that has been consumed or deleted.
@@ -441,7 +519,7 @@ impl PreservedCache {
     pub(crate) fn changed(&self, path: &std::path::Path) -> bool {
         self.left.get(path).is_some_and(|left| {
             let now = self.filesystem.metadata(path);
-            !now.is_ok_and(|now| cache_entry(&now) == left.file)
+            !now.is_ok_and(|now| (now.modified_unix_millis, now.len) == left.file)
         })
     }
 

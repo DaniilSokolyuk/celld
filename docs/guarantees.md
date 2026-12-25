@@ -464,7 +464,11 @@ them. The objects that were joined stay until
 
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
-filled cell reads only its local file, and keeps it when it sleeps. A chain is
+filled cell reads only its local file, and keeps it when it sleeps. A cell that sleeps
+before that keeps the part that it has, and its next epoch on the same node goes on from
+there, so no page is read twice. The places of the other pages stay in memory meanwhile:
+16 bytes for each page, and a sixteenth of the memory of the node for all of these cells.
+Above that the one that has slept the longest begins anew at its next wake. A chain is
 downloaded whole when it and its database are smaller than
 `CELLD_LTX_PAGED_MIN_MB`.
 

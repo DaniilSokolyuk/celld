@@ -1,0 +1,217 @@
+// Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
+
+//! Hundreds of sleeps and wakes of one cell: an object that a client asks every 15
+//! seconds and that sleeps after 10 does it 5760 times a day.
+
+use super::*;
+
+const SLEEPS: i64 = 300;
+
+/// What a wake on another node, which has only the bucket, takes.
+#[derive(Debug)]
+struct Takeover {
+    listings: u64,
+    /// With the listing.
+    requests: u64,
+    ms: u64,
+    epochs: usize,
+    objects: usize,
+}
+
+impl Node {
+    async fn takeover(&self, after: i64) -> Takeover {
+        self.folded().await;
+        let (epochs, objects) = self.chain().await;
+        let mut other = self.elsewhere(false);
+        let reads = self.store.object_reads.load(Ordering::SeqCst);
+        let started = asyncrt::mono_ms();
+        let ((), listings) = self
+            .listings(async {
+                other.wake_as(true).await;
+            })
+            .await;
+        let found = Takeover {
+            listings,
+            requests: self.store.object_reads.load(Ordering::SeqCst) - reads,
+            ms: asyncrt::mono_ms() - started,
+            epochs: epochs.len(),
+            objects,
+        };
+        assert_eq!(other.image().values, values(after));
+        // It is as if this node had never had the cell.
+        other.ltx.discard(&self.cell, other.epoch);
+        let marker = other.ltx.client_for(&self.cell, other.epoch);
+        marker.delete_all().await.unwrap();
+        found
+    }
+
+    async fn epochs_in_the_bucket(&self) -> usize {
+        let clients = self.ltx.clients_of(&self.cell);
+        let store = self.store.as_ref();
+        let listed = list_chain(store, "", &self.cell, |_| true, |e| clients(e)).await;
+        listed.unwrap().0.len()
+    }
+
+    /// One pass of epoch GC while the cell is awake, without a grace.
+    async fn collect(&self) -> Option<EpochGcOutcome> {
+        let least = &self.ltx.replaced_grace_ms;
+        least.store(0, Ordering::Relaxed);
+        let owner = || async { Ok(true) };
+        let pass = self
+            .ltx
+            .gc_superseded_epochs(&self.cell, self.epoch, 0, owner);
+        pass.await.unwrap()
+    }
+}
+
+/// The chain stays short, and so does what a wake reads. The epochs that no chain has any
+/// more stay in the bucket without epoch GC, and each thousand of them is one listing.
+#[test]
+fn hundreds_of_sleeps_make_no_wake_dearer() {
+    run(async {
+        for (large, collects) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut node = match large {
+                true => Node::start_for_sleep().await,
+                // An image of the whole at each sleep.
+                false => Node::start_large().await,
+            };
+            let (mut most, mut first, mut last) = (0, 0, 0);
+            for value in 4..SLEEPS {
+                node.write(value..=value);
+                node.synced().await;
+                if collects && value % 5 == 0 {
+                    node.collect().await;
+                }
+                node.sleep().await;
+                // A fold can read the bucket meanwhile, so the reads say nothing here.
+                let file = node.evicted_file();
+                let end = node.ltx.preserved.lock().unwrap().end(&file);
+                assert!(
+                    file.exists() && (end.is_some() || !large),
+                    "the copy is used"
+                );
+                let started = asyncrt::mono_ms();
+                node.wake().await;
+                let took = asyncrt::mono_ms() - started;
+                match value {
+                    ..54 => first += took,
+                    250.. => last += took,
+                    _ => {}
+                }
+                if value % 60 == 0 {
+                    node.write(value + 1..=value + 1);
+                    node.sql(&format!("DELETE FROM t WHERE value = {};", value + 1));
+                    node.sleep().await;
+                    let found = node.takeover(value).await;
+                    eprintln!("large {large}, GC {collects}, {value} sleeps: {found:?}");
+                    assert_eq!(found.listings, 1, "{} ms", found.ms);
+                    assert!(found.epochs <= 8 && found.objects <= 129, "{found:?}");
+                    most = most.max(found.requests);
+                    assert!(node.wake().await);
+                }
+            }
+            let left = node.epochs_in_the_bucket().await;
+            eprintln!(
+                "large {large}, GC {collects}: {left} epochs left, {} listings and {} uploads, \
+                 50 wakes took {first} ms at first and {last} ms in the end",
+                node.store.listings.load(Ordering::SeqCst),
+                node.store.object_puts.load(Ordering::SeqCst),
+            );
+            assert!(most < 40, "{most} requests for a wake");
+            match collects {
+                true => assert!(left < 20, "{left} epochs"),
+                false => assert!(left as i64 > SLEEPS - 10, "{left} epochs"),
+            }
+            node.sleep().await;
+            assert_eq!(node.restored().await.values, values(SLEEPS - 1));
+        }
+    });
+}
+
+/// Epoch GC skips the facets, so their epochs stay for as long as the object lives.
+#[test]
+fn hundreds_of_sleeps_make_no_opening_of_a_facet_much_dearer() {
+    run(async {
+        for large in [true, false] {
+            let mut node = match large {
+                true => Node::start_for_sleep_as(FACET).await,
+                false => Node::start_large_as(FACET).await,
+            };
+            let mut found = Vec::new();
+            for value in 4..SLEEPS {
+                node.write(value..=value);
+                node.synced().await;
+                // As the runtime stops a facet: it keeps no copy.
+                node.ltx
+                    .evict(FACET, node.epoch, false, None)
+                    .await
+                    .unwrap();
+                let requests = node.store.object_reads.load(Ordering::SeqCst);
+                let ((), listings) = {
+                    let store = node.store.clone();
+                    let before = store.listings.load(Ordering::SeqCst);
+                    node.wake().await;
+                    ((), store.listings.load(Ordering::SeqCst) - before)
+                };
+                let requests = node.store.object_reads.load(Ordering::SeqCst) - requests;
+                found.push((listings, requests));
+            }
+            let most = |of: &[(u64, u64)]| of.iter().max_by_key(|(_, all)| *all).copied();
+            eprintln!(
+                "large {large}: {} epochs left, listings and requests of an opening at most \
+                 {:?} in the first 50, {:?} in the last 50",
+                node.epochs_in_the_bucket().await,
+                most(&found[..50]),
+                most(&found[found.len() - 50..]),
+            );
+            let worst = most(&found).unwrap();
+            assert!(worst.0 <= 12 && worst.1 < 60, "{worst:?}");
+            assert_eq!(node.image().values, values(SLEEPS - 1));
+        }
+    });
+}
+
+/// Each sleep opens another epoch, and the process remembers how far the bucket has it.
+#[test]
+#[ignore = "a defect: `covered_by_cell` keeps an entry for every sleep of the process"]
+fn a_node_remembers_nothing_of_the_epochs_that_are_over() {
+    run(async {
+        let mut node = Node::start_large().await;
+        for value in 4..104 {
+            node.write(value..=value);
+            node.sleep().await;
+            assert!(node.wake().await);
+        }
+        let covered = node.ltx.covered_by_cell.lock().unwrap().len();
+        assert!(
+            covered < 10,
+            "{covered} entries after 100 sleeps of one cell"
+        );
+    });
+}
+
+/// A pass of epoch GC looks at each epoch that waits for its grace, with a listing each.
+/// The wait after a pass that found nothing counts for one epoch of the cell, so an
+/// object that sleeps often has the next pass at once.
+#[test]
+fn a_pass_of_epoch_gc_costs_a_listing_for_each_epoch_in_its_grace() {
+    run(async {
+        let mut node = Node::start_large().await;
+        for value in 4..90 {
+            node.write(value..=value);
+            node.sleep().await;
+            assert!(node.wake().await);
+        }
+        node.write(90..=90);
+        node.synced().await;
+        let owner = || async { Ok(true) };
+        let pass = node
+            .ltx
+            .gc_superseded_epochs(CELL, node.epoch, 3_600_000, owner);
+        let (outcome, listings) = node.listings(pass).await;
+        let outcome = outcome.unwrap().unwrap();
+        eprintln!("{listings} listings, {outcome:?}");
+        assert!(outcome.deleted.is_empty() && !outcome.settled);
+        assert!(listings <= 70, "{listings}");
+    });
+}

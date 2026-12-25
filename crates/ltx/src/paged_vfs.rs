@@ -80,6 +80,10 @@ pub trait PageReader: Send + Sync {
     fn faults(&self) -> u64 {
         0
     }
+    /// The memory that the reader holds for as long as it lives.
+    fn memory_bytes(&self) -> u64 {
+        0
+    }
 }
 
 impl PageReader for PageSource {
@@ -110,6 +114,9 @@ impl PageReader for PageSource {
     }
     fn faults(&self) -> u64 {
         PageSource::faults(self)
+    }
+    fn memory_bytes(&self) -> u64 {
+        PageSource::memory_bytes(self)
     }
 }
 
@@ -619,8 +626,48 @@ pub fn next_registration_name() -> String {
     )
 }
 
+/// A cut, and which of its pages a file has. It outlives the registration that it comes
+/// from, so another one can go on with the file ([`unregister_paged_vfs`]).
+#[derive(Clone)]
+pub struct Cut {
+    reader: Arc<dyn PageReader>,
+    hydrated: Arc<Mutex<Hydrated>>,
+}
+
+impl std::fmt::Debug for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cut({:?})", self.hydration())
+    }
+}
+
+impl Cut {
+    /// A cut of which the file has nothing yet.
+    pub fn new(reader: Arc<dyn PageReader>) -> Self {
+        let hydrated = Hydrated::new(reader.commit(), reader.page_size());
+        Self {
+            reader,
+            hydrated: Arc::new(Mutex::new(hydrated)),
+        }
+    }
+
+    pub fn hydration(&self) -> Hydration {
+        let hydrated = self.hydrated.lock().unwrap();
+        Hydration {
+            hydrated: hydrated.count,
+            total: hydrated.total(),
+            faults: self.reader.faults(),
+        }
+    }
+
+    /// The memory that it holds: the place of each page in the objects, above all.
+    pub fn memory_bytes(&self) -> u64 {
+        let held = self.hydrated.lock().unwrap().held.len() as u64 * 8;
+        held + self.reader.memory_bytes()
+    }
+}
+
 /// Registers a paged VFS named `name` that faults the main db's pages in from
-/// `reader`. celld opens the cell's database through this VFS name. Call
+/// `cut`. celld opens the cell's database through this VFS name. Call
 /// [`unregister_paged_vfs`] when the cell closes.
 ///
 /// `base` names the VFS the paged one wraps; `None` is SQLite's default.
@@ -631,7 +678,7 @@ pub fn register_paged_vfs(
     name: &str,
     base: Option<&str>,
     path: &Path,
-    reader: Arc<dyn PageReader>,
+    cut: Cut,
 ) -> crate::error::Result<()> {
     let cname = CString::new(name).map_err(|_| crate::error::Error::LTXCorrupted)?;
     let base_name = base
@@ -647,12 +694,11 @@ pub fn register_paged_vfs(
         let Some(path) = full_pathname(base, path) else {
             return Err(crate::error::Error::Other("paged vfs path".into()));
         };
-        let hydrated = Hydrated::new(reader.commit(), reader.page_size());
         let app = Box::into_raw(Box::new(VfsAppData {
             base,
             path,
-            reader,
-            hydrated: Arc::new(Mutex::new(hydrated)),
+            reader: cut.reader,
+            hydrated: cut.hydrated,
             users: std::sync::atomic::AtomicUsize::new(1),
         }));
         let vfs = Box::into_raw(Box::new(ffi::sqlite3_vfs {
@@ -715,13 +761,15 @@ pub fn hydration(name: &str) -> Option<Hydration> {
 }
 
 impl VfsAppData {
-    fn hydration(&self) -> Hydration {
-        let hydrated = self.hydrated.lock().unwrap();
-        Hydration {
-            hydrated: hydrated.count,
-            total: hydrated.total(),
-            faults: self.reader.faults(),
+    fn cut(&self) -> Cut {
+        Cut {
+            reader: self.reader.clone(),
+            hydrated: self.hydrated.clone(),
         }
+    }
+
+    fn hydration(&self) -> Hydration {
+        self.cut().hydration()
     }
 }
 
@@ -886,19 +934,21 @@ impl Hydrator {
 /// Unregisters a paged VFS registered by [`register_paged_vfs`]. Its last user
 /// frees it.
 ///
-/// Returns whether the file is the whole database now: it has every page that the
-/// cut still has, and no connection is left that could change it. The pages of the
-/// cut went past SQLite, so the caller has to sync the file before it relies on it.
-pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<bool> {
+/// Returns the cut with the pages of it that the file has, if no connection is left that
+/// could change the file. When it has all of them, the file is the whole database.
+/// Otherwise only a registration with this cut can go on with it: the holes read as
+/// zeros. The pages of the cut went past SQLite, so the caller has to sync the file
+/// before it relies on it after a crash.
+pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<Option<Cut>> {
     let mut registrations = REGISTRATIONS.lock().unwrap();
     let registration = registrations.remove(name);
-    let mut whole = false;
+    let mut cut = None;
     if let Some(registration) = registration {
         // A new user comes only through the name, under this lock.
         let app = registration.app();
-        whole = app.users.load(Ordering::Acquire) == 1 && app.hydration().complete();
+        cut = (app.users.load(Ordering::Acquire) == 1).then(|| app.cut());
         // SAFETY: SQLite forgets the pointer before this use of it ends.
         unsafe { ffi::sqlite3_vfs_unregister(registration.0) };
     }
-    Ok(whole)
+    Ok(cut)
 }

@@ -582,6 +582,11 @@ impl PageSource {
         self.faults.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The memory of the map, which has an entry for each page.
+    pub fn memory_bytes(&self) -> u64 {
+        (self.map.pages.len() * std::mem::size_of::<PageLocator>()) as u64
+    }
+
     /// The database page size at the pinned cut.
     pub fn page_size(&self) -> u32 {
         self.map.page_size

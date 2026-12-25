@@ -27,11 +27,13 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use crate::chain_end::{self, Below, Chain as BucketChain, ChainEnd, ChainSize};
+use crate::replication::PART;
 use anyhow::anyhow;
 use celld_logic::epoch_gc::Mark;
 use celld_ltx::client::epochs::EpochChain;
 use celld_ltx::ltx::check_end;
 use celld_ltx::object_store::ObjectStore;
+use celld_ltx::paged_vfs::Cut;
 use celld_ltx::replica;
 use celld_ltx::replica_compactor::{CompactionResult, DestinationTail, ReplicaCompactor};
 use celld_ltx::HostTaskError;
@@ -1210,6 +1212,12 @@ fn snapshot_budget(deadline_ms: u64, memory_bytes: Option<u64>) -> u64 {
     memory_bytes.map_or(uploads, |memory| uploads.min(memory / 16))
 }
 
+/// What the places of the pages may take of the memory, of all databases that sleep before
+/// their fill has ended. A database of 4 GB has 16 MB of them.
+fn parts_memory(memory_bytes: Option<u64>) -> u64 {
+    memory_bytes.map_or(64 << 20, |memory| memory / 16)
+}
+
 /// The default deadline for one durability proof, in seconds. A sustained
 /// write burst (a large upload landing in one cell) can legitimately need
 /// more than one capture+upload cycle to prove; on a slow or busy store a
@@ -1251,10 +1259,54 @@ const HYDRATE_RETRY_FIRST: Duration = Duration::from_secs(1);
 const HYDRATE_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The background fill of a paged cell: cancelled when the cell closes.
+#[derive(Default)]
 struct CellHydration {
     cancelled: AtomicBool,
+    cancel: Notify,
     complete: AtomicBool,
+    /// The task has closed its connection to the file, or never began.
+    ended: AtomicBool,
+    end: Notify,
 }
+
+impl CellHydration {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel.notify_waiters();
+    }
+
+    async fn cancelled(&self) {
+        let told = self.cancel.notified();
+        tokio::pin!(told);
+        told.as_mut().enable();
+        if !self.cancelled.load(Ordering::SeqCst) {
+            told.await;
+        }
+    }
+
+    async fn ended(&self) {
+        let told = self.end.notified();
+        tokio::pin!(told);
+        told.as_mut().enable();
+        if !self.ended.load(Ordering::SeqCst) {
+            told.await;
+        }
+    }
+}
+
+/// Tells of the end of a fill, whatever ends it. It has to go after the connection.
+struct FillEnds(Arc<CellHydration>);
+
+impl Drop for FillEnds {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::SeqCst);
+        self.0.end.notify_waiters();
+    }
+}
+
+/// How long the stop of a paged cell waits for the step of its fill that is under way.
+/// The file can go on at the next wake only when nobody else has it open.
+const FILL_ENDS_WITHIN: Duration = Duration::from_secs(3);
 
 /// How long a read of a stream's retired mark answers coverage questions
 /// before the next question reads it again.
@@ -1837,6 +1889,7 @@ impl LtxRepl {
         let preserved = Arc::new(Mutex::new(crate::replication::PreservedCache::new(
             ltx_host.filesystem(),
             watch.to_path_buf(),
+            parts_memory(config.memory_bytes),
         )));
         let mut scratch_budget = crate::node_log::scratch::Budget::from_env();
         scratch_budget.cache = Some(preserved.clone());
@@ -2810,6 +2863,12 @@ impl LtxRepl {
             None
         });
 
+        // The part of a paged database that the last sleep can have left.
+        let part = (!fresh && !resume_local && local_snapshot.is_none() && !is_facet(cell))
+            .then(|| celld_logic::restore::previous_epoch_reusable(epoch, took_over))
+            .filter(|reusable| *reusable)
+            .map(|_| self.db_path(cell, epoch - 1).with_extension(PART));
+
         // Sample before a restore can replace the path. A non-certified live
         // database can contain rows which a crash or self-fence staged but did
         // not upload, so its local position needs a remote bound.
@@ -2855,6 +2914,13 @@ impl LtxRepl {
             }
             None => None,
         };
+        let part = match part {
+            Some(path) => {
+                let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
+                preserved.take_part(&path, &dst)?
+            }
+            None => None,
+        };
         if resume_local {
             anyhow::ensure!(
                 is_file(&dst),
@@ -2869,6 +2935,25 @@ impl LtxRepl {
                 below = Below::Chain(end.chain);
             }
             info!(cell, epoch, continued, "reused local eviction snapshot");
+            restored = true;
+        } else if let Some((end, cut)) = part {
+            // The objects of the cut are still there: epoch GC deletes none while the
+            // owner reads from them, and none of a cell that sleeps.
+            let hydration = cut.hydration();
+            continuation = Some((TXID(end.txid.0 + 1), end.commit, epoch - 1));
+            below = Below::Chain(end.chain);
+            let name = celld_ltx::paged_vfs::next_registration_name();
+            celld_ltx::paged_vfs::register_paged_vfs(&name, self.vfs_name.as_deref(), &dst, cut)
+                .map_err(|error| anyhow!("register paged vfs {cell}: {error}"))?;
+            registration = PagedRegistration(Some(name.clone()));
+            info!(
+                cell,
+                epoch,
+                pages = hydration.hydrated,
+                of = hydration.total,
+                "reused the part of a paged database"
+            );
+            paged_vfs_name = Some(name);
             restored = true;
         } else if !fresh {
             // Restore the newest durable epoch's full contiguous chain. The
@@ -3013,7 +3098,7 @@ impl LtxRepl {
                         &name,
                         self.vfs_name.as_deref(),
                         &dst,
-                        std::sync::Arc::new(source),
+                        Cut::new(Arc::new(source)),
                     )
                     .map_err(|error| anyhow!("register paged vfs {cell}: {error}"))?;
                     registration = PagedRegistration(Some(name.clone()));
@@ -3203,12 +3288,7 @@ impl LtxRepl {
         let hydration = paged_vfs_name
             .as_ref()
             .filter(|_| self.hydrate_bytes_per_s > 0)
-            .map(|_| {
-                Arc::new(CellHydration {
-                    cancelled: AtomicBool::new(false),
-                    complete: AtomicBool::new(false),
-                })
-            });
+            .map(|_| Arc::<CellHydration>::default());
         let handle = Arc::new(Cell {
             below,
             uploaded: Default::default(),
@@ -3380,7 +3460,9 @@ impl LtxRepl {
         let permits = self.hydrations.clone();
         let host = self.ltx_host.clone();
         let bytes_per_s = self.hydrate_bytes_per_s;
+        let ends = FillEnds(hydration.clone());
         self.tasks.spawn_owned("ltx-hydration", async move {
+            let _ends = ends;
             let started_mono_ms = asyncrt::mono_ms();
             let synced = (host, path.clone());
             let mut hydrator = match asyncrt::blocking({
@@ -3400,7 +3482,11 @@ impl LtxRepl {
             let mut retry = HYDRATE_RETRY_FIRST;
             loop {
                 // The turn lasts as long as its bytes take at the rate.
-                let Ok(turn) = permits.acquire().await else {
+                let turn = asyncrt::select! {
+                    () = hydration.cancelled() => return,
+                    turn = permits.acquire() => turn,
+                };
+                let Ok(turn) = turn else {
                     return;
                 };
                 let (began_ms, had) = (asyncrt::mono_ms(), hydrator.landed());
@@ -3421,7 +3507,10 @@ impl LtxRepl {
                         hydrator = hydrator_;
                         drop(turn);
                         warn!(cell, epoch, %error, "paged hydration failed; it goes on later");
-                        asyncrt::sleep(retry).await;
+                        asyncrt::select! {
+                            () = hydration.cancelled() => return,
+                            () = asyncrt::sleep(retry) => {}
+                        }
                         retry = (retry * 2).min(HYDRATE_RETRY_MAX);
                         continue;
                     }
@@ -3450,10 +3539,11 @@ impl LtxRepl {
                 }
                 let turn_ms = (hydrator.landed() - had) * 1_000 / bytes_per_s;
                 let took_ms = asyncrt::mono_ms().saturating_sub(began_ms);
-                asyncrt::sleep(Duration::from_millis(
-                    turn_ms.saturating_sub(took_ms).max(1),
-                ))
-                .await;
+                let pause = Duration::from_millis(turn_ms.saturating_sub(took_ms).max(1));
+                asyncrt::select! {
+                    () = hydration.cancelled() => return,
+                    () = asyncrt::sleep(pause) => {}
+                }
             }
         });
     }
@@ -3839,6 +3929,9 @@ impl LtxRepl {
         // handoff snapshot that eviction publishes. The durable L0 chain and
         // this certified local base cover both a later node and this node's
         // successor activation.
+        if let Some(handle) = self.handle(cell, epoch) {
+            Self::end_the_fill(&handle).await;
+        }
         self.remove_local(cell, epoch, true);
         Ok(())
     }
@@ -4106,6 +4199,9 @@ impl LtxRepl {
             pause.handed_off();
         }
         let preserve_local = preserve_local && !handle.snapshot_failed.load(Ordering::Relaxed);
+        if preserve_local {
+            Self::end_the_fill(&handle).await;
+        }
         self.remove_local(cell, epoch, preserve_local);
         Ok(artifact)
     }
@@ -4138,6 +4234,16 @@ impl LtxRepl {
                 .sync_wait(cell, epoch, Duration::from_millis(left))
                 .await;
         }
+    }
+
+    /// End the background fill, so that its file can be kept. Only once nothing can give
+    /// the cell back any more: it would go on without its fill.
+    async fn end_the_fill(handle: &Cell) {
+        let Some(fill) = &handle.hydration else {
+            return;
+        };
+        fill.cancel();
+        let _ = asyncrt::timeout(FILL_ENDS_WITHIN, fill.ended()).await;
     }
 
     async fn final_durability_barrier(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
@@ -4307,7 +4413,7 @@ impl LtxRepl {
             .as_ref()
             .and_then(|handle| handle.hydration.as_ref())
         {
-            hydration.cancelled.store(true, Ordering::SeqCst);
+            hydration.cancel();
         }
         let (closed, close_result) = match &removed {
             Some(handle) => close_replica_staged(handle),
@@ -4316,6 +4422,7 @@ impl LtxRepl {
         let chain = removed.as_ref().and_then(|handle| closed.chain(handle));
         let chain = chain.map(|(through, size)| (through, BucketChain::new(size)));
         let mut preserve_local = preserve_local;
+        let mut part = None;
         if let Some(name) = paged_vfs {
             // The file of a paged activation is a part of the database until the
             // last page of the cut has come, by the fill or by a request. Then it is
@@ -4323,10 +4430,15 @@ impl LtxRepl {
             // of the cut went past SQLite, which has synced only what it wrote.
             // The registration ends with the activation. Files that are still open
             // keep it alive, and then this file is not kept.
-            let whole = celld_ltx::paged_vfs::unregister_paged_vfs(&name);
-            preserve_local = preserve_local
-                && whole.unwrap_or(false)
-                && self.ltx_host.sync_all(&self.db_path(cell, epoch)).is_ok();
+            match celld_ltx::paged_vfs::unregister_paged_vfs(&name) {
+                Ok(Some(cut)) if cut.hydration().complete() => {
+                    preserve_local &= self.ltx_host.sync_all(&self.db_path(cell, epoch)).is_ok();
+                }
+                // The next epoch goes on with the part that is there. It lives in this
+                // process, as the cut does, so nothing has to survive a crash.
+                Ok(Some(cut)) if preserve_local => part = Some(cut),
+                _ => preserve_local = false,
+            }
         }
         // The handler of a facet writes through a connection of its own, which can
         // outlive this stop, so its file is never taken for the end of the chain.
@@ -4335,7 +4447,9 @@ impl LtxRepl {
         let end = closed
             .end(chain.as_ref(), bytes)
             .filter(|_| !is_facet(cell));
-        self.finish_remove_local(cell, epoch, preserve_local, close_result, end);
+        // Holes read as zeros, so a part is of use only where the chain is known.
+        let preserve_local = preserve_local && (part.is_none() || end.is_some());
+        self.finish_remove_local(cell, epoch, preserve_local, close_result, end, part);
         if let Some((through, chain)) = chain {
             if fold && !is_facet(cell) && chain.size().too_long(closed.database_bytes) {
                 self.fold_chain(cell, (epoch, through), closed.database_bytes, chain);
@@ -4562,6 +4676,7 @@ impl LtxRepl {
         preserve_local: bool,
         close_result: anyhow::Result<()>,
         end: Option<ChainEnd>,
+        part: Option<Cut>,
     ) {
         let preserve_local = match close_result {
             Ok(()) => preserve_local,
@@ -4596,7 +4711,11 @@ impl LtxRepl {
         }
         let preserve_local = preserve_local && whole;
         if preserve_local {
-            let preserved = db.with_extension("evicted");
+            // Another process must not take a part for the whole, so it has its own name.
+            let preserved = db.with_extension(match &part {
+                Some(_) => PART,
+                None => "evicted",
+            });
             if let Err(error) = self.ltx_host.rename(&db, &preserved) {
                 warn!(cell, epoch, %error, "preserve local snapshot failed");
             } else {
@@ -4604,7 +4723,7 @@ impl LtxRepl {
                     .preserved
                     .lock()
                     .expect("preserved cache poisoned")
-                    .insert(preserved, end)
+                    .insert_with(preserved, end, part)
                 {
                     warn!(cell, epoch, %error, "index preserved local snapshot failed");
                 }
