@@ -47,6 +47,7 @@ mod gc;
 mod handoff;
 mod isolates;
 mod judges;
+mod leave;
 mod liveness;
 mod node_log;
 mod operator;

@@ -90,6 +90,11 @@ struct SessionReq {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SessionResp {
     pub session: String,
+    /// The node that said it leaves still follows the current epoch. A follower that
+    /// has just taken the first rows of an epoch knows it from here alone: the record
+    /// says so only before the leader answers the first write.
+    #[serde(default)]
+    pub(super) counts_on_you: bool,
 }
 
 impl FollowerStore {
@@ -109,18 +114,32 @@ impl FollowerStore {
     pub fn answer_session(&self, body: &[u8]) -> anyhow::Result<SessionResp> {
         let asked: SessionReq = serde_json::from_slice(body)?;
         let session = self.session().context("this node runs no session")?;
+        let mut counts_on_you = false;
         if let Some(node) = asked.leaves {
+            let shipper = self.shipper.get();
+            let shipper = shipper.and_then(|shipper| shipper.lock().unwrap().clone());
+            counts_on_you = shipper.is_some_and(|shipper| {
+                !shipper.retired.load(Ordering::SeqCst)
+                    && shipper.members.iter().any(|member| member.node == node)
+            });
             self.leaving.note(node);
         }
         Ok(SessionResp {
             session: session.to_owned(),
+            counts_on_you,
         })
+    }
+
+    /// Take no rows of any leader from now on, or take them again. A leader that is
+    /// refused goes on without this node.
+    pub fn follow_nobody(&self, nobody: bool) {
+        self.follows_nobody.store(nobody, Ordering::SeqCst);
     }
 }
 
 /// Who answers at the address of a leader.
 enum Answer {
-    Session(String),
+    Session(SessionResp),
     /// A node of before `SESSION_PATH`. It runs, but it cannot say as which
     /// session.
     Unnamed,
@@ -182,7 +201,7 @@ impl NodeLogManager {
 
     /// The followed sessions that this node cannot leave yet. An error says that
     /// the disk did not tell.
-    pub(super) async fn last_copies(&self, store: &FollowerStore) -> std::io::Result<Vec<String>> {
+    pub async fn last_copies(&self, store: &FollowerStore) -> std::io::Result<Vec<String>> {
         let open = futures_util::stream::iter(store.followed_sessions()?)
             .map(|session| async move {
                 let needed = self.last_copy(&session).await;
@@ -203,14 +222,16 @@ impl NodeLogManager {
             Ok(None) => return false,
             Err(_) => return true,
         };
-        let needed = needs_followers(&folded) && folded.record.ensemble.contains(&self.node);
+        let mut needed = needs_followers(&folded) && folded.record.ensemble.contains(&self.node);
         let lives = folded.wire.expires_ms > crate::ownership_store::now_ms();
         if lives && folded.record.state == LogState::Open {
             // Also when it does not need this node, or it would choose it again.
             let leaves = SessionReq {
                 leaves: Some(self.node.clone()),
             };
-            self.ask_for_session(&folded, leaves).await;
+            if let Answer::Session(answer) = self.ask_for_session(&folded, leaves).await {
+                needed |= answer.session == session && answer.counts_on_you;
+            }
         }
         // Whether the leader hears it or not, the log needs this disk until the
         // record or the end of the lease says otherwise.
@@ -268,7 +289,7 @@ impl NodeLogManager {
         }
         let silence = self.unanswered.0.lock().unwrap().get(session).copied();
         let answers = match self.ask_for_session(folded, SessionReq::default()).await {
-            Answer::Session(speaker) => speaker == session,
+            Answer::Session(answer) => answer.session == session,
             Answer::Unnamed => true,
             Answer::Nobody => false,
         };
@@ -293,7 +314,7 @@ impl NodeLogManager {
             .post(node, addr, SESSION_PATH, body, deadline);
         match crate::asyncrt::timeout(LEADER_ANSWER, question).await {
             Ok(Ok(answer)) => match serde_json::from_slice(&answer) {
-                Ok(SessionResp { session }) => Answer::Session(session),
+                Ok(answer) => Answer::Session(answer),
                 Err(_) => Answer::Nobody,
             },
             // The normal listener of an older node does not know the path. A

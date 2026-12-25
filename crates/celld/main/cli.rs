@@ -343,6 +343,8 @@ ENVIRONMENT:
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
   CELLD_DATA_TOKEN_FILE           File with the token of /data/ on the internal
                                   listener (default: no such paths)
+  CELLD_LEAVE_HOLD_S              How long a node that has left (/leave) stays
+                                  closed when nobody stops it (default: 60)
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
                                   CELLD_ADVERTISE; it does not resolve hostnames
                                   or restrict CELLD_INTERNAL_ADDR

@@ -1196,6 +1196,20 @@ impl BucketOwnership {
         self.own_log.lock().unwrap().1.clone()
     }
 
+    /// Whether the bucket has the record that [`Self::own_log`] gives. A write that
+    /// failed leaves it ahead of the bucket.
+    pub(crate) fn own_log_applied(&self) -> bool {
+        let seq = self.own_log.lock().unwrap().0;
+        self.applied.borrow().1 >= seq
+    }
+
+    /// A lease write has carried what [`Self::own_log`] gives.
+    #[cfg(test)]
+    pub(crate) fn carry_own_log(&self) {
+        let seq = self.own_log.lock().unwrap().0;
+        self.applied.send_modify(|applied| applied.1 = seq);
+    }
+
     pub(crate) fn applied_log(&self) -> tokio::sync::watch::Receiver<(String, u64)> {
         self.applied.subscribe()
     }

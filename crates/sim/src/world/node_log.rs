@@ -128,6 +128,8 @@ pub(super) struct Log {
     closing: Option<Closing>,
     /// A lease write carrying `Sealed` landed.
     closed: bool,
+    /// The node leaves, so no epoch opens (`needs_no_follower`).
+    left: bool,
     posture: Posture,
     /// The longest database of each cell epoch each follower confirmed.
     confirmed: BTreeMap<(usize, String, Epoch), usize>,
@@ -545,6 +547,7 @@ impl World {
             activation: Activation::Idle,
             closing: None,
             closed: false,
+            left: false,
             health: FollowerHealth::default(),
             sent: BTreeMap::new(),
             suspect_self: false,
@@ -733,6 +736,9 @@ impl World {
         from: usize,
         content: Vec<WriteId>,
     ) {
+        if self.has_left(node) {
+            return;
+        }
         let ignore_seal = self.config.mutation == Some(Mutation::FollowerIgnoresSeal);
         let disk = &mut self.machines[node].disk.log;
         if disk.sealed.contains(&session) && !ignore_seal {

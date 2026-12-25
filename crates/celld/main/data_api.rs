@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq as _;
 use super::*;
 
 pub(crate) mod idle;
+pub(crate) mod leave;
 
 const TOKEN_FILE: &str = "CELLD_DATA_TOKEN_FILE";
 

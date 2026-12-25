@@ -25,6 +25,7 @@ target/sim/celld-sim --swarm --seeds 0..1000
 target/sim/celld-sim --swarm --seed 42 --trace
 target/sim/celld-sim --short-sleep --seeds 0..100
 target/sim/celld-sim --rollout --killed 0.5 --pod-start 500..3000 --seeds 0..100
+target/sim/celld-sim --rollout --slow-store --asked 1 --seeds 0..100
 ```
 
 `--swarm` draws the fleet, its settings and its faults from the seed.

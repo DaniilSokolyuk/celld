@@ -119,6 +119,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Security](security.md)
 - [Data of cells for a control plane](data-api.md)
 - [Ask a node whether it works](idle.md)
+- [Ask a node to leave, and let it stay after all](leave.md)
 - [Telemetry](telemetry.md)
 - [Testing](testing.md)
 - [Build celld](building.md)
@@ -549,6 +550,7 @@ without the snapshot. Busy cells move first.
 | variable | default | effect |
 | --- | --- | --- |
 | `CELLD_SHUTDOWN_TOTAL_MS` | 40000 | The complete stop bound. The drain-token wait is 3/4 of it (30000) and the handoff no-progress interval is 5/8 (25000) |
+| `CELLD_LEAVE_HOLD_S` | 60 | How long a node that [has left](leave.md) stays closed when nobody stops it. Then it opens again |
 | `CELLD_RELEASES` | 128 | Concurrent complete handoffs |
 | `CELLD_ACTIVATIONS` | see [table](#environment-variables) | Demand-driven restores and startup work |
 | `CELLD_READY_FLEET_GATE_MS` | 120000 | The first-readiness gate deadline; `0` disables the gate |

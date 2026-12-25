@@ -31,13 +31,18 @@ struct Work {
     timers: usize,
 }
 
+/// The events that run in the isolates of this node.
+pub(crate) fn events(app: &AppHandle) -> usize {
+    app.runtime.as_ref().map_or(0, |runtime| {
+        let leaving = runtime.draining_generations();
+        let leaving: usize = leaving.iter().map(|generation| generation.requests()).sum();
+        leaving + runtime.generation().requests()
+    })
+}
+
 impl Work {
     fn now(app: &AppHandle) -> Self {
-        let events = app.runtime.as_ref().map_or(0, |runtime| {
-            let leaving = runtime.draining_generations();
-            let leaving: usize = leaving.iter().map(|generation| generation.requests()).sum();
-            leaving + runtime.generation().requests()
-        });
+        let events = events(app);
         Self {
             // A request that another node answers has no event here.
             requests: events.max(app.public_in_flight()),
