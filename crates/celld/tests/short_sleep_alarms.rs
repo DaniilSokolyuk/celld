@@ -167,6 +167,11 @@ export default {
   async scheduled(controller) {
     const who = controller.cron.replaceAll(" ", "_");
     note("cron", who, controller.scheduledTime);
+    if (controller.cron === "*/1 * * * *") {
+      // It fails when the next occurrence is late already.
+      await pause(Math.max(0, controller.scheduledTime + 61_000 - Date.now()));
+      throw new Error("always");
+    }
     await pause(CRON_MS);
     note("cron-end", who, controller.scheduledTime);
   },
@@ -1234,6 +1239,55 @@ fn a_cron_waits_for_a_long_run_of_another_in_memory() {
 #[test]
 fn a_cron_waits_for_a_long_run_of_another_asleep() {
     run(cron_beside_a_long_one(Near::Leaves));
+}
+
+/// The handler of one expression always fails, and the next occurrence is late by
+/// then, so it waits for the end of the retries. They end after as many runs as in
+/// memory, also when the cell leaves between two of them.
+async fn cron_that_always_fails(near: Near, idle_s: &str) {
+    let crons = r#""*/1 * * * *", "* * * * *""#;
+    let fleet = Fleet::with_crons(near, crons, 0).await;
+    let mut env = vec![("CELLD_IDLE_EVICT_S", idle_s)];
+    if near == Near::Leaves {
+        env.push(("CELLD_ALARM_RESIDENT_MS", "0"));
+    }
+    let _node = fleet.start("node", &env).await;
+    // Up to a minute to the first run, a minute in it, and 124 seconds of waits.
+    let runs = fleet.expect("cron", "*/1_*_*_*_*", 7, 300).await;
+    let first = runs[0].due;
+    let waits: Vec<_> = (runs.windows(2))
+        .map(|two| (two[1].now - two[0].now) / 1_000)
+        .collect();
+    say!("{near:?} {idle_s}: seconds between the runs {waits:?}");
+    let minutes: Vec<_> = runs.iter().map(|run| (run.due - first) / 60_000).collect();
+    assert_eq!(minutes, [0, 0, 0, 0, 0, 0, 1], "{waits:?}");
+    for (wait, least) in waits[1..].iter().zip([8, 16, 32, 64]) {
+        assert!(*wait >= least, "{waits:?}");
+    }
+    fleet.assert_slept(".cron:", 1, 4);
+
+    // The other expression runs once for each occurrence.
+    seconds(5).await;
+    let other = fleet.notes("cron", "*_*_*_*_*");
+    let minutes: Vec<_> = (other.iter())
+        .map(|run| (run.due - first) / 60_000)
+        .collect();
+    assert_eq!(minutes, [0, 1], "{}", fleet.about("cron"));
+}
+
+#[test]
+fn a_cron_that_always_fails_ends_its_retries_in_memory() {
+    run(cron_that_always_fails(Near::Stays, IDLE_S));
+}
+
+#[test]
+fn a_cron_that_always_fails_ends_its_retries_asleep() {
+    run(async {
+        tokio::join!(
+            cron_that_always_fails(Near::Leaves, "1"),
+            cron_that_always_fails(Near::Leaves, "10")
+        );
+    });
 }
 
 /// A deployment takes the consumer away while it has a batch. The broker then has

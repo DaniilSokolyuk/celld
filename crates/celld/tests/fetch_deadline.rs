@@ -21,8 +21,13 @@ const CONFIG: &str = r#"{
 const WORKER: &str = r#"export default {
   async fetch(request) {
     const url = new URL(request.url);
+    // One part, and then a source that pauses.
+    const paused = () => new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(3)); },
+    });
     try {
-      const response = await fetch("http://" + url.searchParams.get("to"));
+      const response = await fetch("http://" + url.searchParams.get("to"),
+        url.pathname === "/upload" ? { method: "POST", body: paused() } : {});
       if (url.pathname === "/pass") return response;
       if (url.pathname === "/read") return new Response(await response.text());
       const [one, other] = response.body.tee();
@@ -34,7 +39,8 @@ const WORKER: &str = r#"export default {
 };"#;
 
 /// `/slow` sends a part each half second for four seconds, `/silent` one part and
-/// then nothing, and `/mute` nothing at all.
+/// then nothing, and `/mute` nothing at all. `/elsewhere` redirects there before it has the
+/// body, and `/elsewhere-close` hangs up after that.
 async fn upstream() -> std::net::SocketAddr {
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = server.local_addr().unwrap();
@@ -46,7 +52,19 @@ async fn upstream() -> std::net::SocketAddr {
                 while !head.ends_with(b"\r\n\r\n") {
                     head.push(socket.read_u8().await?);
                 }
-                let parts = match String::from_utf8_lossy(&head).split(' ').nth(1) {
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split(' ').nth(1);
+                if path.is_some_and(|path| path.starts_with("/elsewhere")) {
+                    let head = b"HTTP/1.1 303 See Other\r\nLocation: /mute\r\n\
+                                 Content-Length: 0\r\n\r\n";
+                    socket.write_all(head).await?;
+                    if path == Some("/elsewhere-close") {
+                        return Ok(());
+                    }
+                    while socket.read_u8().await.is_ok() {}
+                    return Ok(());
+                }
+                let parts = match path {
                     Some("/slow") => 8,
                     Some("/silent") => 1,
                     _ => 0,
@@ -93,5 +111,24 @@ async fn a_body_that_goes_on_is_not_cut() {
         let (body, elapsed) = ask("/read", to).await;
         assert!(body.contains(error), "{to}: {body}");
         assert!(elapsed < Duration::from_secs(6), "{to}: {elapsed:?}");
+    }
+}
+
+/// The source of the upload pauses, which is no silence of the server. But the redirect has
+/// dropped the upload, and the next server does not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_upload_does_not_hold_the_timeout() {
+    let upstream = upstream().await;
+    let node = Dev::start(CONFIG, WORKER, &[("CELLD_FETCH_TIMEOUT_S", "2")]).await;
+    for to in ["/elsewhere-close", "/elsewhere"] {
+        let started = Instant::now();
+        let ask = format!("/upload?to={upstream}{to}");
+        let answer = tokio::time::timeout(Duration::from_secs(15), node.get(&ask)).await;
+        let (_, body) = answer.unwrap_or_else(|_| panic!("{to}: no end\n{}", node.log()));
+        assert!(
+            body.contains("error: fetch: no response within 2 s"),
+            "{to}: {body}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(8), "{to}");
     }
 }
