@@ -722,6 +722,8 @@ impl CellJob {
     }
 }
 
+const REDIRECT_MODE_IS_ERROR: &str = "fetch redirect mode is error";
+
 /// What every client of `fetch()` has in common.
 ///
 /// reqwest sets `TCP_USER_TIMEOUT` to 30 seconds, on Linux alone. The kernel then ends
@@ -751,7 +753,7 @@ thread_local! {
     // the method, body, and credentials could already have left the process.
     static HTTP_ERROR: reqwest::Client = fetch_client()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            attempt.error("fetch redirect mode is error")
+            attempt.error(REDIRECT_MODE_IS_ERROR)
         })).build().unwrap();
 }
 
@@ -10418,6 +10420,9 @@ fn op_fetch(
         await_egress_gate(gate).await.inspect_err(|error| {
             finish(false, None, Some(error.clone()));
         })?;
+        // reqwest asks the policy of its client about a redirect only when it has the body
+        // for the next request. A stream is gone by then, and the redirect comes back.
+        let refuses_redirect = redirect == "error" && matches!(body, Some(RequestBody::Stream(_)));
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
@@ -10493,6 +10498,20 @@ fn op_fetch(
         match sent {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                let resends =
+                    matches!(status, 307 | 308) || matches!(status, 301 | 302) && method != "POST";
+                if refuses_redirect
+                    && resends
+                    && resp.headers().contains_key(reqwest::header::LOCATION)
+                {
+                    // The words of `fetch_request_error` for a body in memory.
+                    let error = format!(
+                        "fetch: error following redirect for url ({}): {REDIRECT_MODE_IS_ERROR}",
+                        resp.url()
+                    );
+                    finish(false, Some(status), Some(error.clone()));
+                    return Err(error);
+                }
                 let headers = resp
                     .headers()
                     .iter()

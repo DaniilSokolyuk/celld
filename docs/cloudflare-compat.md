@@ -177,7 +177,7 @@ The `tail` and `email` handlers are unavailable.
 - A `fetch()` sends a stream as it is read, and so does a call to a Durable Object,
   a service binding, a facet, or a loaded Worker, also when the object is on another
   node.
-- `fetch()` follows a 301 or a 302 with a stream as the body, and drops the body.
+- `fetch()` follows a 301 or a 302 of a `POST` with a stream as the body, and drops the body.
   Cloudflare rejects as for a 307, because it cannot send the stream again.
 - A write into a `TransformStream` waits until somebody reads, as in workerd.
   `CompressionStream` and `DecompressionStream` do not wait there either, so

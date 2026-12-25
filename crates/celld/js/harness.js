@@ -939,7 +939,9 @@ const __outboundFetch = async (input, init, keepHost) => {
   // comes back here, because a stream cannot be read twice. The words are
   // workerd's.
   if (streamId !== undefined && req.redirect === "follow" &&
-      (r.status === 307 || r.status === 308) && response.headers.has("location")) {
+      (r.status === 307 || r.status === 308 ||
+        (r.status === 301 || r.status === 302) && req.method !== "POST") &&
+      response.headers.has("location")) {
     response.body.cancel().catch(() => {});
     throw new TypeError(
       "A request with a one-time-use body (it was initialized from a stream, " +
