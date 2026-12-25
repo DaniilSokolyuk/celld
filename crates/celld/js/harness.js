@@ -6307,21 +6307,20 @@ class CelldCronSchedule {
   constructor(state) {
     this._state = state;
     this._crons = state._scope === __cell.cronScope ? __cell.crons || [] : [];
-    // Failures within one occurrence. Held in memory on purpose: losing the
-    // count to an eviction only makes the next retry sooner, and every retry
-    // is capped at the next occurrence anyway, so it need not be durable.
-    this._retry = 0;
     // Whether `alarm()` runs here now: `getAlarm()` answers null meanwhile.
     this._running = false;
   }
   // What this cell owes, in its storage from the start of a run to its end:
   // the occurrence, the expressions of it that have not succeeded, how often a
-  // run of it was cut, and the deadline of the retry of a failure, or null
-  // while a run goes on. A run is cut without a word: by the handler budget, a
-  // new version, or the death of the node. Its deadline is then a backoff
-  // instant or still the occurrence, so neither says what to run and for which
-  // time. The record does. The expressions are text, because a new version can
-  // reorder them.
+  // run of it was cut and how often one failed, and the deadline of the retry of
+  // a failure, or null while a run goes on. The failures are kept here because
+  // the cell can leave memory between two retries. A count that began again each
+  // time would never end them, and an occurrence that is late waits for their
+  // end, so a handler that always fails would hold the schedule for good. A run
+  // is cut without a word: by the handler budget, a new version, or the death of
+  // the node. Its deadline is then a backoff instant or still the occurrence, so
+  // neither says what to run and for which time. The record does. The expressions
+  // are text, because a new version can reorder them.
   _owed() {
     return this._state.storage.get("owed");
   }
@@ -6342,7 +6341,7 @@ class CelldCronSchedule {
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
     // occurrence once, instead of skipping it by re-arming into the future.
-    if (armed === null || armed > Date.now()) await this._arm(null, [], false);
+    if (armed === null || armed > Date.now()) await this._arm(null, []);
     return new Response(null, { status: 204 });
   }
   async alarm(info) {
@@ -6368,6 +6367,8 @@ class CelldCronSchedule {
       : null;
     const retried = owed !== null && owed.armedFor !== null;
     const cuts = owed === null ? 0 : owed.cuts + (retried ? 0 : 1);
+    // A record of an older celld has no count.
+    const failures = owed?.failures ?? 0;
     const occurrence = owed === null ? info.scheduledTime : owed.at;
     // One deadline can belong to several expressions, and each is its own
     // invocation with its own controller.cron, as on Cloudflare. A retry
@@ -6390,6 +6391,7 @@ class CelldCronSchedule {
         at: occurrence,
         crons: [...failed, ...due.slice(done)],
         cuts,
+        failures,
         armedFor: null,
       });
       let noRetry = false;
@@ -6422,29 +6424,30 @@ class CelldCronSchedule {
         if (drain !== null) await drain;
       }
     }
-    await this._arm(occurrence, failed, retried, cuts);
+    await this._arm(occurrence, failed, failures, cuts);
   }
   // `occurrence` is the tick just handled, or null when the cell is only
-  // arming, `failed` holds the expressions of it still owed, and `retried`
-  // says the deadline just handled was a backoff rather than an occurrence.
-  async _arm(occurrence, failed, retried, cuts = 0) {
+  // arming, `failed` holds the expressions of it still owed, and `failures`
+  // says how many runs of it failed before this one.
+  async _arm(occurrence, failed, failures = 0, cuts = 0) {
     const crons = this._crons;
     // The count is failures within one occurrence, so a fresh occurrence
     // starts at one however the last one ended. Carrying it across would
     // spend `alarm_retry`'s ceiling once and leave every later occurrence
     // with no retry at all, which is a budget for the schedule and not for
     // the tick.
-    this._retry = failed.length ? (retried ? this._retry + 1 : 1) : 0;
+    const retry = failed.length ? failures + 1 : 0;
     // A negative first argument means "arming only, nothing fired". What came due
     // during the run is owed, and its deadline is then in the past.
-    const plan = __cron_plan(crons, occurrence ?? -1, Date.now(), this._retry, failed.length > 0);
+    const plan = __cron_plan(crons, occurrence ?? -1, Date.now(), retry, failed.length > 0);
     // An occurrence to come beats the backoff whenever it is sooner, and it then
     // cancels the retry rather than queueing behind it, so the record the
     // retry needed goes when the retry does. The record changes before the
     // deadline: a node that dies between the two runs the occurrence again.
     if (plan.armIsRetry)
       await this._state.storage.put(
-        "owed", { at: occurrence, crons: failed, cuts, armedFor: plan.armAt });
+        "owed",
+        { at: occurrence, crons: failed, cuts, failures: retry, armedFor: plan.armAt });
     else await this._state.storage.delete("owed");
     // No expression matches again and nothing is owed: the deployment dropped
     // its crons, so the cell retires rather than waking forever.
