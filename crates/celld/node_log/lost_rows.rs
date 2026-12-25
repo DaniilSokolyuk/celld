@@ -186,7 +186,6 @@ impl FollowerStore {
         let mut object = Object::default();
         for path in files {
             let read = crate::asyncrt::in_place(|| self.filesystem.read(&path))?;
-            crate::memory::large_buffers_freed(read.len());
             crate::memory::drop_file_cache(&path);
             let entries = match fragment::entries_of(&path, &read) {
                 Ok(entries) => entries,
@@ -255,7 +254,6 @@ impl FollowerStore {
         drop(object.entries);
         let bytes = body.len();
         bucket.put(&key, body).await?;
-        crate::memory::large_buffers_freed(2 * bytes);
         for path in object.whole {
             self.filesystem.remove_file(&path)?;
         }

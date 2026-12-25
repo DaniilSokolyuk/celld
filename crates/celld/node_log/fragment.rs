@@ -496,7 +496,6 @@ impl FollowerStore {
                 }
                 bytes => bytes,
             };
-            crate::memory::large_buffers_freed(bytes.as_ref().map_or(0, Vec::len));
             crate::memory::drop_file_cache(&item.path);
             if kind == Kind::Batch {
                 match bytes
@@ -711,8 +710,6 @@ impl FollowerStore {
         out[decided..decided + 8].copy_from_slice(&taken.through.to_le_bytes());
         out[decided + 8] = u8::from(taken.more);
         out[count..count + 4].copy_from_slice(&taken.count.to_le_bytes());
-        // The pieces, and soon the answer.
-        crate::memory::large_buffers_freed(2 * out.len());
         Ok(out)
     }
 }

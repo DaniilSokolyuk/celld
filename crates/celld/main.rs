@@ -5334,13 +5334,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     }
                 }
                 checked = 0;
-                // What SQLite freed when a cell stopped stays on the C
-                // allocator's free lists, and the sample would count it as
-                // the node's: 5,000 hibernated cells kept RSS at 1.6 GB with
-                // 1.5 GB of it free (GCE, 2026-09-04). Trimmed here,
-                // ahead of the sample, on a blocking thread because a trim
-                // walks every free chunk.
-                let _ = tokio::task::spawn_blocking(celld::memory::trim_c_heap_if_retained).await;
                 let measure = move || {
                     let services = celld::asyncrt::services();
                     tokio::task::spawn_blocking(move || {

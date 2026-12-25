@@ -167,7 +167,9 @@ thiserror = "2"
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 # Only for `arena.<i>.purge`, which takes no value: the control crate cannot call it.
 tikv-jemalloc-sys = "0.6"
-tikv-jemallocator = { version = "0.6", features = ["background_threads", "stats"] }
+# `unprefixed_malloc_on_supported_platforms` gives SQLite, V8 and every other C library
+# the same allocator on Linux: see `memory.rs`.
+tikv-jemallocator = { version = "0.6", features = ["background_threads", "stats", "unprefixed_malloc_on_supported_platforms"] }
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-stream = "0.1"

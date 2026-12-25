@@ -4686,7 +4686,7 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"memory_for_a_cell\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"cgroup_unreclaimable_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"memory_for_a_cell\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"cgroup_unreclaimable_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.owned_cells(),
             self.state.occupied(),
@@ -4713,8 +4713,6 @@ impl Actor {
             // Read allocator details live. `None` serializes as null, so a
             // failed read leaves the rest intact.
             serde_json::to_string(&crate::memory::allocator_stats())
-                .unwrap_or_else(|_| "null".to_string()),
-            serde_json::to_string(&crate::memory::libc_malloc_stats())
                 .unwrap_or_else(|_| "null".to_string()),
             sample
                 .cgroup_working_set_bytes
