@@ -558,8 +558,6 @@ pub struct World {
     /// Which pods are replaced, and which of them die at once.
     replace_rng: Rng,
     replacement: Option<replace::Replacement>,
-    /// The cells that a clean reload ever opened in place.
-    resumed: BTreeSet<String>,
     /// Which alarm handlers outlive the operation deadline.
     long_rng: Rng,
     /// Which evictions release the record.
@@ -658,7 +656,6 @@ impl World {
             background_rng,
             replace_rng,
             replacement: None,
-            resumed: BTreeSet::new(),
             long_rng,
             release_rng,
             // Streams that `master` does not know, so that the others stay.
@@ -912,6 +909,16 @@ impl World {
                 }
             }
             self.record(node, "<-", &event);
+            if let Event::NodeLeaseRead {
+                op,
+                result: Ok(Some(lease)),
+                ..
+            } = &event
+            {
+                let owner = shutdown::process_of(&lease.generation);
+                let who = self.who(node);
+                self.checker.lease_found(&who, *op, &owner, lease);
+            }
             self.alarm_event_taken(node, &event);
             self.stats.events += 1;
             let before = self.phases(node);
@@ -1015,7 +1022,6 @@ impl World {
             violations: self.checker.violations,
             watched: self.checker.watched,
             stats: self.stats,
-            resumed: self.resumed,
             coverage: self.coverage,
         }
     }

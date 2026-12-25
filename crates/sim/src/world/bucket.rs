@@ -15,6 +15,7 @@ use super::node_log::{Flushed, LogWork};
 use super::replicator::ReplicaWork;
 use super::waker::WakerReq;
 use super::{Item, Work, World, WALL_EPOCH_MS};
+use crate::checks::Judged;
 use crate::store::{Chain, Load, NoBase, Row};
 use crate::{Mutation, WriteId};
 
@@ -74,6 +75,8 @@ pub(super) enum StoreReq {
         cell: String,
         guard: CasGuard,
         epoch: Epoch,
+        /// The lease that let its process take the cell over.
+        judged: Option<Judged>,
         /// The shutdown its process was in when it sent the claim.
         shutting_down: Option<&'static str>,
     },
@@ -450,6 +453,7 @@ impl World {
                 cell,
                 guard,
                 epoch,
+                judged,
                 shutting_down,
             } => {
                 let prior = self
@@ -465,6 +469,9 @@ impl World {
                 };
                 if let (CasOutcome::Applied, Some(epoch)) = (outcome, installed) {
                     self.checker.claim_applied(self.t, &cell, epoch, &name);
+                    if let Some(judged) = judged {
+                        self.checker.taken_over(&cell, epoch, judged);
+                    }
                     if let Some(phase) = shutting_down {
                         self.judge_claim(&sender, &name, &cell, epoch, prior, phase);
                     }

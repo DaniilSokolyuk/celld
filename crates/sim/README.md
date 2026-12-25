@@ -43,11 +43,29 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
 
 ## Known failures
 
-- `stale-read`: a read needs no look at the owner record, so a stepped clock, a
-  suspended machine or an in-place restart lets an old owner answer.
-- `lost-write` after an in-place restart (`POST /shutdown?handoff=preserve`)
-  with fleet durability: the replacement claims nothing, and a peer can already
-  own the cell.
+A run that allows a fault does not excuse a failure. The judge looks for the marks of
+the fault on the cell itself (`src/checks/takeover.rs`): which lease the peer took the
+cell on, whether that lease was over by true time, and which process committed the
+write. What it cannot explain is `NEW`.
+
+- `stale-read`: a read needs no look at the owner record, so an owner that lost a
+  cell and does not know it answers from what it has. A peer takes the cell too
+  early when its clock is ahead of the owner's; a suspended owner answers too late.
+  After an in-place restart, see below, the replacement does not know of the peer.
+  The end of the lease does not end this, for the owner renews it. The next proof
+  of a write through the bucket does, for it reads the record.
+- `late-ack` and `lost-write` after an in-place restart
+  (`POST /shutdown?handoff=preserve`) with fleet durability. The replacement opens
+  its databases without a look at the owner records. If a peer took a cell on the
+  lease of the old process, its recovery sealed the log of that process, and not the
+  one of the replacement. So the followers of the replacement confirm its writes, and
+  clients hear of success. `late-ack` is that moment. The lineage of the peer goes on
+  without these writes: they are lost, and `lost-write` says so when the cell opens
+  next. It lasts until the replacement has to prove a write through the bucket; in one run
+  it still went on after 55 seconds. In the four runs that were read, the clock of the
+  peer was 1 to 1.6 seconds ahead of the owner's, and by true time the lease of the old
+  process had up to 1.6 seconds left when the peer took the cell.
+  With bucket durability each acknowledgement reads the record, and nothing is lost.
 
 ## What it cannot see
 
