@@ -2614,6 +2614,11 @@ struct ActorRuntimeState {
     interval_starts: Mutex<HashMap<u64, u64>>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
     instances: Mutex<instances::Instances>,
+    /// The continuation record of the last event that was found to act in this turn. V8
+    /// gives the same record to each op of a continuation, and to read the event out of
+    /// it costs a twentieth of a `storage.get()`. The end of an instance and that of a
+    /// turn clear it.
+    acting: Mutex<Option<v8::Global<v8::Value>>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -4817,6 +4822,7 @@ pub type Op = (u64, asyncrt::OpFuture);
 /// sections carry an explicit driver alongside their resource context; the
 /// op wrapper uses that driver so gate retirement and op cancellation agree.
 fn adopt(entry: &mut InFlight) -> Vec<Op> {
+    *entry.runtime_state.acting.lock().unwrap() = None;
     let spawns = asyncrt::drain_spawns();
     let mine = entry.context.continuation_id();
     let mut ops = Vec::with_capacity(spawns.len());
