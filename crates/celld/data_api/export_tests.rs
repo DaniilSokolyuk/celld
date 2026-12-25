@@ -362,3 +362,73 @@ fn the_place_of_the_text_of_an_fts5_table() {
         assert_eq!(Virtual::parse(&sql).unwrap().content(), place, "{sql}");
     }
 }
+
+/// The numbers of the rows have gaps, and each index finds its rows by them. The names of
+/// ordinary tables begin like those that belong to a virtual one.
+#[test]
+fn a_search_finds_the_rows_of_a_copy() {
+    let source = empty();
+    source
+        .execute_batch(
+            "CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+             INSERT INTO docs VALUES ('a', 'red apple'), ('b', 'green pear'), ('c', 'blue plum');
+             DELETE FROM docs WHERE id = 'a';
+             CREATE VIEW shown AS SELECT rowid AS n, body FROM docs;
+             CREATE VIRTUAL TABLE over USING fts5(body, content='docs');
+             INSERT INTO over(over) VALUES ('rebuild');
+             CREATE VIRTUAL TABLE seen USING fts5(body, content='shown', content_rowid='n');
+             INSERT INTO seen(seen) VALUES ('rebuild');
+             CREATE VIRTUAL TABLE own USING fts5(body, tag UNINDEXED);
+             INSERT INTO own (rowid, body, tag) SELECT rowid, body, 'it''s' FROM docs;
+             CREATE TABLE own_mine (a); INSERT INTO own_mine VALUES ('kept');
+             CREATE VIRTUAL TABLE \"notes using\" USING fts5(a);
+             CREATE TABLE \"notes using_datas\" (a);
+             INSERT INTO \"notes using_datas\" VALUES ('too');",
+        )
+        .unwrap();
+    let copy = empty();
+    load(&copy, &whole(&source));
+    for sql in [
+        "SELECT rowid, body FROM over WHERE over MATCH 'pear'",
+        "SELECT rowid, body FROM seen WHERE seen MATCH 'plum'",
+        "SELECT docs.id, own.tag FROM own JOIN docs ON docs.rowid = own.rowid WHERE own MATCH 'pear'",
+        "SELECT a FROM own_mine",
+        "SELECT a FROM \"notes using_datas\"",
+    ] {
+        assert_eq!(rows(&copy, sql).len(), 1, "{sql}");
+        assert_eq!(rows(&copy, sql), rows(&source, sql), "{sql}");
+    }
+}
+
+/// Text in the schema that looks like the end of a statement, and an order of tables that
+/// no list of parents and children can have.
+#[test]
+fn a_schema_comes_back_as_it_was_written() {
+    let source = empty();
+    source
+        .execute_batch(
+            "CREATE TABLE me (id INTEGER PRIMARY KEY, up REFERENCES me(id));
+             CREATE TABLE child (p REFERENCES later(id), /* a; comment */ t DEFAULT 'x; END;');
+             CREATE TABLE later (id INTEGER PRIMARY KEY, c TEXT CHECK (c <> ';')) STRICT;
+             CREATE UNIQUE INDEX \"an; index\" ON later (lower(c)) WHERE c IS NOT NULL;
+             CREATE TRIGGER t AFTER INSERT ON later BEGIN
+                 -- a comment; with END;
+                 UPDATE later SET c = CASE WHEN new.c = 'a' THEN 'b;' ELSE new.c END WHERE id = new.id;
+             END;
+             INSERT INTO me VALUES (1, NULL), (2, 1); UPDATE me SET up = 2 WHERE id = 1;
+             INSERT INTO later VALUES (3, 'a'); INSERT INTO child (p) VALUES (3);",
+        )
+        .unwrap();
+    let sql = whole(&source);
+    let copy = empty();
+    load(&copy, &sql);
+    assert_eq!(whole(&copy), sql);
+    let schema = "SELECT type, name, sql FROM sqlite_schema ORDER BY name";
+    assert_eq!(rows(&copy, schema), rows(&source, schema));
+    // The trigger did not run a second time.
+    assert_eq!(
+        rows(&copy, "SELECT c FROM later"),
+        rows(&source, "SELECT c FROM later")
+    );
+    assert_eq!(rows(&copy, "SELECT * FROM me, child").len(), 2);
+}
