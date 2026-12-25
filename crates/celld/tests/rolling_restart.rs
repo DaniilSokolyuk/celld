@@ -1740,7 +1740,11 @@ fn a_request_outlasts_the_silence_of_the_owner() {
         };
 
         owner.freeze(&store).await;
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = reqwest::Client::builder().no_proxy();
+        // On Linux reqwest gives up a connection that takes no data for 30 seconds.
+        #[cfg(target_os = "linux")]
+        let client = client.tcp_user_timeout(None);
+        let client = client.build().unwrap();
         // The first is small, and the second crosses the nodes as a stream.
         let calls = [0, 2 << 20].map(|bytes| {
             let url = format!("http://{}/0?put=b", node.address);
