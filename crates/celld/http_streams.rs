@@ -2024,7 +2024,29 @@ pub(crate) struct UploadProgress(Arc<UploadProgressState>);
 #[derive(Default)]
 struct UploadProgressState {
     waits_for_source: std::sync::atomic::AtomicBool,
+    over: std::sync::atomic::AtomicBool,
     moved: tokio::sync::Notify,
+}
+
+/// Goes with the body, which the client can drop before its end.
+struct UploadEnd(UploadProgress);
+
+impl Drop for UploadEnd {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+tokio::task_local! {
+    /// The upload of the `fetch()` that is being polled.
+    static UPLOAD: UploadProgress;
+}
+
+/// A redirect that is followed takes no streamed body along, so from here on the wait is for
+/// the next server. The client can still hold the body then, and poll it: it goes on to send
+/// it to a server that has answered early and keeps the connection.
+pub(crate) fn upload_is_over() {
+    let _ = UPLOAD.try_with(UploadProgress::end);
 }
 
 impl UploadProgress {
@@ -2032,6 +2054,7 @@ impl UploadProgress {
     /// peer that a cut body is whole, so here it ends with an error.
     pub(crate) fn watch(self, mut body: HttpTransferredStream) -> HttpChunkStream {
         let termination = body.termination_handle();
+        let sent = UploadEnd(self);
         Box::pin(futures_util::stream::poll_fn(move |context| {
             let mut next = body.poll_next_unpin(context);
             if matches!(next, std::task::Poll::Ready(None))
@@ -2040,12 +2063,23 @@ impl UploadProgress {
                 next = std::task::Poll::Ready(Some(Err("the request body was cut".into())));
             }
             let waits = next.is_pending();
-            let waited = self.0.waits_for_source.swap(waits, Ordering::AcqRel);
-            if !waits || !waited {
-                self.0.moved.notify_one();
+            let progress = &sent.0 .0;
+            let waited = progress.waits_for_source.swap(waits, Ordering::AcqRel);
+            if (!waits || !waited) && !progress.over.load(Ordering::Acquire) {
+                progress.moved.notify_one();
             }
             next
         }))
+    }
+
+    /// The body no longer counts, even if somebody still reads it.
+    fn end(&self) {
+        self.0.over.store(true, Ordering::Release);
+        self.0.moved.notify_one();
+    }
+
+    fn waits_for_source(&self) -> bool {
+        self.0.waits_for_source.load(Ordering::Acquire) && !self.0.over.load(Ordering::Acquire)
     }
 
     /// The result of `send`, or `None` when the peer did nothing for `silence`.
@@ -2054,14 +2088,14 @@ impl UploadProgress {
         silence: std::time::Duration,
         send: F,
     ) -> Option<F::Output> {
-        let mut send = std::pin::pin!(send);
+        let mut send = std::pin::pin!(UPLOAD.scope(self.clone(), send));
         loop {
             let moved = std::pin::pin!(self.0.moved.notified());
             let step = futures_util::future::select(send.as_mut(), moved);
             match asyncrt::timeout(silence, step).await {
                 Ok(futures_util::future::Either::Left((output, _))) => return Some(output),
                 Ok(futures_util::future::Either::Right(_)) => {}
-                Err(_) if self.0.waits_for_source.load(Ordering::Acquire) => {}
+                Err(_) if self.waits_for_source() => {}
                 Err(_) => return None,
             }
         }
