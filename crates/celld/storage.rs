@@ -3151,6 +3151,49 @@ unsafe fn d1_tail_has_statement(
     prepare != rusqlite::ffi::SQLITE_OK
 }
 
+/// Whether SQLite refused a statement because the text ends inside it: the statement
+/// goes on, or a quote is open. An open quote is a token that SQLite does not know, and
+/// no closed one is. `sqlite3_complete` cannot tell this. It is false for each text
+/// without a last semicolon, whatever the error is.
+fn d1_is_cut(error: &str) -> bool {
+    let token = error.strip_prefix("unrecognized token: \"");
+    error == "incomplete input"
+        || token.is_some_and(|token| token.starts_with(['\'', '"', '`', '[']))
+}
+
+/// The error of the statement at `sql[from..]`, in the words of D1: "Error in line N:
+/// <line>: <error>" (workerd, `exec` in d1-api.ts). Cloudflare runs each line as a
+/// statement; here it is the line in which the statement begins. A line of a dump can
+/// be megabytes long, so the error has only its first characters.
+fn d1_error_in_line(sql: &str, from: usize, error: &str) -> String {
+    const SHOWN_CHARS: usize = 300;
+    let mut statement = &sql[from..];
+    loop {
+        let trimmed = statement.trim_start_matches([' ', '\t', '\n', '\r', '\x0c', ';']);
+        let comment = if trimmed.starts_with("--") {
+            trimmed.find('\n')
+        } else {
+            let inside = trimmed.strip_prefix("/*");
+            inside.and_then(|inside| inside.find("*/").map(|end| end + 4))
+        };
+        statement = trimmed;
+        match comment {
+            Some(end) => statement = &trimmed[end..],
+            None => break,
+        }
+    }
+    let at = sql.len() - statement.len();
+    let first = sql.len() - sql.trim_start().len();
+    let number = sql[first.min(at)..at].matches('\n').count() + 1;
+    let begin = sql[..at].rfind('\n').map_or(0, |end| end + 1);
+    let line = sql[begin..].lines().next().unwrap_or_default().trim();
+    let (line, more) = match line.char_indices().nth(SHOWN_CHARS) {
+        Some((end, _)) => (&line[..end], "..."),
+        None => (line, ""),
+    };
+    format!("Error in line {number}: {line}{more}: {error}")
+}
+
 /// The count and rows of an exec-style run over `source`. On success the
 /// whole source ran; the caller owns any surrounding transaction.
 unsafe fn d1_run_statements(
@@ -3168,6 +3211,8 @@ unsafe fn d1_run_statements(
     let mut count = 0_u64;
     let mut results = Vec::new();
     loop {
+        let from = source_ptr.offset_from(source.as_ptr()) as usize;
+        let failure = |error: String| failure(d1_error_in_line(input, from, &error));
         let mut statement = std::ptr::null_mut();
         let mut tail = std::ptr::null();
         let prepare =
@@ -3176,20 +3221,14 @@ unsafe fn d1_run_statements(
             if !statement.is_null() {
                 rusqlite::ffi::sqlite3_finalize(statement);
             }
-            // An unterminated construct -- an open quote, a statement cut
-            // mid-token -- is refused as incomplete rather than reported as
-            // whatever syntax error the cut happened to produce, because the
-            // statements before it have already run and the operator needs
-            // to know work was dropped, not to parse SQLite's guess.
-            if rusqlite::ffi::sqlite3_complete(source_ptr) == 0 {
-                return Err(failure(D1_INCOMPLETE.to_string()));
-            }
-            return Err(failure(d1_sqlite_failure(
-                scope,
-                database,
-                started_in_transaction,
-                prepare,
-            )));
+            // The operator needs to know that the text was cut, not to parse
+            // SQLite's guess.
+            let error = d1_sqlite_failure(scope, database, started_in_transaction, prepare);
+            return Err(failure(if d1_is_cut(&error) {
+                D1_INCOMPLETE.to_string()
+            } else {
+                error
+            }));
         }
         if statement.is_null() {
             // Nothing but trivia remains. Unlike `sql_ingest`, nothing here
@@ -3219,7 +3258,7 @@ unsafe fn d1_run_statements(
             &mut budget,
         );
         rusqlite::ffi::sqlite3_finalize(statement);
-        let stepped = stepped.map_err(&failure)?;
+        let stepped = stepped.map_err(failure)?;
         if let Some(over) = stepped.over {
             return Err(failure(over));
         }
