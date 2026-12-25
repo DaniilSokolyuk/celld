@@ -241,6 +241,10 @@ REST API. The differences:
   `complete_since` says since when the list has every instance.
 - `code` is Cloudflare's name of an error and not its number, because it has published no
   numbers for a wrong state.
+- An instance that has ended stays 30 days if it does not say otherwise. celld has no plans;
+  on Cloudflare it is
+  [3 days on the free plan and 7 on the paid one](https://developers.cloudflare.com/workflows/reference/limits/),
+  and it was 30 for a Workflow from before September 2026.
 - `version_id` is absent. An instance goes on with the code that is deployed.
 - `rollbackOptions` and `terminate` with `rollback` are not there, so no instance is
   `rollingBack`.

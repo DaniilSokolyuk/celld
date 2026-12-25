@@ -8586,6 +8586,15 @@ const __wfError = (message, code = "body", status = undefined) => {
   __wfCodes.set(error, { code, status });
   return error;
 };
+// The same with the code in the text, as Cloudflare documents it for create(). Applications
+// look for `(instance.already_exists)` there.
+const __wfCodedError = (message, code) => {
+  const error = new Error(`(${code}) ${message}`);
+  __wfCodes.set(error, { code });
+  return error;
+};
+const __wfPlainText = (error) =>
+  String(error && error.message || error).replace(/^(WORKFLOW_ERROR: |\([a-z_.]+\) )/, "");
 // The suspension primitive: a blocked step returns a promise that never
 // settles in this invocation, so user code simply stops progressing. A
 // sentinel thrown through user code was rejected because `Promise.all` in
@@ -8593,13 +8602,13 @@ const __wfError = (message, code = "body", status = undefined) => {
 const __wfNever = new Promise(() => {});
 const __wfTerminal = (status) =>
   status === "complete" || status === "errored" || status === "terminated";
-// Upstream's hard bounds: 10,000 retries per step, 365 days for any sleep or
+// Upstream's hard bounds: 10,000 retries per step, 5 years for any sleep or
 // event wait, one second under a waitForEvent timeout. Enforced loudly at the
 // call site -- a config outside them would otherwise misbehave only after
 // the instance is minutes or days into its run.
 const __WF_RETRY_LIMIT_CAP = 10000;
 const __WF_STEP_NAME_LIMIT = 256;
-const __WF_MAX_WAIT_MS = 365 * 86400000;
+const __WF_MAX_WAIT_MS = 5 * 365.25 * 86400000;
 const __WF_MIN_EVENT_TIMEOUT_MS = 1000;
 // celld has no account plans, so it exposes the larger published retention
 // ceiling as one stable application limit. Both an omitted policy and an
@@ -8623,11 +8632,9 @@ const __WF_UNITS = {
   hour: 3600000,
   day: 86400000,
   week: 604800000,
-  // Upstream does not document its month/year arithmetic; fixed 30/365-day
-  // units are used so one expression cannot mean two durations depending on
-  // when it runs.
+  // As in itty-time, with which Cloudflare reads a duration.
   month: 30 * 86400000,
-  year: 365 * 86400000,
+  year: 365.25 * 86400000,
 };
 const __wfDuration = (value, what) => {
   if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
@@ -8691,7 +8698,7 @@ const __wfSleepDuration = (duration, name) => {
   if (durationMs > __WF_MAX_WAIT_MS) {
     throw __wfError(
       `sleep ${JSON.stringify(name)} is ${durationMs} ms, above the upstream ` +
-        "limit of 365 days",
+        "limit of 5 years",
     );
   }
   return durationMs;
@@ -8708,7 +8715,7 @@ const __wfSleepUntil = (timestamp, name) => {
   if (delay > __WF_MAX_WAIT_MS) {
     throw __wfError(
       `sleepUntil ${JSON.stringify(name)} is ${delay} ms away, above the ` +
-        "upstream limit of 365 days",
+        "upstream limit of 5 years",
     );
   }
   return at;
@@ -8726,7 +8733,7 @@ const __wfWaitOptions = (options, name) => {
   if (timeoutMs < __WF_MIN_EVENT_TIMEOUT_MS || timeoutMs > __WF_MAX_WAIT_MS) {
     throw __wfError(
       `the timeout of waitForEvent ${JSON.stringify(name)} is ${timeoutMs} ms; ` +
-        "upstream allows 1 second to 365 days",
+        "upstream allows 1 second to 5 years",
     );
   }
   return { type: options.type, timeout, timeoutMs };
@@ -9293,7 +9300,7 @@ const __wfMakeStep = (driver) => {
       if (at - Date.now() > __WF_MAX_WAIT_MS) {
         throw __wfError(
           `sleep ${JSON.stringify(name)} ends ${at - Date.now()} ms from now, ` +
-            "above the upstream limit of 365 days",
+            "above the upstream limit of 5 years",
         );
       }
       await begin(key, {
@@ -9872,7 +9879,7 @@ const __WorkflowCell = (() => {
       }
       if (meta !== undefined && skipExisting) return { id: instanceId, created: false };
       if (meta !== undefined) {
-        throw __wfError(
+        throw __wfCodedError(
           `instance ${JSON.stringify(instanceId)} already exists with status ` +
             JSON.stringify(meta.status),
           "instance.already_exists",
@@ -9936,7 +9943,7 @@ const __WorkflowCell = (() => {
         case "create": {
           const checked = __wfCreateOptions(options, "create()");
           await this.__wfCreate({
-            ...checked, instanceId: checked.id, params: checked.params ?? {},
+            ...checked, instanceId: checked.id,
             workflowName: options.workflowName, trigger: "api",
           });
           return { id: checked.id, status: "queued" };
@@ -9962,7 +9969,7 @@ const __WorkflowCell = (() => {
     } catch (error) {
       const refused = __wfCodes.get(error);
       if (refused === undefined) throw error;
-      return { ...refused, error: error.message.replace("WORKFLOW_ERROR: ", "") };
+      return { ...refused, error: __wfPlainText(error) };
     }
   }
   _describe() {
@@ -10651,25 +10658,69 @@ const __wfNoRollback = () => __wfError(
 const __wfValidInstanceId = (id) =>
   typeof id === "string" && id.length >= 1 && id.length <= 100 &&
   __WF_NAME_RE.test(id);
+const __wfInvalidId = (id) => __wfCodedError(
+  `invalid instance id ${JSON.stringify(id)}: use letters, digits, ` +
+    "\"-\" and \"_\" (not starting with \"-\"), at most 100 characters",
+  "instance.invalid_id",
+);
+const __wfAsBody = (check) => {
+  try {
+    return check();
+  } catch (error) {
+    throw __wfCodedError(__wfPlainText(error), "body");
+  }
+};
 const __wfCreateOptions = (options, what, validateParams = true) => {
-  if (!__wfOwnObject(options)) {
-    throw __wfError(`${what} needs an object`);
-  }
-  const retention = __wfRetentionOptions(options.retention, what);
-  const locationHint = __wfLocationHint(options.locationHint, what);
+  const { retention, locationHint } = __wfAsBody(() => {
+    if (!__wfOwnObject(options)) throw __wfError(`${what} needs an object`);
+    if (options.id !== undefined && typeof options.id !== "string") {
+      throw __wfError(`${what} option id must be a string`);
+    }
+    return {
+      retention: __wfRetentionOptions(options.retention, what),
+      locationHint: __wfLocationHint(options.locationHint, what),
+    };
+  });
   const id = options.id === undefined ? crypto.randomUUID() : options.id;
-  if (!__wfValidInstanceId(id)) {
-    throw __wfError(
-      `invalid instance id ${JSON.stringify(id)}: use letters, digits, ` +
-        "\"-\" and \"_\" (not starting with \"-\"), at most 100 characters",
-    );
-  }
-  if (validateParams && options.params !== undefined) {
+  if (!__wfValidInstanceId(id)) throw __wfInvalidId(id);
+  // run() gets an object without parameters too.
+  const params = options.params === undefined ? {} : options.params;
+  if (validateParams) {
     // The cell repeats this serialization check because it owns the durable
     // create invariant. A single create rejects before it addresses the cell.
-    __wfCheckValue(options.params, "the workflow params");
+    __wfAsBody(() => __wfCheckValue(params, "the workflow params"));
   }
-  return { id, params: options.params, retention, locationHint };
+  return { id, params, retention, locationHint };
+};
+
+// The entries of createBatch(), and whether they are only counted.
+const __wfBatch = (options) => {
+  let batch = options;
+  let counted = false;
+  if (!Array.isArray(options)) {
+    if (!__wfOwnObject(options) ||
+        (options.count === undefined) === (options.instances === undefined)) {
+      throw __wfError("createBatch() needs { instances }, { count } or an array of create options");
+    }
+    if (options.count !== undefined) {
+      const { count, params, retention, locationHint } = options;
+      if (!Number.isInteger(count) || count < 1) {
+        throw __wfError("createBatch() option count must be a positive integer");
+      }
+      counted = true;
+      batch = { length: count };
+      if (count <= 100) {
+        batch = Array.from(batch, () => ({ params, retention, locationHint }));
+      }
+    } else if (!Array.isArray(options.instances)) {
+      throw __wfError("createBatch() option instances must be an array");
+    } else batch = options.instances;
+  }
+  if (batch.length > 100) {
+    throw __wfError(`createBatch() accepts at most 100 instances, got ${batch.length}`);
+  }
+  if (batch.length === 0) throw __wfError("createBatch() needs at least one instance");
+  return { batch, counted };
 };
 
 // Named so SDKs that sniff a binding by `constructor.name` recognise it.
@@ -10741,52 +10792,86 @@ class Workflow {
     });
     return result.created ? instance : undefined;
   }
-  async create(options = {}) {
-    return await this._create(__wfCreateOptions(options, "create()"), false);
+  async create(options) {
+    // Neither is one of the two that is null an error, as on Cloudflare.
+    const own = __wfOwnObject(options ?? {}) ? { ...options } : options;
+    if (own?.params === null) own.params = {};
+    return await this._create(__wfCreateOptions(own, "create()"), false);
   }
-  async createBatch(batch) {
-    if (!Array.isArray(batch)) {
-      throw __wfError("createBatch() needs an array of create options");
-    }
-    if (batch.length > 100) {
-      throw __wfError(
-        `createBatch() accepts at most 100 instances, got ${batch.length}`,
-      );
-    }
-    if (batch.length === 0) {
-      throw __wfError("createBatch() needs at least one instance");
-    }
+  // With `{ instances }` or `{ count }` it says what it did not create. The array is the old
+  // form, which leaves that out.
+  async createBatch(options) {
+    const { batch, counted } = __wfAsBody(() => __wfBatch(options));
     // Cloudflare rejects a structural error in any item before it creates the
-    // first instance, but it filters a params clone failure per item. Keep
-    // these two gates separate so a bad ID stays atomic while a clone failure
-    // does not suppress the valid items around it.
-    const optionsList = batch.map((options, index) =>
-      __wfCreateOptions(options, `createBatch() item ${index}`, false));
-    const creatable = [];
-    for (const options of optionsList) {
+    // first instance, and it looks at the ids after the other options. A params
+    // clone failure is one of its entry, so a bad ID stays atomic while a clone
+    // failure does not suppress the valid items around it.
+    for (const [index, item] of batch.entries()) {
+      __wfAsBody(() => {
+        if (!__wfOwnObject(item)) throw __wfError(`createBatch() item ${index} needs an object`);
+      });
+      __wfCreateOptions({ ...item, id: typeof item.id === "string" ? undefined : item.id },
+        `createBatch() item ${index}`, false);
+    }
+    const checked = batch.map((item, index) =>
+      __wfCreateOptions(item, `createBatch() item ${index}`, false));
+    // The array form creates nothing when the parameters of one are too large.
+    const storable = checked.map(({ params }) => {
       let encoded;
       try {
-        if (options.params !== undefined) {
-          encoded = __wfEncodeValue(options.params, "the workflow params");
-        }
+        encoded = __wfEncodeValue(params, "the workflow params");
       } catch {
+        return false;
+      }
+      try {
+        __wfAsBody(() => __wfCheckEncodedValue(encoded, "the workflow params"));
+        return true;
+      } catch (error) {
+        if (Array.isArray(options)) throw error;
+        return false;
+      }
+    });
+    const result = { created: [], errors: [] };
+    const seen = new Set();
+    for (const [index, item] of checked.entries()) {
+      const { id } = item;
+      const failed = (code, name) =>
+        result.errors.push({ index, id, code, message: "workflows.api.error." + name });
+      if (seen.has(id)) {
+        failed(10415, "instance.duplicate_in_batch");
         continue;
       }
-      if (encoded !== undefined) {
-        __wfCheckEncodedValue(encoded, "the workflow params");
+      seen.add(id);
+      if (!storable[index]) {
+        // An id that is taken says more.
+        const own = !counted && batch[index].id !== undefined;
+        if (own && await this._exists(id)) failed(10405, "instance.already_exists");
+        else failed(10002, "body");
+        continue;
       }
-      creatable.push(options);
+      try {
+        const instance = await this._create(item, true);
+        if (instance === undefined) failed(10405, "instance.already_exists");
+        else result.created.push(instance);
+      } catch (error) {
+        if (Array.isArray(options)) throw error;
+        failed(10001, "internal_server");
+      }
     }
-    const created = [];
-    for (const options of creatable) {
-      const instance = await this._create(options, true);
-      if (instance !== undefined) created.push(instance);
+    return Array.isArray(options) ? result.created : result;
+  }
+  async _exists(id) {
+    try {
+      await new WorkflowInstance(this._workflowName, id)._stub.__wfStatus();
+      return true;
+    } catch (error) {
+      if (String(error?.message ?? error).includes("instance does not exist")) return false;
+      throw error;
     }
-    return created;
   }
   async get(id) {
     if (!__wfValidInstanceId(id)) {
-      throw __wfError(`invalid instance id ${JSON.stringify(id)}`);
+      throw __wfInvalidId(id);
     }
     const instance = new WorkflowInstance(this._workflowName, id);
     // The cell exists on first address like any cell, but get() must not
@@ -10805,7 +10890,7 @@ class Workflow {
     }
     for (const id of instanceIds) {
       if (!__wfValidInstanceId(id)) {
-        throw __wfError(`invalid instance id ${JSON.stringify(id)}`);
+        throw __wfInvalidId(id);
       }
     }
     const uniqueIds = [...new Set(instanceIds)];

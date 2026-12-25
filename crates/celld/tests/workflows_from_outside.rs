@@ -32,6 +32,7 @@ import { NonRetryableError } from "cloudflare:workflows";
 export class Job extends WorkflowEntrypoint {
   async run(event, step) {
     const { kind } = event.payload ?? {};
+    if (event.instanceId.startsWith("payload")) return { payload: event.payload };
     const first = await step.do("first", async ({ attempt }) => {
       if (kind === "again" && attempt === 1) throw new Error("not yet");
       return { n: 1, attempt };
@@ -74,6 +75,7 @@ export class Job extends WorkflowEntrypoint {
     if (kind === "busy") {
       for (let n = 0; n < 20; n++) await step.do("tick", () => new Promise((done) => setTimeout(done, 200)));
     }
+    if (kind === "years") await step.sleep("nap", event.payload.for);
     if (kind === "long") await step.sleep("nap", "2 hours");
     if (kind === "event") {
       return { got: (await step.waitForEvent("word", { type: "word" })).payload };
@@ -89,6 +91,45 @@ export class Maker extends WorkflowEntrypoint {
 export default { async fetch(request, env) {
   const [, what, id] = new URL(request.url).pathname.split("/");
   if (what === "make") return new Response((await env.MAKERS.create({ params: { id } })).id);
+  if (what === "binding") {
+    const text = async (call) => {
+      try { return await call(); } catch (error) { return error.message; }
+    };
+    const create = (options) => text(async () => (await env.JOBS.create(options)).id);
+    const batch = (options) => text(async () => {
+      const made = await env.JOBS.createBatch(options);
+      const ids = (instances) => instances.map(({ id }) => id);
+      return Array.isArray(made) ? ids(made) : { created: ids(made.created), errors: made.errors };
+    });
+    const large = "x".repeat(1 << 20);
+    return Response.json({
+      made: await create({ id: "taken" }),
+      again: await create({ id: "taken" }),
+      wrong: await create({ id: "a b" }),
+      number: await create({ id: 5 }),
+      retention: await create({ id: "a b", retention: { successRetention: "x" } }),
+      large: await create({ params: large }),
+      nothing: (await create(null)).length,
+      payload: await create({ id: "payload" }),
+      payloadNull: await create({ id: "payload-null", params: null }),
+      instances: await batch({ instances: [
+        { id: "one" }, { id: "taken" }, { id: "one" }, { id: "function", params: () => {} },
+        { id: "taken-too", params: large }, { id: "two", params: 1 },
+      ] }),
+      takenFirst: await batch({ instances: [{ id: "taken", params: () => {} }] }),
+      count: (await batch({ count: 3, params: { a: 1 } })).created.length,
+      countFunction: (await batch({ count: 2, params: () => {} })).errors.map(({ code }) => code),
+      array: await batch([{ id: "three" }, { id: "taken" }, { id: "f", params: () => {} }]),
+      arrayLarge: await batch([{ id: "never" }, { id: "l", params: large }]),
+      wrongId: await batch({ instances: [{ id: "never" }, { id: "a b" }] }),
+      bodyFirst: await batch({ instances: [{ id: "a b" }, { id: 5 }] }),
+      both: await batch({ count: 1, instances: [{}] }),
+      zero: await batch({ count: 0 }),
+      many: await batch({ count: 101 }),
+      empty: await batch({ instances: [] }),
+      unknown: await text(async () => (await env.JOBS.get("never")).id),
+    });
+  }
   if (what === "delete") { await (await env.JOBS.get(id)).delete(); return new Response(); }
   if (what === "many") {
     const from = Date.now();
@@ -1019,6 +1060,76 @@ async fn runs_do_not_wait_for_their_list() {
     // Of the two lives of the one, the list has the second.
     assert_eq!(found.len(), 20, "{page}");
     assert!(!found.contains(&"r3"), "{page}");
+}
+
+/// The binding of an application, which finds in it what the docs of Cloudflare promise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_binding_creates_as_on_cloudflare() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let (status, said) = fleet.public(&node, "/binding").await;
+    assert_eq!(status, 200, "{said}");
+    let said: Value = serde_json::from_str(&said).unwrap();
+    // The words after the code are those of celld from before.
+    let taken = "(instance.already_exists) instance \"taken\" already exists with status ";
+    assert!(said["again"].as_str().unwrap().starts_with(taken), "{said}");
+    for (case, start) in [
+        ("wrong", "(instance.invalid_id) invalid instance id \"a b\""),
+        ("number", "(body) "),
+        ("retention", "(body) "),
+        ("large", "(body) "),
+        ("arrayLarge", "(body) "),
+        ("wrongId", "(instance.invalid_id) "),
+        ("bodyFirst", "(body) "),
+        ("both", "(body) "),
+        ("zero", "(body) "),
+        ("many", "(body) "),
+        ("empty", "(body) "),
+    ] {
+        let text = said[case]
+            .as_str()
+            .unwrap_or_else(|| panic!("{case}: {said}"));
+        assert!(text.starts_with(start), "{case}: {text}");
+    }
+    let unknown = said["unknown"].as_str().unwrap();
+    assert!(unknown.contains("instance does not exist"), "{unknown}");
+    assert_eq!(said["nothing"], 36, "{said}");
+    assert_eq!(
+        said["instances"]["created"],
+        json!(["one", "two"]),
+        "{said}"
+    );
+    let error = |index: u8, id: &str, code: u16, name: &str| {
+        let message = format!("workflows.api.error.{name}");
+        json!({"index": index, "id": id, "code": code, "message": message})
+    };
+    let expected = [
+        error(1, "taken", 10405, "instance.already_exists"),
+        error(2, "one", 10415, "instance.duplicate_in_batch"),
+        error(3, "function", 10002, "body"),
+        error(4, "taken-too", 10002, "body"),
+    ];
+    assert_eq!(said["instances"]["errors"], json!(expected));
+    let first = error(0, "taken", 10405, "instance.already_exists");
+    assert_eq!(said["takenFirst"]["errors"], json!([first]));
+    assert_eq!(said["count"], 3);
+    assert_eq!(said["countFunction"], json!([10002, 10002]));
+    assert_eq!(said["array"], json!(["three"]));
+
+    for id in ["payload", "payload-null"] {
+        let run = fleet.reaches(&node, id, "complete").await;
+        assert_eq!(run["output"], json!({"payload": {}}), "{id}");
+    }
+    // Five years are the most of a sleep.
+    for (id, time, status) in [
+        ("five", "5 years", "waiting"),
+        ("six", "6 years", "errored"),
+    ] {
+        let params = json!({"kind": "years", "for": time});
+        let new = json!([{"instance_id": id, "params": params}]);
+        fleet.create(&node, new).await;
+        fleet.reaches(&node, id, status).await;
+    }
 }
 
 /// What the list costs. Run it by hand, also on the version before.
