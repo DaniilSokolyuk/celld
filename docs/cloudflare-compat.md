@@ -177,6 +177,10 @@ The `tail` and `email` handlers are unavailable.
   Beyond it celld closes the socket that waits for its peer for ten seconds, or
   else the one that holds the most, with 1013. A larger single message than this
   does not pass either.
+- After one of these limits the peer has five seconds to take the frame on its way
+  and the close, if that frame has at most 1 MiB. The frame counts for the node
+  meanwhile. If the sockets need its room, it goes first, and the peer sees the
+  connection end without a close.
 - The object or the Worker gets these codes in an unclean close. The log has one
   line, `closed a WebSocket at a memory limit`, with the code and the cell.
 - `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,

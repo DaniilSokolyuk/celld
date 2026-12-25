@@ -14,6 +14,10 @@
 //!   socket goes that waits for its peer for ten seconds, or else the one
 //!   that holds the most.
 //!
+//! A socket that a limit ended still has the frame on its way for a moment, so that
+//! its peer can hear the close behind it. That frame counts too, and is the first to go
+//! when the sockets need the room.
+//!
 //! A frame that waits for the output gate is not here yet. The gate gives it to
 //! the queue when the write before it is durable, and only then it counts. A
 //! socket that is over gets no new one.
@@ -39,6 +43,8 @@ pub const WS_MESSAGE_MAX_BYTES: usize = 32 << 20;
 const QUEUE_MAX_BYTES: usize = 32 << 20;
 /// What a frame costs beside its payload, so that empty frames count.
 const FRAME_BYTES: usize = 64;
+/// The largest frame that an ended socket may still send.
+const LAST_FRAME_MAX_BYTES: usize = (1 << 20) + FRAME_BYTES;
 /// A peer that this node waited for this long is the first to go.
 const STALLED_MS: u64 = 10_000;
 
@@ -99,6 +105,7 @@ impl WsLedger {
             read_waits: AtomicU64::new(0),
             queued: tokio::sync::Notify::new(),
             ended: CancellationToken::new(),
+            given_up: CancellationToken::new(),
         });
         let entry = Arc::downgrade(&account);
         self.sockets.lock().unwrap().insert(id, entry);
@@ -120,10 +127,14 @@ impl WsLedger {
             let most = accounts
                 .iter()
                 .map(|account| (account.claim(now), account))
-                .filter(|((_, bytes), _)| *bytes > 0)
+                .filter(|((_, _, bytes), _)| *bytes > 0)
                 .max_by_key(|(claim, _)| *claim);
             let Some((_, account)) = most else { return };
-            account.end(WsLimit::Node);
+            if account.limit().is_some() {
+                account.give_up();
+            } else {
+                account.end(WsLimit::Node);
+            }
         }
     }
 }
@@ -137,8 +148,6 @@ struct Held {
     writing: usize,
     reading: usize,
     limit: Option<WsLimit>,
-    /// How much of the frame on its way was left to the writer at the limit.
-    cut: usize,
     close_taken: bool,
     /// No frame comes any more, or nobody takes one.
     sender_gone: bool,
@@ -176,11 +185,14 @@ pub struct WsAccount {
     read_waits: AtomicU64,
     queued: tokio::sync::Notify,
     ended: CancellationToken,
+    /// The frame on its way when the socket ended is not worth its memory.
+    given_up: CancellationToken,
 }
 
 impl WsAccount {
-    /// How good this socket is to end: a stalled one first, then the largest.
-    fn claim(&self, now: u64) -> (bool, usize) {
+    /// How good this socket is to end: one that is over and still sends first, then a
+    /// stalled one, then the largest.
+    fn claim(&self, now: u64) -> (bool, bool, usize) {
         let held = self.held.lock().unwrap();
         let stalled = |since: &AtomicU64| {
             let since = since.load(Ordering::Relaxed);
@@ -188,10 +200,11 @@ impl WsAccount {
         };
         let stalled = (held.writing > 0 && stalled(&self.write_waits))
             || (held.reading > 0 && stalled(&self.read_waits));
-        (stalled, held.bytes())
+        (held.limit.is_some(), stalled, held.bytes())
     }
 
-    /// End the socket. What it holds is given back at once.
+    /// End the socket. What it holds is given back at once, but for a small frame on
+    /// its way: see `abandoned`.
     pub fn end(&self, limit: WsLimit) {
         let bytes = {
             let mut held = self.held.lock().unwrap();
@@ -199,10 +212,18 @@ impl WsAccount {
                 return;
             }
             held.limit = Some(limit);
-            held.cut = held.writing;
-            held.clear()
+            let last = held.writing;
+            let bytes = held.clear();
+            if last <= LAST_FRAME_MAX_BYTES {
+                held.writing = last;
+            } else {
+                self.given_up.cancel();
+            }
+            self.ledger
+                .held
+                .fetch_sub(bytes - held.writing, Ordering::AcqRel);
+            bytes
         };
-        self.ledger.held.fetch_sub(bytes, Ordering::AcqRel);
         self.ended.cancel();
         self.queued.notify_one();
         tracing::warn!(
@@ -224,14 +245,21 @@ impl WsAccount {
         self.ended.cancelled().await;
     }
 
+    /// Give up the frame that was on its way when the socket ended.
+    fn give_up(&self) {
+        let bytes = std::mem::take(&mut self.held.lock().unwrap().writing);
+        self.ledger.held.fetch_sub(bytes, Ordering::AcqRel);
+        self.given_up.cancel();
+    }
+
     /// Wait until a limit ended the socket and its peer had the time to take the
     /// frame on its way and the close. A frame above 1 MiB gets none: its memory is
-    /// what the limit is about.
+    /// what the limit is about. A smaller one has it until the sockets need the room.
     pub async fn abandoned(&self) {
         self.ended.cancelled().await;
-        if self.held.lock().unwrap().cut <= (1 << 20) + FRAME_BYTES {
-            asyncrt::sleep(std::time::Duration::from_secs(5)).await;
-        }
+        let grace = std::time::Duration::from_secs(5);
+        let _ = asyncrt::timeout(grace, self.given_up.cancelled()).await;
+        self.give_up();
     }
 
     /// Whether the transport waits for the peer to take what is on its way.
@@ -449,5 +477,88 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Peer<T> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    fn frame(bytes: usize) -> WsOut {
+        WsOut::Binary(vec![0; bytes])
+    }
+
+    fn held(ledger: &WsLedger) -> usize {
+        ledger.held.load(Ordering::Acquire)
+    }
+
+    /// Clients that do not read leave a frame each at the limit, and many of them
+    /// together were memory that the limit of the node did not see.
+    #[test]
+    fn the_last_frame_of_an_ended_socket_counts_and_goes_first() {
+        asyncrt::unit_test_runtime().block_on(async {
+            let ledger = WsLedger::new(8 * MIB);
+            let ended: Vec<_> = (0..4)
+                .map(|id| {
+                    let (sender, mut receiver) = ledger.queue(id, "ended");
+                    sender.send(frame(MIB));
+                    assert!(receiver.try_recv().is_some(), "the frame is on its way");
+                    receiver.account().end(WsLimit::Queue);
+                    (sender, receiver)
+                })
+                .collect();
+            assert_eq!(held(&ledger), 4 * (MIB + FRAME_BYTES));
+
+            let (healthy, mut reader) = ledger.queue(9, "healthy");
+            for _ in 0..7 {
+                healthy.send(frame(MIB));
+            }
+            assert_eq!(reader.account().limit(), None);
+            assert!(held(&ledger) <= 8 * MIB, "{}", held(&ledger));
+            let gone = ended
+                .iter()
+                .filter(|(_, receiver)| receiver.account().given_up.is_cancelled())
+                .count();
+            assert_eq!(gone, 4, "7 MiB and the overhead leave no room for a frame");
+            for (_, receiver) in &ended {
+                receiver.account().abandoned().await;
+            }
+            while reader.try_recv().is_some() {}
+            assert_eq!(held(&ledger), 0);
+        });
+    }
+
+    /// With room for it, the frame goes out and the close follows.
+    #[test]
+    fn an_ended_socket_sends_its_last_frame_and_the_close() {
+        asyncrt::unit_test_runtime().block_on(async {
+            let ledger = WsLedger::new(8 * MIB);
+            let (sender, mut receiver) = ledger.queue(1, "slow");
+            sender.send(frame(MIB));
+            sender.send(frame(MIB));
+            assert!(receiver.try_recv().is_some());
+            receiver.account().end(WsLimit::Queue);
+            assert_eq!(held(&ledger), MIB + FRAME_BYTES);
+            assert!(!receiver.account().given_up.is_cancelled());
+            assert!(matches!(receiver.recv().await, Some(WsOut::Close(1011, _))));
+            assert_eq!(held(&ledger), 0);
+            assert!(receiver.recv().await.is_none());
+        });
+    }
+
+    /// A large frame has no time after the limit.
+    #[test]
+    fn a_large_last_frame_goes_with_its_socket() {
+        asyncrt::unit_test_runtime().block_on(async {
+            let ledger = WsLedger::new(8 * MIB);
+            let (sender, mut receiver) = ledger.queue(1, "slow");
+            sender.send(frame(2 * MIB));
+            assert!(receiver.try_recv().is_some());
+            receiver.account().end(WsLimit::Queue);
+            assert_eq!(held(&ledger), 0);
+            receiver.account().abandoned().await;
+        });
     }
 }
