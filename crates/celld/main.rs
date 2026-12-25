@@ -568,12 +568,15 @@ fn peer_gate_failure(verdict: RequestError, handler: Option<&anyhow::Error>) -> 
         Some(handler) => format!("; the handler failed: {handler:#}"),
         None => String::new(),
     };
-    peer_response(response(
+    let mut failed = response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!(
-            "durability unproven: {verdict:?}; the call ran, and whether its writes are kept is not known{detail}"
-        ),
-    ))
+        format!("{}{detail}", celld::js::Unproven::new(verdict)),
+    );
+    failed.headers_mut().insert(
+        hyper::header::HeaderName::from_static(HANDLER_FAILURE_HEADER),
+        hyper::header::HeaderValue::from_static(UNPROVEN),
+    );
+    peer_response(failed)
 }
 
 fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attempt {
@@ -1608,6 +1611,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             how if how == HEAP_FULL.as_bytes() => {
                                 celld::js::HeapFull(message).into()
                             }
+                            how if how == UNPROVEN.as_bytes() => {
+                                celld::js::Unproven(message).into()
+                            }
                             _ => anyhow::Error::new(RemoteHandlerFailure(message)),
                         });
                     }
@@ -1653,7 +1659,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     break Ok(response);
                 }
                 Err(error)
-                    if error.is::<RemoteHandlerFailure>() || how_it_failed(&error) != FAILED =>
+                    if error.is::<RemoteHandlerFailure>()
+                        || error.is::<celld::js::Unproven>()
+                        || how_it_failed(&error) != FAILED =>
                 {
                     if let Some(timing) = websocket_timing.as_ref() {
                         timing.emit(&app, scope, request_id, "error", "remote", &node);
@@ -1857,6 +1865,10 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     // The owner says why, and that is the only word the caller
                     // gets on whether its call ran.
                     let said = body.map(|body| body.to_bytes()).unwrap_or_default();
+                    if how_is(UNPROVEN) {
+                        let said = String::from_utf8_lossy(&said).into_owned();
+                        return Err(celld::js::Unproven(said).into());
+                    }
                     if how_is(HEAP_FULL) {
                         let said = String::from_utf8_lossy(&said);
                         let said = said.strip_prefix(RPC_FAILURE_PREFIX).unwrap_or(&said);
@@ -1996,6 +2008,8 @@ fn how_it_failed(error: &anyhow::Error) -> &'static str {
         _ => FAILED,
     }
 }
+/// Between nodes only: the call ran, and its writes may be kept or not.
+const UNPROVEN: &str = "unproven";
 
 /// The answer for a Worker that failed. The application did not write it, and
 /// the header says so to a proxy, also in the answer to a HEAD request.
@@ -2357,6 +2371,10 @@ async fn dispatch_cell_fetch(
             response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
         }
         Ok(Err(error)) if cell_overload_error(&error) => cell_overload_response(),
+        Ok(Err(error)) if error.is::<celld::js::Unproven>() => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"error\":\"DurabilityUnproven\"}",
+        ),
         Ok(Err(error)) => match error.downcast_ref::<RoutedRequestError>() {
             Some(error) => response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2492,7 +2510,7 @@ pub(crate) async fn dispatch_forwarded_fetch(
                 let reason = match failure {
                     LocalRequestFailure::Handler(error) => error.to_string(),
                     LocalRequestFailure::OutputGate { verdict, .. } => {
-                        RoutedRequestError(*verdict).to_string()
+                        celld::js::Unproven::new(*verdict).to_string()
                     }
                 };
                 websocket::reject_accepted_websocket(&app, target, &reason).await;
@@ -2574,7 +2592,7 @@ pub(crate) async fn dispatch_forwarded_fetch(
         }
         Err(error) => response(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("route failed: {error:?}"),
+            RoutedRequestError(error).to_string(),
         ),
     };
     ForwardedFetchOutcome::Reply(peer_response(result))
@@ -2693,7 +2711,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
             );
             return peer_response(stale);
         }
-        Err(error) => Err(anyhow::anyhow!("route failed: {error:?}")),
+        Err(error) => Err(RoutedRequestError(error).into()),
     };
     match result {
         Ok(celld::js::RpcData::Json(json)) => peer_response(
@@ -2951,6 +2969,16 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
                 body: serde_json::json!({ "leaseId": lease_id, "leases": leases }),
             }
         }
+        // As a batch whose handler threw. Its acks went with its turn.
+        Err(error) if celld::js::over_a_limit(&error) => QueueAnswer {
+            path: "__qSettle",
+            body: serde_json::json!({
+                "leaseId": lease_id,
+                "leases": leases,
+                "outcome": "exception",
+                "error": error.to_string(),
+            }),
+        },
         Err(error) => {
             tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
             return;
@@ -4236,6 +4264,9 @@ fn main() -> anyhow::Result<()> {
     let telemetry_config = celld::telemetry::Config::from_env()?;
     // SQLite takes this only before its first connection.
     celld_ltx::db::disable_page_preallocation()?;
+    // The inspector of the control plane reads the tables of a cell on a node that may
+    // not have opened one.
+    celld_ltx::sql_stack::guard();
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -4958,7 +4989,34 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .tcp_nodelay(true)
         .build()
         .unwrap();
-    let resume_generation = celld::runtime::take_clean_reload_generation(&data_dir, &node);
+    // A file that is not in the certificate came after it. The bucket has all that
+    // was acknowledged of that database, and the file can be mostly holes.
+    let clean_reload = celld::runtime::take_clean_reload(&data_dir, &node).filter(|reload| {
+        let replication = runtime.as_ref().and_then(|runtime| runtime.replication());
+        let pruned = replication
+            .map(|replication| replication.prune_stale_live(&reload.cells))
+            .transpose();
+        match pruned {
+            Ok(None | Some(0)) => true,
+            Ok(Some(pruned)) => {
+                tracing::info!(
+                    event = "clean_reload_pruned",
+                    pruned,
+                    "removed databases that the clean reload does not certify"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "clean_reload_abandoned",
+                    %error,
+                    "the local databases do not match the certificate; using normal recovery"
+                );
+                false
+            }
+        }
+    });
+    let resume_generation = clean_reload.map(|reload| reload.generation);
     let clean_reload_candidate = resume_generation.is_some();
     let drain_pins = DrainPinRegistry::default();
     let actor = Actor::from_environment_with_services(
@@ -6711,12 +6769,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             (_, None) => None,
         };
         match prepared {
-            Some(Ok(pruned)) => {
+            Some(Ok((cells, pruned))) => {
                 match before_process_deadline(process_deadline, app.healthy()).await {
                     Some(true) => match celld::runtime::write_clean_reload_marker(
                         &data_dir,
                         &clean_reload_node,
                         &process_generation,
+                        cells,
                     ) {
                         Ok(()) => tracing::info!(
                             event = "clean_reload_prepared",

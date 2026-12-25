@@ -254,7 +254,7 @@ fn a_facet_keeps_its_rows_after_a_reset_and_a_move() {
         second.signal("-CONT").await;
         let (status, body) = reply.unwrap();
         assert!(
-            status == 500 && body.contains("DurabilityUnproven"),
+            status == 500 && body.contains("whether its writes are kept is not known"),
             "{body}"
         );
         store.accept("bundles");

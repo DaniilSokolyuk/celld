@@ -1099,6 +1099,13 @@ impl Checker {
         );
     }
 
+    /// **A stuck proof fails.** A write waits for its proof only while its transaction
+    /// comes closer to the bucket than it ever was (`celld_logic::durability`).
+    pub fn waits_without_progress(&mut self, t: u64, who: &str, cell: &str) {
+        let detail = format!("{who} waits on for {cell}, and nothing new reached the bucket");
+        self.violation(t, "proof-without-progress", detail);
+    }
+
     /// **No local route without a runtime.** When the core tells a request
     /// to run here, a runtime for the cell must be published here.
     pub fn routed_local(&mut self, t: u64, node: &str, cell: &str, published: bool) {

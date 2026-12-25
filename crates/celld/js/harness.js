@@ -285,6 +285,22 @@ class CelldHttpBodyStream extends ReadableStream {
     ];
   }
 }
+// The body for the clone of a Request or Response. A stream is divided: the owner
+// keeps one half. A body that somebody has read from, or holds a reader of, has no
+// clone, and the words are workerd's.
+const __cloneBody = (owner) => {
+  const { body } = owner;
+  if (owner.bodyUsed || body?.locked || body?._disturbed === true)
+    throw new TypeError("This ReadableStream is currently locked to a reader,");
+  if (body === null) return null;
+  if (owner._bodyBytes !== null) return owner._bodyBytes;
+  const length = __remainingLength(body);
+  const halves = body.tee();
+  if (length !== undefined)
+    for (const half of halves) half._expectedLength = length;
+  owner.body = halves[0];
+  return halves[1];
+};
 // Body streams expose the standard constructor to consumers. In particular,
 // the Python Workers SDK validates JS body types by constructor.name.
 // Keep the internal prototypes and their specialized read/tee behavior.
@@ -405,22 +421,22 @@ globalThis.Response = class Response {
     this.bodyUsed = true;
     return (await this._consume()).slice().buffer;
   }
+  async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
     return new Blob([await this.arrayBuffer()],
       { type: this.headers.get("content-type") || "" });
   }
   clone() {
-    if (this.bodyUsed) throw new TypeError("Body has already been consumed");
-    if (this._bodyBytes === null)
-      throw new TypeError("Cannot clone a streaming response before consumption");
     const response = new Response(
-      this.body === null ? null : this._bodyBytes,
+      __cloneBody(this),
       {
         status: this.status, statusText: this.statusText, headers: this.headers,
         webSocket: this.webSocket, __wsTarget: this._wsTarget, cf: this.cf,
       },
     );
     response.type = this.type;
+    response.url = this.url;
+    response.redirected = this.redirected;
     return response;
   }
 };
@@ -573,19 +589,15 @@ globalThis.Request = class Request {
     this.bodyUsed = true;
     return (await this._consume()).slice().buffer;
   }
+  async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
     return new Blob([await this.arrayBuffer()],
       { type: this.headers.get("content-type") || "" });
   }
   clone() {
-    if (this.bodyUsed) throw new TypeError("Body has already been consumed");
-    if (this._bodyBytes === null) {
-      // Streaming body: tee, keep one branch, clone the other.
-      const [left, right] = this.body.tee();
-      this.body = left;
-      return new Request(this, { body: right });
-    }
-    return new Request(this);
+    const body = __cloneBody(this);
+    return body instanceof ReadableStream
+      ? new Request(this, { body }) : new Request(this);
   }
 };
 const __makeRequest = __celld.__makeRequest = (
@@ -6266,11 +6278,13 @@ __celld.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
   }
 };
 // called by celld's scheduler when an alarm is due. Returns a promise.
-__celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
+// `overALimit` says why the last run of a Workflow instance was ended, if it was.
+__celld.__fireAlarm = async (scope, scheduledTime, retryCount, overALimit) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
     if (typeof inst.alarm !== "function") return;
+    if (inst instanceof __WorkflowCell) inst._wfOverALimit = overALimit;
     await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
   } finally {
     __endActorEvent(actorEvent);
@@ -9069,6 +9083,9 @@ const __wfMakeStep = (driver) => {
         config: { retries: contextRetries, timeout },
       };
       try {
+        if (record?.status === "running" && driver.lastRun !== undefined) {
+          throw driver.lastRun;
+        }
         // Persist the history entry before the callback starts. A concurrent
         // selected restart can therefore name an in-flight occurrence, and
         // its new generation fences the callback's eventual old-ledger write.
@@ -9789,7 +9806,19 @@ const __WorkflowCell = (() => {
       waitUntil: __registerWaitUntil,
       passThroughOnException() {},
     };
-    (async () => new cls(ctx, __cell.env).run(event, step))().then(
+    // The last run filled the heap, or a turn of it did not end. That fails the
+    // attempts it was in, as in the engine of Cloudflare ("the engine died while
+    // executing this step"), or the run itself when it was in no step. Without this
+    // the instance did the same again and again.
+    if (this._wfOverALimit) {
+      driver.lastRun = new Error(this._wfOverALimit);
+      this._wfOverALimit = undefined;
+      const steps = await storage.list({ prefix: driver.ledgerPrefix + "step." });
+      if (![...steps.values()].some((record) => record.status === "running")) {
+        driver.finish({ kind: "error", error: driver.lastRun });
+      }
+    }
+    if (!driver.finished) (async () => new cls(ctx, __cell.env).run(event, step))().then(
       (value) => driver.finish({ kind: "complete", value }),
       (error) => driver.finish({ kind: "error", error }),
     );
