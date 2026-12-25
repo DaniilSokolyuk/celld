@@ -62,6 +62,9 @@ That `timeout` is the only limit of a step, as on Cloudflare:
 deployment can end a step that runs, and the step then starts again from its
 beginning. The attempt that was ended does not count.
 
+A control plane can [list, inspect and drive the instances](../data-api.md#workflows) from
+outside.
+
 celld sets no limit on the number of concurrent instances. Fleet memory and the
 resident-cell cap bound it.
 

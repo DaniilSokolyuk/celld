@@ -534,6 +534,15 @@ impl Generation {
             .collect()
     }
 
+    /// The names of the Workflows of a script.
+    pub fn workflows(&self, script: &str) -> Vec<String> {
+        let class = crate::deploy::workflow_class(script);
+        (self.cell_configs.get(&class).iter())
+            .flat_map(|config| &config.workflow_bindings)
+            .map(|binding| binding.workflow.clone())
+            .collect()
+    }
+
     pub(crate) fn cell_config(&self, class: &str) -> Option<Arc<WorkerConfig>> {
         self.cell_configs.get(class).cloned()
     }

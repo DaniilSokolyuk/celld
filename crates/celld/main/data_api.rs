@@ -14,6 +14,9 @@ use subtle::ConstantTimeEq as _;
 
 use super::*;
 
+#[path = "data_api/workflows.rs"]
+mod workflows;
+
 const TOKEN_FILE: &str = "CELLD_DATA_TOKEN_FILE";
 
 struct Api {
@@ -71,13 +74,18 @@ enum State {
     Unknown,
 }
 
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 fn refuse(status: StatusCode, state: State, error: impl std::fmt::Display) -> HttpReply {
-    let state = match state {
-        State::NotRun => "not_run",
-        State::Failed => "failed",
-        State::Unknown => "unknown",
-    };
-    let body = serde_json::json!({"error": error.to_string(), "state": state});
+    let body = serde_json::json!({"error": error.to_string(), "state": state.name()});
     response(status, body.to_string())
 }
 
@@ -96,6 +104,10 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
         return refuse(StatusCode::UNAUTHORIZED, State::NotRun, error);
     }
     let path = request.uri().path().strip_prefix("/data/").unwrap_or("");
+    if let Some(path) = path.strip_prefix("workflows/") {
+        let path = path.to_owned();
+        return workflows::handle(api, request, app, path).await;
+    }
     let (cell, action) = path.split_once('/').unwrap_or((path, ""));
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, "malformed cell");

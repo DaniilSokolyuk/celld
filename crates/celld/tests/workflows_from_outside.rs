@@ -1,0 +1,491 @@
+// Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
+
+// The test drives real node processes outside the execution domain.
+#![allow(clippy::disallowed_methods)]
+
+//! `/data/workflows/…` on the internal listener, against real nodes and their bucket.
+
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use reqwest::Method;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+
+#[allow(dead_code)]
+#[path = "support/s3_of_database.rs"]
+mod s3;
+
+const CONFIG: &str = r#"{
+  "name":"flows", "main":"index.js", "no_bundle":true,
+  "compatibility_date":"2026-01-01",
+  "workflows":[
+    {"name":"jobs","binding":"JOBS","class_name":"Job"},
+    {"name":"makers","binding":"MAKERS","class_name":"Maker"}
+  ]
+}"#;
+
+const WORKER: &str = r#"
+import { WorkflowEntrypoint } from "cloudflare:workers";
+import { NonRetryableError } from "cloudflare:workflows";
+export class Job extends WorkflowEntrypoint {
+  async run(event, step) {
+    const { kind } = event.payload ?? {};
+    const first = await step.do("first", async ({ attempt }) => {
+      if (kind === "again" && attempt === 1) throw new Error("not yet");
+      return { n: 1, attempt };
+    });
+    if (kind === "fail") throw new NonRetryableError("as asked");
+    if (kind === "long") await step.sleep("nap", "2 hours");
+    if (kind === "event") {
+      return { got: (await step.waitForEvent("word", { type: "word" })).payload };
+    }
+    return first;
+  }
+}
+export class Maker extends WorkflowEntrypoint {
+  async run(event, step) {
+    await step.do("make", async () => { await this.env.JOBS.create({ id: event.payload.id }); });
+  }
+}
+export default { async fetch(request, env) {
+  const [, what, id] = new URL(request.url).pathname.split("/");
+  if (what === "make") return new Response((await env.MAKERS.create({ params: { id } })).id);
+  if (what === "delete") { await (await env.JOBS.get(id)).delete(); return new Response(); }
+  if (what === "many") {
+    const from = Date.now();
+    const batches = Array.from({ length: Number(id) / 100 }, (_, batch) =>
+      Array.from({ length: 100 }, (_, n) => ({ id: `many-${batch}-${n}` })));
+    await Promise.all(batches.map((batch) => env.JOBS.createBatch(batch)));
+    return Response.json(Date.now() - from);
+  }
+} };
+"#;
+
+const JOBS: &str = "/data/workflows/flows/jobs/runs";
+
+struct Fleet {
+    root: tempfile::TempDir,
+    s3: s3::S3,
+    http: reqwest::Client,
+}
+
+struct Node {
+    _process: Child,
+    public: String,
+    internal: String,
+}
+
+impl Fleet {
+    async fn deployed() -> Self {
+        let fleet = Self {
+            root: tempfile::tempdir().unwrap(),
+            s3: s3::S3::serve().await,
+            http: reqwest::Client::new(),
+        };
+        std::fs::write(fleet.root.path().join("wrangler.json"), CONFIG).unwrap();
+        std::fs::write(fleet.root.path().join("index.js"), WORKER).unwrap();
+        std::fs::write(fleet.root.path().join("token"), "token").unwrap();
+        let deployed = fleet.command("cli", &["deploy", "."]).output().await;
+        let deployed = deployed.unwrap();
+        let stderr = String::from_utf8_lossy(&deployed.stderr);
+        assert!(deployed.status.success(), "{stderr}");
+        fleet
+    }
+
+    fn command(&self, name: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
+        command
+            .current_dir(self.root.path())
+            .args(args)
+            .args(["--bucket", s3::BUCKET])
+            .env_clear()
+            .env("CELLD_WATCH", self.root.path().join(name))
+            .env("CELLD_NODE", name)
+            .env("CELLD_MAX_RSS_MB", "0")
+            .env("CELLD_DATA_TOKEN_FILE", self.root.path().join("token"))
+            .env("RUST_LOG", "error")
+            .envs(self.s3.env())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn node(&self, name: &str) -> Node {
+        let mut command = self.command(name, &["--no-control-plane"]);
+        command
+            .args(["--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped());
+        let mut process = command.spawn().unwrap();
+        let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
+        let listens = async {
+            let (mut public, mut internal) = (None, None);
+            while public.is_none() || internal.is_none() {
+                let line = lines.next_line().await.unwrap().expect("the node exited");
+                let address = |prefix| {
+                    let rest: Option<&str> = line.strip_prefix(prefix);
+                    rest.map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+                };
+                public = public.or(address("celld listening on "));
+                internal = internal.or(address("celld internal listening on "));
+            }
+            (public.unwrap(), internal.unwrap())
+        };
+        let listens = tokio::time::timeout(Duration::from_secs(60), listens).await;
+        let (public, internal) = listens.expect("no node");
+        let url = |address: String| match address.starts_with("http") {
+            true => address,
+            false => format!("http://{address}"),
+        };
+        Node {
+            _process: process,
+            public: url(public),
+            internal: url(internal),
+        }
+    }
+
+    async fn ask(&self, node: &Node, method: Method, path: &str, body: Value) -> (u16, Value) {
+        let url = format!("{}{path}", node.internal);
+        let mut request = self.http.request(method, url).bearer_auth("token");
+        if !body.is_null() {
+            request = request.body(body.to_string());
+        }
+        let answer = request.send().await.unwrap();
+        let status = answer.status().as_u16();
+        let text = answer.text().await.unwrap();
+        let body = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{path}: {text}"));
+        (status, body)
+    }
+
+    /// The answer to a `GET` that succeeds.
+    async fn get(&self, node: &Node, path: &str) -> Value {
+        let (status, body) = self.ask(node, Method::GET, path, Value::Null).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    async fn post(&self, node: &Node, path: &str, body: Value) -> (u16, Value) {
+        self.ask(node, Method::POST, path, body).await
+    }
+
+    async fn public(&self, node: &Node, path: &str) -> (u16, String) {
+        let answer = self.http.get(format!("{}{path}", node.public)).send();
+        let answer = answer.await.unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    }
+
+    /// Wait until the run has this status, and until the list says so too.
+    async fn reaches(&self, node: &Node, id: &str, status: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let run = self.get(node, &format!("{JOBS}/{id}")).await;
+            let listed = self.listed(node, id).await;
+            if run["status"] == status && listed.as_deref() == Some(status) {
+                return run;
+            }
+            assert!(Instant::now() < deadline, "{run}, listed as {listed:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn listed(&self, node: &Node, id: &str) -> Option<String> {
+        let page = self.get(node, &format!("{JOBS}?limit=1000")).await;
+        let runs = page["runs"].as_array().unwrap();
+        let run = runs.iter().find(|run| run["id"] == id)?;
+        Some(run["status"].as_str().unwrap().to_owned())
+    }
+}
+
+fn ids(page: &Value) -> Vec<&str> {
+    let runs = page["runs"].as_array().unwrap().iter();
+    runs.map(|run| run["id"].as_str().unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_plane_drives_a_run() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let empty = json!({"runs": [], "cursor": null, "complete_since_ms": null});
+    assert_eq!(fleet.get(&node, JOBS).await, empty);
+
+    let new = json!([
+        {"id": "a", "params": {"kind": "event"}},
+        {"id": "again", "params": {"kind": "fail"}},
+        {"id": "long", "params": {"kind": "long"}}
+    ]);
+    let (status, made) = fleet.post(&node, JOBS, new).await;
+    assert_eq!(status, 200, "{made}");
+    assert!(made["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|run| run["created"] == true));
+    let (_, made) = fleet.post(&node, JOBS, json!([{"id": "a"}, {}])).await;
+    assert_eq!(made["runs"][0]["code"], "exists");
+    assert_eq!(made["runs"][0]["created"], false);
+    let own = made["runs"][1]["id"].as_str().unwrap().to_owned();
+    fleet.reaches(&node, &own, "complete").await;
+
+    let failed = fleet.reaches(&node, "again", "errored").await;
+    assert_eq!(failed["error"]["message"], "as asked");
+
+    // Each state that a run can be brought into, and each that forbids it.
+    let act = |action: &'static str, body: Value| {
+        let (fleet, node) = (&fleet, &node);
+        async move { fleet.post(node, &format!("{JOBS}/a/{action}"), body).await }
+    };
+    fleet.reaches(&node, "a", "waiting").await;
+    assert_eq!(act("pause", Value::Null).await.1["status"], "paused");
+    fleet.reaches(&node, "a", "paused").await;
+    assert_eq!(act("resume", Value::Null).await.0, 200);
+    fleet.reaches(&node, "a", "waiting").await;
+    let (status, refused) = act("resume", Value::Null).await;
+    assert_eq!((status, &refused["code"]), (409, &json!("wrong_state")));
+    assert_eq!(refused["status"], "waiting");
+    assert_eq!(refused["state"], "not_run");
+    let word = json!({"type": "word", "payload": {"said": "hello"}});
+    assert_eq!(act("event", word.clone()).await.0, 200);
+    let done = fleet.reaches(&node, "a", "complete").await;
+    assert_eq!(done["output"], json!({"got": {"said": "hello"}}));
+    assert!(done["ended_ms"].as_u64() >= done["created_ms"].as_u64());
+    for (action, body) in [
+        ("pause", Value::Null),
+        ("terminate", Value::Null),
+        ("event", word),
+    ] {
+        let (status, refused) = act(action, body).await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (409, &json!("wrong_state")),
+            "{action}"
+        );
+    }
+
+    let steps = fleet.get(&node, &format!("{JOBS}/a/steps")).await;
+    let steps = steps["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["name"], "first");
+    assert_eq!(steps[0]["attempts"], 1);
+    assert_eq!(steps[0]["output"], json!({"n": 1, "attempt": 1}));
+    assert_eq!(steps[1]["type"], "waitForEvent");
+    assert!(steps.iter().all(|step| step["status"] == "completed"
+        && step["ended_ms"].as_u64() >= step["started_ms"].as_u64()
+        && step["started_ms"].is_u64()));
+    let page = fleet.get(&node, &format!("{JOBS}/a/steps?limit=1")).await;
+    let next = format!("{JOBS}/a/steps?limit=1&cursor={}", page["cursor"]);
+    assert_eq!(fleet.get(&node, &next).await["steps"][0]["name"], "word");
+
+    // From the second step on: the first one keeps its result.
+    let from = json!({"from": {"name": "word", "type": "waitForEvent"}});
+    assert_eq!(act("restart", from).await.0, 200);
+    fleet.reaches(&node, "a", "waiting").await;
+    assert_eq!(
+        act("terminate", Value::Null).await.1["status"],
+        "terminated"
+    );
+    fleet.reaches(&node, "a", "terminated").await;
+
+    // What is not there stays that way.
+    let unknown = format!("{JOBS}/nobody");
+    for (method, path) in [
+        (Method::GET, unknown.clone()),
+        (Method::GET, format!("{unknown}/steps")),
+        (Method::POST, format!("{unknown}/pause")),
+        (Method::DELETE, unknown),
+    ] {
+        let (status, body) = fleet.ask(&node, method, &path, Value::Null).await;
+        assert_eq!(
+            (status, &body["code"]),
+            (404, &json!("no_such_run")),
+            "{path}"
+        );
+    }
+    let (scope, _) = celld::engine_api::workflow_cell("flows", "jobs", Some("nobody"));
+    assert_eq!(fleet.s3.keys(&format!("cells/{scope}")), [""; 0]);
+    let other = "/data/workflows/flows/nothing/runs";
+    let (status, body) = fleet.ask(&node, Method::GET, other, Value::Null).await;
+    assert_eq!((status, &body["code"]), (404, &json!("no_such_workflow")));
+    for wrong in [
+        json!([]),
+        json!({}),
+        json!([{"id": "a b"}]),
+        json!([{"name": "a"}]),
+    ] {
+        let (status, body) = fleet.post(&node, JOBS, wrong.clone()).await;
+        assert_eq!((status, &body["code"]), (400, &json!("invalid")), "{wrong}");
+    }
+    for wrong in [
+        "status=done",
+        "limit=0",
+        "limit=1001",
+        "cursor=x",
+        "from=x",
+        "order=up",
+    ] {
+        let path = format!("{JOBS}?{wrong}");
+        assert_eq!(
+            fleet.ask(&node, Method::GET, &path, Value::Null).await.0,
+            400,
+            "{wrong}"
+        );
+    }
+
+    // Deleted runs leave the list.
+    let path = format!("{JOBS}/delete");
+    let (_, gone) = fleet
+        .post(&node, &path, json!({"ids": ["a", "nobody"]}))
+        .await;
+    assert_eq!(gone["deleted"], json!(["a"]));
+    assert_eq!(gone["errors"][0]["code"], "no_such_run");
+    assert_eq!(fleet.listed(&node, "a").await, None);
+    let path = format!("{JOBS}/long");
+    let (status, _) = fleet.ask(&node, Method::DELETE, &path, Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(fleet.listed(&node, "long").await, None);
+    let again = json!([{"id": "a"}]);
+    assert_eq!(
+        fleet.post(&node, JOBS, again).await.1["runs"][0]["created"],
+        true
+    );
+    fleet.reaches(&node, "a", "complete").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_has_every_run_in_pages() {
+    let fleet = Fleet::deployed().await;
+    let owner = fleet.node("owner").await;
+    let since = fleet.public(&owner, "/make/by-another").await;
+    assert_eq!(since.0, 200, "{since:?}");
+    fleet.reaches(&owner, "by-another", "complete").await;
+    let first = fleet.get(&owner, &format!("{JOBS}/by-another")).await["created_ms"].clone();
+    for n in 0..24 {
+        let kind = if n % 4 == 0 { "long" } else { "quick" };
+        let run = json!([{"id": format!("r{n:02}"), "params": {"kind": kind}}]);
+        assert_eq!(fleet.post(&owner, JOBS, run).await.0, 200);
+    }
+    for n in 0..24 {
+        let status = if n % 4 == 0 { "waiting" } else { "complete" };
+        fleet.reaches(&owner, &format!("r{n:02}"), status).await;
+    }
+    // The node that is asked does not have the list.
+    let node = fleet.node("other").await;
+    let mut expected: Vec<String> = (0..24).rev().map(|n| format!("r{n:02}")).collect();
+    expected.push("by-another".to_owned());
+    let mut found: Vec<String> = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let page = fleet.get(&node, &format!("{JOBS}?limit=10{cursor}")).await;
+        assert!(page["complete_since_ms"].is_u64(), "{page}");
+        found.extend(ids(&page).iter().map(|id| id.to_string()));
+        match page["cursor"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    // Two of one millisecond stand in the order of their ids.
+    assert_eq!(found, expected);
+    let waiting = fleet
+        .get(&node, &format!("{JOBS}?status=waiting&limit=3"))
+        .await;
+    assert_eq!(ids(&waiting), ["r20", "r16", "r12"]);
+    let cursor = waiting["cursor"].as_str().unwrap();
+    let rest = format!("{JOBS}?status=waiting&limit=3&cursor={cursor}");
+    let rest = fleet.get(&node, &rest).await;
+    assert_eq!(
+        (ids(&rest), &rest["cursor"]),
+        (vec!["r08", "r04", "r00"], &Value::Null)
+    );
+    let oldest = fleet.get(&node, &format!("{JOBS}?to={first}")).await;
+    assert_eq!(ids(&oldest), ["by-another"]);
+}
+
+/// The bucket takes no write of the list, as when its node is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_do_not_wait_for_their_list() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    fleet.post(&node, JOBS, json!([{"id": "before"}])).await;
+    fleet.reaches(&node, "before", "complete").await;
+    let (list, _) = celld::engine_api::workflow_cell("flows", "jobs", None);
+    let list = format!("cells/{list}");
+    fleet.s3.misbehave(
+        move |call| match call.is_class_a() && call.key.starts_with(&list) {
+            true => s3::Fault::Refuse,
+            false => s3::Fault::None,
+        },
+    );
+    let began = Instant::now();
+    let new: Vec<Value> = (0..20).map(|n| json!({"id": format!("r{n}")})).collect();
+    assert_eq!(fleet.post(&node, JOBS, new.into()).await.0, 200);
+    for n in 0..20 {
+        let path = format!("{JOBS}/r{n}");
+        while fleet.get(&node, &path).await["status"] != "complete" {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "r{n} waits for the list"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    eprintln!("20 runs without their list: {:?}", began.elapsed());
+    // Two are deleted before their rows are written.
+    assert_eq!(fleet.public(&node, "/delete/r3").await.0, 200);
+    let path = format!("{JOBS}/r4");
+    assert_eq!(
+        fleet.ask(&node, Method::DELETE, &path, Value::Null).await.0,
+        200
+    );
+    fleet.s3.behave();
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        let page = fleet.get(&node, &format!("{JOBS}?status=complete")).await;
+        if page["runs"].as_array().unwrap().len() == 19 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{page}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // The alarms of the deleted ones ring as late as the others.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let page = fleet.get(&node, &format!("{JOBS}?limit=1000")).await;
+    let found = ids(&page);
+    assert_eq!(found.len(), 19, "{page}");
+    assert!(!found.contains(&"r3") && !found.contains(&"r4"), "{page}");
+}
+
+/// What the list costs. Run it by hand, also on the version before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement"]
+async fn a_thousand_runs_together() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    fleet.s3.take_calls();
+    let began = Instant::now();
+    let (_, created) = fleet.public(&node, "/many/1000").await;
+    loop {
+        let calls = fleet.s3.take_calls();
+        let (list, _) = celld::engine_api::workflow_cell("flows", "jobs", None);
+        let of_list = calls.iter().filter(|call| call.key.contains(&list));
+        eprintln!(
+            "{:?}: {} calls that write, {} of the list",
+            began.elapsed(),
+            calls.iter().filter(|call| call.is_class_a()).count(),
+            of_list.filter(|call| call.is_class_a()).count(),
+        );
+        let page = fleet
+            .get(&node, &format!("{JOBS}?status=complete&limit=1000"))
+            .await;
+        if page["runs"].as_array().unwrap().len() == 1000 {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(300));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eprintln!(
+        "created in {created} ms, all done and listed in {:?}",
+        began.elapsed()
+    );
+    let began = Instant::now();
+    fleet.get(&node, &format!("{JOBS}?limit=100")).await;
+    eprintln!("a page of 100 in {:?}", began.elapsed());
+}

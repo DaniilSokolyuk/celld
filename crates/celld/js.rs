@@ -2107,7 +2107,7 @@ pub struct WorkerConfig {
     /// catalog cannot answer whether this particular default export can omit
     /// `fetch` and provide only `queue`.
     declares_queue_consumer: bool,
-    workflow_bindings: Vec<WorkflowBinding>,
+    pub(crate) workflow_bindings: Vec<WorkflowBinding>,
     vars: Vec<(String, String)>,
     node: String,
     /// The worker's non-main modules, so the main module can import siblings.
