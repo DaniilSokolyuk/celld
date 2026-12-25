@@ -8154,8 +8154,10 @@ const __d1FromEngine = (value) => value !== null && typeof value === "object"
 const __d1ToPublic = (value) =>
   ArrayBuffer.isView(value) ? Array.from(value) : value;
 
-const __d1Run = (scope, request) => {
-  const response = JSON.parse(__d1_run(scope, JSON.stringify(request)));
+const __d1Run = (scope, request) =>
+  __d1Answer(__d1_run(scope, JSON.stringify(request)));
+const __d1Answer = (text) => {
+  const response = JSON.parse(text);
   if (response.error) throw __d1Failure(response.error);
   return __d1MapRows(response.ok, __d1FromEngine);
 };
@@ -8177,14 +8179,12 @@ class __D1DatabaseCell {
       })
     );
   }
-  __d1Batch(statements) {
-    return __d1Run(this.ctx.storage.sql._scope, {
-      mode: "batch",
-      statements: statements.map((statement) => ({
-        sql: String(statement.sql),
-        params: __d1Params(statement.params),
-      })),
-    });
+  // The request and the answer cross this isolate as text. As objects, each
+  // statement of a batch was copied four times here. An error is thrown here,
+  // because the call has to fail.
+  __d1Batch(request) {
+    const text = __d1_run(this.ctx.storage.sql._scope, request);
+    return text.startsWith('{"error"') ? __d1Answer(text) : text;
   }
   // The CLI's way in. `celld d1` signs each request with the fleet secret
   // and sends it to a live node's `/runtime/<scope>` route, which verifies the
@@ -8422,11 +8422,14 @@ class D1Database {
   }
   async _batch(statements) {
     try {
-      const encoded = statements.map((statement) => ({
-        sql: statement._sql,
-        params: statement._params,
-      }));
-      const results = await this._stub.__d1Batch(encoded);
+      const request = JSON.stringify({
+        mode: "batch",
+        statements: statements.map((statement) => ({
+          sql: String(statement._sql),
+          params: __d1Params(statement._params),
+        })),
+      });
+      const results = __d1Answer(await this._stub.__d1Batch(request));
       return results.map(__d1PublicResult);
     } catch (error) {
       if (__d1IsFamilyError(error && error.message)) throw error;
