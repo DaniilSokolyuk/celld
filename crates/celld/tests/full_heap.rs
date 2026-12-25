@@ -108,7 +108,10 @@ export default {
       }
       if (where === "d1") {
         await env.DB.exec("CREATE TABLE IF NOT EXISTS t (a)");
-        if (what) await env.DB.batch(Array(Number(what)).fill(env.DB.prepare("INSERT INTO t VALUES (1)")));
+        // A small blob is little in the answer and several objects in the heap.
+        const blobs = Array.from({ length: 10 }, (_, n) => `zeroblob(1) AS b${n}`).join();
+        if (what) await env.DB.prepare(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ${what})
+          INSERT INTO t SELECT 1 FROM c RETURNING ${blobs}`).run();
         return Response.json(await env.DB.prepare("SELECT count(*) AS n FROM t").first("n"));
       }
       return Response.json((await env.ROOM.getByName(where)[what](...rest)) ?? null);
@@ -242,16 +245,16 @@ async fn an_alarm_that_fills_the_heap_runs_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_batch_of_d1_ends_and_the_database_goes_on() {
+async fn an_answer_of_d1_ends_and_the_database_goes_on() {
     let dev = start().await;
-    let error = ask(&dev, "/d1/200000").await;
+    let error = ask(&dev, "/d1/60000").await;
     assert_eq!(
         error["message"],
         "D1_ERROR: D1 DB's isolate exceeded its memory limit and was reset."
     );
     // The transaction had been committed when the answer did not fit.
-    assert_eq!(ask(&dev, "/d1").await, 200_000);
-    assert_eq!(ask(&dev, "/d1/3").await, 200_003);
+    assert_eq!(ask(&dev, "/d1").await, 60_000);
+    assert_eq!(ask(&dev, "/d1/3").await, 60_003);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
