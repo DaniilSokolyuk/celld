@@ -3311,10 +3311,10 @@ unsafe fn d1_run_prepared(
         return Err(d1_error(over));
     }
     let rows_written = total_changes_for_handle(database).saturating_sub(changes_before);
-    let (last_row_id, changes) = if readonly {
-        (0, 0)
+    let last_row_id = if readonly {
+        0
     } else {
-        (connection.last_insert_rowid(), connection.changes())
+        connection.last_insert_rowid()
     };
     let changed_db =
         !readonly && (rows_written > 0 || d1_schema_version(connection) != schema_before);
@@ -3326,7 +3326,9 @@ unsafe fn d1_run_prepared(
             rows_read: rows_read.unwrap_or(stepped.rows_read),
             rows_written,
             last_row_id,
-            changes,
+            // Not `sqlite3_changes`: that keeps the number of an earlier write when
+            // this statement wrote no row, and leaves out its triggers.
+            changes: rows_written,
             changed_db,
             size_after: d1_database_size(connection),
             served_by: "celld",
