@@ -34,6 +34,13 @@ export default {
       switch (how) {
         case "fetch": return await env.ROOM.getByName("a").fetch("http://room/" + value);
         case "rpc": return new Response(await env.ROOM.getByName("a").put(value));
+        case "batch":
+          await env.DB.batch([env.DB.prepare("INSERT INTO kept VALUES (?)").bind(value)]);
+          break;
+        case "exec": await env.DB.exec(`INSERT INTO kept VALUES ('${value}')`); break;
+        case "query":
+          await env.DB.prepare("INSERT INTO kept VALUES (?) RETURNING x").bind(value).all();
+          break;
         case "d1": {
           await env.DB.exec(TABLE);
           if (value) await env.DB.prepare("INSERT INTO kept VALUES (?)").bind(value).run();
@@ -41,6 +48,7 @@ export default {
           return new Response(results.map((row) => row.x).join());
         }
       }
+      return new Response("ok");
     } catch (error) {
       const { message, retryable, durableObjectReset } = error;
       return Response.json({ message, retryable, durableObjectReset }, { status: 500 });
@@ -49,6 +57,7 @@ export default {
 };
 export class Room extends DurableObject {
   put(value) {
+    if (value === "lost") console.log("the object runs");
     const sql = this.ctx.storage.sql;
     sql.exec(TABLE);
     if (value) sql.exec("INSERT INTO kept VALUES (?)", value);
@@ -182,36 +191,48 @@ fn an_unproven_write_says_that_its_fate_is_not_known() {
             (&owner, "/fetch/lost"),
             (&owner, "/rpc/lost"),
             (&owner, "/d1/lost"),
+            (&owner, "/batch/lost"),
+            (&owner, "/exec/lost"),
+            (&owner, "/query/lost"),
             (&other, "/fetch/lost"),
             (&other, "/rpc/lost"),
             (&other, "/d1/lost"),
+            (&other, "/batch/lost"),
+            (&other, "/exec/lost"),
+            (&other, "/query/lost"),
         ] {
             sql(
                 root,
                 "CREATE TRIGGER refuse BEFORE INSERT ON objects WHEN NEW.key LIKE '%.ltx'
                  BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
             );
+            let runs = || {
+                let log = owner.log.lock().unwrap();
+                log.matches("the object runs").count()
+            };
+            let before = runs();
+            let is_d1 = !["/fetch/lost", "/rpc/lost"].contains(&path);
             let (status, body) = node.get(path).await;
             assert_eq!(status, 500, "{path}: {body}");
+            // Nobody sends such a call again: it would write twice.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(runs() - before, usize::from(!is_d1), "{path}");
             let error: serde_json::Value = serde_json::from_str(&body)
                 .unwrap_or_else(|_| panic!("{path} did not throw: {body}"));
             let message = error["message"].as_str().unwrap();
             let known = "the call ran, and whether its writes are kept is not known";
             assert!(message.contains(known), "{path}: {message}");
-            assert_eq!(
-                message.starts_with("D1_ERROR: "),
-                path.contains("d1"),
-                "{message}"
-            );
+            // By these first words others know that the call can have run.
+            let said = message.strip_prefix("D1_ERROR: ");
+            assert_eq!(said.is_some(), is_d1, "{path}: {message}");
+            let said = said.unwrap_or(message);
+            let begins = "route failed: durability unproven (DurabilityUnproven): ";
+            assert!(said.starts_with(begins), "{path}: {message}");
             assert_eq!(error["durableObjectReset"], true, "{path}: {body}");
             assert!(error.get("retryable").is_none(), "{path}: {body}");
             sql(root, "DROP TRIGGER refuse;");
             // Here nothing of it got through, and the object begins again without it.
-            let read = if path.contains("d1") {
-                "/d1/"
-            } else {
-                "/fetch/"
-            };
+            let read = if is_d1 { "/d1/" } else { "/fetch/" };
             assert_eq!(node.read(read).await, "before", "{path}");
         }
     });

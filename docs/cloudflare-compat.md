@@ -108,8 +108,9 @@ An unsupported feature that does not cause an error is a defect.
 - The stop of a node cuts the calls that have not ended by then. The error of such a
   call to a Durable Object has `retryable` and `durableObjectReset` set to `true`, as
   for an object that Cloudflare resets. The call has run in part.
-- A call whose write is not proven durable in time fails with `durability unproven`, and
-  the message says that the call ran and that nobody knows whether its writes are kept.
+- A call whose write is not proven durable in time fails with
+  `route failed: durability unproven`, and the message says that the call ran and that
+  nobody knows whether its writes are kept.
   In D1 the same words follow `D1_ERROR`. The object begins again from what is proven,
   and the error has `durableObjectReset` set to `true` and no `retryable`: look before
   you write again. Cloudflare also tells you not to assume that a D1 write that timed out
