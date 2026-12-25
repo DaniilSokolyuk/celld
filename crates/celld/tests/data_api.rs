@@ -420,7 +420,7 @@ async fn a_slow_reader_ends_at_the_limits() {
 }
 
 /// The caller of an export does not read on. The node gives it the time of its handlers,
-/// and does not wait for it until the whole time of the stop is over.
+/// and then the cell can go to another node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_that_stops_ends_an_export() {
     let fleet = Fleet::deployed().await;
@@ -430,15 +430,25 @@ async fn a_node_that_stops_ends_an_export() {
     let (scope, _) = fleet.visit(&node).await;
     fleet.fill(&node, MANY).await;
     let answer = fleet.export(&node, &scope, "").await;
+    let (bucket, record) = (fleet.s3.open(), format!("cells/{scope}/own.json"));
+    let (before, _) = bucket.get(&record).await.unwrap().unwrap();
     let pid = node.process.id().unwrap().to_string();
     let begun = std::time::Instant::now();
     let sent = std::process::Command::new("kill")
         .args(["-TERM", &pid])
         .status();
     assert!(sent.unwrap().success());
-    let ended = tokio::time::timeout(Duration::from_secs(14), node.process.wait()).await;
-    assert!(ended.expect("it waits for the export").unwrap().success());
-    eprintln!("the node stopped after {:?}", begun.elapsed());
+    loop {
+        let now = bucket.get(&record).await.unwrap();
+        if now.map_or(true, |(now, _)| now != before) {
+            break;
+        }
+        assert!(begun.elapsed().as_millis() < 12_500, "it holds the cell");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("the cell was free after {:?}", begun.elapsed());
+    let ended = tokio::time::timeout(Duration::from_secs(20), node.process.wait()).await;
+    assert!(ended.expect("it does not stop").unwrap().success());
     // What the caller has is not taken for the whole database.
     if let Ok(sql) = answer.text().await {
         assert!(
