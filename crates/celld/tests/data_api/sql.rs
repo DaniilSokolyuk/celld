@@ -204,6 +204,46 @@ async fn a_node_that_dies_in_a_write_does_not_say_that_nothing_ran() {
     assert_eq!(read[1], json!([1]));
 }
 
+/// A statement that has no end does not hold up a node that stops, and nothing of it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_stops_ends_a_statement_that_runs() {
+    let fleet = Fleet::deployed().await;
+    let mut node = fleet.node("a").await;
+    let (scope, _) = fleet.visit(&node).await;
+    let numbers = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)";
+    let write = format!("{numbers} INSERT INTO built SELECT i FROM n WHERE i % 3000 = 0");
+    let read = format!("{numbers} SELECT count(*) FROM n");
+    let ask = |query: &str, sql: &str| {
+        let url = format!("{}/data/{scope}/sql{query}", node.internal);
+        let request = fleet
+            .http
+            .post(url)
+            .bearer_auth("first")
+            .body(lines(&[sql]));
+        tokio::spawn(async move { request.send().await?.text().await })
+    };
+    let asked = [ask("?write=1", &write), ask("", &read)];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pid = node.process.id().unwrap().to_string();
+    let begun = Instant::now();
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status();
+    assert!(sent.unwrap().success());
+    let ended = tokio::time::timeout(Duration::from_secs(30), node.process.wait()).await;
+    assert!(ended.expect("it does not stop").unwrap().success());
+    eprintln!("the node stopped after {:?}", begun.elapsed());
+    for answer in asked {
+        if let Ok(text) = answer.await.unwrap() {
+            assert!(!text.contains("\"done\":true"), "{text}");
+        }
+    }
+    let node = fleet.node("a").await;
+    let count = lines(&["SELECT count(*) FROM built"]);
+    let (status, answer) = fleet.sql(&node, &scope, "", count).await;
+    assert_eq!((status, &answer[1]), (200, &json!([1])), "{answer:?}");
+}
+
 /// The next version has no such class. Its data can still be read and changed, and it is
 /// all there when the class comes back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
