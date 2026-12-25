@@ -8236,7 +8236,19 @@ class __D1DatabaseCell {
   // statement of a batch was copied four times here. An error is thrown here,
   // because the call has to fail.
   __d1Batch(request) {
-    const text = __d1_run(this.ctx.storage.sql._scope, request);
+    const scope = this.ctx.storage.sql._scope;
+    // Code in applications that are built already calls this with an array of statements
+    // and reads objects, so that form stays.
+    if (Array.isArray(request)) {
+      return __d1Run(scope, {
+        mode: "batch",
+        statements: request.map((statement) => ({
+          sql: String(statement.sql),
+          params: __d1Params(statement.params),
+        })),
+      });
+    }
+    const text = __d1_run(scope, request);
     return text.startsWith('{"error"') ? __d1Answer(text) : text;
   }
   // The CLI's way in. `celld d1` signs each request with the fleet secret
