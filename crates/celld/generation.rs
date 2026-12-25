@@ -614,7 +614,6 @@ impl Generation {
         freed
     }
 
-    /// The isolates this generation holds right now, for `/state`.
     /// The events that run in the isolates now, with what they left behind.
     pub fn requests(&self) -> usize {
         let services = self.services.values().map(|service| &service.isolates);
@@ -625,6 +624,7 @@ impl Generation {
             .sum()
     }
 
+    /// The isolates this generation holds right now, for `/state`.
     pub(crate) fn isolate_census(&self) -> IsolateCensus {
         IsolateCensus {
             stateless: self.stateless.isolates.census(),
