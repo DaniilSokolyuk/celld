@@ -568,12 +568,15 @@ fn peer_gate_failure(verdict: RequestError, handler: Option<&anyhow::Error>) -> 
         Some(handler) => format!("; the handler failed: {handler:#}"),
         None => String::new(),
     };
-    peer_response(response(
+    let mut failed = response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!(
-            "durability unproven: {verdict:?}; the call ran, and whether its writes are kept is not known{detail}"
-        ),
-    ))
+        format!("{}{detail}", celld::js::Unproven::new(verdict)),
+    );
+    failed.headers_mut().insert(
+        hyper::header::HeaderName::from_static(HANDLER_FAILURE_HEADER),
+        hyper::header::HeaderValue::from_static(UNPROVEN),
+    );
+    peer_response(failed)
 }
 
 fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attempt {
@@ -1608,6 +1611,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             how if how == HEAP_FULL.as_bytes() => {
                                 celld::js::HeapFull(message).into()
                             }
+                            how if how == UNPROVEN.as_bytes() => {
+                                celld::js::Unproven(message).into()
+                            }
                             _ => anyhow::Error::new(RemoteHandlerFailure(message)),
                         });
                     }
@@ -1653,7 +1659,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     break Ok(response);
                 }
                 Err(error)
-                    if error.is::<RemoteHandlerFailure>() || how_it_failed(&error) != FAILED =>
+                    if error.is::<RemoteHandlerFailure>()
+                        || error.is::<celld::js::Unproven>()
+                        || how_it_failed(&error) != FAILED =>
                 {
                     if let Some(timing) = websocket_timing.as_ref() {
                         timing.emit(&app, scope, request_id, "error", "remote", &node);
@@ -1857,6 +1865,10 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     // The owner says why, and that is the only word the caller
                     // gets on whether its call ran.
                     let said = body.map(|body| body.to_bytes()).unwrap_or_default();
+                    if how_is(UNPROVEN) {
+                        let said = String::from_utf8_lossy(&said).into_owned();
+                        return Err(celld::js::Unproven(said).into());
+                    }
                     if how_is(HEAP_FULL) {
                         let said = String::from_utf8_lossy(&said);
                         let said = said.strip_prefix(RPC_FAILURE_PREFIX).unwrap_or(&said);
@@ -1996,6 +2008,8 @@ fn how_it_failed(error: &anyhow::Error) -> &'static str {
         _ => FAILED,
     }
 }
+/// Between nodes only: the call ran, and its writes may be kept or not.
+const UNPROVEN: &str = "unproven";
 
 /// The answer for a Worker that failed. The application did not write it, and
 /// the header says so to a proxy, also in the answer to a HEAD request.
@@ -2357,6 +2371,10 @@ async fn dispatch_cell_fetch(
             response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
         }
         Ok(Err(error)) if cell_overload_error(&error) => cell_overload_response(),
+        Ok(Err(error)) if error.is::<celld::js::Unproven>() => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"error\":\"DurabilityUnproven\"}",
+        ),
         Ok(Err(error)) => match error.downcast_ref::<RoutedRequestError>() {
             Some(error) => response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2492,7 +2510,7 @@ pub(crate) async fn dispatch_forwarded_fetch(
                 let reason = match failure {
                     LocalRequestFailure::Handler(error) => error.to_string(),
                     LocalRequestFailure::OutputGate { verdict, .. } => {
-                        RoutedRequestError(*verdict).to_string()
+                        celld::js::Unproven::new(*verdict).to_string()
                     }
                 };
                 websocket::reject_accepted_websocket(&app, target, &reason).await;
@@ -2574,7 +2592,7 @@ pub(crate) async fn dispatch_forwarded_fetch(
         }
         Err(error) => response(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("route failed: {error:?}"),
+            RoutedRequestError(error).to_string(),
         ),
     };
     ForwardedFetchOutcome::Reply(peer_response(result))
@@ -2693,7 +2711,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
             );
             return peer_response(stale);
         }
-        Err(error) => Err(anyhow::anyhow!("route failed: {error:?}")),
+        Err(error) => Err(RoutedRequestError(error).into()),
     };
     match result {
         Ok(celld::js::RpcData::Json(json)) => peer_response(
