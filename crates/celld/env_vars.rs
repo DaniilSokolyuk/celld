@@ -262,6 +262,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_OPERATION_DEADLINE_MS",
         "CELLD_PLACEMENT_WEIGHT",
         "CELLD_RELEASES",
+        "CELLD_SQL_LAST_STATEMENT_MS",
         "CELLD_SQL_STATEMENT_TIMEOUT_MS",
         "CELLD_TOKIO_THREADS",
         "CELLD_TTL_MS",

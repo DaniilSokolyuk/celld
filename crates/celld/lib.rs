@@ -106,7 +106,7 @@ pub(crate) mod secret_bindings;
 mod session_disk;
 pub mod spare_worker;
 pub mod startup;
-pub(crate) mod statement_limit;
+pub mod statement_limit;
 pub mod storage;
 pub mod telemetry;
 pub mod wake;

@@ -1582,6 +1582,26 @@ fn set_true(tc: &mut v8::PinScope, error: v8::Local<v8::Value>, names: &[&str]) 
     }
 }
 
+/// `__mark_cut(error)`: the call of another isolate or a statement of D1 failed with a
+/// marked error, and this one takes its place.
+fn op_mark_cut(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    mark_cut_by_stop(scope, args.get(0));
+}
+
+/// `__is_cut(error)`: whether the stop of the node is the cause of the error.
+fn op_is_cut(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cut = is_cut_by_stop(scope, args.get(0));
+    rv.set_bool(cut);
+}
+
 fn is_cut_by_stop(tc: &mut v8::PinScope, error: v8::Local<v8::Value>) -> bool {
     let key = cut_by_stop_key(tc);
     let error: Result<v8::Local<v8::Object>, _> = error.try_into();
@@ -3720,14 +3740,17 @@ impl InFlight {
         // A cell whose SQL failed fatally cannot answer whatever the handler
         // returned: the storage the handler read may not be what the cell
         // has.
-        if let Some(error) = self.scope.as_deref().and_then(storage::sql_critical_error) {
+        if let Some(error) = self
+            .scope
+            .as_deref()
+            .and_then(storage::sql_critical_failure)
+        {
             let _ = end_event_context(tc);
             self.context.seal_wait_until();
             if self.trace.is_some_and(|trace| trace.sampled) {
                 self.failure = Some(crate::telemetry::cap_error(error.to_string()));
             }
-            self.gated_reply =
-                reply.fail_with_arm_gates(anyhow!(error), self.context.take_arm_gates());
+            self.gated_reply = reply.fail_with_arm_gates(error, self.context.take_arm_gates());
             return;
         }
         self.completed_cell_event = self.scope.is_some();
@@ -6328,14 +6351,16 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 let guard = CurrentGuard::enter(entry.context.clone());
                 let reason = format!("rejected: {}", reject_reason(tc, promise));
                 let error = promise.result(tc);
-                let error = match is_cut_by_stop(tc, error) {
+                let cut = is_cut_by_stop(tc, error);
+                let error = match cut {
                     true => anyhow::Error::new(crate::engine_api::CutByStop(reason)),
                     false => anyhow!(reason),
                 };
                 // The handler is what failed, so an alarm's failure here
                 // counts against its retry limit — unlike a budget overrun
-                // or a disconnect, which `fail` records as not counting.
-                entry.settle_alarm(false, true);
+                // or a disconnect, which `fail` records as not counting. Nor
+                // does the stop of a node, which can end a statement of it.
+                entry.settle_alarm(false, !cut);
                 // What the handler gave to `waitUntil` before it threw runs to
                 // its end, as in workerd: an error reporter sends its report
                 // there and then throws the error again.
@@ -7525,6 +7550,8 @@ ops! { OP_NAMES, install_op_functions,
         "__sql_cursor_close" => storage_ops::op_sql_cursor_close,
         "__sql_database_size" => storage_ops::op_sql_database_size,
         "__d1_run" => storage_ops::op_d1_run,
+        "__mark_cut" => op_mark_cut,
+        "__is_cut" => op_is_cut,
         "__storage_transaction_control" => storage_ops::op_storage_transaction_control,
         "__log" => op_log,
         "__storage_put" => storage_ops::op_storage_put,

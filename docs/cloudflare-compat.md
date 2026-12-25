@@ -93,6 +93,8 @@ An unsupported feature that does not cause an error is a defect.
 - The stop of a node cuts the calls that have not ended by then. The error of such a
   call to a Durable Object has `retryable` and `durableObjectReset` set to `true`, as
   for an object that Cloudflare resets. The call has run in part.
+- An SQL statement that such a stop interrupts fails with the same two properties, also
+  in D1. Its writes are undone. On Cloudflare the process ends with the statement.
 - An answer that the application did not write has the header `x-celld-error`. Its
   value is `worker` when the application failed, `stopped` when the stop of a node
   cut the request, and `memory` when the heap of its isolate was full. A proxy can send

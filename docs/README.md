@@ -525,6 +525,11 @@ goes last and serves until that request ends. Handlers get five eighths of
 `CELLD_SHUTDOWN_TOTAL_MS` (25 of 40 seconds) from the signal. A longer one, a
 WebSocket or a streamed answer of minutes for example, is cut then: a call that
 has not answered yet gets an error that says that it ran and did not finish.
+An SQL statement that still runs then is interrupted, and its writes are undone. In
+a transaction of a Durable Object that undoes the whole transaction. A single large
+sort or `CREATE INDEX` goes on to its end, and so does JavaScript that never waits:
+they hold back every object of their isolate, and the next owner of these objects
+waits until the lease of the node ends.
 For each cell the node cancels the alarms that still run (the successor retries
 them), proves the data durable, publishes a final snapshot, and releases each ownership record to
 a peer. The peer keeps the cell dormant until a request arrives. A
@@ -847,6 +852,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_LTX_DURABILITY_TIMEOUT_SECS` | The budget for one durability proof, and for the final snapshot of a handoff (default: 10). A queued write waits at most six budgets. A slow store can need more |
 | `CELLD_SQLITE_CACHE_MAX_MB` | A maximum for SQLite's page caches together (default: none; 0 turns the limit off). Each open database has a cache of up to 2 MB. Together they may hold what the rest of the process leaves free below the memory at which the node sheds cells (`CELLD_MAX_RSS_MB`), less a sixteenth of the memory, and 4 MB at least. Above that the databases that were idle the longest give their pages back, before the node sheds a cell. A database that was used in the last second keeps its cache, so the sum can be above the limit |
 | `CELLD_SQL_STATEMENT_TIMEOUT_MS` | How long one SQL statement of an application can run, or one step of a Durable Object's cursor. The default is `CELLD_HANDLER_BUDGET_S`, which is also the maximum. The statement fails and its writes are undone. In a transaction of a Durable Object, the object then starts again. A single large sort or `CREATE INDEX` can run past the limit |
+| `CELLD_SQL_LAST_STATEMENT_MS` | How long one SQL statement of an application can run that begins shortly before the handlers of a stopping node have had their time, or after it (default: 1000). One that has run longer by then ends at that time. See [Shut down and roll out a node](#shut-down-and-roll-out-a-node) |
 | `CELLD_TOKIO_THREADS` | Host Tokio worker threads that run JavaScript and SQL (default: the CPU count). The node has one more, which runs neither and sleeps until the others have not answered for about 150 ms, so a long statement does not hold up the health check, new connections or the calls of the other nodes. A turn that runs for more than 50 ms also gives its thread back and goes on beside it. The `host_runtime` log event at startup reports `worker_count` |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The proxy for `fetch()`, outbound WebSockets, and `cloudflare:sockets`, read once per process. The URL can contain `user:password@`. A value that is not a valid proxy URL stops startup; an empty value means no proxy. Requests between nodes also use the proxy, so `NO_PROXY` must cover the hosts in `CELLD_ADVERTISE`. Bucket requests do too, unless `NO_PROXY` covers the storage host. A `NO_PROXY` entry is a name, an IP address, or a CIDR range, without a port. A socket identifies its kind to the proxy in the `X-Celld-Socket` header. See [TCP sockets](cloudflare-compat.md#tcp-sockets) |
 | `RUST_LOG` | The runtime log filter |

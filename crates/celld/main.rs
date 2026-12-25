@@ -5904,6 +5904,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     );
     app.handlers_until_mono_ms
         .store(handlers_until_mono_ms, Ordering::SeqCst);
+    celld::statement_limit::stop_at(handlers_deadline.into_std());
     // A handler on another node can end later, and this node has to carry its answer to
     // the client. What is left after that is for the last proofs.
     let answers_deadline = (handoff_deadline
