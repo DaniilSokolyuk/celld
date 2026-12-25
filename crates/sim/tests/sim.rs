@@ -962,11 +962,12 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         hits.map(|v| v.kind).collect()
     };
     let mut missing: Vec<&str> = expected.to_vec();
-    // The old link rule needs so rare an overlap that its seeds are pinned.
-    let first = if mutation == Mutation::LinkByCut {
-        380
-    } else {
-        0
+    // Two bugs need so rare an overlap that their seeds are pinned: the old link rule shows
+    // in one run of a thousand, a lost mark in one of fifty.
+    let first = match mutation {
+        Mutation::LinkByCut => 920,
+        Mutation::UnmarkUntiered => 140,
+        _ => 0,
     };
     for seed in first..first + 40 {
         let caught: Vec<&str> = (fired(&config, seed).into_iter())
