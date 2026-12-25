@@ -1347,7 +1347,14 @@ async fn held(node: &Node) -> Held {
     let state = node.node_state().await;
     Held {
         heap_mib: state["in_use_bytes"].as_f64().unwrap() / f64::from(1 << 20),
-        descriptors: lines("lsof", &["-n", "-P", "-p", &pid]),
+        // The image that runs the tests has no lsof.
+        descriptors: if cfg!(target_os = "linux") {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .count()
+        } else {
+            lines("lsof", &["-n", "-P", "-p", &pid])
+        },
         threads: lines(
             "ps",
             &[
