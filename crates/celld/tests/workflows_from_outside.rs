@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::Method;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 #[allow(dead_code)]
@@ -183,7 +183,7 @@ impl Fleet {
             .env("CELLD_NODE", name)
             .env("CELLD_MAX_RSS_MB", "0")
             .env("CELLD_DATA_TOKEN_FILE", self.root.path().join("token"))
-            .env("RUST_LOG", "error")
+            .env("RUST_LOG", "error,cell_console=info")
             .envs(self.s3.env())
             .kill_on_drop(true);
         command
@@ -216,6 +216,12 @@ impl Fleet {
         };
         let listens = tokio::time::timeout(Duration::from_secs(60), listens).await;
         let (public, internal) = listens.expect("no node");
+        // What the runs and celld say of them helps to understand a failure.
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("{line}");
+            }
+        });
         let url = |address: String| match address.starts_with("http") {
             true => address,
             false => format!("http://{address}"),
@@ -280,7 +286,9 @@ impl Fleet {
     async fn reaches(&self, node: &Node, id: &str, status: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let run = self.get(node, &format!("{JOBS}/{id}")).await;
+            // Another Workflow can be about to create it.
+            let path = format!("{JOBS}/{id}");
+            let (_, run) = self.ask(node, Method::GET, &path, Value::Null).await;
             let listed = self.listed(node, id).await;
             if run["status"] == status && listed.as_deref() == Some(status) {
                 return run;
@@ -772,8 +780,19 @@ async fn odd_names_and_values() {
         fleet.ask(&node, Method::GET, &path, Value::Null).await.0,
         404
     );
-    let (status, _) = fleet.post(&node, JOBS, json!("x".repeat(9 << 20))).await;
-    assert_eq!(status, 413);
+    // A body over the limit is refused by its length, before it is sent.
+    let address = node.internal.strip_prefix("http://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let length = 9 << 20;
+    let head = format!(
+        "POST {JOBS} HTTP/1.1\r\nhost: a\r\nauthorization: Bearer token\r\n\
+         content-length: {length}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut line = String::new();
+    let mut answer = BufReader::new(stream);
+    answer.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("HTTP/1.1 413 "), "{line}");
 
     // Twelve steps of one name with a result of 1 MB each come in pages of about 4 MiB.
     let new = json!([{"instance_id": "many", "params": {"kind": "steps"}}]);
@@ -997,6 +1016,39 @@ async fn a_node_that_dies_loses_no_run() {
         steps.iter().all(|step| step["success"] == true),
         "{steps:?}"
     );
+}
+
+/// The list misses its time once. What it did not hear then it has soon after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_was_slow_is_right_soon() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    fleet
+        .create(&node, json!([{"instance_id": "before"}]))
+        .await;
+    fleet.reaches(&node, "before", "complete").await;
+    let (list, _) = celld::engine_api::workflow_cell("flows", "jobs", None);
+    let list = format!("cells/{list}");
+    fleet.s3.misbehave(
+        move |call| match call.is_class_a() && call.key.starts_with(&list) {
+            true => s3::Fault::Refuse,
+            false => s3::Fault::None,
+        },
+    );
+    let new = json!([{"instance_id": "a", "params": {"kind": "long"}}]);
+    fleet.create(&node, new).await;
+    let path = format!("{JOBS}/a");
+    while fleet.get(&node, &path).await["status"] != "waiting" {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    fleet.s3.behave();
+    // The next one does not ask a list that has just been silent.
+    let new = json!([{"instance_id": "b", "params": {"kind": "long"}}]);
+    fleet.create(&node, new).await;
+    let began = Instant::now();
+    fleet.reaches(&node, "b", "waiting").await;
+    fleet.reaches(&node, "a", "waiting").await;
+    eprintln!("the row came after {:?}", began.elapsed());
 }
 
 /// The bucket takes no write of the list, as when its node is gone.
