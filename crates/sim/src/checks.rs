@@ -435,6 +435,18 @@ impl Checker {
         });
     }
 
+    /// Watched: a cell stayed for longer than its time, because slow or failing stops
+    /// held every place for evictions or a long turn ran in its isolate. One hit for each five
+    /// seconds, so that a sweep shows the longest wait.
+    pub fn idle_waits(&mut self, t: u64, who: &str, cell: &str, unused_ms: u64) {
+        self.watch(
+            t,
+            "idle-waits-for-a-place",
+            format!("{who} {cell} {}", unused_ms / 5_000),
+            format!("{who} holds {cell}, unused for {unused_ms} ms, and could not evict it"),
+        );
+    }
+
     /// **An alarm has its wake entry.** Without one the cell never leaves memory, and if
     /// the node dies nobody finds the alarm.
     pub fn without_entry(&mut self, t: u64, who: &str, cell: &str, at_ms: i64, waited: u64) {

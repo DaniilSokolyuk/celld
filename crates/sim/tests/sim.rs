@@ -513,6 +513,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::MailboxLost => &["request-lost"],
         Mutation::StopGivesUp => &["request-lost"],
         Mutation::StopWaitsForTurn => &["evictions-held-by-a-turn"],
+        Mutation::PlaceNotReturned | Mutation::IdleForgotten => &["idle-not-evicted"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -785,8 +786,19 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             ..sleeping()
         },
         Mutation::StopWaitsForTurn => beside_a_long_turn(),
-        Mutation::StopGivesUp => SimConfig {
+        Mutation::StopGivesUp | Mutation::IdleForgotten => SimConfig {
             failing_stops: 0.8,
+            ..sleeping()
+        },
+        // Nothing asks for the cells for so long that stops fail until their limit, and
+        // one node loses both of its places.
+        Mutation::PlaceNotReturned => SimConfig {
+            duration_ms: 240_000,
+            cells: 12,
+            request_gap_ms: (2, 10_000),
+            alarm_probability: 0.0,
+            websocket_probability: 0.0,
+            failing_stops: 0.95,
             ..sleeping()
         },
         // Without the known failure, which is about alarms.

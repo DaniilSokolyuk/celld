@@ -43,6 +43,10 @@ pub(super) struct Watch {
     pub(super) shedding_since: Option<Time>,
     /// When a sample last found the core shedding.
     pub(super) shed_at: Option<Time>,
+    /// When stops that fail or wait for a container last held every place for evictions.
+    pub(super) places_slow_at: Time,
+    /// A clean stop has failed here (`Mutation::IdleForgotten`).
+    pub(super) a_stop_failed: bool,
     /// Since when the process's log could have reopened without a break.
     pub(super) reopen_due_since: Option<Time>,
     /// Since when the process could have become ready without a break.
@@ -380,13 +384,18 @@ impl World {
     /// routed to it, or an output of its handler held at the gate. A cell
     /// with a socket open or an alarm soon is excused: the core may keep
     /// either resident.
+    ///
+    /// Two things that a run can have make a cell wait for its eviction longer: stops of
+    /// other cells that fail or wait for a slow container and hold every place, and a long
+    /// turn in its own isolate. Its time counts from the end of those that did happen, so a
+    /// run without them has no more time, and a place or a cell that is lost has none.
     pub(super) fn judge_idle(&mut self, node: usize) {
         let Some(idle_ms) = self.config.idle_evict_ms else {
             return;
         };
         // The whole allowance must have passed in a quiet fleet: a process
         // that just woke from a pause has had no chance to evict.
-        let allowance = 2 * idle_ms + 2 * LOAD_SAMPLE_MS + 2_000 + self.busy_ms();
+        let allowance = 2 * idle_ms + 2 * LOAD_SAMPLE_MS + 2_000 + self.stalled_ms();
         // Over its memory ceiling a node walks down at its own pace, which
         // `memory_kept` judges.
         let now = self.t;
@@ -394,20 +403,18 @@ impl World {
         if p.state.shedding() {
             p.watch.shed_at = Some(now);
         }
+        if self.places_slow(node) {
+            self.machines[node].proc_mut().watch.places_slow_at = now;
+        }
         let p = self.machines[node].proc();
         let relieved = p.watch.shed_at.unwrap_or(0);
         let held = self.places_held(node);
-        // What the stops of one isolate do is no excuse for the cells of the others.
-        let allowance = match held {
-            true => allowance - self.long_turn_ms(),
-            false => allowance,
-        };
         if self.t < self.settled_from().max(relieved) + allowance || p.shutdown.is_some() {
             return;
         }
         // The core weighs an alarm when it samples, up to an allowance ago.
         let far = self.wall(node) as i64 + (self.config.alarm_resident_ms + allowance) as i64;
-        let kept: Vec<(String, u64)> = p
+        let kept: Vec<(String, u64, u64)> = p
             .published
             .iter()
             .filter(|(cell, _)| !p.sockets.values().any(|s| s.cell == **cell))
@@ -430,16 +437,22 @@ impl World {
             })
             .filter_map(|(cell, _)| {
                 let touched = p.watch.touched.get(cell).copied().unwrap_or(0);
-                let since = match held {
-                    true => touched.max(self.turn_until(node, cell)),
-                    false => touched,
+                // What the stops of one isolate do is no excuse for the cells of the others.
+                let behind = match held {
+                    true => 0,
+                    false => p.watch.places_slow_at,
                 };
-                let idle = self.t.saturating_sub(since);
-                (idle > allowance).then(|| (cell.clone(), idle))
+                let since = touched.max(self.turn_until(node, cell)).max(behind);
+                let (idle, unused) = (now.saturating_sub(since), now.saturating_sub(touched));
+                (unused > allowance).then(|| (cell.clone(), idle, unused))
             })
             .collect();
         let who = self.who(node);
-        for (cell, idle) in kept {
+        for (cell, idle, unused) in kept {
+            if idle <= allowance {
+                self.checker.idle_waits(now, &who, &cell, unused);
+                continue;
+            }
             match held {
                 true => self.checker.evictions_held(self.t, &who, &cell, idle),
                 false => self.checker.idle_kept(self.t, &who, &cell, idle),

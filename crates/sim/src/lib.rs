@@ -397,10 +397,16 @@ pub enum Mutation {
     /// The stop of an eviction waits for a long turn of its isolate, however long. Caught by
     /// `evictions-held-by-a-turn`.
     StopWaitsForTurn,
+    /// The core does not hear that a clean stop has given up, and its place for evictions
+    /// stays taken. Caught by `idle-not-evicted`.
+    PlaceNotReturned,
+    /// After a clean stop has failed, nobody looks for idle cells again. Caught by
+    /// `idle-not-evicted`.
+    IdleForgotten,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 58] = [
+    pub const ALL: [Mutation; 60] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -459,6 +465,8 @@ impl Mutation {
         Mutation::MailboxLost,
         Mutation::StopGivesUp,
         Mutation::StopWaitsForTurn,
+        Mutation::PlaceNotReturned,
+        Mutation::IdleForgotten,
     ];
 }
 
