@@ -6266,11 +6266,13 @@ __celld.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
   }
 };
 // called by celld's scheduler when an alarm is due. Returns a promise.
-__celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
+// `filledTheHeap` says how the last run of a Workflow instance ended.
+__celld.__fireAlarm = async (scope, scheduledTime, retryCount, filledTheHeap) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
     if (typeof inst.alarm !== "function") return;
+    if (inst instanceof __WorkflowCell) inst._wfFilledTheHeap = filledTheHeap;
     await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
   } finally {
     __endActorEvent(actorEvent);
@@ -9069,6 +9071,9 @@ const __wfMakeStep = (driver) => {
         config: { retries: contextRetries, timeout },
       };
       try {
+        if (record?.status === "running" && driver.lastRun !== undefined) {
+          throw driver.lastRun;
+        }
         // Persist the history entry before the callback starts. A concurrent
         // selected restart can therefore name an in-flight occurrence, and
         // its new generation fences the callback's eventual old-ledger write.
@@ -9789,7 +9794,19 @@ const __WorkflowCell = (() => {
       waitUntil: __registerWaitUntil,
       passThroughOnException() {},
     };
-    (async () => new cls(ctx, __cell.env).run(event, step))().then(
+    // The last run filled the heap. That fails the attempts it was in, as in the
+    // engine of Cloudflare ("the engine died while executing this step"), or the
+    // run itself when it was in no step. Without this the instance did the same
+    // again and again.
+    if (this._wfFilledTheHeap) {
+      this._wfFilledTheHeap = false;
+      driver.lastRun = new Error("Worker has exceeded memory limit.");
+      const steps = await storage.list({ prefix: driver.ledgerPrefix + "step." });
+      if (![...steps.values()].some((record) => record.status === "running")) {
+        driver.finish({ kind: "error", error: driver.lastRun });
+      }
+    }
+    if (!driver.finished) (async () => new cls(ctx, __cell.env).run(event, step))().then(
       (value) => driver.finish({ kind: "complete", value }),
       (error) => driver.finish({ kind: "error", error }),
     );

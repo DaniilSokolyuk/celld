@@ -1357,18 +1357,6 @@ impl RuntimeManager {
         let isolates = generation
             .cell_isolates(&config.script_name)
             .ok_or_else(|| anyhow!("no cell isolates for script {}", config.script_name))?;
-        // Building an isolate compiles the script, so it runs on a blocking
-        // thread: the pool builds before taking its lock, but the caller is a
-        // tokio worker either way.
-        let place = || {
-            let isolates = isolates.clone();
-            async {
-                tokio::task::spawn_blocking(move || isolates.place_cell())
-                    .await
-                    .context("cell placement panicked")
-            }
-        };
-        let mut placed = place().await?;
 
         // Everything the cell needs that the isolate must do: open its
         // SQLite — which the isolate owns, not the caller — and restore its
@@ -1398,7 +1386,18 @@ impl RuntimeManager {
         // A turn can become long after the placement, which cannot see that. Then the
         // cell is placed once more, and waits for what it gets.
         let mut wait = false;
+        const MOST_FULL: usize = 4;
+        let mut full = 0;
         let (residency, alarm, placed_in) = loop {
+            // Building an isolate compiles the script, so it runs on a blocking
+            // thread: the pool builds before taking its lock, but the caller is a
+            // tokio worker either way.
+            let placed = {
+                let isolates = isolates.clone();
+                tokio::task::spawn_blocking(move || isolates.place_cell())
+                    .await
+                    .context("cell placement panicked")?
+            };
             let residency = match placed {
                 Ok(residency) => residency,
                 Err(error) => {
@@ -1418,10 +1417,10 @@ impl RuntimeManager {
             };
             match residency.adopt(&cell, storage, wait).await {
                 Ok(Some((residency, alarm))) => break (residency, alarm, placed_in),
-                Ok(None) => {
-                    wait = true;
-                    placed = place().await?;
-                }
+                Ok(None) => wait = true,
+                // Another object filled the heap before this one had its turn. The isolate
+                // takes no cell any more, so the next place is in another one.
+                Err(error) if js::heap_full(&error) && full < MOST_FULL => full += 1,
                 Err(error) => {
                     startup_timing.emit("error", "storage_open");
                     return Err(error);

@@ -229,6 +229,29 @@ async fn an_object_is_reset_and_keeps_what_it_committed() {
     assert!(!mine.headers().contains_key("x-celld-error"));
 }
 
+/// New objects go to the isolate that has the most, and wait there for the turn that fills
+/// it. They failed to start, and their alarms waited for 20 seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_that_starts_in_an_isolate_that_fills_up_starts_in_another() {
+    let dev = start().await;
+    ask(&dev, "/room/look").await;
+    let starts = (0..12).map(|n| {
+        let dev = &dev;
+        async move {
+            tokio::time::sleep(Duration::from_millis(40 * n)).await;
+            ask(dev, &format!("/new-{n}/look")).await
+        }
+    });
+    let starts = futures_util::future::join_all(starts);
+    let (filled, looks) = tokio::join!(ask(&dev, "/room/fill/map"), starts);
+    assert_eq!(filled, reset("Durable Object"));
+    for look in looks {
+        // One that had started already is reset like any neighbour.
+        let started = look["rows"] == json!([]) || look == reset("Durable Object");
+        assert!(started, "{look}\n{}", dev.log());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_alarm_that_fills_the_heap_runs_again() {
     let dev = start().await;
