@@ -237,6 +237,8 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ACTIVATIONS",
         "CELLD_DATA_READ_TIMEOUT_S",
         "CELLD_DATA_READ_WAL_MB",
+        "CELLD_DATA_SERVICES_MEMORY_MB",
+        "CELLD_DATA_SERVICES_WAIT_MS",
         "CELLD_DEPLOY_POLL_S",
         "CELLD_FETCH_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",

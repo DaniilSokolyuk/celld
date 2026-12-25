@@ -37,7 +37,7 @@ const LIST_HEADS: usize = 16;
 
 /// The part size a streaming `put` cuts at once it is too big to write in
 /// one request. Above S3's 5 MiB floor, and a round number of pages.
-const STREAM_PART: usize = 8 << 20;
+pub(crate) const STREAM_PART: usize = 8 << 20;
 
 /// How often in a row a body may break off before its next byte arrives.
 const READ_TRIES: u32 = 3;
@@ -158,7 +158,7 @@ impl Envelope {
 /// A JSON value with every non-ASCII character escaped. User metadata is
 /// an HTTP header on all three backends and only US-ASCII survives the
 /// trip; JSON's `\u` escapes make that lossless rather than lossy.
-fn ascii_json<T: Serialize>(value: &T) -> String {
+pub(crate) fn ascii_json<T: Serialize>(value: &T) -> String {
     let json = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     if json.is_ascii() {
         return json;
@@ -206,6 +206,21 @@ pub(crate) fn object_json(
         json["range"] = serde_json::json!({ "offset": offset, "length": length });
     }
     json
+}
+
+/// The most that the names and the values of `customMetadata` have together on R2.
+const MAX_CUSTOM_METADATA: usize = 8_192;
+
+/// The error of R2 for more. The store would refuse it too, but later, and in words of
+/// its own.
+pub(crate) fn check_custom(custom: &BTreeMap<String, String>) -> Result<(), String> {
+    let size = custom.iter().map(|(name, value)| name.len() + value.len());
+    match size.sum::<usize>() > MAX_CUSTOM_METADATA {
+        true => Err(
+            "put: Your metadata headers exceed the maximum allowed metadata size. (10012)".into(),
+        ),
+        false => Ok(()),
+    }
 }
 
 // ---- requests ------------------------------------------------------------
@@ -627,6 +642,7 @@ pub(crate) async fn put_once(
     body: Vec<u8>,
     request: PutRequest,
 ) -> Result<String, String> {
+    check_custom(&request.custom)?;
     let mut digests = Digests::wanted(&request.verify, true);
     digests.update(&body);
     let checksums = digests.finish();
@@ -697,6 +713,7 @@ pub(crate) fn open_put(
 ) -> Result<PutStream, String> {
     let request = serde_json::from_str::<PutRequest>(request_json)
         .map_err(|error| format!("invalid R2 put options: {error}"))?;
+    check_custom(&request.custom)?;
     // Fail before a byte moves if there is no bucket at all.
     store()?;
     let digests = Digests::wanted(&request.verify, true);

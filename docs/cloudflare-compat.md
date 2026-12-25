@@ -450,6 +450,34 @@ celld provides an always-miss cache because it has no shared edge cache.
 
 The class exists so that a bundle can load, but its constructor throws.
 
+## Data services for a control plane
+
+[KV, Queues and R2 from outside](data-services.md) have the paths, the fields and the limits of
+Cloudflare's REST API. These are the differences:
+
+- A body is what Cloudflare has in `result`. The errors have `code` and `state`, which says
+  whether a write has happened, and no number.
+- KV: the metadata of a value goes in a header. A form (`multipart/form-data`) gets 415,
+  because the metadata can come after the value there, and the node would have to hold the
+  value for it.
+- KV: `bulk/get` has the type `base64`, and `text` or nothing, but not `json`: the answer is a
+  stream, and a value that is no JSON could not become an error of the request any more. A page
+  of `keys` has the shape of `list()` of the binding.
+- KV: a `bulk` that fails says how many entries from the beginning are written, and not which
+  keys are missing, because celld writes them in this order.
+- Queues: `messages` takes the content type `bytes` too. `messages/purge`, which deletes single
+  messages by their `ref`, does not exist, and `peek` gives no `ref`. A queue has only
+  `queue_name` and `settings.delivery_paused`: the rest is in the configuration of the
+  application. `purge` has ended when its answer comes. `redrive` exists only here.
+- Queues: `pull` works for each queue without a Worker consumer. No configuration turns it on,
+  and nothing limits the attempts. An answer ends after about 1 MiB of messages.
+- R2: a page of a list has up to 1000 objects by default. It has the metadata of the objects only with
+  `include=1`, because the object store charges a request for each. `size` is a number
+  everywhere, also in the answer to a write.
+- R2: conditions for a write, an own `custom_metadata`, checksums, deleting many objects, and
+  uploads in parts are not in the REST API of Cloudflare. They have the names of the R2 binding
+  or of the REST API where these have one.
+
 ## Compatibility flags
 
 celld honors these compatibility flags:

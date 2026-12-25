@@ -118,6 +118,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Limitations](limitations.md)
 - [Security](security.md)
 - [Data of cells for a control plane](data-api.md)
+- [KV, Queues and R2 for a control plane](data-services.md)
 - [Ask a node whether it works](idle.md)
 - [Ask a node to leave, and let it stay after all](leave.md)
 - [Lost data, and databases that do not open](losses.md)
@@ -879,6 +880,8 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_DATA_IMPORT_TIMEOUT_S` | How long an import into D1 may take, in seconds (default: 3600). After that it is undone. If only the bucket is missing, its end is then `unknown` |
 | `CELLD_DATA_READ_TIMEOUT_S` | How long one read under `/data/` may take, in seconds (default: 3600). After that it ends as not complete |
 | `CELLD_DATA_READ_WAL_MB` | How many MiB the WAL of a database may grow on the disk while one read under `/data/` holds its snapshot (default: 512). Above that the read ends as not complete, because the disk belongs to all cells of the node |
+| `CELLD_DATA_SERVICES_MEMORY_MB` | The memory that the large requests to [KV and R2 from outside](data-services.md#memory) may take together (default: 64). A part of an upload cannot be larger |
+| `CELLD_DATA_SERVICES_WAIT_MS` | How long such a request waits for its memory before it gets 503, and how long its body may pause (default: 30000) |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
 | `CELLD_TRUST_FORWARDED_HEADERS` | Set to `1` only behind a proxy that replaces `X-Forwarded-Host` and `X-Forwarded-Proto` ([Security](security.md)). The same as `--trust-forwarded-headers` |
 | `CELLD_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |

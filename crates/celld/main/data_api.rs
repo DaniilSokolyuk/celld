@@ -19,6 +19,9 @@ use super::*;
 pub(crate) mod idle;
 pub(crate) mod leave;
 
+#[path = "data_api/services.rs"]
+mod services;
+
 const TOKEN_FILE: &str = "CELLD_DATA_TOKEN_FILE";
 
 struct Api {
@@ -44,7 +47,7 @@ pub(crate) fn install(ownership: Option<Arc<BucketOwnership>>) -> anyhow::Result
         file,
     };
     anyhow::ensure!(API.set(api).is_ok(), "the data paths are already open");
-    Ok(())
+    services::install()
 }
 
 /// Read the token file again. The old token stays if that fails.
@@ -179,6 +182,10 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
         Err(refusal) => return *refusal,
     };
     body.unread = u64::MAX;
+    if services::has(request.uri.path().strip_prefix("/data/").unwrap_or("")) {
+        let body = body.body.take().expect("nobody has read it");
+        return services::handle(Request::from_parts(request, body), app).await;
+    }
     let (uri, method) = (request.uri, request.method);
     let path = uri.path().strip_prefix("/data/").unwrap_or("");
     let (cell, action) = path.split_once('/').unwrap_or((path, ""));

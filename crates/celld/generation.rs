@@ -440,6 +440,32 @@ fn dependencies_of(loaded: &LoadedDeployment) -> VecDeque<Dependency> {
         .collect()
 }
 
+/// The names of the KV namespaces, the queues and the R2 buckets that the scripts of a
+/// deployment have in their configuration.
+#[derive(Default)]
+pub struct ServiceNames {
+    pub kv: BTreeSet<String>,
+    pub queues: BTreeSet<String>,
+    pub r2: BTreeSet<String>,
+}
+
+impl ServiceNames {
+    fn add(&mut self, options: &WorkerConfigOptions) {
+        let second = |bindings: &[(String, String)]| {
+            let names = bindings.iter().map(|(_, name)| name.clone());
+            names.collect::<Vec<_>>()
+        };
+        self.kv.extend(second(&options.kv_bindings));
+        self.r2.extend(second(&options.r2_bindings));
+        let produced = options.queue_bindings.iter().map(|b| b.queue.clone());
+        self.queues.extend(produced);
+        for consumer in &options.queue_consumers {
+            self.queues.insert(consumer.queue.clone());
+            self.queues.extend(consumer.dead_letter_queue.clone());
+        }
+    }
+}
+
 /// Node-level inputs `Generation::build` needs beside the deployment itself.
 #[derive(Clone)]
 pub struct GenerationOptions {
@@ -476,6 +502,7 @@ pub struct Generation {
     pub(crate) fence_image: Option<String>,
     /// The application does not load. The cells open for the data API and run no event.
     pub(crate) data_only: bool,
+    pub(crate) service_names: ServiceNames,
 }
 
 /// Answers the visitors of a node for data only.
@@ -556,6 +583,10 @@ impl Generation {
             .get(celld_logic::cron::RESERVED_CLASS)
             .filter(|config| !config.crons.is_empty())
             .map(|config| celld_logic::cron::reserved_cell(&config.script_name))
+    }
+
+    pub fn service_names(&self) -> &ServiceNames {
+        &self.service_names
     }
 
     /// The queues with a consumer in this generation.
@@ -748,6 +779,11 @@ impl Generation {
         }
         let queue_catalog = queue_catalog.into_values().collect::<Vec<_>>();
 
+        let mut service_names = ServiceNames::default();
+        for deployment in std::iter::once(&primary).chain(&cohosted) {
+            service_names.add(&deployment.options);
+        }
+
         let node: Arc<str> = Arc::from(node);
         let region: Arc<str> = Arc::from(region);
         let primary_script = primary.script_name.clone();
@@ -876,6 +912,7 @@ impl Generation {
             containers: all_containers,
             fence_image,
             data_only: false,
+            service_names,
         })
     }
 }
