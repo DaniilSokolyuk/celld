@@ -288,6 +288,25 @@ class CelldBodyStream extends ReadableStream {
 // somebody has read from has fewer than its length says.
 const __remainingLength = (stream) =>
   stream._disturbed === true ? undefined : stream._expectedLength;
+// The Content-Length in the JSON of a header list. A quote in a value is escaped there,
+// so no value can look like this.
+const __declaredLength = (headersJson) => {
+  const found = /"content-length","(\d+)"/i.exec(headersJson);
+  return found === null ? undefined : Number(found[1]);
+};
+// The body decides about its Content-Length, as in workerd, and not a header that the
+// application set. One that is too small would cut the body, and nobody would know.
+const __dropWrongLength = (req) => {
+  if (req.body === null) return;
+  const length = req._bodyBytes !== null
+    ? req._bodyBytes.byteLength : __remainingLength(req.body);
+  // The header list of an incoming request can still be JSON, and stays so if it is right.
+  const given = req._headersJson !== undefined
+    ? __declaredLength(req._headersJson) : req.headers.get("content-length");
+  if (given === undefined || given === null) return;
+  if (length === undefined || String(given) !== String(length))
+    req.headers.delete("content-length");
+};
 class CelldHttpBodyStream extends ReadableStream {
   #id;
   // The host stream behind `body`, if there is one. The ids are numbers in a
@@ -920,6 +939,7 @@ const __outboundFetch = async (input, init, keepHost) => {
   // A JavaScript stream goes out as it is read. One over bytes that are in
   // memory anyway goes as those bytes.
   const absent = ["GET", "HEAD"].includes(req.method);
+  __dropWrongLength(req);
   const streams = !absent && req._bodyBytes === null &&
     req.body.__celldBodyBytes === undefined;
   // As workerd does: a known length is a Content-Length, any other body is
@@ -2609,6 +2629,7 @@ class DurableObjectFacets {
     target.fetch = async function(input, init) {
       return invoke(async ([loader, className, id, propsSc]) => {
         const req = new Request(input, init);
+        __dropWrongLength(req);
         const headers = JSON.stringify(req.headers.__celldHeaderList);
         const sent = await __subrequestBody(req);
         const response = JSON.parse(await __callWithBody(sent, null, () =>
@@ -3723,6 +3744,7 @@ __celld.__makeLoader = () => {
         // service binding.
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
+        __dropWrongLength(req);
         // The verbatim header list; see the note on the outbound `fetch`.
         // The loaded worker rebuilds a `Headers` from these pairs, so a
         // repeat and its casing survive the isolate boundary.
@@ -4021,6 +4043,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     const req = new Request(input, init);
     const signal = req._signalForSubrequests;
     if (signal?.aborted) throw signal.reason;
+    __dropWrongLength(req);
     // A stream body advertises its length the way the HTTP layer
     // would: known length -> Content-Length, unknown -> chunked.
     if (req._bodyBytes === null &&
@@ -5681,6 +5704,7 @@ class DurableObjectNamespace {
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
         if (brokenReason !== null) throw new Error(brokenReason);
+        __dropWrongLength(req);
         // A stream costs a chunk of memory and not the whole body (#156),
         // also when the cell is on another node: the tunnel carries it in
         // parts. No wait for a held body, so that calls keep their order.
@@ -5812,14 +5836,17 @@ __celld.__makeIncomingRequest = (
   url, method, body, headersJson, streamId,
 ) => __makeRequest(
   url, method,
-  streamId === undefined ? body : new CelldHttpBodyStream(streamId),
+  streamId === undefined ? body
+    // The host has framed the body by this header, so it is right.
+    : new CelldHttpBodyStream(streamId, __declaredLength(headersJson)),
   headersJson, undefined, true);
 const __dispatchTo = __celld.__dispatchTo = async (
   scope, url, method, body, headersJson, requestId = null, bodyStreamId = null,
 ) => {
   // A routed body that must not be collected crosses as a host stream id; the
   // handler here reads it in parts. A held body arrives as its bytes.
-  if (bodyStreamId !== null) body = new CelldHttpBodyStream(bodyStreamId);
+  if (bodyStreamId !== null)
+    body = new CelldHttpBodyStream(bodyStreamId, __declaredLength(headersJson));
   // Request already allocates a default controller for an absent signal.
   // Retain that same allocation so a streamed response can report reader
   // cancellation after the handler has returned.
