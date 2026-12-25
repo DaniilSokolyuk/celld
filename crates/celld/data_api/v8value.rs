@@ -1107,4 +1107,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn bytes_that_no_json_can_have_are_refused() {
+        let unsupported = |bytes: &[u8]| matches!(to_json(bytes), Err(Error::Unsupported(_)));
+        // A stub, a Float16Array, an old wire version, and a key with half of a pair.
+        assert!(unsupported(b"\xff\x0f\\\x00"));
+        assert!(unsupported(b"\xff\x0fB\x02\x00\x00Vh\x00\x02\x00"));
+        assert!(unsupported(b"\xff\x0aI\x02"));
+        assert!(unsupported(b"\xff\x0fo\x63\x02\x00\xd8I\x02{\x01"));
+        let mut deep = b"\xff\x0f".to_vec();
+        deep.extend([b'A', 1].repeat(MAX_DEPTH + 50));
+        assert!(unsupported(&deep));
+        // Nothing, an unknown tag, a reference to nothing, and a byte too many.
+        for bytes in [
+            &b""[..],
+            b"\xff\x0f\x01",
+            b"\xff\x0f\x5e\x05",
+            b"\xff\x0fT0",
+        ] {
+            assert!(
+                matches!(to_json(bytes), Err(Error::Corrupt(_))),
+                "{bytes:?}"
+            );
+        }
+        // Counts of objects are stepped over, however many there are.
+        let mut counts = b"\xff\x0f".to_vec();
+        counts.extend([b'?', 1].repeat(100_000));
+        counts.push(b'T');
+        assert_eq!(to_json(&counts).unwrap(), json!(true));
+        // V8 lists the keys of a String object by halves of a pair.
+        assert_eq!(
+            to_json(b"\xff\x0fsc\x04\x3d\xd8\x00\xde").unwrap(),
+            json!({"0": {"$": "utf16", "v": "Pdg="}, "1": {"$": "utf16", "v": "AN4="}})
+        );
+    }
+
+    #[test]
+    fn text_of_long_ago_is_json_with_its_dollars_named() {
+        assert_eq!(
+            text_to_json(r#"{"a":[1,{"$":"x"}],"b":null}"#).unwrap(),
+            json!({"a": [1, {"$": "object", "v": {"$": "x"}}], "b": null})
+        );
+        assert_eq!(text_to_json("\"s\"").unwrap(), json!("s"));
+        assert!(text_to_json("{").is_err());
+    }
 }

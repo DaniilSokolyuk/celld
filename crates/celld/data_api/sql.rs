@@ -598,6 +598,135 @@ mod tests {
         assert!(keys);
     }
 
+    type NoGuard = fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization;
+
+    /// What each pragma says of the connection and the file, without a guard.
+    fn settings(db: &mut Connection, pragmas: &[String]) -> Vec<String> {
+        db.authorizer(None::<NoGuard>).unwrap();
+        let said = pragmas.iter().map(|pragma| {
+            let value = db.query_row(&format!("PRAGMA {pragma}"), [], |row| {
+                row.get::<_, rusqlite::types::Value>(0)
+            });
+            format!("{pragma}: {value:?}")
+        });
+        let mut said: Vec<_> = said.collect();
+        let like: bool = db
+            .query_row("SELECT 'A' LIKE 'a'", [], |row| row.get(0))
+            .unwrap();
+        said.push(format!("LIKE: {like}"));
+        crate::storage::guard_reads(db).unwrap();
+        said
+    }
+
+    /// Every pragma that SQLite has, in every form. The connection is the one of the cell.
+    #[test]
+    fn no_form_of_a_pragma_changes_the_connection() {
+        let mut db = database(true);
+        db.authorizer(None::<NoGuard>).unwrap();
+        let mut names = db.prepare("PRAGMA pragma_list").unwrap();
+        let pragmas: Vec<String> = names
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        drop(names);
+        assert!(pragmas.len() > 50, "{pragmas:?}");
+        // These work when they are asked, or tell what the test itself did.
+        let works = [
+            "data_version",
+            "incremental_vacuum",
+            "optimize",
+            "shrink_memory",
+            "wal_checkpoint",
+        ];
+        let kept = pragmas
+            .iter()
+            .filter(|name| !works.contains(&name.as_str()));
+        let kept: Vec<String> = kept.cloned().collect();
+        let before = settings(&mut db, &kept);
+        let mut ran = 0;
+        for name in &pragmas {
+            for value in [
+                "", "=ON", "=OFF", "(ON)", "(0)", "=1", "(65538)", "(t)", "='x'",
+            ] {
+                for begin in [
+                    "",
+                    "EXPLAIN ",
+                    "explain query plan ",
+                    "EXPLAIN \u{feff}",
+                    "EXPLAIN /* */ ",
+                ] {
+                    for schema in ["", "main."] {
+                        let sql = format!("{begin}PRAGMA {schema}{name}{value}");
+                        ran += usize::from(ask(&db, &sql, json!([])).1.is_ok());
+                    }
+                }
+            }
+            for table in ["", "(1)", "('t')", "(65538)"] {
+                for sql in [
+                    format!("SELECT * FROM pragma_{name}{table}"),
+                    format!(
+                        "WITH x AS (SELECT * FROM main.[PRAGMA_{name}]{table}) SELECT * FROM x"
+                    ),
+                ] {
+                    ran += usize::from(ask(&db, &sql, json!([])).1.is_ok());
+                }
+            }
+            assert_eq!(settings(&mut db, &kept), before, "{name}");
+        }
+        assert!(ran > 50, "only {ran} ran");
+    }
+
+    /// `pragma_optimize` is a table that writes. Its name in a text is not.
+    #[test]
+    fn a_table_that_writes_is_refused_and_its_name_is_not() {
+        let mut db = database(false);
+        db.execute("INSERT INTO t (v) VALUES (1)", []).unwrap();
+        crate::storage::guard_reads(&mut db).unwrap();
+        for (sql, reads) in [
+            ("SELECT * FROM pragma_optimize", false),
+            ("SELECT * FROM PRAGMA_Optimize(65538)", false),
+            ("SELECT * FROM t, 'pragma_optimize'", false),
+            ("SELECT 1 IN main.'pragma_optimize'", false),
+            ("SELECT (SELECT count(*) FROM [pragma_optimize])", false),
+            ("SELECT 'pragma_optimize' -- FROM pragma_optimize", true),
+            ("SELECT id AS \"pragma_optimize\" FROM t", true),
+            ("SELECT * FROM t WHERE v IN ('a', 'pragma_optimize')", true),
+            ("SELECT * FROM pragma_table_info('pragma_optimize')", true),
+        ] {
+            let (_, ran) = ask(&db, sql, json!([]));
+            assert_eq!(ran.is_ok(), reads, "{sql}: {ran:?}");
+        }
+    }
+
+    /// One row of 2 MB, a statement of 100 KB, and a name of a column with quotes.
+    #[test]
+    fn a_long_row_and_odd_names_come_back() {
+        let db = database(false);
+        let bytes: Vec<u8> = (0..2_000_000_u32).map(|n| (n % 251) as u8).collect();
+        let long = json!({"base64": BASE64.encode(&bytes)});
+        let text = "й'\"\n".repeat(200_000);
+        let insert = "INSERT INTO t (v) VALUES (?), (?)";
+        ask(&db, insert, json!([long, text])).1.unwrap();
+        let (answer, ran) = ask(
+            &db,
+            "SELECT v AS \"a \"\"b\n\" FROM t ORDER BY id",
+            json!([]),
+        );
+        assert_eq!(ran.unwrap().rows, 2);
+        let lines: Vec<Value> = answer
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["columns"][0], "a \"b\n");
+        assert_eq!((&lines[1][0], &lines[2][0]), (&long, &json!(text)));
+        let sql = format!("SELECT '{}'", "x".repeat(99_000));
+        ask(&db, &sql, json!([])).1.unwrap();
+        ask(&db, &format!("{sql}{}", " ".repeat(2000)), json!([]))
+            .1
+            .unwrap_err();
+    }
+
     #[test]
     fn a_read_can_look_at_the_schema_and_at_indexes() {
         let db = database(true);
