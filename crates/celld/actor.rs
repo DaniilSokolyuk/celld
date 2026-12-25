@@ -704,9 +704,12 @@ pub struct DrainStatus {
     /// Released cells waiting for a successor's ownership acknowledgement.
     /// These hold the shutdown pacing permits.
     pub adopting: usize,
-    /// Monotonic ownership acknowledgements. A progressing handoff can
-    /// take longer than one stall interval when the node owns many cells.
+    /// Monotonic ownership acknowledgements.
     pub handed_off: u64,
+    /// Monotonic, with the cells that nobody was there to take. A progressing
+    /// handoff can take longer than one stall interval when the node owns many
+    /// cells.
+    pub handoffs_ended: u64,
     /// Alarm handlers, crons among them, that a stop waits for.
     pub running_alarms: usize,
     /// Cells with a request that has not ended.
@@ -3132,6 +3135,7 @@ impl Actor {
                     releasing: self.state.releasing(),
                     adopting: self.state.adopting(),
                     handed_off: self.state.handed_off(),
+                    handoffs_ended: self.state.handoffs_ended(),
                     running_alarms: self.state.running_alarms(),
                     busy: self.state.busy(),
                 });

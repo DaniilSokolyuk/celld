@@ -1480,10 +1480,16 @@ impl State {
     }
 
     /// Completed successor ownership acknowledgements during this process lifetime.
-    /// Shutdown uses this monotonic value to distinguish a slow, advancing
-    /// handoff from one that has stopped making progress.
     pub fn handed_off(&self) -> u64 {
         self.activity.handed_off
+    }
+
+    /// The handoffs that are over, whether a successor took the cell or not. The record
+    /// of a cell is released in both cases, so a node without any other one gets on too.
+    /// Shutdown uses this monotonic value to distinguish a slow, advancing handoff from
+    /// one that has stopped making progress.
+    pub fn handoffs_ended(&self) -> u64 {
+        (self.activity.handed_off).saturating_add(self.activity.handoff_failed)
     }
 
     /// Return an epoch this node has acquired for a dormant, warming, or
