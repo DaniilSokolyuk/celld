@@ -8,18 +8,14 @@
 //! `/docs/` is `docs/index.html`, and `/docs` redirects there.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::net::TcpStream;
+use std::time::Duration;
 
-struct Node(Child);
+// Each test binary uses its own part of the harness.
+#[allow(dead_code)]
+mod support;
 
-impl Drop for Node {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use support::Dev;
 
 fn get(port: u16, path: &str) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
@@ -33,7 +29,7 @@ fn get(port: u16, path: &str) -> std::io::Result<String> {
     Ok(response)
 }
 
-fn start(html_handling: &str) -> (Node, u16, tempfile::TempDir) {
+async fn start(html_handling: &str) -> (Dev, u16) {
     let project = tempfile::tempdir().expect("project dir");
     let config = format!(
         r#"{{"name": "site", "assets": {{"directory": "public",
@@ -58,26 +54,9 @@ fn start(html_handling: &str) -> (Node, u16, tempfile::TempDir) {
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("create a directory");
         std::fs::write(path, text).expect("write a file");
     }
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("free port")
-        .port();
-    let node = Node(
-        Command::new(env!("CARGO_BIN_EXE_celld"))
-            .arg("dev")
-            .arg(project.path())
-            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start celld dev"),
-    );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !get(port, "/").is_ok_and(|response| response.starts_with("HTTP/1.1 ")) {
-        assert!(Instant::now() < deadline, "celld dev did not serve");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    (node, port, project)
+    let dev = Dev::start_in(project, &[]).await;
+    let port = dev.port;
+    (dev, port)
 }
 
 /// The status, the redirect's target, and the page.
@@ -92,12 +71,12 @@ fn answer(port: u16, path: &str) -> (String, String, String) {
     (status, location.to_string(), body.to_string())
 }
 
-#[test]
-fn a_trailing_slash_names_a_directory_page() {
+#[tokio::test]
+async fn a_trailing_slash_names_a_directory_page() {
     let page = |status: &str, body: &str| (status.to_string(), String::new(), body.to_string());
     let moved = |to: &str| ("307".to_string(), to.to_string(), String::new());
 
-    let (_node, port, _project) = start("auto-trailing-slash");
+    let (_dev, port) = start("auto-trailing-slash").await;
     assert_eq!(answer(port, "/docs"), moved("/docs/"));
     assert_eq!(answer(port, "/docs/"), page("200", "docs"));
     assert_eq!(answer(port, "/docs/index.html"), moved("/docs/"));
@@ -121,7 +100,7 @@ fn a_trailing_slash_names_a_directory_page() {
         assert_eq!(answer(port, path).0, "404", "{path}");
     }
 
-    let (_node, port, _project) = start("force-trailing-slash");
+    let (_dev, port) = start("force-trailing-slash").await;
     assert_eq!(answer(port, "/about"), moved("/about/"));
     assert_eq!(answer(port, "/about/"), page("200", "about"));
     assert_eq!(answer(port, "/docs/"), page("200", "docs"));
@@ -129,13 +108,13 @@ fn a_trailing_slash_names_a_directory_page() {
         assert_eq!(answer(port, path), moved("/docs/"), "{path}");
     }
 
-    let (_node, port, _project) = start("drop-trailing-slash");
+    let (_dev, port) = start("drop-trailing-slash").await;
     assert_eq!(answer(port, "/docs/"), moved("/docs"));
     assert_eq!(answer(port, "/docs"), page("200", "docs"));
     assert_eq!(answer(port, "/about/"), moved("/about"));
     assert_eq!(answer(port, "/docs.html"), moved("/docs"));
 
-    let (_node, port, _project) = start("none");
+    let (_dev, port) = start("none").await;
     assert_eq!(answer(port, "/about.html"), page("200", "about"));
     assert_eq!(answer(port, "/docs/index.html"), page("200", "docs"));
     for path in ["/about", "/about/", "/docs", "/docs/", "/docs.html"] {
@@ -145,17 +124,17 @@ fn a_trailing_slash_names_a_directory_page() {
 
 /// Two pages can have one address in a mode. The other then keeps its own name:
 /// a redirect would show the wrong page, and nothing would show the right one.
-#[test]
-fn a_page_without_an_address_keeps_its_name() {
+#[tokio::test]
+async fn a_page_without_an_address_keeps_its_name() {
     let page = |body: &str| ("200".to_string(), String::new(), body.to_string());
     let moved = |to: &str| ("307".to_string(), to.to_string(), String::new());
 
-    let (_node, port, _project) = start("force-trailing-slash");
+    let (_dev, port) = start("force-trailing-slash").await;
     assert_eq!(answer(port, "/both/"), page("the directory both"));
     assert_eq!(answer(port, "/both.html"), page("the page both"));
     assert_eq!(answer(port, "/both"), moved("/both/"));
 
-    let (_node, port, _project) = start("drop-trailing-slash");
+    let (_dev, port) = start("drop-trailing-slash").await;
     assert_eq!(answer(port, "/both"), page("the page both"));
     assert_eq!(answer(port, "/both/index.html"), page("the directory both"));
     assert_eq!(answer(port, "/both/"), moved("/both"));

@@ -8,19 +8,15 @@
 //! Worker that forwards it gets a redirect back instead of following it.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-struct Node(Child);
+// Each test binary uses its own part of the harness.
+#[allow(dead_code)]
+mod support;
 
-impl Drop for Node {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use support::Dev;
 
 fn get(port: u16, path: &str) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
@@ -34,37 +30,16 @@ fn get(port: u16, path: &str) -> std::io::Result<String> {
     Ok(response)
 }
 
-#[test]
-fn forwarding_an_incoming_request_returns_its_redirect() {
+#[tokio::test]
+async fn forwarding_an_incoming_request_returns_its_redirect() {
     let project = tempfile::tempdir().expect("project dir");
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/incoming-redirect");
     for file in ["wrangler.jsonc", "index.js"] {
         std::fs::copy(fixture.join(file), project.path().join(file)).expect("copy fixture");
     }
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("free port")
-        .port();
-    let _node = Node(
-        Command::new(env!("CARGO_BIN_EXE_celld"))
-            .arg("dev")
-            .arg(project.path())
-            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start celld dev"),
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let response = loop {
-        match get(port, "/") {
-            Ok(response) if response.starts_with("HTTP/1.1 ") => break response,
-            other if Instant::now() > deadline => panic!("celld dev never answered: {other:?}"),
-            _ => std::thread::sleep(Duration::from_millis(200)),
-        }
-    };
+    let dev = Dev::start_in(project, &[]).await;
+    let response = get(dev.port, "/").expect("an answer");
     let body = response.split_once("\r\n\r\n").expect("response body").1;
     assert_eq!(body.trim(), "manual 302", "{response}");
 }

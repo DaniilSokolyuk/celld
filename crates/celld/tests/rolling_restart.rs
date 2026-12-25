@@ -666,11 +666,23 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
     });
 }
 
-/// An address that no other process of this test run listens on, unless the
-/// caller gives it to one.
+/// An address for a node that is not at it all the time. It is below the ports that a
+/// system gives to whoever asks for any (from 32768 on Linux and 49152 on macOS), so
+/// that nobody gets it while the node is away. Each process begins at another place.
 fn free_address() -> String {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    free.local_addr().unwrap().to_string()
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const PORTS: std::ops::Range<u64> = 20_000..32_000;
+    static NEXT: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(RandomState::new().hash_one(0) >> 1));
+    loop {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = PORTS.start + next % (PORTS.end - PORTS.start);
+        let address = format!("127.0.0.1:{port}");
+        if std::net::TcpListener::bind(&address).is_ok() {
+            return address;
+        }
+    }
 }
 
 /// A pair in which each node acknowledged writes that only the disk of the
@@ -2739,8 +2751,7 @@ fn a_node_that_starts_again_is_reached_at_once() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         deploy(root.path()).await;
-        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let internal = free().local_addr().unwrap().to_string();
+        let internal = free_address();
         let env = [
             ("CELLD_DURABILITY", "bucket"),
             ("CELLD_INTERNAL_ADDR", internal.as_str()),
