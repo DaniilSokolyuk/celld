@@ -341,12 +341,11 @@ const TEXT: &str = "the node stops and interrupted the SQL statement, whose writ
 async fn assert_cut(cell: &str, how: &str, rows: &str) {
     let (mark, body) = stopped_under(cell, how, rows).await;
     assert_eq!(mark.as_deref(), Some("stopped"), "{how}: {body}");
-    // After an `await` the handler does not run on, and the object says so.
-    let text = match how {
-        "async" => "the node stops the object; the call ran and did not finish",
-        _ => TEXT,
-    };
-    assert!(body.contains(text), "{how}: {body}");
+    // The handler needs one more turn after the statement for its `await`. The stop cuts it
+    // at the same moment, and says so itself if it comes first.
+    let cut = "the node stops the object; the call ran and did not finish";
+    let first = how == "async" && body.contains(cut);
+    assert!(first || body.contains(TEXT), "{how}: {body}");
 }
 
 #[test]
