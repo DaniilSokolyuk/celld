@@ -179,7 +179,9 @@ than `CELLD_DATA_READ_WAL_MB`, the export ends as not complete.
   statement, and only there, it has an effect: nothing cascades, a table can come before
   the one that it refers to, and the whole database is checked at the end. That check takes
   time in a large database. Rows that referred to nothing before the file are no error. In a
-  table without rowids only their number is compared.
+  table without rowids only their number is compared. SQLite cannot check a key whose parent
+  has no unique index for it. Such a table comes in, and the last line names it in
+  `unchecked`. A later statement that uses the key fails.
 
 ### Limits of an import
 
