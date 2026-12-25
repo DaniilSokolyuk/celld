@@ -3854,6 +3854,8 @@ impl State {
         let Some(mut cell) = self.cells.remove(&id) else {
             return;
         };
+        // An alarm is an event like a request: the idle time begins again after it.
+        cell.last_used_mono_ms = cell.last_used_mono_ms.max(now_mono_ms);
         let Some(AlarmState::Firing {
             at_ms,
             generation,
@@ -7427,8 +7429,14 @@ impl State {
     }
 
     fn websocket_closed(&mut self, id: &str, websocket: WebSocketId, effects: &mut Vec<Effect>) {
+        let now = self.now_mono_ms;
         if let Some(cell) = self.cells.get_mut(id) {
-            cell.websockets.remove(&websocket);
+            // The close of a socket that lived in the memory of the object is an event
+            // of the object. That of a hibernatable one comes as a request.
+            let kind = cell.websockets.remove(&websocket);
+            if kind.is_some_and(|kind| kind != WebSocketKind::Hibernatable) {
+                cell.last_used_mono_ms = now;
+            }
         }
         self.shed_one(effects);
     }

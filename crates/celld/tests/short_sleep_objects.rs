@@ -1119,13 +1119,11 @@ async fn awake_after_an_alarm(window: &str) -> usize {
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: an alarm does not count as a use of the object"]
 fn the_idle_time_begins_again_after_an_alarm_in_memory() {
     run(async { assert_eq!(awake_after_an_alarm("3600000").await, ROUNDS) });
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: an alarm does not count as a use of the object"]
 fn the_idle_time_begins_again_after_an_alarm_that_woke_the_object() {
     run(async { assert_eq!(awake_after_an_alarm("500").await, ROUNDS) });
 }

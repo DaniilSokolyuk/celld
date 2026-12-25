@@ -2,7 +2,7 @@
 //! last request or event of any kind, an alarm among them, and a near alarm does not keep
 //! it ("Lifecycle of a Durable Object" in the Cloudflare documentation).
 //!
-//! The ignored tests are where celld differs.
+//! The ignored test is where celld differs.
 
 // Each test binary uses its own part of the shell.
 #[allow(dead_code)]
@@ -119,7 +119,6 @@ fn a_cell_sleeps_again_after_its_alarm() {
 /// A cell that an alarm wakes every few seconds leaves memory after each one, and each
 /// time that is a claim of its record, a restore and perhaps an upload.
 #[test]
-#[ignore = "differs from Cloudflare: the core counts the idle time from the last request, and no alarm moves it"]
 fn a_cell_stays_for_the_idle_time_after_its_alarm() {
     let mut shell = cell_after_its_alarm();
     shell.tick(1_000);
@@ -182,7 +181,6 @@ fn a_cell_sleeps_after_its_standard_socket_has_closed() {
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: the close of a socket is no event for the idle time"]
 fn a_cell_stays_for_the_idle_time_after_its_socket_has_closed() {
     let mut shell = cell_after_its_socket();
     shell.tick(1_000);
