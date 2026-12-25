@@ -1065,3 +1065,23 @@ fn stops_behind_a_long_turn_give_their_places_up() {
     }
     assert!(refused > 30, "only {refused} stops met a long turn");
 }
+
+/// A busy actor reads that a socket has opened when it has reset the cell already. Few
+/// seeds come to that: in these three the core held the socket, until it refused it.
+/// `crates/logic/tests/late_socket.rs` shows the same in one step.
+#[test]
+fn a_socket_that_opens_beside_a_reset_is_refused() {
+    std::thread::scope(|scope| {
+        for (stalls, seed) in [(30.0, 50), (60.0, 55), (60.0, 58)] {
+            scope.spawn(move || {
+                let config = SimConfig {
+                    stalls,
+                    websocket_probability: 0.5,
+                    ..SimConfig::short_sleep(736)
+                };
+                let outcome = run(seed, &config);
+                assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+            });
+        }
+    });
+}

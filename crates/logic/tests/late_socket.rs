@@ -10,7 +10,6 @@ use scripted::{config, Shell};
 /// An object accepts a socket, and before the actor reads that, the proof of a write fails
 /// and the cell is reset. The host closes the socket, so the core has nothing to hold.
 #[test]
-#[ignore = "defect: the core registers a socket on a cell that is not in memory"]
 fn a_socket_that_opens_after_a_reset_is_not_held() {
     let mut shell = Shell::new(config());
     let request = shell.request("a");
@@ -38,10 +37,20 @@ fn a_socket_that_opens_after_a_reset_is_not_held() {
         })
     ));
     // `send` checks the invariants of the core.
-    shell.send(Event::WebSocketOpened {
-        cell: "a".into(),
-        websocket: 1,
-        kind: WebSocketKind::Regular,
-    });
-    assert_eq!(shell.state.websocket_count("a"), 0);
+    for (websocket, kind) in [
+        (1, WebSocketKind::Regular),
+        (2, WebSocketKind::Hibernatable),
+        (3, WebSocketKind::Outbound),
+    ] {
+        let effects = shell.send(Event::WebSocketOpened {
+            cell: "a".into(),
+            websocket,
+            kind,
+        });
+        let closed = effects.iter().any(
+            |effect| matches!(effect, Effect::CloseWebSocket { websocket: w, .. } if *w == websocket),
+        );
+        assert!(closed, "{kind:?} is not closed");
+        assert_eq!(shell.state.websocket_count("a"), 0, "{kind:?}");
+    }
 }
