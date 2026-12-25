@@ -408,9 +408,15 @@ impl World {
 
     /// How long an idle cell can wait for the actor, and for the turn of a neighbour.
     pub(super) fn busy_ms(&self) -> u64 {
-        let c = &self.config;
-        let of = |chance: f64, ms: u64| if chance > 0.0 { ms } else { 0 };
-        2 * of(c.stalls, c.max_stall_ms) + self.long_turn_ms()
+        self.stalled_ms() + self.long_turn_ms()
+    }
+
+    /// How long an idle cell can wait for the actor.
+    pub(super) fn stalled_ms(&self) -> u64 {
+        match self.config.stalls > 0.0 {
+            true => 2 * self.config.max_stall_ms,
+            false => 0,
+        }
     }
 
     pub(super) fn long_turn_ms(&self) -> u64 {

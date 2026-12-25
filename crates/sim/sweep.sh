@@ -68,6 +68,11 @@ cat "$out"/* | awk '/^(FAIL|WATCH) / {
   if (match($0, /t=[0-9]+:? [a-z-]+/)) { split(substr($0, RSTART, RLENGTH), a, " "); print $1, a[2] }
 }' | sort | uniq -c | sort -rn
 cat "$out"/* | awk '/ seeds failed$/ {f += $1; n += $3} END {print f + 0, "of", n + 0, "runs failed"}'
+# How far the check of idle cells had to wait for slow stops and long turns.
+cat "$out"/* | awk '/^WATCH .* idle-waits-for-a-place/ {
+  runs[$2]; match($0, /unused for [0-9]+/); ms = substr($0, RSTART + 11, RLENGTH - 11) + 0
+  if (ms > most) { most = ms; seed = $2 }
+} END { for (run in runs) n++; print n + 0, "runs had an idle cell that waited, the longest", most + 0, "ms", seed }'
 # A binary that dies prints no count, and its seeds have shown nothing.
 begun=$(cat "$out"/* | grep -c '^BEGIN ' || true)
 ended=$(cat "$out"/* | grep -c ' seeds failed$' || true)

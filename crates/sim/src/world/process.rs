@@ -82,7 +82,12 @@ impl World {
         self.judge_wake_entries(node);
         self.judge_dormant(node);
         self.judge_forgotten();
-        self.fold_load_sample(node);
+        // The core looks for idle cells when it gets a sample.
+        let forgets = self.config.mutation == Some(crate::Mutation::IdleForgotten)
+            && self.machines[node].proc().watch.a_stop_failed;
+        if !forgets {
+            self.fold_load_sample(node);
+        }
         self.work(node, LOAD_SAMPLE_MS, Work::LoadSample);
     }
 

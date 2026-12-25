@@ -47,6 +47,8 @@ pub(super) struct Stop {
     phase: Phase,
     /// A long turn ran in the isolate as the stop began.
     behind_turn: bool,
+    /// An attempt has failed.
+    failed: bool,
     /// The pause after the next failed attempt.
     pause_ms: u64,
     /// When the attempt under way runs out of time, on the agenda: its
@@ -97,6 +99,27 @@ impl World {
         waiting.count() >= self.core.max_evictions
     }
 
+    /// Whether every place for evictions is taken by a stop that has failed, or that waits
+    /// for a slow container or a turn. One that is past its limit is no excuse, and stops
+    /// that all wait for turns are none either (`places_held`).
+    pub(super) fn places_slow(&self, node: usize) -> bool {
+        let mono = self.mono(node);
+        let stops = self.machines[node].proc().replicas.values();
+        let stops = stops.filter_map(|replica| replica.stop.as_ref());
+        let (mut taken, mut slow) = (0, 0);
+        for stop in stops.filter(|stop| stop.evict) {
+            // A bounded stop ends one attempt after its deadline, at the latest.
+            let in_time = |deadline| mono <= deadline + STOP_ATTEMPT_MS;
+            let waits = stop.phase == Phase::Waiting;
+            let turn = waits && stop.behind_turn;
+            let own = (stop.failed || waits) && !turn;
+            let own = own && stop.deadline_mono.is_some_and(in_time);
+            slow += usize::from(own);
+            taken += usize::from(own || turn);
+        }
+        slow > 0 && taken >= self.core.max_evictions
+    }
+
     /// The stop of `cell` waits for a long turn, if it has not been done at once.
     pub(super) fn stop_is_behind_a_turn(&mut self, node: usize, cell: &str, epoch: Epoch) {
         if let Some(stop) = self.stop_mut(node, cell, epoch) {
@@ -131,6 +154,7 @@ impl World {
             abandon: false,
             phase: Phase::Waiting,
             behind_turn: false,
+            failed: false,
             pause_ms: RELEASE_RETRY_MS,
             attempt_until: 0,
             step: None,
@@ -278,10 +302,12 @@ impl World {
             return self.stop_failed(node, cell, epoch);
         }
         stop.phase = Phase::Retrying;
+        stop.failed = true;
         let left = (stop.deadline_mono).map_or(u64::MAX, |deadline| deadline - mono);
         let pause = stop.pause_ms.min(left);
         stop.pause_ms = (2 * stop.pause_ms).min(RELEASE_RETRY_MAX_MS);
         self.stats.stop_retries += 1;
+        self.machines[node].proc_mut().watch.a_stop_failed = true;
         self.stats.longest_stop_pause_ms = self.stats.longest_stop_pause_ms.max(pause);
         if pause >= 1_000 && self.config.mutation == Some(Mutation::StopGivesUp) {
             // Not even a request brings it back.
@@ -300,6 +326,10 @@ impl World {
         let stop = (self.replica_mut(node, cell, epoch).stop.take()).expect("a stop");
         if let Some(step) = stop.step {
             self.cancel(step);
+        }
+        if stop.failed && self.config.mutation == Some(Mutation::PlaceNotReturned) {
+            // The core never hears of it, so the place stays taken.
+            return;
         }
         self.deliver(node, 1, Event::RuntimeStopFailed { op: stop.op });
     }
