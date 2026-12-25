@@ -920,7 +920,7 @@ async fn declare_absent_lease(
         let session = format!("{node}/{generation}");
         // Before the record, which says that this is done.
         let lost = Event::loss(Reason::LeaseRecordMissing, session.clone(), by);
-        lost.name_all(ownership).await?;
+        lost.name_all(ownership).await;
         let loss = serde_json::json!({
             "leader": session,
             "declared_at_ms": crate::ownership_store::now_ms(),
@@ -5387,8 +5387,8 @@ impl NodeLogManager {
             let source = format!("{session}.e{epoch}");
             let lost = Event::loss(Reason::RowsBehindAGap, source, &self.node);
             let (at, kept) = ((cell.as_str(), *epoch), Some(key.clone()));
-            lost.lacks(&self.bucket, at, (*after, last), Certainty::Proven, kept)
-                .await?;
+            let row = lost.lacking(at, (*after, last), Certainty::Proven, kept);
+            lost.lacks(&self.ownership, vec![row]).await;
         }
         tracing::error!(
             session,
@@ -6228,8 +6228,7 @@ impl NodeLogManager {
             // before the seal.
             if let Some(lost) = lost {
                 let named = lost.name_all(&self.ownership);
-                self.under_claim(dead, &mut ClaimBeat::new(), named)
-                    .await??;
+                self.under_claim(dead, &mut ClaimBeat::new(), named).await?;
             }
             if self.seal_claimed(dead, record.tiered).await? {
                 info!(
@@ -7293,10 +7292,7 @@ impl NodeLogManager {
         // the bundles of this session again.
         let cells = rows.iter().map(|row| row.cell.as_str());
         let lost = Event::loss(Reason::BundleUnreadable, key.to_string(), &self.node);
-        if let Err(error) = lost.name_some(&self.bucket, cells).await {
-            self.declared_bundle_losses.lock().unwrap().remove(key);
-            return Err(error);
-        }
+        lost.name_some(&self.ownership, cells).await;
         if let Err(error) = self.bucket.put(&record, serde_json::to_vec(&body)?).await {
             // The scan must not answer until the record is durable, so a
             // failed declaration un-latches and the next pass retries it.
@@ -8458,7 +8454,7 @@ impl NodeLogManager {
                 // Before the record: another try can find a new log epoch, and then nothing
                 // says any more that this cell has lost rows.
                 let loss = Event::log_epoch(&self.session, record.epoch, &self.node);
-                loss.name_some(&self.bucket, [cell].into_iter()).await?;
+                loss.name_some(&self.ownership, [cell].into_iter()).await;
                 lost = Some(loss);
                 self.declare_epoch_loss(&self.session, &record, LossCause::Fold, None)
                     .await?;
@@ -8474,7 +8470,7 @@ impl NodeLogManager {
         // Now with the rows that the followers still had. The other cells of this node
         // have their rows on its disk, and one that stopped comes here itself.
         if let Some(lost) = lost {
-            lost.name_some(&self.bucket, [cell].into_iter()).await?;
+            lost.name_some(&self.ownership, [cell].into_iter()).await;
         }
         if fold.gathered_bytes == 0 {
             return Ok(true);

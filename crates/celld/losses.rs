@@ -19,7 +19,7 @@ use anyhow::Context as _;
 use celld_ltx::ReplicaClient as _;
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::bucket::Bucket;
 use crate::cell_restore::Point;
@@ -370,6 +370,17 @@ fn name_of(key: &str) -> &str {
 
 // ---- Events --------------------------------------------------------------------
 
+/// What there is to write about an event.
+#[derive(Clone, Debug)]
+pub(crate) enum Work {
+    /// A case for each cell that the node had.
+    All,
+    Some(BTreeSet<String>),
+    Rows(Vec<Row>),
+    /// The end of the cases that are not proven.
+    End,
+}
+
 /// Something that happened, and that `by` found.
 #[derive(Clone, Debug)]
 pub(crate) struct Event {
@@ -545,35 +556,25 @@ impl Event {
     /// Write the cases of these cells, or say that nobody knows the cells.
     pub(crate) async fn name_some(
         &self,
-        bucket: &Bucket,
+        ownership: &BucketOwnership,
         cells: impl Iterator<Item = &str>,
-    ) -> anyhow::Result<()> {
-        let cells: BTreeSet<_> = cells.map(root_of).collect();
-        let mut rows = Vec::with_capacity(cells.len());
-        for cell in &cells {
-            rows.push(self.row_at_the_end(bucket, cell, u64::MAX).await?);
-        }
-        if rows.is_empty() {
-            count(self.kind, Some(Certainty::Possible));
-            return self.set_unnamed(bucket, true).await;
-        }
-        self.put(bucket, rows).await
+    ) {
+        let cells: BTreeSet<_> = cells.map(root_of).map(str::to_string).collect();
+        self.now_or_later(ownership, Work::Some(cells)).await;
     }
 
-    /// Write that a cell has `through` and lacks the rows up to `last`.
-    pub(crate) async fn lacks(
-        &self,
-        bucket: &Bucket,
-        at: (&str, u64),
-        ends: (u64, u64),
-        certainty: Certainty,
-        kept: Option<String>,
-    ) -> anyhow::Result<()> {
-        let row = self.lacking(at, ends, certainty, kept);
-        self.put(bucket, vec![row]).await
+    /// Write what cells lack.
+    pub(crate) async fn lacks(&self, ownership: &BucketOwnership, rows: Vec<Row>) {
+        self.now_or_later(ownership, Work::Rows(rows)).await;
     }
 
-    fn lacking(
+    /// The disk of the node had every row, so what is not proven is well.
+    pub(crate) async fn end(&self, ownership: &BucketOwnership) {
+        self.now_or_later(ownership, Work::End).await;
+    }
+
+    /// A cell has `through` and lacks the rows up to `last`.
+    pub(crate) fn lacking(
         &self,
         (stream, epoch): (&str, u64),
         (through, last): (u64, u64),
@@ -650,9 +651,11 @@ impl Event {
     /// Every row that can be missing was compared, so what is not proven is well. A pass
     /// that still names the cells sees that before its end.
     pub(crate) async fn resolve_the_rest(&self, bucket: &Bucket) -> anyhow::Result<()> {
+        // Also when no case is there yet: another node can still have it to write.
         let compared = |held: Option<Stored>| {
+            let held = held.unwrap_or_else(|| self.object());
             let compared = true;
-            held.map(|held| Stored { compared, ..held })
+            Some(Stored { compared, ..held })
         };
         edit(bucket, &self.key(0), compared).await?;
         self.resolve_what_is_not_proven(bucket).await
@@ -664,30 +667,69 @@ impl Event {
     }
 
     /// Give each cell of the node that lost something a case. Until all of them have
-    /// one, the event says so. After `CELLD_LOSS_NAMES_MS` the watch goes on with it.
+    /// one, the event says so.
     ///
     /// The caller keeps the cells closed until this returns.
-    pub(crate) async fn name_all(&self, ownership: &BucketOwnership) -> anyhow::Result<()> {
-        let bucket = ownership.bucket_ref();
-        self.set_unnamed(bucket, true).await?;
+    pub(crate) async fn name_all(&self, ownership: &BucketOwnership) {
+        self.now_or_later(ownership, Work::All).await;
+    }
+
+    /// Write a case, or after `CELLD_LOSS_NAMES_MS` leave it to the watch. This has no
+    /// error: a case is worth less than an open cell, and a store can refuse these
+    /// writes alone. The record beside the log says of the loss as well.
+    async fn now_or_later(&self, ownership: &BucketOwnership, work: Work) {
         let wait = Duration::from_millis(setting("CELLD_LOSS_NAMES_MS", 5_000));
-        match crate::asyncrt::timeout(wait, self.name_cells(bucket, u64::MAX)).await {
-            Ok(Ok(all)) => return self.set_unnamed(bucket, !all).await,
-            Ok(Err(error)) => {
-                let error = format!("{error:#}");
-                warn!(
-                    source = self.source,
-                    error, "the naming of lost cells goes on later"
-                );
+        let now = self.carry_out(ownership.bucket_ref(), &work, u64::MAX);
+        let why = match crate::asyncrt::timeout(wait, now).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => "it took too long".to_string(),
+        };
+        error!(
+            event = "loss_case_late",
+            reason = ?self.reason,
+            source = self.source,
+            why,
+            "data is lost or can be, and not every cell has its case yet; the cells open all \
+             the same, and this node goes on with the cases"
+        );
+        ownership.watch().later(self.clone(), work, now_ms());
+    }
+
+    /// False when the cells opened before all of them had a case. They can do so from
+    /// `opened_ms` on.
+    async fn carry_out(
+        &self,
+        bucket: &Bucket,
+        work: &Work,
+        opened_ms: u64,
+    ) -> anyhow::Result<bool> {
+        match work {
+            Work::All => {
+                self.set_unnamed(bucket, true).await?;
+                let all = self.name_cells(bucket, opened_ms).await?;
+                self.set_unnamed(bucket, !all).await?;
+                if !all {
+                    count(self.kind, Some(Certainty::Possible));
+                }
+                return Ok(all);
             }
-            Err(_) => warn!(
-                source = self.source,
-                "the cells open while the lost ones are still named"
-            ),
+            Work::Some(cells) if cells.is_empty() => {
+                self.set_unnamed(bucket, true).await?;
+                count(self.kind, Some(Certainty::Possible));
+            }
+            Work::Some(cells) => {
+                let before_ms = opened_ms.saturating_sub(CLOCKS_MS);
+                let mut rows = Vec::with_capacity(cells.len());
+                for cell in cells {
+                    rows.push(self.row_at_the_end(bucket, cell, before_ms).await?);
+                }
+                self.put(bucket, rows).await?;
+            }
+            Work::Rows(rows) => self.put(bucket, rows.clone()).await?,
+            Work::End => self.resolve_the_rest(bucket).await?,
         }
-        count(self.kind, Some(Certainty::Possible));
-        ownership.watch().name_later(self.clone(), now_ms());
-        Ok(())
+        Ok(true)
     }
 
     /// True when each cell that the node had has a case. From `opened_ms` on the cells can

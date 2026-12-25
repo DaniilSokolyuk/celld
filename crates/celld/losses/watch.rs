@@ -14,7 +14,7 @@ use tracing::{error, warn};
 
 use super::history::History;
 use super::{bookmark, point_of, read, setting, Stored, PREFIX};
-use super::{Certainty, Event, Kind, Look, Reason, Row, CLOCKS_MS, PAGE, TOGETHER};
+use super::{Certainty, Event, Kind, Look, Reason, Row, Work, CLOCKS_MS, PAGE, TOGETHER};
 use crate::asyncrt::mono_ms;
 use crate::ownership_store::{now_ms, BucketOwnership};
 
@@ -35,8 +35,8 @@ const SWEEP_MS: u64 = 3_600_000;
 #[derive(Default)]
 pub struct Watch {
     cells: Mutex<BTreeMap<String, Trouble>>,
-    /// Losses whose cells do not all have a case, and when these cells could open.
-    unnamed: Mutex<Vec<(Event, u64)>>,
+    /// What was not written about a loss in time, and when the cells could open.
+    pub(super) late: Mutex<Vec<(Event, Work, u64)>>,
     news: tokio::sync::Notify,
     /// How far a test has moved the clock.
     #[cfg(test)]
@@ -90,8 +90,8 @@ impl Watch {
         }
     }
 
-    pub(super) fn name_later(&self, event: Event, opened_ms: u64) {
-        self.unnamed.lock().unwrap().push((event, opened_ms));
+    pub(super) fn later(&self, event: Event, work: Work, opened_ms: u64) {
+        self.late.lock().unwrap().push((event, work, opened_ms));
         self.news.notify_one();
     }
 
@@ -210,7 +210,7 @@ pub async fn run(ownership: Arc<BucketOwnership>, is_open: impl Fn(&str) -> bool
         let after_ms = setting("CELLD_LOSS_UNAVAILABLE_MS", 120_000);
         look_at_all(&ownership, &is_open, after_ms).await;
         if names.is_due() {
-            match name_the_rest(&ownership).await {
+            match write_the_late(&ownership).await {
                 true => names.done(0),
                 false => names.failed(),
             }
@@ -342,17 +342,16 @@ fn open_row(mut stored: Stored) -> Option<(Stored, Row)> {
     Some((stored, row))
 }
 
-/// Go on with the names. False: some of it has to be tried again.
-pub(super) async fn name_the_rest(ownership: &BucketOwnership) -> bool {
-    let bucket = ownership.bucket_ref();
-    let unnamed = std::mem::take(&mut *ownership.watch().unnamed.lock().unwrap());
+/// Go on with what was not written in time. False: some of it has to be tried again.
+pub(super) async fn write_the_late(ownership: &BucketOwnership) -> bool {
+    let watch = ownership.watch();
+    let late = std::mem::take(&mut *watch.late.lock().unwrap());
     let mut done = true;
-    for (event, opened_ms) in unnamed {
-        let named = match event.name_cells(bucket, opened_ms).await {
-            Ok(all) => event.set_unnamed(bucket, !all).await.map(|()| all),
-            Err(error) => Err(error),
-        };
-        match named {
+    for (event, work, opened_ms) in late {
+        match event
+            .carry_out(ownership.bucket_ref(), &work, opened_ms)
+            .await
+        {
             Ok(true) => {}
             Ok(false) => error!(
                 source = event.source,
@@ -361,16 +360,11 @@ pub(super) async fn name_the_rest(ownership: &BucketOwnership) -> bool {
             ),
             Err(error) => {
                 let error = format!("{error:#}");
-                warn!(
+                error!(
                     source = event.source,
-                    error, "the naming of lost cells goes on later"
+                    error, "the cases of a loss are still not written"
                 );
-                ownership
-                    .watch()
-                    .unnamed
-                    .lock()
-                    .unwrap()
-                    .push((event, opened_ms));
+                watch.late.lock().unwrap().push((event, work, opened_ms));
                 done = false;
             }
         }

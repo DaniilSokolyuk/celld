@@ -212,7 +212,7 @@ impl NodeLogManager {
                 );
             }
             // Also after a pass that gave the rows and ended before this.
-            self.settle_loss(dead, folded.record.epoch, &disk).await?;
+            self.settle_loss(dead, folded.record.epoch, &disk).await;
             if self.seal_claimed(dead, folded.record.tiered).await? {
                 return Ok(());
             }
@@ -250,21 +250,20 @@ impl NodeLogManager {
     /// Say for each cell what became of its rows. A cell that went on without them lacks
     /// them, but the disk does not tell if each of them was acknowledged. When the disk
     /// had every row, the others have lost nothing.
-    async fn settle_loss(&self, dead: &str, epoch: u64, disk: &OwnDisk) -> anyhow::Result<()> {
+    async fn settle_loss(&self, dead: &str, epoch: u64, disk: &OwnDisk) {
         let lost = Event::log_epoch(dead, epoch, &self.node);
-        for rows in &disk.left {
-            let Some((last, _)) = rows.files.last() else {
-                continue;
-            };
-            let through = rows.files.first().map_or(0, |(first, _)| first - 1);
-            let ends = (through, *last);
-            let (at, possible) = ((&*rows.cell, rows.epoch), Certainty::Possible);
-            lost.lacks(&self.bucket, at, ends, possible, None).await?;
+        let lacking = disk.left.iter().filter_map(|rows| {
+            let (first, last) = (rows.files.first()?.0, rows.files.last()?.0);
+            let at = (&*rows.cell, rows.epoch);
+            Some(lost.lacking(at, (first - 1, last), Certainty::Possible, None))
+        });
+        let lacking: Vec<_> = lacking.collect();
+        if !lacking.is_empty() {
+            lost.lacks(&self.ownership, lacking).await;
         }
         if disk.complete {
-            lost.resolve_the_rest(&self.bucket).await?;
+            lost.end(&self.ownership).await;
         }
-        Ok(())
     }
 
     /// The record of a loss stays, and says what came back.
