@@ -44,6 +44,7 @@ const say = (error) =>
 export default {
   async fetch(request, env) {
     const [, room, how] = new URL(request.url).pathname.split("/");
+    console.log(`asked to ${how}`);
     if (room !== "d1") return env.ROOM.getByName(room).fetch(request);
     const { DB } = env;
     switch (how) {
@@ -314,6 +315,8 @@ async fn stopped_under(cell: &str, how: &str, rows: &str) -> (Option<String>, St
         let mark = mark.map(|mark| mark.to_str().unwrap().to_owned());
         (mark, reply.text().await.unwrap())
     });
+    // On a busy machine the request can need seconds to the node.
+    first.wait_for(&format!("asked to {how}")).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let log = first.stop().await;
     assert_eq!(store.owned_by("first"), 0, "the node kept objects\n{log}");
@@ -338,12 +341,11 @@ const TEXT: &str = "the node stops and interrupted the SQL statement, whose writ
 async fn assert_cut(cell: &str, how: &str, rows: &str) {
     let (mark, body) = stopped_under(cell, how, rows).await;
     assert_eq!(mark.as_deref(), Some("stopped"), "{how}: {body}");
-    // After an `await` the handler does not run on, and the object says so.
-    let text = match how {
-        "async" => "the node stops the object; the call ran and did not finish",
-        _ => TEXT,
-    };
-    assert!(body.contains(text), "{how}: {body}");
+    // The handler needs one more turn after the statement for its `await`. The stop cuts it
+    // at the same moment, and says so itself if it comes first.
+    let cut = "the node stops the object; the call ran and did not finish";
+    let first = how == "async" && body.contains(cut);
+    assert!(first || body.contains(TEXT), "{how}: {body}");
 }
 
 #[test]
@@ -430,8 +432,10 @@ fn a_call_behind_the_statement_is_cut_by_the_stop() {
             })
         };
         let first = ask("/d1/select");
+        node.wait_for("asked to select").await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let behind = ask("/d1/read");
+        node.wait_for("asked to read").await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let log = node.stop().await;
         for answer in [first, behind] {
