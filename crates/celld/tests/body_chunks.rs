@@ -161,6 +161,8 @@ export default {
     const refused = "TypeError: This ReadableStream did not return bytes.";
     for (const [kind, chunk] of Object.entries(WRONG)) {
       for (const [name, read] of Object.entries(BODIES)) {
+        // A call sends it as its UTF-8, see string_chunks.rs.
+        if (kind === "text" && name === "call") continue;
         let cancelled = false;
         const stream = new ReadableStream({
           start(controller) { controller.enqueue(chunk()); },

@@ -105,6 +105,49 @@ function __streamChunkBytes(chunk) {
     throw new TypeError("This ReadableStream did not return bytes.");
   return __chunkBytes(chunk);
 }
+// The bytes of a chunk in a body that goes out: in an answer, a `fetch()` or a call.
+// There a string is its UTF-8, each chunk for itself, so the halves of a surrogate pair
+// in two chunks are two U+FFFD. That is `valueToBytes` in workerd's streams/queue.c++.
+// Who reads a body whole does not take a string: see `__streamChunkBytes`.
+function __sentChunkBytes(chunk) {
+  return typeof chunk === "string"
+    ? new TextEncoder().encode(chunk) : __streamChunkBytes(chunk);
+}
+// The next bytes of a body that goes out, or `undefined` at its end.
+async function __nextSentBytes(reader) {
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return undefined;
+    let bytes;
+    try {
+      bytes = __sentChunkBytes(value);
+    } catch (error) {
+      reader.cancel(error).catch(() => {});
+      throw error;
+    }
+    if (bytes.byteLength > 0) return bytes;
+  }
+}
+// The body of a request to a target in this isolate, or of its answer. It crosses no host
+// seam, and the other side has to get bytes all the same.
+function __crossInIsolate(owner) {
+  const { body } = owner;
+  if (owner._bodyBytes !== null || body === null || body.locked ||
+      body.__celldBodyBytes !== undefined || body._byteCtl !== undefined ||
+      body._ictl !== undefined || CelldHttpBodyStream.idOf(body) !== undefined)
+    return;
+  const length = __remainingLength(body);
+  const reader = body.getReader();
+  owner.body = new ReadableStream({
+    async pull(controller) {
+      const bytes = await __nextSentBytes(reader);
+      if (bytes === undefined) controller.close();
+      else controller.enqueue(bytes);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  }, { highWaterMark: 0 });
+  if (length !== undefined) owner.body._expectedLength = length;
+}
 // Workerd's "gen" bodies: async iterables become a body stream;
 // sync iterables of buffers/views concatenate eagerly. Called only
 // for object bodies that are not streams or Blobs -- an object with
@@ -692,7 +735,7 @@ const __uploadBody = (body, length, head) => {
       try {
         const { done, value } = await (head?.reads.shift() ?? reader.read());
         if (ended) return;
-        if (!done) bytes = __streamChunkBytes(value);
+        if (!done) bytes = __sentChunkBytes(value);
         sent += done ? 0 : bytes.byteLength;
         if (length !== undefined && (done ? sent < length : sent > length))
           throw new TypeError(
@@ -740,7 +783,7 @@ const __headOfBody = async (body) => {
       // The upload reads this chunk later, when its source can have filled the
       // same buffer again.
       const read = head.reader.read().then(({ done, value }) =>
-        done ? { done } : { done, value: __streamChunkBytes(value).slice() });
+        done ? { done } : { done, value: __sentChunkBytes(value).slice() });
       head.reads.push(read);
       const result = await Promise.race([read, pause]);
       if (typeof result === "string") return head;
@@ -3989,6 +4032,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       else req.headers.set("content-length", String(length));
     }
     const redirectState = __serviceRedirectState(req);
+    if (script === __cell.script) __crossInIsolate(req);
     // Fast path: the target is this same script, so its handler lives in
     // this isolate. Skip the op + pool-thread hop and call it directly,
     // inside its own event so the target's waitUntil does not attach to
@@ -4024,10 +4068,10 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       __cell.svcDepth = (__cell.svcDepth || 0) + 1;
       const ctx = __beginEvent();
       try {
-        return __finishServiceFetch(
-          await __ctxRun(undefined,
-            () => __cell.selfFetch(req, __cell.env, ctx)),
-          req, redirectState);
+        const response = await __ctxRun(undefined,
+          () => __cell.selfFetch(req, __cell.env, ctx));
+        if (response instanceof Response) __crossInIsolate(response);
+        return __finishServiceFetch(response, req, redirectState);
       } finally {
         __cell.svcDepth--;
         __endEvent();
@@ -5737,9 +5781,9 @@ const __attachResponseRequestCancellation = (
   const reader = response.body.getReader();
   response.body = new ReadableStream({
     async pull(controller) {
-      const result = await reader.read();
-      if (result.done) controller.close();
-      else controller.enqueue(result.value);
+      const bytes = await __nextSentBytes(reader);
+      if (bytes === undefined) controller.close();
+      else controller.enqueue(bytes);
     },
     async cancel() {
       const reason = new Error("The client has disconnected");
@@ -12081,7 +12125,8 @@ const __bridgeResponseStream = (body, requestControllers) => {
           await __response_stream_close(streamId, "");
           return;
         }
-        const bytes = __bodyBytes(result.read.value);
+        // The source can fill its buffer again while the parts of it go out.
+        const bytes = __sentChunkBytes(result.read.value).slice();
         for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
           await __response_stream_write(
             streamId,
@@ -12094,6 +12139,7 @@ const __bridgeResponseStream = (body, requestControllers) => {
         await cancelProducer();
         return;
       }
+      reader.cancel(error).catch(() => {});
       await __response_stream_close(streamId, String(error));
     }
   })();
