@@ -128,7 +128,7 @@ impl Dev {
             .lines()
             .map(|line| line.split_whitespace().flat_map(str::parse).collect())
             .collect();
-        let mut tree = vec![self.child.id() as usize];
+        let mut tree = vec![self._child.0.id() as usize];
         let mut kib = 0;
         while let Some(pid) = tree.pop() {
             for process in &all {
