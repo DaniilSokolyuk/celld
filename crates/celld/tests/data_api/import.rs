@@ -105,6 +105,12 @@ async fn last_line(answer: reqwest::Response) -> (u16, Value) {
     (status, serde_json::from_str(line).unwrap_or(Value::Null))
 }
 
+/// Nobody has the outcome of this import. `Some(false)` when nothing of it is there.
+fn is_unknown(answer: &Value) -> Option<bool> {
+    assert_eq!(answer["state"], "unknown", "{answer}");
+    answer["in_database"].as_bool()
+}
+
 fn piece(sql: &str) -> Result<Vec<u8>, std::io::Error> {
     Ok(sql.as_bytes().to_vec())
 }
@@ -116,7 +122,8 @@ async fn the_database_is_closed_until_all_of_the_file_is_there() {
     let owner = fleet.node("owner").await;
     let cell = fleet.database(&owner).await;
     let other = fleet.node("other").await;
-    assert_eq!(fleet.asks(&other, &cell, "a").await["state"], "failed");
+    let nothing = fleet.asks(&other, &cell, "a").await;
+    assert_eq!(is_unknown(&nothing), Some(false), "{nothing}");
 
     let (file, end) = fleet.slowly(&other, &cell, "a").await;
     file.send(piece("INSERT INTO kept VALUES (2);\nINSERT INTO kept"))
@@ -238,7 +245,8 @@ async fn nothing_stays_of_an_import_whose_node_was_killed() {
             assert!(begun.elapsed() < Duration::from_secs(40), "pair: {pair}");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        assert_eq!(fleet.asks(&next, &cell, "a").await["state"], "failed");
+        let nothing = fleet.asks(&next, &cell, "a").await;
+        assert_eq!(is_unknown(&nothing), Some(false), "{nothing}");
         assert_eq!(
             fleet.exec(&next, "INSERT INTO kept VALUES (2)").await.0,
             200
@@ -366,7 +374,8 @@ async fn a_node_that_stops_gives_the_import_up() {
         .success());
     let next = fleet.node("next").await;
     assert_eq!(fleet.rows(&next).await.unwrap(), [1]);
-    assert_eq!(fleet.asks(&next, &cell, "a").await["state"], "failed");
+    let nothing = fleet.asks(&next, &cell, "a").await;
+    assert_eq!(is_unknown(&nothing), Some(false), "{nothing}");
 }
 
 /// The reader of an export is slow, and the import does not wait for it.
@@ -511,6 +520,10 @@ async fn an_import_goes_only_where_it_was_meant_to() {
         );
     };
     refused(&room, "id=a", 400).await;
+    // The route to an object that does not exist would create it.
+    let nobody = format!("{}:{}", room.split(':').next().unwrap(), "b".repeat(64));
+    refused(&nobody, "id=a&create=1", 400).await;
+    assert!(fleet.s3.keys("").iter().all(|key| !key.contains(&nobody)));
     let cell = fleet.database(&node).await;
     for query in ["", "id=", "id=a%20b", "id=a&other=1"] {
         refused(&cell, query, 400).await;
@@ -526,4 +539,58 @@ async fn an_import_goes_only_where_it_was_meant_to() {
         sql.contains("INSERT INTO \"t\"") || sql.contains("INSERT INTO t"),
         "{sql}"
     );
+}
+
+/// The answer is there long before the end of a large file, and its caller gets it, also
+/// through a node that does not own the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_before_the_end_of_the_file_arrives() {
+    let fleet = Fleet::deployed().await;
+    let owner = fleet.node("owner").await;
+    let cell = fleet.database(&owner).await;
+    let other = fleet.node("other").await;
+    let rest = format!("-- {}\n", "x".repeat(1000)).repeat(30_000);
+    let file = format!("INSERT INTO kept VALUES (2);\n{rest}");
+    let (_, first) = fleet.import(&owner, &cell, "id=a", file.clone()).await;
+    assert_eq!(first["done"], true, "{first}");
+    let wrong = format!("INSERT INTO nowhere VALUES (1);\n{rest}");
+    for turn in 0..3 {
+        for node in [&owner, &other] {
+            let (status, again) = fleet.import(node, &cell, "id=a", file.clone()).await;
+            assert_eq!((status, &again), (200, &first), "{turn}");
+            let id = format!("id=wrong{turn}");
+            let (_, failed) = fleet.import(node, &cell, &id, wrong.clone()).await;
+            assert_eq!(
+                (&failed["state"], &failed["statement"]),
+                (&json!("failed"), &json!(1)),
+                "{turn}: {failed}"
+            );
+            let (status, refused) = fleet.import(node, &cell, "id=", file.clone()).await;
+            assert_eq!((status, &refused["state"]), (400, &json!("not_run")));
+        }
+        // Nobody with this token gets further than the first line of the request.
+        let request = fleet.http.post(fleet.import_url(&owner, &cell, "id=b"));
+        let request = request.bearer_auth("wrong").body(file.clone());
+        assert_eq!(request.send().await.unwrap().status(), 401);
+    }
+    assert_eq!(fleet.rows(&owner).await, Ok(vec![1, 2]));
+}
+
+/// An import that the database no longer remembers is done all the same, so nobody says
+/// that it failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_of_long_ago_has_not_failed() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let cell = fleet.database(&node).await;
+    for n in 0..17 {
+        let sql = format!("INSERT INTO kept VALUES ({})", n + 2);
+        let (_, end) = fleet.import(&node, &cell, &format!("id={n}"), sql).await;
+        assert_eq!(end["done"], true, "{end}");
+    }
+    assert_eq!(fleet.asks(&node, &cell, "1").await["done"], true);
+    let first = fleet.asks(&node, &cell, "0").await;
+    assert_eq!(is_unknown(&first), None, "{first}");
+    let error = first["error"].as_str().unwrap();
+    assert!(error.contains("last 16 imports"), "{error}");
 }

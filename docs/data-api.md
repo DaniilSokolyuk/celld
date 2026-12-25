@@ -151,9 +151,20 @@ An import that did not begin has a status other than 200 and `not_run`.
 
 **Ask for the end** with `GET /data/<cell>/import?id=<id>`. The answer is a line as above,
 also from the next owner after a crash: the outcome is written in the transaction of the
-file. `running` has a file on its way, and `unknown` waits until the rows are durable. A
-database remembers its last 16 imports. A file that is sent again with the `id` of an
-import that is done does not run, and gets the outcome of the first.
+file. A file that is sent again with the `id` of an import that is done does not run, and
+gets the outcome of the first. A database remembers its last 16 imports.
+
+| Answer | Meaning |
+|---|---|
+| `"state": "running"` | The file is on its way |
+| `"state": "unknown"` with `bytes` | The rows are written and not yet durable. Ask again |
+| `"state": "unknown"` with `"in_database": false` | Nothing of it is in the database: it did not arrive, or its node went away. Send the file again with the same `id` |
+| `"state": "unknown"` with `error` alone | It is none of the last 16 imports. It can be done. Look whether its rows are there before you send the file again |
+| `"state": "failed"` | It failed, and `error` says why. The database is as it was before |
+
+An answer can be there before the end of the file, for example if its first statement is
+wrong. The node then reads the rest of the body and throws it away, so that the answer
+arrives.
 
 ### What the application sees
 

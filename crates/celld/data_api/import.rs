@@ -293,11 +293,22 @@ fn transact(
 }
 
 /// How many outcomes are kept, for a control plane that asks late.
-const KEPT: usize = 16;
+pub const KEPT: usize = 16;
 
 const OUTCOMES: &str = "CREATE TABLE IF NOT EXISTS _cf_IMPORT (
     at INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, statements INTEGER,
     changes INTEGER, rows_read INTEGER, duration_ms INTEGER, size INTEGER, unchecked TEXT)";
+
+/// Whether the database had more imports than it remembers. If not, one that it does not
+/// know has left nothing in it.
+pub fn has_forgotten(db: &Connection) -> rusqlite::Result<bool> {
+    let exists = "SELECT 1 FROM sqlite_schema WHERE name = '_cf_IMPORT'";
+    if db.query_row(exists, [], |_| Ok(())).optional()?.is_none() {
+        return Ok(false);
+    }
+    let sql = "SELECT coalesce(max(at), 0) > ? FROM _cf_IMPORT";
+    db.query_row(sql, [KEPT as i64], |row| row.get(0))
+}
 
 /// The import of this id, if it is in the database.
 pub fn done(db: &Connection, id: &str) -> rusqlite::Result<Option<Loaded>> {
@@ -855,9 +866,11 @@ mod tests {
         assert_eq!((loaded.statements, loaded.changes), (1, 2));
         assert_eq!(done(&db, "one").unwrap(), Some(loaded));
         let (directory, mut db) = empty();
+        assert!(!has_forgotten(&db).unwrap());
         for n in 0..20 {
             db = Connection::open(directory.path().join("cell.db")).unwrap();
             load(&mut db, pieces("SELECT 1", 9), limits(&n.to_string())).unwrap();
+            assert_eq!(has_forgotten(&db).unwrap(), n >= KEPT, "{n}");
         }
         assert_eq!(done(&db, "3").unwrap(), None);
         assert!(done(&db, "4").unwrap().is_some() && done(&db, "19").unwrap().is_some());
