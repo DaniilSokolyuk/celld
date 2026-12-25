@@ -2618,10 +2618,14 @@ fn a_node_whose_descriptors_are_all_taken_goes_on() {
         let (child, log) = Node::spawn_with_open_files(root, "node", 256);
         let mut node = Node::ready(child, log).await;
         let mut idle = Vec::new();
+        // More than the node has descriptors. The kernel connects those that the node cannot
+        // accept, on Linux thousands of them, so a refusal is no sign of a full node.
         let connect = || TcpStream::connect(&node.address);
-        while let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(1), connect()).await {
-            idle.push(client);
-            assert!(idle.len() < 2_000);
+        while idle.len() < 300 {
+            match tokio::time::timeout(Duration::from_secs(1), connect()).await {
+                Ok(Ok(client)) => idle.push(client),
+                _ => break,
+            }
         }
         node.wait_for("accept_failed").await;
 
