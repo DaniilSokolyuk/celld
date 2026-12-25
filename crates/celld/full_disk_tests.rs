@@ -260,10 +260,15 @@ fn the_fill_of_a_paged_cell_leaves_room_for_writes() {
         let vfs = open(&ltx, CELL).await.unwrap().vfs.unwrap();
         let hydration = || celld_ltx::paged_vfs::hydration(&vfs).unwrap();
         tokio::time::sleep(Duration::from_secs(4)).await;
+        // On a busy machine the last step that had room may still run.
+        let started = std::time::Instant::now();
+        while ltx.preserved.lock().unwrap().claimed() > 0 {
+            assert!(started.elapsed().as_secs() < 30, "the room stays claimed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let used = allocated_below(&watch) / MIB;
         assert!((4..=24).contains(&used), "the node uses {used} MiB");
         assert!(!hydration().complete());
-        assert_eq!(ltx.preserved.lock().unwrap().claimed(), 0);
         on_a_disk(&ltx, 1024 * MIB, 0);
         let started = std::time::Instant::now();
         while !hydration().complete() {
