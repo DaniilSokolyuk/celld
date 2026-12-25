@@ -1725,6 +1725,8 @@ pub struct LtxRepl {
     /// Woken when a gate ticket arrives, so the ship loop group-commits
     /// without polling.
     dirty_ship: Arc<Notify>,
+    /// Wakes the bundle loop before its tick.
+    pub(crate) flush_soon: Arc<Notify>,
     /// Cells whose last epoch ended quietly with acked rows outside the
     /// per-cell layout (`note_undrained_tail`'s predicate). The ending
     /// itself cannot write — release serves fenced nodes — so the
@@ -1977,6 +1979,7 @@ impl LtxRepl {
         let cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>> = Arc::default();
         let dirty = Arc::new(Notify::new());
         let dirty_ship = Arc::new(Notify::new());
+        let flush_soon = Arc::new(Notify::new());
         let registration: Arc<Mutex<RegistrationState>> = Arc::default();
         let stop = StopToken::new();
         let tasks = TaskGroup::new(stop.clone());
@@ -2022,7 +2025,13 @@ impl LtxRepl {
         );
         tasks.spawn_owned(
             "ltx_bundle",
-            bundle_loop(cells.clone(), registration.clone(), stop.clone(), flush_ms),
+            bundle_loop(
+                cells.clone(),
+                flush_soon.clone(),
+                registration.clone(),
+                stop.clone(),
+                flush_ms,
+            ),
         );
         let compaction_queue =
             compaction.map(|config| start_compaction_loop(config, tasks.clone()));
@@ -2057,6 +2066,7 @@ impl LtxRepl {
             preserved,
             beside,
             dirty_ship,
+            flush_soon,
             dirty_tails: Mutex::new(BTreeMap::new()),
             taken_by_shutdown: Mutex::new(BTreeSet::new()),
             registration,
@@ -6353,6 +6363,7 @@ fn capture_bundle(work: Vec<((String, u64), CellHandle)>, max_bytes: usize) -> B
 /// the rest stays on the disk.
 async fn bundle_loop(
     cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
+    flush_soon: Arc<Notify>,
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     flush_ms: u64,
@@ -6366,12 +6377,22 @@ async fn bundle_loop(
     // next one follows at once and begins behind it, so that a cell with a long
     // backlog does not hold up the others.
     let mut full_at: Option<(String, u64)> = None;
+    // A bucket that refused a bundle is asked again at the tick.
+    let mut refused = false;
     loop {
         if full_at.is_none() {
+            let hurry = async {
+                if refused {
+                    std::future::pending::<()>().await;
+                }
+                flush_soon.notified().await;
+            };
             asyncrt::select_biased! {
                 "a stop signal that ties the bundle tick prevents another bucket flush";
                 _ = stop.stopped() => break,
                 _ = tick.tick() => {},
+                // A follower does not answer, and the bucket is the other proof.
+                _ = hurry => {},
             }
         } else if stop.is_stopped() {
             break;
@@ -6411,7 +6432,8 @@ async fn bundle_loop(
             continue;
         }
         let count = entries.len();
-        if entries.is_empty() || active.put_bundle(entries).await {
+        refused = !(entries.is_empty() || active.put_bundle(entries).await);
+        if !refused {
             if count > 0 {
                 info!(
                     event = "log_bundle_flush",

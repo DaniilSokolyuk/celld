@@ -3065,14 +3065,16 @@ pub enum HedgeMode {
     Adaptive,
 }
 
-fn resolve_hedge_ms(
-    tuning: &LaneTuning,
-    policy: &celld_logic::log_evict::EvictionPolicy,
-    health: &Arc<Mutex<celld_logic::log_evict::FollowerHealth>>,
-) -> u64 {
-    match tuning.hedge {
-        HedgeMode::Fixed(ms) => ms,
-        HedgeMode::Adaptive => health.lock().unwrap().hedge_deadline_ms(policy, mono_ms()),
+impl HedgeMode {
+    fn resolve(
+        self,
+        policy: &celld_logic::log_evict::EvictionPolicy,
+        health: &Arc<Mutex<celld_logic::log_evict::FollowerHealth>>,
+    ) -> u64 {
+        match self {
+            HedgeMode::Fixed(ms) => ms,
+            HedgeMode::Adaptive => health.lock().unwrap().hedge_deadline_ms(policy, mono_ms()),
+        }
     }
 }
 
@@ -3084,6 +3086,61 @@ pub struct LaneTuning {
     pub hedge: HedgeMode,
     pub stream: Option<(Arc<StreamWindow>, usize)>,
     pub stream_transport: bool,
+    pub early_flush: EarlyFlush,
+}
+
+/// When an append without an answer asks for the bucket at once.
+///
+/// The bucket is the other proof of a round, and the bundle loop comes by every
+/// `CELLD_LOG_FLUSH_MS`. A follower that went silent held each write for as long,
+/// until the backstop ended the epoch. The follower keeps its place meanwhile.
+///
+/// The wait counts from when the lane sends the append, and not from the round: behind
+/// a follower that is only slow the rounds queue, and it is not silent.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct EarlyFlush {
+    /// The wait before the first flush, and between two of them while the append is
+    /// still out. 0 is never.
+    after: HedgeMode,
+    /// A follower that takes a large transaction needs long and lives.
+    max_bytes: u64,
+    /// Wakes the bundle loop.
+    wake: Arc<tokio::sync::Notify>,
+}
+
+/// So many appends in a row that asked and were answered then are a follower that is
+/// slow and not silent. It would cost an upload each, for good, so none asks until one
+/// is in time again. A silence is over with the epoch, at the backstop.
+const LATE_APPENDS: u32 = 5;
+
+impl EarlyFlush {
+    fn from_env(wake: &Arc<tokio::sync::Notify>) -> Self {
+        // Startup refuses a value that is no number.
+        let after = crate::env_vars::optional("CELLD_LOG_EARLY_FLUSH_MS");
+        let max_kb = crate::env_vars::with_default("CELLD_LOG_EARLY_FLUSH_MAX_KB", 1024_u64);
+        Self {
+            after: (after.ok().flatten()).map_or(HedgeMode::Adaptive, HedgeMode::Fixed),
+            max_bytes: max_kb.unwrap_or(1024).saturating_mul(1024),
+            wake: wake.clone(),
+        }
+    }
+
+    /// Ask for the bucket each `wait_ms` until the future is dropped. `late` counts
+    /// the appends in a row that asked.
+    async fn ask(&self, wait_ms: u64, bytes: u64, late: &mut u32) {
+        if wait_ms == 0 || bytes > self.max_bytes {
+            return std::future::pending().await;
+        }
+        let before = std::mem::take(late);
+        loop {
+            crate::asyncrt::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            *late = before.saturating_add(1);
+            if before < LATE_APPENDS {
+                self.wake.notify_one();
+            }
+        }
+    }
 }
 
 /// Resolve one append's answer: the health sample, the rtt event, the
@@ -3192,7 +3249,7 @@ async fn http_append_job(
     // not confirm. That wait is bounded and small: both attempts carry
     // the same eviction-backstop deadline, so the lane holds a job for
     // at most `hedge_ms` longer than the un-hedged path did.
-    let hedge_ms = resolve_hedge_ms(tuning, policy, health);
+    let hedge_ms = tuning.hedge.resolve(policy, health);
     let resp = if hedge_ms == 0 {
         post_append_to(transport, policy, member, &job.req).await
     } else {
@@ -3266,6 +3323,7 @@ pub async fn member_lane(
         .await;
         return;
     }
+    let mut late = 0;
     loop {
         let job = crate::asyncrt::select_biased! {
             "a stop signal that ties queued work prevents the lane from taking another job";
@@ -3273,12 +3331,16 @@ pub async fn member_lane(
             job = jobs.recv() => job,
         };
         let Some(job) = job else { break };
+        let wait_ms = tuning.early_flush.after.resolve(&policy, &health);
+        let hurry = tuning.early_flush.ask(wait_ms, job.bytes, &mut late);
         let work = http_append_job(&member, &transport, &policy, &health, &tuning, job);
-        tokio::pin!(work);
+        tokio::pin!(work, hurry);
         crate::asyncrt::select_biased! {
             "a stop signal that ties one-shot completion ends the lane before more work";
             _ = stop.stopped() => break,
             _ = &mut work => {},
+            // It never ends.
+            _ = &mut hurry => {},
         }
     }
 }
@@ -3574,7 +3636,7 @@ async fn stream_lane(
 
         // The hedge deadline for the head frame, when one is eligible.
         let armed_hedge_ms = if hedge_rx.is_none() {
-            resolve_hedge_ms(tuning, policy, health)
+            tuning.hedge.resolve(policy, health)
         } else {
             0
         };
@@ -6905,6 +6967,7 @@ impl NodeLogManager {
         } else {
             crate::env_vars::positive_or("CELLD_LOG_PIPELINE", 4_usize).unwrap_or(4)
         };
+        let early_flush = EarlyFlush::from_env(&self.ltx.flush_soon);
         let mut lanes = Vec::with_capacity(members.len());
         for (index, member) in members.iter().enumerate() {
             let (send, receive) = tokio::sync::mpsc::unbounded_channel();
@@ -6919,6 +6982,7 @@ impl NodeLogManager {
                         hedge,
                         stream: stream.clone().map(|window| (window, index)),
                         stream_transport,
+                        early_flush: early_flush.clone(),
                     },
                     receive,
                     self.task_stop.clone(),

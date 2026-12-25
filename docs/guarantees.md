@@ -221,6 +221,10 @@ recovery of a leader that goes later waits for no lost follower and records no l
 This needs every row in the bucket. If the leader goes before, the recovery still
 waits for the follower, as described below.
 
+A write that a follower does not confirm in time goes to the bucket at once, and is
+answered when the bucket has it, while the follower keeps its place
+(`CELLD_LOG_EARLY_FLUSH_MS`).
+
 A slow or failed append takes the ensemble out of service, and a new one opens
 once the bucket holds every row of the old one. If the bucket does not take rows
 for three seconds, for example in an outage, the node goes on with the same

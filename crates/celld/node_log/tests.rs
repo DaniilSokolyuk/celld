@@ -2128,6 +2128,7 @@ impl Outage {
             hedge: HedgeMode::Fixed(0),
             stream: None,
             stream_transport: false,
+            early_flush: EarlyFlush::from_env(&manager.ltx.flush_soon),
         };
         let (transport, policy) = (fleet.transport.clone(), manager.policy.clone());
         let (health, stop) = (manager.health.clone(), manager.task_stop.clone());
@@ -2206,6 +2207,53 @@ impl Outage {
     fn kept(&self) -> usize {
         self.shipper.unconfirmed.lock().unwrap().len()
     }
+}
+
+/// An append without an answer asks for the bucket, again and again while it is out. A
+/// large transaction does not, and 0 turns it off. A follower that is always late is
+/// slow and not silent, until it is in time again.
+#[test]
+fn an_append_without_an_answer_asks_for_the_bucket() {
+    run(async {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let early = EarlyFlush::from_env(&wake);
+        // An append of so many bytes that is out until it has asked so often.
+        let asks = async |bytes: u64, times: usize, late: &mut u32| {
+            let mut asking = std::pin::pin!(early.ask(1, bytes, late));
+            for _ in 0..times {
+                crate::asyncrt::select! {
+                    _ = &mut asking => unreachable!(),
+                    _ = wake.notified() => {}
+                }
+            }
+        };
+        // One that is out for long and asks for nothing.
+        let is_quiet = async |wait_ms: u64, bytes: u64, late: &mut u32| {
+            crate::asyncrt::select! {
+                _ = early.ask(wait_ms, bytes, late) => unreachable!(),
+                _ = wake.notified() => panic!("{wait_ms} ms, {bytes} bytes"),
+                _ = crate::asyncrt::sleep(std::time::Duration::from_millis(200)) => {}
+            }
+        };
+        let late = &mut 0;
+        asks(1 << 20, 3, late).await;
+        is_quiet(1, (1 << 20) + 1, late).await;
+        is_quiet(0, 1, late).await;
+
+        *late = 0;
+        for _ in 0..LATE_APPENDS {
+            asks(1, 1, late).await;
+        }
+        is_quiet(1, 1, late).await;
+        is_quiet(1, 1, late).await;
+        // This one is answered at once.
+        crate::asyncrt::select_biased! {
+            "the append has to be sent before it is answered";
+            _ = early.ask(60_000, 1, late) => unreachable!(),
+            _ = std::future::ready(()) => {}
+        }
+        asks(1, 1, late).await;
+    });
 }
 
 /// A bucket that refuses rows holds back a new epoch. The old one goes on, and
