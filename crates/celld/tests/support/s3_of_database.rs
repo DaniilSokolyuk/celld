@@ -43,6 +43,9 @@ pub enum Fault {
     Slow(Duration),
     /// Answer 503 and do nothing.
     Refuse,
+    /// Carry the request out, and answer 503.
+    #[allow(dead_code)]
+    Lost,
 }
 
 type Rule = Box<dyn Fn(&Call) -> Fault + Send>;
@@ -114,6 +117,12 @@ impl S3 {
         let inner = self.inner.lock().unwrap();
         let keys = inner.objects.keys().filter(|key| key.starts_with(prefix));
         keys.cloned().collect()
+    }
+
+    /// The uploads in parts that nobody has completed or aborted.
+    #[allow(dead_code)]
+    pub fn open_uploads(&self) -> usize {
+        self.inner.lock().unwrap().uploads.len()
     }
 
     pub fn misbehave(&self, rule: impl Fn(&Call) -> Fault + Send + 'static) {
@@ -191,7 +200,10 @@ async fn answer(
         let mut call = request.call;
         call.bytes = call.bytes.max(answered.2.len() as u64);
         inner.calls.push(call);
-        answered
+        match fault {
+            Fault::Lost => plain(StatusCode::SERVICE_UNAVAILABLE),
+            _ => answered,
+        }
     };
     if let Fault::Slow(time) = fault {
         tokio::time::sleep(time).await;
