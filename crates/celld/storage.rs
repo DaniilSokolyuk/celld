@@ -618,6 +618,10 @@ pub(crate) fn is_device_failure(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
+#[path = "nested_sql_tests.rs"]
+mod nested_sql_tests;
+
+#[cfg(test)]
 mod device_failure_tests {
     use super::is_device_failure;
 
@@ -1188,7 +1192,7 @@ fn finish_open(
         result == rusqlite::ffi::SQLITE_OK,
         "failed to disable SQLite lookaside"
     );
-    celld_ltx::require_fts5_guard();
+    celld_ltx::sql_stack::guard();
     keep_real_text(&c)?;
     if sqlite_vec {
         register_vec0_extension(&c)?;

@@ -4190,6 +4190,9 @@ fn main() -> anyhow::Result<()> {
     let telemetry_config = celld::telemetry::Config::from_env()?;
     // SQLite takes this only before its first connection.
     celld_ltx::db::disable_page_preallocation()?;
+    // The inspector of the control plane reads the tables of a cell on a node that may
+    // not have opened one.
+    celld_ltx::sql_stack::guard();
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
