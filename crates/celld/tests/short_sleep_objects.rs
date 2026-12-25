@@ -920,7 +920,9 @@ fn requests_at_every_moment_of_a_sleep_are_answered_once() {
 #[test]
 fn requests_at_every_moment_of_a_slow_sleep_are_answered_once() {
     run(async {
-        let node = Node::start(&[]).await;
+        // The slow bucket is a lock on the file that all these writes need, and it gives
+        // no turns. On a busy machine one of them came to the limit of an operation.
+        let node = Node::start(&[("CELLD_OPERATION_DEADLINE_MS", "45000")]).await;
         let pauses = async {
             loop {
                 node.with_slow_bucket(sleep(Duration::from_millis(700)))
