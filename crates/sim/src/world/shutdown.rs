@@ -254,6 +254,14 @@ pub(super) fn generation(node: usize, inc: u64) -> String {
     format!("g{node}.{inc}")
 }
 
+/// The process that announced `generation`, as `World::who` names it.
+pub(super) fn process_of(generation: &str) -> String {
+    let (node, inc) = (generation.strip_prefix('g'))
+        .and_then(|rest| rest.split_once('.'))
+        .expect("a generation");
+    format!("n{node}#{inc}")
+}
+
 /// What every generation of `node` starts with.
 pub(super) fn generations_of(node: usize) -> String {
     format!("g{node}.")

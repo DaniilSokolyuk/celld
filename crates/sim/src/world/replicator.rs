@@ -345,7 +345,8 @@ impl World {
                 return self.deliver(node, delay, Event::RestoreCompleted { op, result });
             };
             self.stats.resumed += 1;
-            self.resumed.insert(cell.clone());
+            let who = self.who(node);
+            (self.checker).opened_in_place(&who, &cell, spec.epoch, self.next_write);
             self.judge_resume(node, &cell, spec.epoch);
             self.open_replica(node, cell.clone(), spec.epoch, content, true);
             let event = self.restore_completed(node, op, &cell, spec.epoch, false);

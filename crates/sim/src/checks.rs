@@ -24,6 +24,9 @@ use crate::WriteId;
 mod contract;
 mod epochs;
 mod ledger;
+mod takeover;
+
+pub use takeover::{Cause, Judged};
 
 /// What used a cell last, if it was its alarm (`Checker::slept_early`).
 pub const AN_ALARM: &str = "an alarm";
@@ -34,6 +37,8 @@ pub struct Violation {
     pub at_ms: u64,
     pub kind: &'static str,
     pub detail: String,
+    /// The documented fault that explains it, if the judge found one.
+    pub cause: Option<Cause>,
 }
 
 /// What an output that left a cell revealed: the cell's database as its
@@ -65,6 +70,7 @@ impl Hits<'_> {
                 at_ms: self.at_ms,
                 kind,
                 detail: detail(),
+                cause: None,
             });
         }
     }
@@ -149,6 +155,7 @@ pub struct Checker {
     wakes: BTreeSet<(String, i64)>,
     /// Hits on watched properties, the first per kind and subject.
     pub watched: Vec<Violation>,
+    takeovers: takeover::Takeovers,
     watched_keys: BTreeSet<(&'static str, String)>,
 }
 
@@ -169,10 +176,15 @@ impl Checker {
     }
 
     fn violation(&mut self, at_ms: u64, kind: &'static str, detail: String) {
+        self.explained(at_ms, kind, detail, None);
+    }
+
+    fn explained(&mut self, at_ms: u64, kind: &'static str, detail: String, cause: Option<Cause>) {
         self.violations.push(Violation {
             at_ms,
             kind,
             detail,
+            cause,
         });
     }
 
@@ -1140,17 +1152,17 @@ impl Checker {
             .get(cell)
             .into_iter()
             .flatten()
-            .find(|(at, write)| *at < sent_at && !saw_write(write))
-            .copied();
-        if let Some((at, write)) = missed {
-            self.violation(
-                t,
-                "stale-read",
-                format!(
-                    "{who} answered a request for {cell} sent at {sent_at} from epoch {epoch} \
-                     without write {write}, acknowledged at {at}"
-                ),
+            .filter(|(at, write)| *at < sent_at && !saw_write(write))
+            .copied()
+            .collect::<Vec<_>>();
+        if let Some((at, write)) = missed.first() {
+            let detail = format!(
+                "{who} answered a request for {cell} sent at {sent_at} from epoch {epoch} \
+                 without write {write}, acknowledged at {at}"
             );
+            let missed: Vec<_> = missed.iter().map(|(_, write)| *write).collect();
+            let cause = self.why_stale(t, who, cell, epoch, &missed);
+            self.explained(t, "stale-read", detail, cause);
         }
         self.superseded_read(t, who, cell, epoch, sent_at);
         if let Some((write, position)) = committed {
@@ -1220,14 +1232,12 @@ impl Checker {
             .find(|(_, content)| !content.contains(&write))
             .map(|((_, later), _)| *later);
         if let Some(later) = missing {
-            self.violation(
-                t,
-                "late-ack",
-                format!(
-                    "write {write} of {cell} epoch {epoch} was acknowledged after epoch \
-                     {later} had already opened without it"
-                ),
+            let detail = format!(
+                "write {write} of {cell} epoch {epoch} was acknowledged after epoch \
+                 {later} had already opened without it"
             );
+            let doomed = self.doomed(cell, epoch, write);
+            self.explained(t, "late-ack", detail, doomed.then_some(Cause::InPlace));
         }
         self.acked.insert((cell.to_string(), epoch, write));
         if fleet && !self.held(cell, epoch).contains(&write) {
@@ -1284,22 +1294,20 @@ impl Checker {
         lineages.push(content.to_vec());
         let lineage = lineages.len() - 1;
         let content: BTreeSet<WriteId> = content.iter().copied().collect();
-        let lost: Vec<WriteId> = self
+        let lost: Vec<(Epoch, WriteId)> = self
             .acked
             .range((cell.to_string(), 0, 0)..=(cell.to_string(), epoch, WriteId::MAX))
-            .map(|(_, _, write)| *write)
-            .filter(|write| !content.contains(write))
+            .map(|(_, of, write)| (*of, *write))
+            .filter(|(_, write)| !content.contains(write))
             .collect();
-        if let Some(first) = lost.first() {
-            self.violation(
-                t,
-                "lost-write",
-                format!(
-                    "{node} opened {cell} epoch {epoch} without {} acknowledged write(s), \
-                     first {first}",
-                    lost.len()
-                ),
+        if let Some((_, first)) = lost.first() {
+            let detail = format!(
+                "{node} opened {cell} epoch {epoch} without {} acknowledged write(s), \
+                 first {first}",
+                lost.len()
             );
+            let doomed = (lost.iter()).all(|(of, write)| self.doomed(cell, *of, *write));
+            self.explained(t, "lost-write", detail, doomed.then_some(Cause::InPlace));
         }
         // Watched: **no proven alarm commit is lost** either. Losing one
         // runs the handler again, or brings back an alarm whose wake entry

@@ -451,6 +451,65 @@ fn every_fault_at_once_breaks_nothing_but_the_known_core_bugs() {
     );
 }
 
+/// The replacement of a process in place opens its databases without a look at the
+/// owner records. If the clock of a peer is ahead, that peer can have taken a cell
+/// before the replacement renewed the lease. It is one run in some hundreds, so these
+/// are pinned: if a change of the core moves them, look for others.
+#[test]
+fn a_replacement_in_place_loses_writes_when_a_clock_is_wrong() {
+    for (seed, ttl_ms) in [(17, 3_000), (242, 5_000), (328, 5_000)] {
+        let config = SimConfig {
+            fleet: true,
+            ttl_ms,
+            duration_ms: 60_000,
+            chaos_ms: 45_000,
+            websocket_probability: 0.0,
+            faults: Faults {
+                max_skew_ms: 1_000,
+                crashes: 4.0,
+                partitions: 4.0,
+                max_partition_ms: 2 * ttl_ms,
+                ..Faults::default()
+            },
+            operator: Operator {
+                preserves: 6.0,
+                ..Operator::default()
+            },
+            ..SimConfig::calm()
+        };
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+        for kind in ["late-ack", "lost-write"] {
+            let hit = outcome.violations.iter().any(|v| v.kind == kind);
+            assert!(hit, "seed {seed} has no {kind}");
+        }
+    }
+}
+
+/// These runs have wrong clocks and replacements in place, and a bug that has nothing
+/// to do with either loses a write in them.
+#[test]
+fn a_fault_that_a_run_allows_does_not_excuse_another_bug() {
+    for (mutation, seeds) in [
+        (Mutation::StaleRestore, [80, 114, 197]),
+        (Mutation::NewestBase, [84, 148, 195]),
+        (Mutation::SkipLogRecovery, [3, 8, 60]),
+    ] {
+        for seed in seeds {
+            let config = SimConfig {
+                mutation: Some(mutation),
+                ..SimConfig::swarm(seed)
+            };
+            let outcome = run(seed, &config);
+            assert!(outcome.stats.resumed > 0 && config.fleet, "seed {seed}");
+            let lost = (outcome.violations.iter()).any(|v| v.kind == "lost-write");
+            assert!(lost, "{mutation:?} loses nothing in seed {seed}");
+            let excuse = excused(&config, &outcome);
+            assert!(excuse.is_err(), "{mutation:?} is excused in seed {seed}");
+        }
+    }
+}
+
 /// The kinds that `mutation` must cause and that did not fire in 40 seeds of
 /// a fleet in which the same seed does not fire them without it.
 fn uncaught(mutation: Mutation) -> Vec<&'static str> {

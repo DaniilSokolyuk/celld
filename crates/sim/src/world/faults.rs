@@ -283,6 +283,8 @@ impl World {
         if let Some(at) = p.suspended_at.take() {
             // The monotonic clock did not count the time it was suspended.
             p.mono_base -= mono_ms(mutation, t) - mono_ms(mutation, at);
+            let who = self.who(node);
+            self.checker.clock_stood(&who, at, t);
         }
         self.note(|| format!("resume n{node}#{inc}"));
     }

@@ -83,6 +83,9 @@ impl World {
                 // The shell stamps the body with its own log slot when it
                 // writes it, whatever the core believed (`stamped_log_state`).
                 record.log_state = self.log_stamp(node);
+                let ends = self.t + record.expires_ms.saturating_sub(self.wall(node));
+                let who = self.who(node);
+                (self.checker).lease_written(self.t, &who, record.expires_ms, ends);
                 // The lease body carries the node's load, sampled now.
                 let p = self.machines[node].proc();
                 let load = Load {
@@ -157,7 +160,9 @@ impl World {
                     None => self.slow_step(node, step),
                 }
             }
-            Effect::ReadNodeLease { op, owner, .. } => {
+            Effect::ReadNodeLease { op, cell, owner } => {
+                let (who, wall_ms) = (self.who(node), self.wall(node));
+                (self.checker).lease_asked(self.t, &who, &cell, op, wall_ms);
                 self.store_call(node, StoreReq::ReadLease { op, node: owner })
             }
             Effect::CasOwner {
@@ -165,14 +170,17 @@ impl World {
                 cell,
                 guard,
                 epoch,
-                ..
+                takeover,
             } => {
                 let shutting_down = self.shutdown_phase(node);
+                let who = self.who(node);
+                let judged = (takeover.then(|| self.checker.lease_judged(&who, &cell))).flatten();
                 let req = StoreReq::CasOwner {
                     op,
                     cell,
                     guard,
                     epoch,
+                    judged,
                     shutting_down,
                 };
                 self.store_call(node, req)
