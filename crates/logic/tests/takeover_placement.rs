@@ -467,3 +467,29 @@ fn a_request_that_waited_for_a_failed_handoff_goes_to_a_later_peer() {
         assert_eq!(shell.state.activating(), 0, "the drain does not wait");
     }
 }
+
+/// A node that leaves looks for a peer for the cell of a dead owner, and stays before
+/// the answer. It serves the cell itself, so it begins with the record again: the log
+/// of the owner comes first, and then a later epoch.
+#[test]
+fn a_node_that_stays_recovers_the_owner_that_it_left_to_a_peer() {
+    for answered in [Ok(Vec::new()), Err(Failure::Definite)] {
+        let mut shell = leaving("a");
+        let event = from_client(&shell);
+        ask(&mut shell, event, LogState::Open);
+        let looked = shell.expect("a lookup", |effect| match effect {
+            Effect::ReadCapacityPeers { op, .. } => Some(*op),
+            _ => None,
+        });
+        shell.send(Event::Stay);
+        let now_ms = shell.now;
+        shell.send(Event::CapacityPeersRead {
+            op: looked,
+            now_ms,
+            result: answered,
+        });
+        assert!(claims_nothing(&shell), "{:?}", shell.inbox);
+        let reads = |effect: &Effect| matches!(effect, Effect::ReadOwner { .. });
+        assert!(shell.inbox.iter().any(reads), "{:?}", shell.inbox);
+    }
+}

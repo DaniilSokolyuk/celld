@@ -5006,7 +5006,8 @@ impl State {
             }
             Ok(lease) => {
                 // A leaving node leaves the recovery below to the peer that takes
-                // the cell, so this claim is never made here.
+                // the cell, so this claim is never made here. A node that stays
+                // reads the record again ([`Self::stay`]).
                 let claim = Claim {
                     guard: CasGuard::Match(record.etag.clone()),
                     epoch: record.epoch,
@@ -6522,6 +6523,12 @@ impl State {
                 }
                 Phase::Dormant { .. } if cell.releasing.is_some() => cell.handoff = true,
                 Phase::Adopting { .. } => cell.handoff = true,
+                // The drain left the claim to a peer, so this one has the epoch of the
+                // dead owner and passes over its log.
+                Phase::ReadingCapacity { op, .. } => {
+                    self.cell_ops.remove(&op);
+                    self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                }
                 // Its release has failed, and the drain would have tried it again.
                 Phase::Dormant { .. } if !cell.requests.is_empty() || cell.alarm_wake => {
                     self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
