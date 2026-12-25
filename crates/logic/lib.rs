@@ -774,6 +774,13 @@ impl Default for Cell {
     }
 }
 
+impl Cell {
+    /// Whether its runtime is being stopped and does not start again in place.
+    fn leaves(&self) -> bool {
+        matches!(self.phase, Phase::Cleaning { cause, .. } if cause != StopCause::Swap)
+    }
+}
+
 /// The last cut the walk down took, and what the node looked like when it did.
 ///
 /// The measurement travels with the value because the two are not comparable.
@@ -786,7 +793,8 @@ struct ShedCut {
     metric: pressure::Metric,
     /// What that measurement said at the cut.
     bytes: u64,
-    /// The residency the cut was taken at.
+    /// The residency the cut was taken at, without the cells already on their way out
+    /// (`State::leaving_cells`), whose memory `bytes` may no longer hold.
     cells: usize,
     /// Of those, the cells still on their way in (`unweighed_cells`), whose
     /// memory `bytes` does not hold yet.
@@ -7254,13 +7262,17 @@ impl State {
         // How far this resource sample asks the node to come down: a proportion
         // of what was just measured, because the effect of an eviction on the
         // sample is not visible until the next one.
-        self.shed_floor = pressure::PressureConfig::release_target(load.resident_cells);
-        self.shed_cut = Some(baseline.unwrap_or(ShedCut {
+        // A cut that goes on keeps its floor with its baseline. A floor that sinks with
+        // each sample is never reached while evictions are called back, so nobody would
+        // ask whether they help.
+        let cut = baseline.unwrap_or(ShedCut {
             metric,
             bytes: sample_bytes,
-            cells: load.resident_cells,
+            cells: load.resident_cells.saturating_sub(self.leaving_cells()),
             unweighed: self.unweighed_cells(),
-        }));
+        });
+        self.shed_floor = pressure::PressureConfig::release_target(cut.cells);
+        self.shed_cut = Some(cut);
         self.shed_toward_floor(effects);
     }
 
@@ -7367,6 +7379,14 @@ impl State {
         floor <= u128::from(resume_line)
     }
 
+    /// The cells whose runtime is being stopped for good. Each can have given its memory
+    /// back already, and still counts until its stop is over. Taken for the yield of a
+    /// cut, such a cell shows that evictions free nothing, and the node keeps the others
+    /// and refuses every new one for good.
+    fn leaving_cells(&self) -> usize {
+        self.cells.values().filter(|cell| cell.leaves()).count()
+    }
+
     /// Continue a latched walk down as each eviction lands.
     ///
     /// `shed_one` stands down while the latch is hot, because its stopping
@@ -7390,8 +7410,13 @@ impl State {
         // and the node settles below its floor by up to the whole bound --
         // the mistake celld's eviction budget documents: spend the cut on
         // commit, never on nomination.
+        // A cell that leaves for another reason counts too: a reset has no permit.
+        let others = (self.cells.iter())
+            .filter(|(id, cell)| cell.leaves() && !self.eviction_permits.contains(*id))
+            .count();
         while self.eviction_permits.len() < self.config.max_evictions
-            && self.occupied().saturating_sub(self.eviction_permits.len()) > self.shed_floor
+            && (self.occupied()).saturating_sub(self.eviction_permits.len() + others)
+                > self.shed_floor
         {
             let Some(victim) = self.shed_candidate() else {
                 return;
