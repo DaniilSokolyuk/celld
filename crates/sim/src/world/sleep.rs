@@ -411,7 +411,14 @@ impl World {
     pub(super) fn busy_ms(&self) -> u64 {
         let c = &self.config;
         let of = |chance: f64, ms: u64| if chance > 0.0 { ms } else { 0 };
-        2 * of(c.stalls, c.max_stall_ms) + of(c.long_turns, c.max_turn_ms)
+        2 * of(c.stalls, c.max_stall_ms) + self.long_turn_ms()
+    }
+
+    pub(super) fn long_turn_ms(&self) -> u64 {
+        match self.config.long_turns > 0.0 {
+            true => self.config.max_turn_ms,
+            false => 0,
+        }
     }
 
     /// The log of a dead node that a takeover has to recover first.

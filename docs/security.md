@@ -109,6 +109,7 @@ An error body has this form:
 | 409 | `cancelled` | `new_activity` | A new request cancels an accepted eviction. |
 | 409 | `cancelled` | `alarm_activity` | An alarm observation or firing cancels an accepted eviction. |
 | 409 | `cancelled` | `node_fenced` | The node loses its authority during the eviction. |
+| 503 | `failed` | `isolate_busy` | Another object runs a long turn in the isolate of the cell. The cell stays resident. |
 | 503 | `failed` | `actor_unavailable` | The request cannot reach the Actor. |
 | 500 | `failed` | `reply_lost` | A delivered request loses its reply, so its outcome is unknown. |
 | 500 | `failed` | `durability_failed` | The durability verification fails. |

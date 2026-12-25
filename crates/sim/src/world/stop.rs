@@ -45,6 +45,8 @@ pub(super) struct Stop {
     /// A request reached the cell (`AbandonEvictionStop`).
     abandon: bool,
     phase: Phase,
+    /// A long turn ran in the isolate as the stop began.
+    behind_turn: bool,
     /// The pause after the next failed attempt.
     pause_ms: u64,
     /// When the attempt under way runs out of time, on the agenda: its
@@ -86,13 +88,20 @@ pub(super) enum StopWork {
 }
 
 impl World {
-    /// Whether stops that still wait for a turn or a container hold every place that the
-    /// core has for evictions.
+    /// Whether stops that wait for a turn hold every place that the core has for evictions.
     pub(super) fn places_held(&self, node: usize) -> bool {
         let stops = self.machines[node].proc().replicas.values();
         let waiting = stops.filter_map(|replica| replica.stop.as_ref());
-        let waiting = waiting.filter(|stop| stop.evict && stop.phase == Phase::Waiting);
+        let waiting =
+            waiting.filter(|stop| stop.evict && stop.behind_turn && stop.phase == Phase::Waiting);
         waiting.count() >= self.core.max_evictions
+    }
+
+    /// The stop of `cell` waits for a long turn, if it has not been done at once.
+    pub(super) fn stop_is_behind_a_turn(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        if let Some(stop) = self.stop_mut(node, cell, epoch) {
+            stop.behind_turn = true;
+        }
     }
 
     /// `StopRuntime` for an eviction or a cleanup of an open database.
@@ -121,6 +130,7 @@ impl World {
             deadline_mono,
             abandon: false,
             phase: Phase::Waiting,
+            behind_turn: false,
             pause_ms: RELEASE_RETRY_MS,
             attempt_until: 0,
             step: None,

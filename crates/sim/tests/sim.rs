@@ -511,6 +511,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::DeadCodeCalls | Mutation::DeadCallWithoutEpoch => &["dead-call"],
         Mutation::MailboxLost => &["request-lost"],
         Mutation::StopGivesUp => &["request-lost"],
+        Mutation::StopWaitsForTurn => &["evictions-held-by-a-turn"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -782,6 +783,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             max_stall_ms: 2_000,
             ..sleeping()
         },
+        Mutation::StopWaitsForTurn => beside_a_long_turn(),
         Mutation::StopGivesUp => SimConfig {
             failing_stops: 0.8,
             ..sleeping()
@@ -1059,22 +1061,30 @@ fn a_known_early_sleep_hides_no_other_failure() {
     );
 }
 
-/// A known defect: a stop holds one of the places for evictions while it waits for a long
-/// turn of its isolate, and the idle cells of the others stay in memory. When it is fixed,
-/// `evictions-held-by-a-turn` becomes a violation, and this test goes.
-#[test]
-fn stops_behind_a_long_turn_hold_every_place() {
-    let config = SimConfig {
+/// Isolates of four objects, one of which can run a turn of many seconds.
+fn beside_a_long_turn() -> SimConfig {
+    SimConfig {
         cells: 10,
         cells_per_heap: 4,
         long_turns: 0.05,
         max_turn_ms: 20_000,
+        // Either can keep an idle cell in memory.
+        alarm_probability: 0.0,
+        websocket_probability: 0.0,
         ..sleeping()
-    };
-    let seen = (0..40).any(|seed| {
+    }
+}
+
+/// A stop does not keep its place for evictions while it waits for a long turn of its
+/// isolate, so the idle cells of the others leave memory.
+#[test]
+fn stops_behind_a_long_turn_give_their_places_up() {
+    let config = beside_a_long_turn();
+    let mut refused = 0;
+    for seed in 0..40 {
         let outcome = run(seed, &config);
         assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
-        (outcome.watched.iter()).any(|hit| hit.kind == "evictions-held-by-a-turn")
-    });
-    assert!(seen, "no idle cell stayed behind such stops");
+        refused += outcome.stats.stops_refused;
+    }
+    assert!(refused > 30, "only {refused} stops met a long turn");
 }

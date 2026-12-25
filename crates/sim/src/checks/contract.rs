@@ -147,6 +147,7 @@ impl Core {
             | Event::RuntimeStopped { .. }
             | Event::RuntimeStopFailed { .. }
             | Event::RuntimeStopCancelled { .. }
+            | Event::IsolateBusy { .. }
             | Event::Evict { .. }
             | Event::EvictRequested { .. }
             | Event::LoadSampled { .. }

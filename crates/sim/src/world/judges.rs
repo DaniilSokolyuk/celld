@@ -354,8 +354,9 @@ impl World {
         let allowance = 2 * idle_ms + 2 * LOAD_SAMPLE_MS + 2_000 + self.busy_ms();
         let p = self.machines[node].proc();
         let held = self.places_held(node);
+        // What the stops of one isolate do is no excuse for the cells of the others.
         let allowance = match held {
-            true => allowance - self.busy_ms(),
+            true => allowance - self.long_turn_ms(),
             false => allowance,
         };
         if self.t < self.settled_from() + allowance || p.shutdown.is_some() {
@@ -379,7 +380,12 @@ impl World {
                     .is_some_and(|content| self.alarm_of(content, **epoch).at_ms().is_none())
             })
             .filter_map(|(cell, _)| {
-                let idle = self.t - p.watch.touched.get(cell).copied().unwrap_or(0);
+                let touched = p.watch.touched.get(cell).copied().unwrap_or(0);
+                let since = match held {
+                    true => touched.max(self.turn_until(node, cell)),
+                    false => touched,
+                };
+                let idle = self.t.saturating_sub(since);
                 (idle > allowance).then(|| (cell.clone(), idle))
             })
             .collect();

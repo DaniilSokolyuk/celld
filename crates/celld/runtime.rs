@@ -1485,6 +1485,12 @@ impl RuntimeManager {
         epoch: u64,
         mode: StopMode,
     ) -> anyhow::Result<()> {
+        if let StopMode::Evict {
+            abandon: Some(_), ..
+        } = &mode
+        {
+            self.give_back_unless_busy(cell, epoch).await?;
+        }
         // No facet opens once the stop begins; the facet loop below stops
         // the streams this answers again, with any that opened before.
         self.facets.stopping(cell, epoch);
@@ -1551,6 +1557,46 @@ impl RuntimeManager {
             return Ok(());
         };
         Self::stop_streams(replication, &self.facets, cell, epoch, &mode).await
+    }
+
+    fn slot_of(&self, cell: &str, epoch: u64) -> Option<Arc<crate::pool::Slot>> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let handle = cells.published.get(cell);
+        let handle = handle.filter(|handle| handle.epoch == epoch);
+        handle.map(|handle| handle.residency.slot().clone())
+    }
+
+    /// Whether an eviction of `cell` would meet a long turn of its isolate.
+    pub(crate) fn in_long_turn(&self, cell: &str, epoch: u64) -> bool {
+        self.slot_of(cell, epoch)
+            .is_some_and(|slot| slot.in_long_turn())
+    }
+
+    /// The first step of an eviction that can still be refused: take the cell out of its
+    /// isolate. While a neighbour runs a long turn there, the eviction would hold one of the
+    /// few places for evictions of the node, so it ends before it has changed anything.
+    async fn give_back_unless_busy(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        // A stop that is tried again has done this before.
+        let Some(slot) = self.slot_of(cell, epoch) else {
+            return Ok(());
+        };
+        // Out of the registry and out of the isolate in one turn: until then the cell is a
+        // resident one, which reports its alarm and serves its events.
+        let left = slot.turn_unless_busy(cell, |worker| {
+            let mut cells = self.cells.lock().expect("cell registry poisoned");
+            let of = |handle: &CellHandle| handle.epoch == epoch;
+            let leaves = cells.published.get(cell).is_some_and(of);
+            let handle = leaves.then(|| cells.published.remove(cell)).flatten();
+            drop(cells);
+            let _ = worker.own_cell(cell, None);
+            handle
+        });
+        match left.await {
+            // The residency goes with the handle, after the turn.
+            Some(handle) => drop(handle),
+            None => return Err(crate::replication::IsolateBusy.into()),
+        }
+        Ok(())
     }
 
     /// Stop the streams of a root and its facets.

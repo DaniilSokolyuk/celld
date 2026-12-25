@@ -1270,6 +1270,11 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
         }
+        // Nothing has been stopped, so there is nothing to restart either.
+        if error.is::<crate::replication::IsolateBusy>() {
+            tracing::info!(event = "eviction_isolate_busy", %cell, epoch, %error, "the cell stays");
+            return CompletedEffect::plain(Event::IsolateBusy { op });
+        }
         // Only a cleanup returns this. No attempt can prove the database, so
         // the core discards it.
         if error.is::<crate::replication::DatabaseUnreadable>() {
@@ -2071,7 +2076,7 @@ pub struct Actor {
     /// can be given back. The entry is removed when the stop reports either
     /// ending, so a late `AbandonEvictionStop` for a finished op finds
     /// nothing and does nothing.
-    eviction_abandons: BTreeMap<OpId, Arc<crate::replication::EvictionAbandon>>,
+    eviction_abandons: BTreeMap<OpId, (String, Arc<crate::replication::EvictionAbandon>)>,
     handoff_directory: Arc<Mutex<HandoffDirectory>>,
     host: Option<CellHost>,
     drain_pins: DrainPinRegistry,
@@ -3491,13 +3496,25 @@ impl Actor {
         let mut events = VecDeque::from([first]);
         while let Some(event) = events.pop_front() {
             self.close_handoff_phase(&event);
+            let refused = match &event {
+                Event::IsolateBusy { op } => self.eviction_abandons.get(op),
+                _ => None,
+            };
+            let refused = refused.map(|(cell, _)| cell.clone());
             if let Event::RuntimeStopped { op }
             | Event::RuntimeStopFailed { op }
+            | Event::IsolateBusy { op }
             | Event::RuntimeStopCancelled { op } = &event
             {
                 self.eviction_abandons.remove(op);
             }
             let effects = apply_core_event(&mut self.state, event);
+            // A fence can have overtaken the stop, and then the cell does not stay.
+            if let Some(cell) = refused {
+                if matches!(self.state.phase(&cell), Some(Phase::Resident { .. })) {
+                    self.published.insert(cell);
+                }
+            }
             for effect in effects {
                 self.execute(effect, &mut events, out);
             }
@@ -4196,6 +4213,12 @@ impl Actor {
                 epoch,
                 revocable,
             } => {
+                // Before the proof, which lists the objects of the cell in the bucket.
+                let host = self.host.as_ref();
+                if revocable && host.is_some_and(|host| host.in_long_turn(&cell, epoch)) {
+                    immediate.push_back(Event::IsolateBusy { op });
+                    return;
+                }
                 if let Some(timing) = self.handoff_timings.get_mut(&cell) {
                     if timing.quiesce_us.is_none() {
                         timing.quiesce_us = Some(mono_elapsed_us(timing.nominated_mono_ms));
@@ -4405,7 +4428,8 @@ impl Actor {
                     // one for either.
                     let abandon = (evicting && bounded).then(|| {
                         let signal = Arc::new(crate::replication::EvictionAbandon::default());
-                        self.eviction_abandons.insert(op, signal.clone());
+                        let stop = (cell.clone(), signal.clone());
+                        self.eviction_abandons.insert(op, stop);
                         signal
                     });
                     let pause_abandon = abandon.clone();
@@ -4458,7 +4482,7 @@ impl Actor {
                 // stop, or may already have finished. Either way this only
                 // sets a bit that `LtxRepl::evict` reads at the points where
                 // it can still act on it, and ends a release backoff early.
-                if let Some(signal) = self.eviction_abandons.get(&op) {
+                if let Some((_, signal)) = self.eviction_abandons.get(&op) {
                     signal.request();
                     tracing::info!(
                         event = "eviction_abandon_requested",

@@ -975,16 +975,13 @@ impl Checker {
         self.violation(t, "dead-call", detail);
     }
 
-    /// Watched, a known defect: **the stops of one isolate do not hold back the others.**
+    /// **The stops of one isolate do not hold back the others.**
     /// Every place for an eviction is taken by a stop that waits for a long turn, and a
     /// cell of another isolate that is idle stays in memory.
     pub fn evictions_held(&mut self, t: u64, who: &str, cell: &str, idle_ms: u64) {
-        self.watch(
-            t,
-            "evictions-held-by-a-turn",
-            who.to_string(),
-            format!("{who} keeps {cell}, idle for {idle_ms} ms, behind stops that wait for a turn"),
-        );
+        self.fail_once(t, "evictions-held-by-a-turn", who.to_string(), || {
+            format!("{who} keeps {cell}, idle for {idle_ms} ms, behind stops that wait for a turn")
+        });
     }
 
     /// **Every request ends.** A client that waits hears something, if only an error.

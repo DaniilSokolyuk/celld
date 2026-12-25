@@ -13,12 +13,17 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use celld_logic::isolate::HeapId;
-use celld_logic::{Epoch, Event, RequestId};
+use celld_logic::{Epoch, Event, OpId, Phase, RequestId};
 
 use super::gates::Gate;
 use super::{Pending, Time, Work, World};
 use crate::checks::Reveal;
 use crate::{Mutation, WriteId};
+
+/// How long a turn has run when an eviction no longer waits for it, and how often the
+/// eviction looks (`turn_unless_busy`).
+const LONG_TURN_MS: u64 = 1_000;
+const TURN_LOOK_MS: u64 = 100;
 
 /// Work that goes on after the answer of an event.
 pub(super) struct Task {
@@ -35,8 +40,10 @@ pub(super) struct Turns {
     /// Until when the actor is busy, and what has come meanwhile.
     stalled_until: Time,
     mailbox: VecDeque<Event>,
-    /// Until when a long turn holds each heap.
-    busy: BTreeMap<HeapId, Time>,
+    /// From when and until when a long turn holds each heap.
+    busy: BTreeMap<HeapId, (Time, Time)>,
+    /// The stops of evictions that the shell is about to refuse.
+    refused: BTreeMap<OpId, (String, Epoch)>,
     pub(super) tasks: BTreeMap<u64, Task>,
 }
 
@@ -132,7 +139,59 @@ impl World {
         }
         let p = self.machines[node].proc();
         let until = (p.isolates.heap_of(cell)).and_then(|heap| p.turns.busy.get(&heap));
-        until.map_or(0, |until| until.saturating_sub(self.t))
+        until.map_or(0, |(_, until)| until.saturating_sub(self.t))
+    }
+
+    /// When the last long turn in the isolate of `cell` ended or will end.
+    pub(super) fn turn_until(&self, node: usize, cell: &str) -> Time {
+        let p = self.machines[node].proc();
+        let turn = (p.isolates.heap_of(cell)).and_then(|heap| p.turns.busy.get(&heap));
+        turn.map_or(0, |(_, until)| *until)
+    }
+
+    /// Whether an eviction of `cell` meets a turn that has run for long, before its proof.
+    pub(super) fn in_long_turn(&self, node: usize, cell: &str) -> bool {
+        if self.config.mutation == Some(Mutation::StopWaitsForTurn) {
+            return false;
+        }
+        let p = self.machines[node].proc();
+        let turn = (p.isolates.heap_of(cell)).and_then(|heap| p.turns.busy.get(&heap));
+        turn.is_some_and(|(began, until)| (began + LONG_TURN_MS..*until).contains(&self.t))
+    }
+
+    /// `turn_unless_busy` in `crates/celld/pool.rs`: whether the stop of an eviction is
+    /// refused, because a neighbour is in a long turn. Until the refusal the cell is left as
+    /// it is.
+    pub(super) fn refuse_stop(&mut self, node: usize, op: OpId, cell: &str, epoch: Epoch) -> bool {
+        if self.config.mutation == Some(Mutation::StopWaitsForTurn) {
+            return false;
+        }
+        let p = self.machines[node].proc_mut();
+        let turn = (p.isolates.heap_of(cell)).and_then(|heap| p.turns.busy.get(&heap));
+        let Some(&(began, until)) = turn else {
+            return false;
+        };
+        let at = (began + LONG_TURN_MS).max(self.t) + TURN_LOOK_MS;
+        if until <= at {
+            return false;
+        }
+        p.published.remove(cell);
+        p.turns.refused.insert(op, (cell.to_string(), epoch));
+        self.stats.stops_refused += 1;
+        self.deliver(node, at - self.t, Event::IsolateBusy { op });
+        true
+    }
+
+    /// The core has heard of the refusal. The shell publishes the cell again, unless a
+    /// fence has overtaken the stop.
+    pub(super) fn stop_refused(&mut self, node: usize, op: OpId) {
+        let p = self.machines[node].proc_mut();
+        let Some((cell, epoch)) = p.turns.refused.remove(&op) else {
+            return;
+        };
+        if matches!(p.state.phase(&cell), Some(Phase::Resident { .. })) {
+            p.published.insert(cell, epoch);
+        }
     }
 
     /// Whether a handler of `cell` runs one long turn from now on, and for how long.
@@ -145,7 +204,7 @@ impl World {
         let until = self.t + run;
         let p = self.machines[node].proc_mut();
         let heap = p.isolates.heap_of(cell)?;
-        p.turns.busy.insert(heap, until);
+        p.turns.busy.insert(heap, (self.t, until));
         self.stats.long_turns += 1;
         Some(run)
     }
