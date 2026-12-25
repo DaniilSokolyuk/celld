@@ -112,7 +112,7 @@ export default {
       small: () => source(3, 10),
       fails: () => source(count, 65536, () => { throw new RangeError("mine"); }),
       paused: () => source(2, 10, undefined, 100),
-      text: () => source(1, 1, (controller) => controller.enqueue("text")),
+      number: () => source(1, 1, (controller) => controller.enqueue(7)),
       none: () => undefined,
     };
     const call = () => targets[to]().fetch(`http://t/${to}${url.search}`, {
@@ -167,7 +167,7 @@ async fn a_call_sends_its_body_as_it_is_read() {
             // The source's own error, whatever the target made of it.
             ("fails", "RangeError: mine"),
             (
-                "text",
+                "number",
                 "TypeError: This ReadableStream did not return bytes.",
             ),
             (

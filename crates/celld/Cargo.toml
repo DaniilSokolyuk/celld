@@ -95,4 +95,5 @@ libc.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+h2.workspace = true
 lz4_flex.workspace = true
