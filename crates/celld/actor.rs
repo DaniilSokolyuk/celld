@@ -2515,12 +2515,7 @@ impl Actor {
         let ownership = self.ownership.clone();
         let node = self.state.node().to_string();
         let deadline = std::time::Duration::from_millis(self.operation_deadline_ms);
-        // Whether the entry of this very alarm is known.
-        let covers = move |host: &CellHost, cell: &str| {
-            host.alarm_observation(cell)
-                .map(|(current, covered)| covered && current.same_installation(alarm))
-        };
-        let uncovered = alarm.at_ms().is_some() && covers(&host, &cell) == Some(false);
+        let uncovered = alarm.at_ms().is_some() && self.state.uncovered_alarm(&cell).is_some();
         let maintenance = async move {
             match crate::asyncrt::timeout(
                 deadline,
@@ -2545,7 +2540,7 @@ impl Actor {
             let (host, cell) = maintenance.await;
             // The core drops this if it knows a later alarm by now.
             CompletedEffect::plain(Event::AlarmObserved {
-                covered: covers(&host, &cell) == Some(true),
+                covered: host.entry_known(&cell, alarm),
                 cell,
                 alarm,
                 now_ms: now_ms(),
@@ -4463,7 +4458,7 @@ impl Actor {
                     tracing::info!(
                         event = "eviction_abandon_requested",
                         %cell,
-                        "a request reached a cell whose eviction is stopping it"
+                        "a request or an alarm reached a cell whose eviction is stopping it"
                     );
                 }
             }

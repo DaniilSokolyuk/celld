@@ -685,3 +685,69 @@ fn a_reload_resumes_one_epoch_of_a_cell() {
     shell.settle();
     assert_eq!(shell.state.occupied(), 2);
 }
+
+/// The entry of the alarm is in the bucket, and the core knows it, so the cell can go.
+/// The task that wrote the entry ends while the runtime stops. It finds no runtime to ask
+/// and reports the same alarm as not covered. The cell must not stay in memory for that.
+#[test]
+fn a_late_report_of_a_covered_alarm_does_not_keep_the_cell() {
+    let mut shell = Shell::new(config());
+    let request = shell.request("a");
+    let at_ms = shell.now as i64 + 86_400_000;
+    // One write set the alarm, and both reports name it.
+    let written = wake::AlarmSource {
+        id: wake::PublicationId {
+            epoch: 1,
+            sequence: 1,
+        },
+        position: 1,
+    };
+    let report = |shell: &mut Shell, covered| {
+        let now = shell.tick(1);
+        shell.send(Event::AlarmObserved {
+            cell: "a".into(),
+            alarm: wake::AlarmSnapshot::committed(Some(at_ms), written),
+            covered,
+            now_ms: now,
+            now_mono_ms: now,
+        });
+    };
+    report(&mut shell, true);
+    shell.finish(request);
+    shell.send(Event::Evict { cell: "a".into() });
+    let op = shell.expect("an eviction proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurabilityChecked { op, result: Ok(()) });
+    let stop = shell.expect("the eviction stop", |effect| match effect {
+        Effect::StopRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell
+        .inbox
+        .retain(|effect| !matches!(effect, Effect::ReconcileWakeEntry { .. }));
+
+    report(&mut shell, false);
+    let abandoned = shell
+        .inbox
+        .iter()
+        .any(|effect| matches!(effect, Effect::AbandonEvictionStop { .. }));
+    if !abandoned {
+        return;
+    }
+    shell.send(Event::RuntimeStopCancelled { op: stop });
+    shell.settle();
+    // Somebody has to look for the entry again, or the cell never goes.
+    let looks = shell
+        .inbox
+        .iter()
+        .any(|effect| matches!(effect, Effect::ReconcileWakeEntry { .. }));
+    shell.tick(3_600_000);
+    shell.send(Event::Evict { cell: "a".into() });
+    let goes = shell
+        .inbox
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnsureDurable { .. }));
+    assert!(looks || goes, "the cell stays in memory for good");
+}
