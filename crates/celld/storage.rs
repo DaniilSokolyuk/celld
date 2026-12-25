@@ -2705,6 +2705,11 @@ pub const D1_MAX_ROWS: usize = 100_000;
 /// 100,000 rows of TEXT or BLOB would otherwise not.
 pub const D1_MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
 
+/// What the answer of a batch can carry: its rows, which count here as for
+/// [`D1_MAX_RESULT_BYTES`], and the column names and `meta` of each statement. The meta of
+/// an INSERT has about 220 bytes, so this ends at some 300,000 of them.
+pub const D1_MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
 /// One D1 request. The modes are explicit because their contracts differ:
 /// a prepared statement is exactly one statement with binds, an exec is many
 /// statements with none, and a migration is an exec plus its bookkeeping row
@@ -2756,20 +2761,22 @@ pub struct D1PreparedRequest {
 /// `last_row_id` and `changes` are connection-level in SQLite, so reading
 /// them in a second call was only correct while nothing else ran on the
 /// cell's connection in between -- an invariant no code enforced.
+///
+/// An application sees the fields in this order, which is the alphabet.
 #[derive(serde::Serialize)]
 pub struct D1Meta {
+    changed_db: bool,
+    changes: u64,
     duration: f64,
+    last_row_id: i64,
     rows_read: u64,
     rows_written: u64,
-    last_row_id: i64,
-    changes: u64,
-    changed_db: bool,
-    size_after: u64,
     served_by: &'static str,
-    served_by_region: &'static str,
     /// One writer, no replicas: every read is served by the primary, and
     /// saying so honestly beats omitting the field.
     served_by_primary: bool,
+    served_by_region: &'static str,
+    size_after: u64,
 }
 
 /// One result set: positional rows plus the column names to shape them with.
@@ -2791,7 +2798,10 @@ pub struct D1PreparedResult {
 #[serde(untagged)]
 pub enum D1Response {
     Prepared(D1PreparedResult),
-    Batch(Vec<D1PreparedResult>),
+    /// The JSON of each [`D1PreparedResult`], with a comma between them. As structures and
+    /// as a tree of JSON the results of a batch took 2 KB for each statement.
+    #[serde(skip)]
+    Batch(String),
     Exec {
         count: u64,
         duration: f64,
@@ -2981,11 +2991,11 @@ enum D1RowValueError {
     ResultLimit,
 }
 
-fn d1_result_limit_error() -> String {
+fn d1_result_limit_error(limit: usize) -> String {
     format!(
-        "query result exceeds {} bytes, which is more than one D1 result set can carry across a \
-         binding; narrow the query, or iterate inside a Durable Object where the cursor streams",
-        D1_MAX_RESULT_BYTES
+        "query result exceeds {limit} bytes, which is more than one D1 result set can carry \
+         across a binding; narrow the query, or iterate inside a Durable Object where the \
+         cursor streams"
     )
 }
 
@@ -3054,12 +3064,12 @@ unsafe fn d1_step_to_done(
                 }
                 if row_over {
                     if stepped.over.is_none() {
-                        stepped.over = Some(d1_result_limit_error());
+                        stepped.over = Some(d1_result_limit_error(D1_MAX_RESULT_BYTES));
                     }
                     continue;
                 }
                 let Some(remaining) = budget.checked_sub(row_bytes) else {
-                    stepped.over = Some(d1_result_limit_error());
+                    stepped.over = Some(d1_result_limit_error(D1_MAX_RESULT_BYTES));
                     continue;
                 };
                 *budget = remaining;
@@ -3553,13 +3563,14 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
             }
             d1_transaction_control(scope, connection, D1TransactionOperation::Begin, d1_error)?;
             let ran = as_user_sql(|| {
-                let mut results = Vec::with_capacity(statements.len());
+                let mut results = String::new();
                 let mut budget = D1_MAX_RESULT_BYTES;
+                let mut described = 0;
                 for statement in statements {
                     let statement_started = std::time::Instant::now();
                     // SAFETY: as for the prepared mode above. Every statement
                     // uses this connection inside the same transaction.
-                    results.push(unsafe {
+                    let result = unsafe {
                         d1_run_prepared(
                             scope,
                             connection,
@@ -3569,7 +3580,22 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                             &mut budget,
                             statement_started,
                         )
-                    }?);
+                    }?;
+                    let begin = results.len();
+                    if begin > 0 {
+                        results.push(',');
+                    }
+                    results += "{\"columns\":";
+                    results += &d1_text(&result.columns);
+                    results += ",\"meta\":";
+                    results += &d1_text(&result.meta);
+                    results += ",\"rows\":";
+                    described += results.len() - begin;
+                    if described + (D1_MAX_RESULT_BYTES - budget) > D1_MAX_BATCH_BYTES {
+                        return Err(d1_error(d1_result_limit_error(D1_MAX_BATCH_BYTES)));
+                    }
+                    results += &d1_text(&result.rows);
+                    results.push('}');
                 }
                 Ok(results)
             });
@@ -3761,6 +3787,10 @@ fn d1_database_size(connection: &mut Connection) -> u64 {
     })
 }
 
+fn d1_text(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value).expect("a D1 answer is JSON")
+}
+
 /// The string-in, string-out wrapper the V8 op calls: `{ok: ...}` or
 /// `{error: {family, message, cut}}`.
 pub fn d1_run_json(scope: &str, request: &str) -> String {
@@ -3769,7 +3799,8 @@ pub fn d1_run_json(scope: &str, request: &str) -> String {
         Err(error) => Err(d1_error(format!("invalid D1 request: {error}"))),
     };
     match response {
-        Ok(response) => serde_json::json!({ "ok": response }).to_string(),
+        Ok(D1Response::Batch(results)) => format!("{{\"ok\":[{results}]}}"),
+        Ok(response) => format!("{{\"ok\":{}}}", d1_text(&response)),
         Err(failure) => {
             let (message, cut) = crate::engine_api::take_mark(&failure.message);
             serde_json::json!({
