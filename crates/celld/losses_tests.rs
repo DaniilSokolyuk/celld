@@ -234,6 +234,40 @@ fn an_object_that_is_put_back_ends_both_cases_of_its_cell() {
     });
 }
 
+/// A node that died has row 3 in a bundle, and nobody has put it under the cell yet. That
+/// the cell does not open meanwhile does not mean that the row is lost.
+#[test]
+fn a_hole_is_no_loss_before_the_log_of_the_owner_is_recovered() {
+    run(async {
+        let store = Store::new();
+        let lease = |state: &str| {
+            format!(
+                r#"{{"node":"n0","expires_ms":1,"addr":"n0:1","generation":"g1",
+                    "log":{{"state":"{state}","epoch":1,"ensemble":["n1"],"tiered":0}}}}"#
+            )
+        };
+        let put = async |state| {
+            let key = "nodes/n0.json";
+            let lease = lease(state).into_bytes();
+            store.bucket.put(key, lease).await.unwrap();
+        };
+        put("open").await;
+        store.own(CELL, "n0", 1).await;
+        store.write(1, &[(1, 1), (2, 2), (4, 4)]).await;
+        store.fails().await;
+        assert_eq!(store.open_cases().await, []);
+        // With the log sealed nobody brings it any more.
+        put("sealed").await;
+        store.wait(NEXT_LOOK_MS);
+        store.fails().await;
+        let both = [
+            (Kind::Loss, PROVEN, Reason::HistoryGap),
+            (Kind::Unavailable, None, Reason::HistoryGap),
+        ];
+        assert_eq!(store.open_cases().await, both);
+    });
+}
+
 /// A restore to an earlier point opens the cell, and the rows stay lost.
 #[test]
 fn a_cell_that_opens_from_an_earlier_point_has_still_lost_its_rows() {

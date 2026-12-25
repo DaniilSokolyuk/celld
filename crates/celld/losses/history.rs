@@ -1,6 +1,11 @@
 // Copyright 2026 Zed Industries, Inc. Apache-2.0 license.
 
 //! How far the history of a cell goes, and where no restore can go on.
+//!
+//! Only the objects of the cell count, and not what the bundles of its owner have. The
+//! recovery of a node puts the rows of its bundles under their cells before it names a
+//! cell that lost some, and a cell goes on from what is there. Rows that nobody has put
+//! there yet are after the last object, which is no gap.
 
 use anyhow::Context as _;
 use celld_ltx::ltx::FileInfo;
@@ -21,7 +26,7 @@ pub(super) struct Gap {
 
 impl History<'_> {
     /// The last point that had an object before a time, and when the bucket got that.
-    pub(super) fn end(&self, before_ms: u64) -> Option<(Point, Option<u64>)> {
+    pub(super) fn end_before(&self, before_ms: u64) -> Option<(Point, Option<u64>)> {
         let since = |file: &FileInfo| {
             let since = file
                 .created_at?
