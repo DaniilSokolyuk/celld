@@ -54,6 +54,30 @@ export default {
       const { size, httpMetadata, customMetadata } = object;
       return Response.json({ size, httpMetadata, customMetadata, text: (await object.text()).slice(0, 20) });
     }
+    if (url.pathname === "/do") {
+      const { on, op, key, value, options } = await request.json();
+      const store = on === "kv" ? env.KV : env.FILES;
+      if (op === "put") {
+        try {
+          await store.put(key, value, options);
+        } catch (error) {
+          return Response.json({ error: error.message });
+        }
+      }
+      if (op === "delete") await store.delete(key);
+      if (op === "head") return Response.json((await store.head(key)).customMetadata);
+      if (op === "get") {
+        const found = await store.get(key);
+        return Response.json(on === "kv" || found === null ? found : await found.text());
+      }
+      if (op === "list") {
+        const page = await store.list(options);
+        return Response.json({
+          keys: (page.keys ?? page.objects).map((entry) => entry.name ?? entry.key),
+          cursor: page.cursor ?? null,
+        });
+      }
+    }
     if (url.pathname === "/send") await env.JOBS.send({ from: "app" });
     return new Response("ok");
   },
@@ -202,6 +226,17 @@ impl Node {
         self.ask(fleet, Method::POST, path, body.to_string()).await
     }
 
+    async fn backlog(&self, fleet: &Fleet, queue: &str) -> u64 {
+        let metrics = self.get(fleet, &format!("queue/{queue}/metrics")).await;
+        metrics.json()["backlog_count"].as_u64().unwrap()
+    }
+
+    async fn pause(&self, fleet: &Fleet, queue: &str, paused: bool) -> Value {
+        let change = json!({"settings": {"delivery_paused": paused}}).to_string();
+        let path = format!("queue/{queue}");
+        self.ask(fleet, Method::PATCH, &path, change).await.json()
+    }
+
     async fn app(&self, fleet: &Fleet, path: &str) -> Reply {
         reply(fleet.http.get(format!("{}{path}", self.public))).await
     }
@@ -222,6 +257,11 @@ fn bytes(size: usize) -> Vec<u8> {
 
 fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// The answer to a list of keys that are all done.
+fn done(count: usize) -> Value {
+    json!({"successful_key_count": count, "unsuccessful_keys": []})
 }
 
 /// The body in chunks, so its length is not known before its end.
@@ -289,11 +329,7 @@ async fn a_kv_value_is_the_same_from_outside_and_in_the_application() {
                 .header("celld-metadata", r#"{"z":"\u044f","a":1.5}"#)
                 .body(value.clone());
             let put = reply(put).await;
-            assert_eq!(
-                (put.status, put.json()),
-                (200, json!({"ok": true})),
-                "{key}"
-            );
+            assert_eq!((put.status, put.json()), (200, json!({})), "{key}");
 
             let got = node.get(&fleet, &path).await;
             assert_eq!(got.status, 200, "{key}");
@@ -303,7 +339,11 @@ async fn a_kv_value_is_the_same_from_outside_and_in_the_application() {
                 serde_json::from_str::<Value>(got.header("celld-metadata")).unwrap(),
                 metadata
             );
-            let lives = got.header("celld-expiration").parse::<i64>().unwrap();
+            let alone = node
+                .get(&fleet, &path.replacen("values", "metadata", 1))
+                .await;
+            assert_eq!(alone.json(), metadata);
+            let lives = got.header("expiration").parse::<i64>().unwrap();
             let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
             assert!((now + 3_500..=now + 3_600).contains(&lives), "{lives}");
 
@@ -325,7 +365,12 @@ async fn a_kv_value_is_the_same_from_outside_and_in_the_application() {
         (&got.body[..], got.header("celld-metadata")),
         (&b"abc"[..], r#"{"by":"app"}"#)
     );
-    assert_eq!(got.header("celld-expiration"), "");
+    assert_eq!(got.header("expiration"), "");
+    // A key that only begins like another one has nothing.
+    for (key, expected) in [("app", 200), ("ap", 404), ("none", 404)] {
+        let path = format!("kv/sessions/metadata/{key}");
+        assert_eq!(other.get(&fleet, &path).await.status, expected, "{key}");
+    }
 
     assert_eq!(
         other
@@ -385,11 +430,12 @@ async fn a_wrong_kv_request_has_a_code_and_writes_nothing() {
         let answer = reply(request.header("celld-metadata", metadata).body("x")).await;
         assert_eq!(answer.refusal(), refused(status, code));
     }
+    let form = node.request(&fleet, Method::PUT, "kv/sessions/values/k");
+    let form = form.header("content-type", "multipart/form-data; boundary=x");
+    let form = reply(form.body("--x--")).await;
+    assert_eq!(form.refusal(), refused(415, "form_not_supported"));
     let page = node.get(&fleet, "kv/sessions/keys").await.json();
-    assert_eq!(
-        page,
-        json!({"keys": [], "list_complete": true, "cursor": null})
-    );
+    assert_eq!(page, json!({"keys": [], "list_complete": true}));
     // What one reads can be written back, and is the same then.
     let metadata = r#"{"z":12345678901234567890123,"a":"\u044f"}"#;
     for _ in 0..2 {
@@ -415,22 +461,38 @@ async fn an_answer_with_large_messages_ends_early() {
     let fleet = Fleet::deployed().await;
     let node = fleet.node("node").await;
     let text = "x".repeat(128_000);
-    let two = json!([{"body": text, "contentType": "text"}, {"body": text, "contentType": "text"}]);
+    let two =
+        json!([{"body": text, "content_type": "text"}, {"body": text, "content_type": "text"}]);
     for _ in 0..10 {
         let sent = node
-            .post(&fleet, "queue/jobs/send", json!({"messages": two}))
+            .post(
+                &fleet,
+                "queue/jobs/messages/batch",
+                json!({"messages": two}),
+            )
             .await;
         assert_eq!(sent.status, 200);
     }
     let count = |reply: Reply| reply.json()["messages"].as_array().unwrap().len();
     assert_eq!(
-        count(node.get(&fleet, "queue/jobs/peek?limit=100").await),
+        count(
+            node.post(
+                &fleet,
+                "queue/jobs/messages/peek",
+                json!({"batch_size": 100})
+            )
+            .await
+        ),
         9
     );
     let mut pulled = Vec::new();
     for _ in 0..4 {
         let pull = node
-            .post(&fleet, "queue/jobs/pull", json!({"batchSize": 100}))
+            .post(
+                &fleet,
+                "queue/jobs/messages/pull",
+                json!({"batch_size": 100}),
+            )
             .await;
         pulled.push(count(pull));
     }
@@ -452,9 +514,9 @@ async fn a_bulk_file_of_ten_thousand_keys_goes_in_and_out_again() {
     for _ in 0..2 {
         let file = serde_json::to_vec_pretty(&entries).unwrap();
         let put = node
-            .ask(&fleet, Method::POST, "kv/sessions/put", streamed(file))
+            .ask(&fleet, Method::PUT, "kv/sessions/bulk", streamed(file))
             .await;
-        assert_eq!((put.status, put.json()), (200, json!({"written": 10_000})));
+        assert_eq!((put.status, put.json()), (200, done(10_000)));
     }
     let (mut keys, mut cursor) = (Vec::new(), String::new());
     loop {
@@ -483,25 +545,23 @@ async fn a_bulk_file_of_ten_thousand_keys_goes_in_and_out_again() {
     assert_eq!(keys.len(), 10_000);
     assert!(keys.is_sorted());
 
-    let asked = json!(["k00007", "none", "k09999"]);
-    let lines = node.post(&fleet, "kv/sessions/get", asked).await;
-    let lines = String::from_utf8(lines.body).unwrap();
-    let lines: Vec<Value> = lines
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(
-        lines[0],
-        json!({"key": "k00007", "value": base64(b"v7"), "metadata": {"m": filler}})
-    );
-    assert_eq!(lines[1], json!({"key": "none", "value": null}));
-    assert_eq!(
-        (lines.len(), &lines[2]["value"]),
-        (3, &json!(base64(b"v9999")))
-    );
+    let get = |mut ask: Value| {
+        ask["keys"] = json!(["k00007", "none", "k09999", "none"]);
+        let node = &node;
+        let fleet = &fleet;
+        async move { node.post(fleet, "kv/sessions/bulk/get", ask).await.json() }
+    };
+    let values = json!({"values": {"k00007": "v7", "none": null, "k09999": "v9999"}});
+    assert_eq!(get(json!({})).await, values);
+    let values = get(json!({"type": "base64", "withMetadata": true})).await;
+    let entry = |value: &[u8]| json!({"value": base64(value), "metadata": {"m": filler}});
+    let expected = json!({"k00007": entry(b"v7"), "none": null, "k09999": entry(b"v9999")});
+    assert_eq!(values["values"], expected);
 
-    let deleted = node.post(&fleet, "kv/sessions/delete", json!(keys)).await;
-    assert_eq!(deleted.json(), json!({"deleted": 10_000}));
+    let deleted = node
+        .post(&fleet, "kv/sessions/bulk/delete", json!(keys))
+        .await;
+    assert_eq!(deleted.json(), done(10_000));
     let info = node.get(&fleet, "kv/sessions").await.json();
     assert_eq!(info, json!({"keys": 0, "bytes": 0, "stored": 0}));
 }
@@ -512,7 +572,7 @@ async fn a_bulk_write_says_how_far_it_came() {
     let node = fleet.node("node").await;
     let put = |body: String| {
         let request = node
-            .request(&fleet, Method::POST, "kv/sessions/put")
+            .request(&fleet, Method::PUT, "kv/sessions/bulk")
             .body(body);
         reply(request)
     };
@@ -520,13 +580,16 @@ async fn a_bulk_write_says_how_far_it_came() {
     // Lines work as well as a list, and an entry can be large.
     let large = json!({"key": "large", "value": base64(&bytes(25 << 20)), "base64": true});
     let lines = put(format!("{}\n{large}\n{}\n", entry(0), entry(1))).await;
-    assert_eq!((lines.status, lines.json()), (200, json!({"written": 3})));
+    assert_eq!((lines.status, lines.json()), (200, done(3)));
     let got = node.get(&fleet, "kv/sessions/values/large").await;
     assert!(got.body == bytes(25 << 20));
+    let ask = json!({"keys": ["k0", "large", "k1"], "type": "base64"});
+    let got = node.post(&fleet, "kv/sessions/bulk/get", ask).await.json();
+    assert!(got["values"]["large"] == large["value"] && got["values"]["k1"] == base64(b"v"));
 
     let wrong = put(format!("[{},{{\"key\":\"x\"}}]", entry(2))).await;
     assert_eq!(wrong.refusal(), refused(400, "invalid_entry"));
-    assert_eq!(wrong.json()["written"], 0);
+    assert_eq!(wrong.json()["successful_key_count"], 0);
     let cut = put(format!("[{}", entry(3))).await;
     assert_eq!(cut.refusal(), refused(400, "invalid_json"));
 
@@ -538,7 +601,7 @@ async fn a_bulk_write_says_how_far_it_came() {
         half.refusal(),
         (400, "invalid_key".into(), "unknown".into())
     );
-    assert_eq!(half.json()["written"], 1_000);
+    assert_eq!(half.json()["successful_key_count"], 1_000);
 
     let many: Vec<_> = (0..10_001).map(entry).collect();
     let many = put(format!("[{}]", many.join(","))).await;
@@ -559,7 +622,7 @@ async fn a_bulk_write_and_the_stop_of_its_node() {
     let (send, receive) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(1);
     let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(receive));
     let request = node
-        .request(&fleet, Method::POST, "kv/sessions/put")
+        .request(&fleet, Method::PUT, "kv/sessions/bulk")
         .body(body);
     let answer = tokio::spawn(async move {
         let reply = request.send().await.ok()?;
@@ -583,7 +646,7 @@ async fn a_bulk_write_and_the_stop_of_its_node() {
     // Without an answer nothing is known, which is the same as `unknown`.
     if let Some((status, body)) = answer {
         match status {
-            200 => assert_eq!(body, json!({"written": 10_000})),
+            200 => assert_eq!(body, done(10_000)),
             _ => assert_ne!(body["state"], "failed", "{body}"),
         }
     }
@@ -594,12 +657,12 @@ async fn a_bulk_write_and_the_stop_of_its_node() {
     let again = node
         .ask(
             &fleet,
-            Method::POST,
-            "kv/sessions/put",
+            Method::PUT,
+            "kv/sessions/bulk",
             format!("[{}]", list.join(",")),
         )
         .await;
-    assert_eq!(again.json(), json!({"written": 10_000}));
+    assert_eq!(again.json(), done(10_000));
     let info = node.get(&fleet, "kv/sessions").await.json();
     assert_eq!(
         (&info["keys"], &info["bytes"]),
@@ -634,26 +697,30 @@ async fn a_queue_without_a_consumer_is_worked_off_from_outside() {
     let sent = node
         .post(
             &fleet,
-            "queue/jobs/send",
+            "queue/jobs/messages/batch",
             json!({"messages": [
-                {"body": "text", "contentType": "text"},
-                {"body": "AP8=", "contentType": "bytes"},
-                {"body": 1, "delaySeconds": 3_600},
+                {"body": "text", "content_type": "text"},
+                {"body": "AP8=", "content_type": "bytes"},
+                {"body": 1, "delay_seconds": 3_600},
             ]}),
         )
         .await;
-    assert_eq!((sent.status, &sent.json()["sent"]), (200, &json!(3)));
+    let sent = sent.json()["metadata"]["metrics"].clone();
+    assert_eq!(sent["backlog_count"], 4, "{sent}");
+    assert_eq!(node.backlog(&fleet, "jobs").await, 4);
     let info = node.get(&fleet, "queue/jobs").await.json();
-    assert_eq!(
-        (&info["backlogCount"], &info["paused"]),
-        (&json!(4), &json!(false))
-    );
-    let peek = node.get(&fleet, "queue/jobs/peek?limit=1").await.json();
+    let queue =
+        |paused: bool| json!({"queue_name": "jobs", "settings": {"delivery_paused": paused}});
+    assert_eq!(info, queue(false));
+    let peek = node
+        .post(&fleet, "queue/jobs/messages/peek", json!({"batch_size": 1}))
+        .await
+        .json();
     assert_eq!(peek["messages"].as_array().unwrap().len(), 1);
 
     let pull = |ask: Value| {
         let request = node
-            .request(&fleet, Method::POST, "queue/jobs/pull")
+            .request(&fleet, Method::POST, "queue/jobs/messages/pull")
             .body(ask.to_string());
         async {
             reply(request).await.json()["messages"]
@@ -662,57 +729,57 @@ async fn a_queue_without_a_consumer_is_worked_off_from_outside() {
                 .clone()
         }
     };
-    assert_eq!(
-        node.post(&fleet, "queue/jobs/pause", json!(null))
-            .await
-            .json()["paused"],
-        true
-    );
+    assert_eq!(node.pause(&fleet, "jobs", true).await, queue(true));
     assert!(pull(json!({})).await.is_empty());
-    assert_eq!(
-        node.post(&fleet, "queue/jobs/resume", json!(null))
-            .await
-            .json()["paused"],
-        false
-    );
+    assert_eq!(node.pause(&fleet, "jobs", false).await, queue(false));
 
-    let first = pull(json!({"visibilityTimeoutMs": 1_500})).await;
+    let first = pull(json!({"visibility_timeout_ms": 1_500})).await;
     let bodies: Vec<_> = first
         .iter()
-        .map(|m| (m["bodyBase64"].clone(), m["contentType"].clone()))
+        .map(|m| (m["body"].clone(), m["metadata"]["CF-Content-Type"].clone()))
         .collect();
     let expected = [
-        (&br#"{"from":"app"}"#[..], "json"),
-        (b"text", "text"),
-        (&[0, 255], "bytes"),
+        (base64(br#"{"from":"app"}"#), "json"),
+        ("text".to_owned(), "text"),
+        (base64(&[0, 255]), "bytes"),
     ];
     assert_eq!(
         bodies,
-        expected.map(|(body, kind)| (json!(base64(body)), json!(kind)))
+        expected.map(|(body, kind)| (json!(body), json!(kind)))
     );
     assert!(first.iter().all(|message| message["attempts"] == 1));
     // They belong to the first caller now.
     assert!(pull(json!({})).await.is_empty());
 
-    let lease = |message: &Value| message["leaseId"].clone();
+    let lease = |message: &Value| message["lease_id"].clone();
     let ack = json!({
-        "acks": [lease(&first[0])],
-        "retries": [{"leaseId": lease(&first[1]), "delaySeconds": 0}],
+        "acks": [{"lease_id": lease(&first[0])}],
+        "retries": [{"lease_id": lease(&first[1]), "delay_seconds": 0}],
     });
     let settled = node
-        .post(&fleet, "queue/jobs/ack", ack.clone())
+        .post(&fleet, "queue/jobs/messages/ack", ack.clone())
         .await
         .json();
     assert_eq!(
-        (&settled["acked"], &settled["retried"]),
-        (&json!(1), &json!(1))
+        settled,
+        json!({"ackCount": 1, "retryCount": 1, "warnings": {}})
     );
-    let again = node.post(&fleet, "queue/jobs/ack", ack).await.json();
-    assert_eq!((&again["acked"], &again["retried"]), (&json!(0), &json!(0)));
+    let again = node
+        .post(&fleet, "queue/jobs/messages/ack", ack)
+        .await
+        .json();
+    assert_eq!(
+        (&again["ackCount"], &again["retryCount"]),
+        (&json!(0), &json!(0))
+    );
+    let warnings = again["warnings"].as_object().unwrap();
+    assert!(first[..2]
+        .iter()
+        .all(|m| warnings.contains_key(m["lease_id"].as_str().unwrap())));
 
     // One was given back, and the lease of the other one runs out.
     tokio::time::sleep(Duration::from_millis(1_600)).await;
-    let second = pull(json!({"batchSize": 100})).await;
+    let second = pull(json!({"batch_size": 100})).await;
     let ids = |messages: &[Value]| {
         messages
             .iter()
@@ -725,18 +792,27 @@ async fn a_queue_without_a_consumer_is_worked_off_from_outside() {
         "{second:?}"
     );
     // The old lease says nothing about a message that somebody else has.
-    let late = json!({"acks": [lease(&first[2])]});
+    let late = json!({"acks": [{"lease_id": lease(&first[2])}]});
     assert_eq!(
-        node.post(&fleet, "queue/jobs/ack", late).await.json()["acked"],
+        node.post(&fleet, "queue/jobs/messages/ack", late)
+            .await
+            .json()["ackCount"],
         0
     );
-    let done = json!({"acks": second.iter().map(lease).collect::<Vec<_>>()});
+    let done =
+        json!({"acks": second.iter().map(|m| json!({"lease_id": lease(m)})).collect::<Vec<_>>()});
     assert_eq!(
-        node.post(&fleet, "queue/jobs/ack", done).await.json()["acked"],
+        node.post(&fleet, "queue/jobs/messages/ack", done)
+            .await
+            .json()["ackCount"],
         2
     );
     let purged = node
-        .post(&fleet, "queue/jobs/purge", json!(null))
+        .post(
+            &fleet,
+            "queue/jobs/purge",
+            json!({"delete_messages_permanently": true}),
+        )
         .await
         .json();
     assert_eq!(
@@ -749,9 +825,9 @@ async fn a_queue_without_a_consumer_is_worked_off_from_outside() {
 async fn a_queue_with_a_consumer_is_looked_at_and_moved() {
     let fleet = Fleet::deployed().await;
     let node = fleet.node("node").await;
-    for action in ["pull", "send"] {
+    for action in ["pull", "batch"] {
         let answer = node
-            .post(&fleet, &format!("queue/mail/{action}"), json!({}))
+            .post(&fleet, &format!("queue/mail/messages/{action}"), json!({}))
             .await;
         let expected = match action {
             "pull" => refused(409, "has_consumer"),
@@ -763,7 +839,7 @@ async fn a_queue_with_a_consumer_is_looked_at_and_moved() {
     assert_eq!(
         node.post(
             &fleet,
-            "queue/mail/send",
+            "queue/mail/messages/batch",
             json!({"messages": [{"body": 1}]})
         )
         .await
@@ -771,29 +847,23 @@ async fn a_queue_with_a_consumer_is_looked_at_and_moved() {
         200
     );
     let lost = async {
-        while node.get(&fleet, "queue/lost").await.json()["backlogCount"] != 1 {
+        while node.backlog(&fleet, "lost").await != 1 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
     let lost = tokio::time::timeout(Duration::from_secs(30), lost).await;
     lost.expect("no dead letter");
-    assert_eq!(
-        node.post(&fleet, "queue/mail/pause", json!(null))
-            .await
-            .status,
-        200
-    );
+    node.pause(&fleet, "mail", true).await;
     let moved = node
         .post(&fleet, "queue/lost/redrive?limit=5", json!(null))
         .await
         .json();
     assert_eq!(moved["redriven"], 1);
+    assert_eq!(node.backlog(&fleet, "mail").await, 1);
     let info = node.get(&fleet, "queue/mail").await.json();
-    assert_eq!(
-        (&info["backlogCount"], &info["paused"]),
-        (&json!(1), &json!(true))
-    );
-    let peek = node.get(&fleet, "queue/mail/peek?limit=101").await;
+    assert_eq!(info["settings"]["delivery_paused"], true);
+    let peek = json!({"batch_size": 101});
+    let peek = node.post(&fleet, "queue/mail/messages/peek", peek).await;
     assert_eq!(peek.refusal(), refused(400, "invalid_number"));
 }
 
@@ -805,7 +875,10 @@ async fn an_object_is_the_same_from_outside_and_in_the_application() {
     let put = node
         .request(&fleet, Method::PUT, path)
         .header("content-type", "text/plain")
-        .header("celld-r2-options", r#"{"custom":{"Owner":"\u044f"}}"#)
+        .header(
+            "celld-r2-options",
+            r#"{"custom_metadata":{"Owner":"\u044f"}}"#,
+        )
         .body("hello, world");
     let put = reply(put).await;
     let record = put.json();
@@ -813,6 +886,10 @@ async fn an_object_is_the_same_from_outside_and_in_the_application() {
         (put.status, &record["key"], &record["size"]),
         (200, &json!("я/a b"), &json!(12))
     );
+    // In a header the etag has quotes, and in the record it has none.
+    let etag = &format!("\"{}\"", record["etag"].as_str().unwrap());
+    let date = chrono::DateTime::parse_from_rfc3339(record["uploaded"].as_str().unwrap());
+    assert!(date.is_ok() && record["uploaded"] == record["last_modified"]);
     let seen = node.app(&fleet, "/r2/я/a b").await.json();
     assert_eq!(
         seen,
@@ -836,13 +913,12 @@ async fn an_object_is_the_same_from_outside_and_in_the_application() {
         );
         let described: Value = serde_json::from_str(got.header("celld-r2-object")).unwrap();
         assert_eq!(
-            (&described["custom"], &described["etag"]),
-            (&record["custom"], &record["etag"])
+            (&described["custom_metadata"], &described["etag"]),
+            (&record["custom_metadata"], &record["etag"])
         );
-        assert_eq!(got.header("etag"), record["etag"].as_str().unwrap());
+        assert_eq!(got.header("etag"), etag);
         assert!(httpdate::parse_http_date(got.header("last-modified")).is_ok());
     }
-    let etag = record["etag"].as_str().unwrap();
     for (name, value, status, body) in [
         ("range", "bytes=7-", 206, &b"world"[..]),
         ("range", "bytes=0-4", 206, b"hello"),
@@ -889,7 +965,7 @@ async fn an_object_is_the_same_from_outside_and_in_the_application() {
         .body("third")
         .header(
             "celld-r2-options",
-            r#"{"verify":{"md5":"00000000000000000000000000000000"}}"#,
+            r#"{"checksums":{"md5":"00000000000000000000000000000000"}}"#,
         );
     assert_eq!(
         reply(sum).await.refusal(),
@@ -903,11 +979,11 @@ async fn an_object_is_the_same_from_outside_and_in_the_application() {
     }
     // The order is the one of the encoded keys, as in the binding.
     let page = node
-        .get(&fleet, "r2/files/objects?delimiter=/&limit=2")
+        .get(&fleet, "r2/files/objects?delimiter=/&per_page=2")
         .await
         .json();
     assert_eq!(
-        (&page["prefixes"], &page["truncated"]),
+        (&page["delimited"], &page["is_truncated"]),
         (&json!(["я/", "a/"]), &json!(true)),
         "{page}"
     );
@@ -974,7 +1050,7 @@ async fn a_large_object_goes_through_as_a_stream() {
     assert_eq!(ops(&fleet), ["GET"]);
 
     // A client that goes on with its download gets the rest of the same object only.
-    let etag = put.json()["etag"].as_str().unwrap().to_owned();
+    let etag = format!("\"{}\"", put.json()["etag"].as_str().unwrap());
     let go_on = |etag: &str| {
         let request = node.request(&fleet, Method::GET, path);
         reply(
@@ -1063,13 +1139,13 @@ async fn an_upload_in_parts_goes_over_two_nodes() {
     let path = "r2/files/uploads/parts";
     let begun = one
         .request(&fleet, Method::POST, path)
-        .header("celld-r2-options", r#"{"custom":{"a":"b"}}"#);
+        .header("celld-r2-options", r#"{"custom_metadata":{"a":"b"}}"#);
     let begun = reply(begun).await.json();
     let id = begun["uploadId"].as_str().unwrap();
     let body = bytes(11 << 20);
     let mut parts = Vec::new();
     for (node, number, part) in [(&two, 2, &body[6 << 20..]), (&one, 1, &body[..6 << 20])] {
-        let path = format!("{path}?upload_id={id}&part={number}");
+        let path = format!("{path}?uploadId={id}&partNumber={number}");
         let sent = node.ask(&fleet, Method::PUT, &path, part.to_vec()).await;
         assert_eq!(
             (sent.status, &sent.json()["partNumber"]),
@@ -1081,23 +1157,23 @@ async fn an_upload_in_parts_goes_over_two_nodes() {
         .ask(
             &fleet,
             Method::PUT,
-            &format!("{path}?upload_id={id}&part=3"),
+            &format!("{path}?uploadId={id}&partNumber=3"),
             bytes(9 << 20),
         )
         .await;
     assert_eq!(large.refusal(), refused(413, "part_too_large"));
-    let unknown = format!("{path}?upload_id={id}x&part=3");
+    let unknown = format!("{path}?uploadId={id}x&partNumber=3");
     let unknown = one.ask(&fleet, Method::PUT, &unknown, "x").await;
     assert_eq!(unknown.refusal(), refused(404, "no_such_upload"));
     let gap = two
-        .post(&fleet, &format!("{path}?upload_id={id}"), json!([parts[0]]))
+        .post(&fleet, &format!("{path}?uploadId={id}"), json!([parts[0]]))
         .await;
     assert_eq!(gap.refusal(), refused(400, "invalid_parts"));
 
     // The second time the upload is gone, and the object says that it is the one of it.
     for node in [&two, &one] {
         let done = node
-            .post(&fleet, &format!("{path}?upload_id={id}"), json!(parts))
+            .post(&fleet, &format!("{path}?uploadId={id}"), json!(parts))
             .await;
         let record = done.json();
         assert_eq!(
@@ -1105,12 +1181,12 @@ async fn an_upload_in_parts_goes_over_two_nodes() {
             (200, &json!(11 << 20)),
             "{record}"
         );
-        assert_eq!(record["custom"], json!({"a": "b"}));
+        assert_eq!(record["custom_metadata"], json!({"a": "b"}));
     }
     assert!(one.get(&fleet, "r2/files/objects/parts").await.body == body);
 
     let begun = one.post(&fleet, path, json!(null)).await.json();
-    let path = format!("{path}?upload_id={}", begun["uploadId"].as_str().unwrap());
+    let path = format!("{path}?uploadId={}", begun["uploadId"].as_str().unwrap());
     for _ in 0..2 {
         assert_eq!(two.ask(&fleet, Method::DELETE, &path, "").await.status, 200);
     }
@@ -1118,7 +1194,7 @@ async fn an_upload_in_parts_goes_over_two_nodes() {
 
     let promised = [
         ("if-match", "\"1\""),
-        ("celld-r2-options", r#"{"verify":{"md5":"0"}}"#),
+        ("celld-r2-options", r#"{"checksums":{"md5":"0"}}"#),
     ];
     for (name, value) in promised {
         let begun = one
@@ -1167,4 +1243,740 @@ async fn a_large_body_waits_for_room_and_one_that_hangs_gives_it_back() {
     assert_eq!(hung.json::<Value>().await.unwrap()["code"], "body_stalled");
     drop(send);
     assert_eq!(put().await.status, 200);
+}
+
+/// Names that a path, a header, XML, or the store treats as something else.
+const NAMES: [&str; 22] = [
+    "plain/a b.txt",
+    "отчёт.txt",
+    "папка/ключ пробел.txt",
+    "100%.txt",
+    "a%20b",
+    "a~b",
+    "a%7Eb",
+    "a#b",
+    "a?b",
+    "a[1]",
+    "a+b&c=<d>\"e'",
+    "a&amp;b",
+    "a//b",
+    "/top",
+    "x/",
+    "-k",
+    "back\\slash",
+    "dots/.../.x",
+    "dots/../up",
+    "./here",
+    "dots/.",
+    "日本/🙂",
+];
+
+fn encoded(text: &str) -> String {
+    let all = percent_encoding::NON_ALPHANUMERIC;
+    percent_encoding::utf8_percent_encode(text, all).to_string()
+}
+
+/// The application and the requests from outside, to one of the two stores.
+struct Ways<'a> {
+    fleet: &'a Fleet,
+    node: &'a Node,
+    /// `kv` or `r2`.
+    on: &'static str,
+}
+
+impl Ways<'_> {
+    async fn app(&self, mut ask: Value) -> Value {
+        ask["on"] = self.on.into();
+        let url = format!("{}/do", self.node.public);
+        let request = self.fleet.http.post(url).body(ask.to_string());
+        let reply = reply(request).await;
+        assert_eq!(reply.status, 200, "{ask}");
+        match ask["op"].as_str() {
+            Some("put" | "delete") if reply.body == b"ok" => Value::Null,
+            _ => reply.json(),
+        }
+    }
+
+    fn path(&self, key: &str) -> String {
+        let key = encoded(key);
+        match self.on {
+            "kv" => format!("kv/sessions/values/{key}"),
+            _ => format!("r2/files/objects/{key}"),
+        }
+    }
+
+    async fn put(&self, outside: bool, key: &str, value: &str) {
+        if !outside {
+            let put = json!({"op": "put", "key": key, "value": value});
+            assert_eq!(self.app(put).await, Value::Null, "{key}");
+            return;
+        }
+        let path = self.path(key);
+        let put = self
+            .node
+            .ask(self.fleet, Method::PUT, &path, value.to_owned());
+        assert_eq!(put.await.status, 200, "{key}");
+    }
+
+    async fn get(&self, outside: bool, key: &str) -> Option<String> {
+        if !outside {
+            let value = self.app(json!({"op": "get", "key": key})).await;
+            return value.as_str().map(str::to_owned);
+        }
+        let got = self.node.get(self.fleet, &self.path(key)).await;
+        match got.status {
+            200 => Some(String::from_utf8(got.body).unwrap()),
+            status => {
+                assert_eq!(status, 404, "{key}");
+                None
+            }
+        }
+    }
+
+    async fn delete(&self, outside: bool, key: &str) {
+        if !outside {
+            self.app(json!({"op": "delete", "key": key})).await;
+            return;
+        }
+        let path = self.path(key);
+        let gone = self.node.ask(self.fleet, Method::DELETE, &path, "").await;
+        assert_eq!(gone.status, 200, "{key}");
+    }
+
+    /// Every name of the list, sorted, with so many to a page. One that comes twice is
+    /// there twice.
+    async fn list(&self, outside: bool, prefix: &str, limit: usize) -> Vec<String> {
+        let (mut names, mut cursor) = (Vec::new(), None::<String>);
+        for _ in 0..60 {
+            let page = if outside {
+                let path = match self.on {
+                    "kv" => "kv/sessions/keys",
+                    _ => "r2/files/objects",
+                };
+                let next = encoded(cursor.as_deref().unwrap_or_default());
+                let size = if self.on == "kv" { "limit" } else { "per_page" };
+                let path = format!(
+                    "{path}?{size}={limit}&prefix={}&cursor={next}",
+                    encoded(prefix)
+                );
+                let page = self.node.get(self.fleet, &path).await.json();
+                let (found, name) = match self.on {
+                    "kv" => (&page["keys"], "name"),
+                    _ => (&page["objects"], "key"),
+                };
+                let found = found.as_array().unwrap_or_else(|| panic!("{path}: {page}"));
+                let keys = found.iter().map(|entry| entry[name].clone());
+                json!({"keys": keys.collect::<Vec<_>>(), "cursor": page["cursor"]})
+            } else {
+                let options = json!({"prefix": prefix, "limit": limit, "cursor": cursor});
+                self.app(json!({"op": "list", "options": options})).await
+            };
+            let found = page["keys"].as_array().unwrap().iter();
+            names.extend(found.map(|name| name.as_str().unwrap().to_owned()));
+            cursor = page["cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                names.sort();
+                return names;
+            }
+        }
+        panic!("the pages of {prefix:?} do not end: {names:?}");
+    }
+}
+
+/// What one way writes under any name, the other one reads, lists and deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn any_name_is_the_same_from_outside_and_in_the_application() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let longest = |on: &str| "я".repeat(if on == "kv" { 256 } else { 512 });
+    for on in ["kv", "r2"] {
+        let ways = Ways {
+            fleet: &fleet,
+            node: &node,
+            on,
+        };
+        let longest = longest(on);
+        let gone_of = |count: usize| match on {
+            "kv" => done(count),
+            _ => json!({"deleted": count}),
+        };
+        // The object store of the test keeps names in memory, so a long one fits there.
+        let names = NAMES.into_iter().chain([longest.as_str()]);
+        let mut names: Vec<&str> = names.collect();
+        names.sort_unstable();
+        for writer in [false, true] {
+            for name in &names {
+                ways.put(writer, name, &format!("{writer} {name}")).await;
+            }
+            for reader in [false, true] {
+                for name in &names {
+                    let expected = Some(format!("{writer} {name}"));
+                    assert_eq!(ways.get(reader, name).await, expected, "{on} {name:?}");
+                }
+                assert_eq!(ways.list(reader, "", 2).await, names, "{on} {reader}");
+                for prefix in ["отч", "папка/", "a%", "a~", "a", "x/", "/", "日", "-", "a&"]
+                {
+                    let expected = names.iter().filter(|name| name.starts_with(prefix));
+                    let expected: Vec<_> = expected.copied().collect();
+                    let found = ways.list(reader, prefix, 100).await;
+                    assert_eq!(found, expected, "{on} {reader} {prefix:?}");
+                }
+            }
+            for (at, name) in names.iter().enumerate() {
+                let outside = at % 2 == 0;
+                ways.delete(outside, name).await;
+                assert_eq!(ways.get(!outside, name).await, None, "{on} {name:?}");
+            }
+            assert_eq!(ways.list(true, "", 100).await, [""; 0], "{on}");
+        }
+        // Many at once, and names that are not there.
+        for name in &names {
+            ways.put(false, name, "x").await;
+        }
+        let path = if on == "kv" {
+            "kv/sessions/bulk/delete"
+        } else {
+            "r2/files/delete"
+        };
+        let all: Vec<_> = names.iter().copied().chain(["none"]).collect();
+        let gone = node.post(&fleet, path, json!(all)).await;
+        assert_eq!(gone.json(), gone_of(all.len()), "{on}");
+        assert_eq!(ways.list(false, "", 100).await, [""; 0], "{on}");
+
+        let too_long = format!("{longest}x");
+        for name in ["", &too_long] {
+            let put = node.ask(&fleet, Method::PUT, &ways.path(name), "x").await;
+            assert_eq!(put.refusal(), refused(400, "invalid_key"), "{on}");
+            let gone = node.post(&fleet, path, json!(["a", name])).await;
+            assert_eq!(gone.refusal(), refused(400, "invalid_key"), "{on}");
+            let get = node.get(&fleet, &ways.path(name)).await;
+            assert_eq!(get.refusal(), refused(400, "invalid_key"), "{on}");
+        }
+        for wrong in [json!({"keys": ["a"]}), json!([1]), json!("a")] {
+            let gone = node.post(&fleet, path, wrong).await;
+            assert_eq!(gone.refusal(), refused(400, "invalid_json"), "{on}");
+        }
+        let most = if on == "kv" { 10_000 } else { 1_000 };
+        let gone = node.post(&fleet, path, json!(vec!["k"; most + 1])).await;
+        assert_eq!(gone.refusal(), refused(413, "too_many_keys"), "{on}");
+        let gone = node.post(&fleet, path, json!([])).await;
+        assert_eq!(gone.json(), gone_of(0), "{on}");
+    }
+}
+
+/// The groups of a list are the ones of the names, not of how the store writes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn any_text_can_group_a_list_of_objects() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let ways = Ways {
+        fleet: &fleet,
+        node: &node,
+        on: "r2",
+    };
+    let names = [
+        "a~b",
+        "c#1",
+        "c#2",
+        "d//e",
+        "d//f/g",
+        "p%q",
+        "p%r",
+        "п;я",
+        "папка/ж",
+    ];
+    for name in names {
+        ways.put(false, name, "x").await;
+    }
+    for (delimiter, group) in [
+        ("#", "c#"),
+        ("//", "d//"),
+        ("%", "p%"),
+        (";", "п;"),
+        ("/f/", "d//f/"),
+        ("~", "a~"),
+        ("ка/", "папка/"),
+        // Both are in the encoded form of other names.
+        ("2", "c#2"),
+        ("D", ""),
+    ] {
+        for limit in [1, 100] {
+            let (mut found, mut cursor) = (Vec::new(), String::new());
+            loop {
+                let path = format!(
+                    "r2/files/objects?per_page={limit}&delimiter={}&cursor={}",
+                    encoded(delimiter),
+                    encoded(&cursor)
+                );
+                let page = node.get(&fleet, &path).await.json();
+                let objects = page["objects"].as_array().unwrap().iter();
+                let objects = objects.map(|object| &object["key"]);
+                let all = objects.chain(page["delimited"].as_array().unwrap());
+                found.extend(all.map(|name| name.as_str().unwrap().to_owned()));
+                assert_eq!(page["is_truncated"], page["cursor"].is_string());
+                match page["cursor"].as_str() {
+                    Some(next) => cursor = next.to_owned(),
+                    None => break,
+                }
+                assert!(found.len() < 20, "{delimiter}: {found:?}");
+            }
+            let mut expected: Vec<_> = names.to_vec();
+            expected.retain(|name| !name.contains(delimiter));
+            expected.extend(Some(group).filter(|group| !group.is_empty()));
+            expected.sort_unstable();
+            found.sort();
+            assert_eq!(found, expected, "{delimiter:?}, {limit} to a page");
+        }
+    }
+    let after = format!("r2/files/objects?start_after={}", encoded("d//f/g"));
+    let page = node.get(&fleet, &after).await.json();
+    let keys = page["objects"].as_array().unwrap().iter();
+    let keys: Vec<_> = keys.map(|object| object["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["p%q", "p%r"], "{page}");
+    for limit in ["0", "1001", "x", "-1"] {
+        let path = format!("r2/files/objects?per_page={limit}");
+        let page = node.get(&fleet, &path).await;
+        assert_eq!(page.refusal(), refused(400, "invalid_number"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_record_of_an_object_keeps_every_letter() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let ways = Ways {
+        fleet: &fleet,
+        node: &node,
+        on: "r2",
+    };
+    let custom = json!({"Owner": "Аня 🙂", "note": "a \"b\"\n", "a b": "", "": "x"});
+    let options = json!({"custom_metadata": custom}).to_string();
+    let ascii: String = options
+        .encode_utf16()
+        .map(
+            |unit| match char::from_u32(unit.into()).filter(char::is_ascii) {
+                Some(letter) => letter.to_string(),
+                None => format!("\\u{unit:04x}"),
+            },
+        )
+        .collect();
+    let path = "r2/files/objects/o";
+    let put = |name: &'static str, value: &[u8]| {
+        let request = node.request(&fleet, Method::PUT, path);
+        reply(request.header(name, value).body(""))
+    };
+    let written = put("celld-r2-options", ascii.as_bytes()).await;
+    assert_eq!(
+        (written.status, &written.json()["custom_metadata"]),
+        (200, &custom)
+    );
+    assert_eq!(written.json()["size"], 0);
+    assert_eq!(ways.app(json!({"op": "head", "key": "o"})).await, custom);
+    assert_eq!(ways.get(false, "o").await.as_deref(), Some(""));
+    let got = node.get(&fleet, path).await;
+    assert_eq!((got.status, got.header("content-length")), (200, "0"));
+    let record: Value = serde_json::from_str(got.header("celld-r2-object")).unwrap();
+    assert_eq!(record["custom_metadata"], custom);
+    // The first byte of an empty object is behind its end.
+    let range = node
+        .request(&fleet, Method::GET, path)
+        .header("range", "bytes=0-");
+    assert_eq!(reply(range).await.refusal(), refused(416, "invalid_range"));
+
+    let when = "Fri, 15 Jan 2027 08:00:00 GMT";
+    assert_eq!(put("expires", when.as_bytes()).await.status, 200);
+    let head = reply(node.request(&fleet, Method::HEAD, path)).await;
+    assert_eq!(head.header("expires"), when);
+    for (name, value, code) in [
+        ("expires", "tomorrow", "invalid_header"),
+        ("content-type", "text/я", "invalid_header"),
+        ("celld-r2-options", options.as_str(), "invalid_header"),
+        ("celld-r2-options", "{", "invalid_options"),
+        ("celld-r2-options", "[1]", "invalid_options"),
+        (
+            "celld-r2-options",
+            r#"{"custom_metadata":[1]}"#,
+            "invalid_options",
+        ),
+        (
+            "celld-r2-options",
+            r#"{"custom_metadata":{"a":1}}"#,
+            "invalid_options",
+        ),
+    ] {
+        let wrong = put(name, value.as_bytes()).await;
+        assert_eq!(wrong.refusal(), refused(400, code), "{name}: {value}");
+    }
+    let head = reply(node.request(&fleet, Method::HEAD, path)).await;
+    assert_eq!(head.header("expires"), when);
+
+    // R2 takes 8,192 bytes of names and values. More never goes to the store.
+    let metadata =
+        |size: usize| json!({"custom_metadata": {"n": "x".repeat(size - 1)}}).to_string();
+    let longest = put("celld-r2-options", metadata(8_192).as_bytes()).await;
+    assert_eq!(longest.status, 200);
+    fleet.s3.take_calls();
+    let refusal = refused(400, "metadata_too_large");
+    let over = put("celld-r2-options", metadata(8_193).as_bytes()).await;
+    assert_eq!(over.refusal(), refusal);
+    let upload = node.request(&fleet, Method::POST, "r2/files/uploads/o");
+    let upload = upload.header("celld-r2-options", metadata(8_193));
+    assert_eq!(reply(upload).await.refusal(), refusal);
+    let options = json!({"customMetadata": {"n": "x".repeat(8_192)}});
+    let ask = json!({"op": "put", "key": "o", "value": "", "options": options});
+    let error = ways.app(ask).await;
+    assert!(
+        error["error"].as_str().unwrap().ends_with("(10012)"),
+        "{error}"
+    );
+    let calls = fleet.s3.take_calls();
+    assert!(calls.iter().all(|call| !call.key.starts_with("r2/")));
+}
+
+/// A store that refuses, and one whose answer gets lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_store_never_looks_like_a_success() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let ways = Ways {
+        fleet: &fleet,
+        node: &node,
+        on: "r2",
+    };
+    ways.put(true, "old", "old").await;
+    let failing = |state: &str| (502, "store_failed".to_owned(), state.to_owned());
+    let of_r2 = |call: &s3::Call| call.key.starts_with("r2/") || call.op == "DELETE";
+
+    fleet.s3.misbehave(move |call| match of_r2(call) {
+        true => s3::Fault::Refuse,
+        false => s3::Fault::None,
+    });
+    let path = |key: &str| format!("r2/files/objects/{key}");
+    let (old, new, big) = (path("old"), path("new"), path("large"));
+    let (get, page, put, large, gone) = tokio::join!(
+        node.get(&fleet, &old),
+        node.get(&fleet, "r2/files/objects"),
+        node.ask(&fleet, Method::PUT, &new, "x"),
+        node.ask(&fleet, Method::PUT, &big, bytes(9 << 20)),
+        node.post(&fleet, "r2/files/delete", json!(["old"])),
+    );
+    assert_eq!(get.refusal(), failing("not_run"));
+    assert_eq!(page.refusal(), failing("not_run"));
+    assert_eq!(put.refusal(), failing("unknown"));
+    assert_ne!(large.refusal().2, "not_run");
+    assert_eq!(
+        (large.status, large.refusal().1),
+        (502, "store_failed".into())
+    );
+    assert_eq!(gone.refusal(), failing("unknown"));
+    fleet.s3.behave();
+    assert_eq!(ways.list(true, "", 100).await, ["old"]);
+    assert_eq!(fleet.s3.open_uploads(), 0);
+
+    // The write happened and its answer got lost. A write with a condition cannot be
+    // repeated inside: the second try would find the first one, and say 412.
+    fleet.s3.misbehave(
+        |call| match call.key.starts_with("r2/") && call.op == "CAS" {
+            true => s3::Fault::Lose,
+            false => s3::Fault::None,
+        },
+    );
+    let once = node.request(&fleet, Method::PUT, &path("once"));
+    let once = reply(once.header("if-none-match", "*").body("x")).await;
+    assert_eq!(once.refusal(), failing("unknown"));
+    fleet.s3.behave();
+    assert_eq!(ways.get(true, "once").await.as_deref(), Some("x"));
+
+    // An ordinary one is sent again by the node itself.
+    let lost = std::sync::atomic::AtomicBool::new(false);
+    fleet.s3.misbehave(move |call| {
+        let first =
+            call.key.starts_with("r2/") && !lost.swap(true, std::sync::atomic::Ordering::Relaxed);
+        match first {
+            true => s3::Fault::Lose,
+            false => s3::Fault::None,
+        }
+    });
+    ways.put(true, "again", "y").await;
+    fleet.s3.behave();
+    assert_eq!(ways.get(false, "again").await.as_deref(), Some("y"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bulk_request_of_kv_takes_only_what_it_understands() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let put = |body: &str| {
+        let body = body.to_owned();
+        async {
+            node.ask(&fleet, Method::PUT, "kv/sessions/bulk", body)
+                .await
+        }
+    };
+    for (body, code) in [
+        (r#"{"a":"1"}"#, "invalid_entry"),
+        ("[1]", "invalid_entry"),
+        (r#"[{"key":"a","value":1}]"#, "invalid_entry"),
+        (
+            r#"[{"key":"a","value":"?","base64":true}]"#,
+            "invalid_entry",
+        ),
+        (
+            r#"[{"key":"a","value":"1","expiration_ttl":59}]"#,
+            "invalid_expiration",
+        ),
+        (r#"[{"key":"a","value":"1"}] x"#, "invalid_json"),
+        (r#"[{"key":"a","value":"1"},]"#, "invalid_json"),
+        (
+            r#"[{"key":"a","value":"1"}{"key":"b","value":"1"}]"#,
+            "invalid_json",
+        ),
+        ("not json", "invalid_entry"),
+    ] {
+        let wrong = put(body).await;
+        assert_eq!(
+            (wrong.status, wrong.json()["successful_key_count"].clone()),
+            (400, json!(0)),
+            "{body}"
+        );
+        let code_is = wrong.refusal();
+        assert!(
+            ["invalid_entry", "invalid_json", code].contains(&code_is.1.as_str()),
+            "{body}: {code_is:?}"
+        );
+        assert_eq!(code_is.2, "not_run", "{body}");
+    }
+    assert_eq!(put("").await.refusal(), refused(400, "invalid_json"));
+    for empty in ["[]", " [ ] "] {
+        assert_eq!(put(empty).await.json(), done(0), "{empty:?}");
+    }
+    assert_eq!(node.get(&fleet, "kv/sessions").await.json()["keys"], 0);
+
+    // The last one of two entries with the same key counts, also in one transaction.
+    let twice = r#"[{"key":"a \"q\"","value":"1"},{"key":"a \"q\"","value":"AP8=","base64":true,
+        "expiration_ttl":3600,"metadata":null},{"key":"","value":""}]"#;
+    let twice = twice.replace(r#",{"key":"","value":""}"#, "");
+    assert_eq!(put(&twice).await.json(), done(2));
+    let got = node
+        .get(
+            &fleet,
+            &format!("kv/sessions/values/{}", encoded("a \"q\"")),
+        )
+        .await;
+    assert_eq!(
+        (got.body.as_slice(), got.header("celld-metadata")),
+        (&[0, 255][..], "")
+    );
+    assert!(!got.header("expiration").is_empty());
+
+    for (body, code) in [
+        (json!({"key": ["a"]}), "invalid_json"),
+        (json!({"keys": [1]}), "invalid_json"),
+        (json!({"keys": []}), "too_many_keys"),
+        (json!({"keys": vec!["a"; 101]}), "too_many_keys"),
+        (json!({"keys": ["a", ""]}), "invalid_key"),
+        (json!({"keys": ["a"], "type": "json"}), "invalid_type"),
+    ] {
+        let get = node
+            .post(&fleet, "kv/sessions/bulk/get", body.clone())
+            .await;
+        assert_eq!(get.refusal(), refused(400, code), "{body}");
+    }
+
+    // Two files at a time: nothing of either is lost.
+    let file = |name: &str| {
+        let entries = (0..3_000).map(|n| json!({"key": format!("{name}{n}"), "value": name}));
+        json!(entries.collect::<Vec<_>>()).to_string()
+    };
+    let (one, two) = (file("one"), file("two"));
+    let (one, two) = tokio::join!(put(&one), put(&two));
+    assert_eq!((one.json(), two.json()), (done(3_000), done(3_000)));
+    assert_eq!(node.get(&fleet, "kv/sessions").await.json()["keys"], 6_001);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queue_gives_each_message_once_and_as_it_was() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let nothing = json!({
+        "backlog_count": 0, "backlog_bytes": 0, "oldest_message_timestamp_ms": 0,
+    });
+    assert_eq!(node.get(&fleet, "queue/jobs/metrics").await.json(), nothing);
+    let peek = node.post(&fleet, "queue/jobs/messages/peek", json!({}));
+    assert_eq!(peek.await.json(), json!({"messages": []}));
+    let redriven = node
+        .post(&fleet, "queue/jobs/redrive", json!(null))
+        .await
+        .json();
+    assert_eq!(redriven["redriven"], 0);
+
+    for (action, body, code) in [
+        (
+            "messages/batch",
+            json!({"messages": [{"body": "?", "content_type": "bytes"}]}),
+            "invalid_message",
+        ),
+        (
+            "messages/batch",
+            json!({"messages": [{"body": "x", "content_type": "v8"}]}),
+            "invalid_message",
+        ),
+        (
+            "messages/batch",
+            json!({"messages": [{"content_type": "json"}]}),
+            "invalid_json",
+        ),
+        (
+            "messages/batch",
+            json!({"messages": [{"body": 1, "delay_seconds": -1}]}),
+            "invalid_json",
+        ),
+        (
+            "messages/batch",
+            json!({"messages": vec![json!({"body": 1}); 101]}),
+            "invalid_batch",
+        ),
+        ("messages/pull", json!({"batch_size": 0}), "invalid_number"),
+        (
+            "messages/pull",
+            json!({"batch_size": 101}),
+            "invalid_number",
+        ),
+        ("messages/pull", json!({"batch_size": "5"}), "invalid_json"),
+        ("messages/pull", json!({"limit": 5}), "invalid_json"),
+        (
+            "messages/ack",
+            json!({"acks": [{"lease_id": "x"}]}),
+            "invalid_lease",
+        ),
+        ("messages/ack", json!({"acks": ["x.1"]}), "invalid_json"),
+        ("messages", json!(null), "invalid_json"),
+        ("purge", json!({}), "not_confirmed"),
+    ] {
+        let wrong = node
+            .post(&fleet, &format!("queue/jobs/{action}"), body.clone())
+            .await;
+        assert_eq!(wrong.refusal(), refused(400, code), "{action} {body}");
+    }
+    assert_eq!(node.get(&fleet, "queue/jobs/metrics").await.json(), nothing);
+    let wrong = json!({"settings": {"delivery_delay": 5}}).to_string();
+    let wrong = node.ask(&fleet, Method::PATCH, "queue/jobs", wrong).await;
+    assert_eq!(wrong.refusal(), refused(400, "invalid_json"));
+
+    let sent = r#"{"messages":[{"body":9007199254740993},{"body":-9223372036854775808},
+        {"body":null},{"body":"","content_type":"text"},{"body":"","content_type":"bytes"},
+        {"body":"🙂\u0000","content_type":"text"},{"body":{"z":1.0,"a":[]}}]}"#;
+    let sent = node
+        .ask(&fleet, Method::POST, "queue/jobs/messages/batch", sent)
+        .await;
+    assert_eq!(sent.json()["metadata"]["metrics"]["backlog_count"], 7);
+    let expected = [
+        "9007199254740993",
+        "-9223372036854775808",
+        "null",
+        "",
+        "",
+        "🙂\0",
+        r#"{"z":1.0,"a":[]}"#,
+    ];
+    // Text goes as it is, and any other body as base64.
+    let mut expected = expected.map(|body| json!(base64(body.as_bytes())));
+    expected[5] = json!("🙂\0");
+    let bodies = |reply: Reply| {
+        let messages = reply.json()["messages"].as_array().unwrap().clone();
+        messages
+            .iter()
+            .map(|m| m["body"].clone())
+            .collect::<Vec<_>>()
+    };
+    let peek = node.post(&fleet, "queue/jobs/messages/peek", json!({}));
+    assert_eq!(bodies(peek.await), expected);
+    let pulled = node
+        .post(
+            &fleet,
+            "queue/jobs/messages/pull",
+            json!({"batch_size": 100}),
+        )
+        .await;
+    assert_eq!(bodies(pulled), expected);
+    let purged = node
+        .post(
+            &fleet,
+            "queue/jobs/purge",
+            json!({"delete_messages_permanently": true}),
+        )
+        .await;
+    assert_eq!(purged.status, 200);
+
+    // Four callers at a time take a hundred messages.
+    let many: Vec<_> = (0..100).map(|n| json!({"body": n})).collect();
+    let sent = node
+        .post(
+            &fleet,
+            "queue/jobs/messages/batch",
+            json!({"messages": many}),
+        )
+        .await;
+    assert_eq!(sent.json()["metadata"]["metrics"]["backlog_count"], 100);
+    let caller = || async {
+        let mut ids = Vec::new();
+        loop {
+            let pull = node
+                .post(&fleet, "queue/jobs/messages/pull", json!({"batch_size": 7}))
+                .await
+                .json();
+            let messages = pull["messages"].as_array().unwrap().clone();
+            if messages.is_empty() {
+                return ids;
+            }
+            ids.extend(messages.iter().map(|message| message["id"].to_string()));
+        }
+    };
+    let (a, b, c, d) = tokio::join!(caller(), caller(), caller(), caller());
+    let mut ids = [a, b, c, d].concat();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 100);
+}
+
+/// What was answered is there after the node is killed, on another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_write_outlives_its_node() {
+    let fleet = Fleet::deployed().await;
+    let mut node = fleet.node("node").await;
+    let entries: Vec<_> = (0..2_000)
+        .map(|n| json!({"key": format!("k{n}"), "value": "v"}))
+        .collect();
+    let put = node
+        .ask(
+            &fleet,
+            Method::PUT,
+            "kv/sessions/bulk",
+            json!(entries).to_string(),
+        )
+        .await;
+    assert_eq!(put.json(), done(2_000));
+    let message = json!({"body": "kept", "content_type": "text"});
+    assert_eq!(
+        node.post(&fleet, "queue/jobs/messages", message)
+            .await
+            .status,
+        200
+    );
+    node.process.kill().await.unwrap();
+
+    let next = fleet.node("next").await;
+    let read = async {
+        loop {
+            let info = next.get(&fleet, "kv/sessions").await;
+            if info.status == 200 {
+                return info.json();
+            }
+            assert_eq!(info.refusal().2, "not_run");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let info = tokio::time::timeout(Duration::from_secs(90), read).await;
+    assert_eq!(info.expect("nobody takes the cell over")["keys"], 2_000);
+    assert_eq!(next.backlog(&fleet, "jobs").await, 1);
 }

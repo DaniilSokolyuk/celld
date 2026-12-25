@@ -79,7 +79,8 @@ pub async fn read(
     )
 }
 
-fn check_key(key: &str) -> Result<(), Error> {
+/// A key that R2 can have. Each write checks it here, and a read before it asks the store.
+pub fn check_key(key: &str) -> Result<(), Error> {
     match key.len() {
         1..=1024 => Ok(()),
         length => Err(Error::Refused(
@@ -115,7 +116,10 @@ pub async fn put(
     let put = r2_store::open_put(bucket.to_owned(), key.to_owned(), &options.to_string());
     let mut put = match put {
         Ok(put) => put,
-        Err(error) => return refused("invalid_options", error),
+        Err(error) => {
+            let invalid = |error| Error::Refused("invalid_options", error);
+            return Err(write_error(error, invalid));
+        }
     };
     let mut body = std::pin::pin!(body);
     let mut broken = None;
@@ -141,19 +145,32 @@ pub async fn put(
                 tracing::warn!(%error, key, "the parts of a failed R2 write could not be removed");
             }
         }
-        return Err(Error::Undone(error));
+        return Err(write_error(error, Error::Undone));
     }
     let done = put.finish().await.map_err(|error| {
         // The words of a checksum that does not match. Nothing is written then.
         match error.starts_with("R2 put: ") {
             true => Error::Refused("checksum_mismatch", error),
-            false => Error::Unsure(error),
+            false => write_error(error, Error::Unsure),
         }
     })?;
     let mut done = json_of(&done)?;
     match done["stored"] == true {
         true => Ok(done["object"].take()),
         false => refused("precondition_failed", "the condition is not met".into()),
+    }
+}
+
+/// The metadata is too long for R2, or already for the store, which can take less: S3
+/// has 2 KB. Neither has written anything.
+fn metadata_too_large(error: &str) -> bool {
+    error.contains("(10012)") || error.contains("MetadataTooLarge")
+}
+
+fn write_error(error: String, other: fn(String) -> Error) -> Error {
+    match metadata_too_large(&error) {
+        true => Error::Refused("metadata_too_large", error),
+        false => other(error),
     }
 }
 
@@ -211,7 +228,7 @@ pub async fn begin_upload(bucket: &str, key: &str, options: Value) -> Result<Str
         .map_err(|error| Error::Refused("invalid_options", error.to_string()))?;
     let opened = r2_ops::open_in_store(bucket, key, options).await;
     // An upload that nobody can name is no object.
-    opened.map_err(Error::Undone)
+    opened.map_err(|error| write_error(error, Error::Undone))
 }
 
 /// Send one part, and answer its etag. The client of the store takes a part only as a
@@ -264,4 +281,20 @@ pub async fn abort_upload(bucket: &str, key: &str, upload: &str) -> Result<(), E
     let key = blob_key(bucket, key);
     let ended = store.abort_upload(uploads.as_ref(), &key, &upload).await;
     ended.map_err(upload_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_that_the_store_does_not_take_is_the_fault_of_the_request() {
+        let s3 = "Client error with status 400 Bad Request: <Error><Code>MetadataTooLarge</Code>";
+        for error in [s3, "put: too large (10012)"] {
+            let error = write_error(error.into(), Error::Unsure);
+            assert!(matches!(error, Error::Refused("metadata_too_large", _)));
+        }
+        let other = write_error("connection reset".into(), Error::Unsure);
+        assert!(matches!(other, Error::Unsure(_)));
+    }
 }

@@ -12,6 +12,8 @@ use super::*;
 const RECORD: HeaderName = HeaderName::from_static("celld-r2-object");
 /// What a write has beside the ordinary headers, as JSON.
 const OPTIONS: &str = "celld-r2-options";
+/// The header of Cloudflare for it.
+const STORAGE_CLASS: HeaderName = HeaderName::from_static("cf-r2-storage-class");
 /// The headers that are part of an object, and their names in its record.
 const HTTP: [(HeaderName, &str); 5] = [
     (CONTENT_TYPE, "contentType"),
@@ -28,13 +30,15 @@ pub(super) async fn handle(bucket: &str, action: &str, request: Request<Upload>)
     let method = request.method().clone();
     if let Some(key) = action.strip_prefix("objects/") {
         let key = decoded(key)?;
+        objects::check_key(&key).map_err(refusal)?;
         return match method.as_str() {
             "GET" => get(bucket, &key, request.headers()).await,
             "HEAD" => head(bucket, &key).await,
             "PUT" => put(bucket, key, request).await,
             "DELETE" => {
-                objects::delete(bucket, &[key]).await.map_err(refusal)?;
-                answer(json!({"deleted": 1}))
+                let keys = [key];
+                objects::delete(bucket, &keys).await.map_err(refusal)?;
+                answer(json!({"key": keys[0]}))
             }
             _ => Err(no_action()),
         };
@@ -142,6 +146,44 @@ fn range(headers: &HeaderMap) -> Option<BlobRange> {
     }
 }
 
+/// The record of an object as Cloudflare names it in its REST API.
+fn described(record: &Value) -> Value {
+    // The etag has quotes in a header only.
+    let plain = |tag: &Value| {
+        let tag = tag.as_str().map(|tag| tag.trim_matches('"'));
+        Value::from(tag)
+    };
+    let date = |ms: &Value| {
+        let time = ms
+            .as_i64()
+            .and_then(chrono::DateTime::from_timestamp_millis);
+        let text = time.map(|time| time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+        Value::from(text)
+    };
+    let mut http = record["http"].clone();
+    if http["cacheExpiry"].is_i64() {
+        http["cacheExpiry"] = date(&http["cacheExpiry"]);
+    }
+    json!({
+        "key": record["key"],
+        "size": record["size"],
+        "etag": plain(&record["etag"]),
+        "version": plain(&record["version"]),
+        "last_modified": date(&record["uploaded"]),
+        "http_metadata": http,
+        "custom_metadata": record["custom"],
+        "checksums": record["checksums"],
+        "storage_class": record["storageClass"],
+    })
+}
+
+/// The answer to a write, where Cloudflare calls the time `uploaded`.
+fn stored(record: &Value) -> Value {
+    let mut body = described(record);
+    body["uploaded"] = body["last_modified"].clone();
+    body
+}
+
 /// The record of an object in headers. A value that no header takes is in the JSON only.
 fn describe(headers: &mut HeaderMap, record: &Value) {
     let mut set = |name: HeaderName, value: &str| {
@@ -168,7 +210,7 @@ fn describe(headers: &mut HeaderMap, record: &Value) {
         set(header::EXPIRES, &date(ms));
     }
     set(header::ACCEPT_RANGES, "bytes");
-    set(RECORD, &objects::ascii(record));
+    set(RECORD, &objects::ascii(&described(record)));
 }
 
 fn empty(status: StatusCode) -> HttpReply {
@@ -277,17 +319,40 @@ async fn get(bucket: &str, key: &str, headers: &HeaderMap) -> Answer {
     Ok(reply)
 }
 
+/// What `celld-r2-options` can have.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct Options {
+    custom_metadata: Option<std::collections::BTreeMap<String, String>>,
+    checksums: Option<std::collections::BTreeMap<String, String>>,
+}
+
 /// The options of a write, in the shape that the binding gives them.
 fn options(headers: &HeaderMap) -> Answer<Value> {
-    let mut options = match text(headers, &HeaderName::from_static(OPTIONS))? {
-        None => json!({}),
-        Some(options) => serde_json::from_str(options)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or_else(|| {
-                Refusal::invalid("invalid_options", format!("{OPTIONS} is no JSON object"))
-            })?,
-    };
+    let given = text(headers, &HeaderName::from_static(OPTIONS))?;
+    let given = given.map(|given| match given.trim_start().starts_with('{') {
+        true => serde_json::from_str::<Options>(given).map_err(|error| error.to_string()),
+        // A list would pass for the fields in their order.
+        false => Err("no JSON object".into()),
+    });
+    let given = given.transpose();
+    let given = given
+        .map_err(|error| Refusal::invalid("invalid_options", format!("{OPTIONS}: {error}")))?
+        .unwrap_or_default();
+    let mut options = json!({});
+    if let Some(custom) = given.custom_metadata {
+        options["custom"] = json!(custom);
+    }
+    if let Some(checksums) = given.checksums {
+        options["verify"] = json!(checksums);
+    }
+    if let Some(class) = text(headers, &STORAGE_CLASS)? {
+        if !["Standard", "InfrequentAccess"].contains(&class) {
+            let error = format!("{STORAGE_CLASS} is Standard or InfrequentAccess, not {class:?}");
+            return Err(Refusal::invalid("invalid_header", error));
+        }
+        options["storageClass"] = class.into();
+    }
     for (name, field) in HTTP {
         if let Some(value) = text(headers, &name)? {
             options["http"][field] = value.into();
@@ -327,16 +392,16 @@ async fn put(bucket: &str, key: String, request: Request<Upload>) -> Answer {
         objects::put(&bucket, &key, &options, length, body).await
     });
     match written.await {
-        Ok(Ok(record)) => answer(record),
+        Ok(Ok(record)) => answer(stored(&record)),
         Ok(Err(error)) => Err(refusal(error)),
         Err(error) => Err(Refusal::unsure(error)),
     }
 }
 
 async fn list(bucket: &str, query: &str) -> Answer {
-    let limit = number::<i64>(query, "limit")?;
+    let limit = number::<i64>(query, "per_page")?;
     if limit.is_some_and(|limit| !(1..=1_000).contains(&limit)) {
-        return Err(Refusal::invalid("invalid_number", "limit is 1 to 1000"));
+        return Err(Refusal::invalid("invalid_number", "per_page is 1 to 1000"));
     }
     let options = json!({
         "prefix": parameter(query, "prefix").unwrap_or_default(),
@@ -347,18 +412,28 @@ async fn list(bucket: &str, query: &str) -> Answer {
         "include": parameter(query, "include").as_deref() == Some("1"),
     });
     let page = objects::list(bucket, &options);
-    answer(page.await.map_err(read_failed)?)
+    let page = page.await.map_err(read_failed)?;
+    let objects = page["objects"].as_array().into_iter().flatten();
+    let mut body = json!({
+        "objects": objects.map(described).collect::<Vec<_>>(),
+        "delimited": page["prefixes"],
+        "is_truncated": page["truncated"],
+    });
+    if page["cursor"].is_string() {
+        body["cursor"] = page["cursor"].clone();
+    }
+    answer(body)
 }
 
-/// An upload in parts. `?upload_id=` names it, and the store has it, so each request can
+/// An upload in parts. `?uploadId=` names it, and the store has it, so each request can
 /// go to another node.
 async fn upload(bucket: &str, key: &str, query: &str, request: Request<Upload>) -> Answer {
     let method = request.method().clone();
-    let Some(id) = parameter(query, "upload_id") else {
+    let Some(id) = parameter(query, "uploadId") else {
         if method != hyper::Method::POST {
             return Err(Refusal::invalid(
                 "no_upload_id",
-                "the request needs upload_id=",
+                "the request needs uploadId=",
             ));
         }
         let id = objects::begin_upload(bucket, key, options(request.headers())?).await;
@@ -366,9 +441,12 @@ async fn upload(bucket: &str, key: &str, query: &str, request: Request<Upload>) 
     };
     match method.as_str() {
         "PUT" => {
-            let number = number::<usize>(query, "part")?.filter(|n| (1..=10_000).contains(n));
+            let number = number::<usize>(query, "partNumber")?.filter(|n| (1..=10_000).contains(n));
             let number = number.ok_or_else(|| {
-                Refusal::invalid("invalid_number", "the request needs part=, 1 to 10000")
+                Refusal::invalid(
+                    "invalid_number",
+                    "the request needs partNumber=, 1 to 10000",
+                )
             })?;
             let part = part(request).await?;
             let sent = objects::put_part(bucket, key, &id, number, part.0).await;
@@ -377,7 +455,7 @@ async fn upload(bucket: &str, key: &str, query: &str, request: Request<Upload>) 
         "POST" => {
             let parts: Value = json_body(request).await?;
             let done = objects::complete_upload(bucket, key, &id, parts).await;
-            answer(done.map_err(refusal)?)
+            answer(stored(&done.map_err(refusal)?))
         }
         "DELETE" => {
             objects::abort_upload(bucket, key, &id)
@@ -460,19 +538,46 @@ mod tests {
             ("content-type", "text/plain"),
             ("expires", "Thu, 01 Jan 1970 00:00:02 GMT"),
             ("if-match", "\"a\""),
+            ("cf-r2-storage-class", "InfrequentAccess"),
             (
                 OPTIONS,
-                r#"{"custom":{"a":"\u044f"},"http":{"cacheControl":"no-store"}}"#,
+                r#"{"custom_metadata":{"a":"\u044f"},"checksums":{"md5":"0"}}"#,
             ),
         ]);
         let expected = json!({
             "custom": {"a": "я"},
-            "http": {"cacheControl": "no-store", "contentType": "text/plain", "cacheExpiry": 2000},
+            "verify": {"md5": "0"},
+            "storageClass": "InfrequentAccess",
+            "http": {"contentType": "text/plain", "cacheExpiry": 2000},
             "onlyIf": {"etagMatches": "\"a\""},
         });
         assert_eq!(written.unwrap(), expected);
-        assert_eq!(options(&[(OPTIONS, "[]")]), Err("invalid_options"));
+        for wrong in ["[]", "[null,null]", "1", r#"{"custom":{}}"#] {
+            assert_eq!(
+                options(&[(OPTIONS, wrong)]),
+                Err("invalid_options"),
+                "{wrong}"
+            );
+        }
+        let class = ("cf-r2-storage-class", "standard");
+        assert_eq!(options(&[class]), Err("invalid_header"));
         assert_eq!(options(&[("expires", "0")]), Err("invalid_header"));
+    }
+
+    #[test]
+    fn a_record_has_the_names_of_cloudflare() {
+        let record = json!({
+            "key": "a", "size": 1, "etag": "\"6f\"", "version": null, "uploaded": 1_798_194_000_007_i64,
+            "http": {"contentType": "text/plain", "cacheExpiry": 2_000}, "custom": {"A": "b"},
+            "checksums": {}, "storageClass": "Standard",
+        });
+        let expected = json!({
+            "key": "a", "size": 1, "etag": "6f", "version": null,
+            "last_modified": "2026-12-25T10:20:00.007Z",
+            "http_metadata": {"contentType": "text/plain", "cacheExpiry": "1970-01-01T00:00:02.000Z"},
+            "custom_metadata": {"A": "b"}, "checksums": {}, "storage_class": "Standard",
+        });
+        assert_eq!(described(&record), expected);
     }
 
     #[test]

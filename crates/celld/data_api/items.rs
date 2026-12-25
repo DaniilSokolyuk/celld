@@ -16,6 +16,15 @@ pub struct Items {
     quoted: bool,
     escaped: bool,
     list: List,
+    last: Last,
+}
+
+/// What came last in a list with brackets.
+#[derive(Clone, Copy, PartialEq)]
+enum Last {
+    Bracket,
+    Element,
+    Comma,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,6 +53,7 @@ impl Items {
             quoted: false,
             escaped: false,
             list: List::NotBegun,
+            last: Last::Bracket,
         }
     }
 
@@ -108,12 +118,19 @@ impl Items {
             (b' ' | b'\t' | b'\r' | b'\n', _) => return Ok(()),
             (_, List::Closed) => return Err(Error::Malformed("something follows the list")),
             (b'[', List::NotBegun) => self.list = List::Open,
-            (b']', List::Open) => self.list = List::Closed,
-            (b',', List::Open) => {}
+            (b']', List::Open) if self.last != Last::Comma => self.list = List::Closed,
+            (b',', List::Open) if self.last == Last::Element => self.last = Last::Comma,
+            (b',' | b']', List::Open) => {
+                return Err(Error::Malformed("a comma stands without an element"))
+            }
+            (_, List::Open) if self.last == Last::Element => {
+                return Err(Error::Malformed("no comma between two elements"))
+            }
             (b'{' | b'"', _) => {
                 self.start = Some(self.at - 1);
                 self.quoted = byte == b'"';
                 self.depth = usize::from(byte == b'{');
+                self.last = Last::Element;
                 if self.list == List::NotBegun {
                     self.list = List::Bare;
                 }
@@ -170,7 +187,20 @@ mod tests {
     #[test]
     fn a_list_that_is_cut_or_too_large_is_an_error() {
         for text in [
-            "", "[", "[\"a\",", "[\"a\"", "[\"a", "{\"a\":1", "[1]", "[\"a\"]]",
+            "",
+            "[",
+            "[\"a\",",
+            "[\"a\"",
+            "[\"a",
+            "{\"a\":1",
+            "[1]",
+            "[\"a\"]]",
+            "[\"a\",]",
+            "[,]",
+            "[,\"a\"]",
+            "[\"a\",,\"b\"]",
+            "[\"a\" \"b\"]",
+            "{},{}",
         ] {
             let found = split(text, 3);
             assert!(

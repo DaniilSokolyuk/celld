@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 
 pub use crate::host_channels::set_r2_store;
 pub(crate) use crate::r2_store::blob_key;
+use crate::r2_store::check_custom;
 pub(crate) use crate::r2_store::delete;
 pub(crate) use crate::r2_store::head;
 pub(crate) use crate::r2_store::list;
@@ -484,6 +485,7 @@ pub(super) fn op_r2_mp_begin(
         if store.uploads.is_some() {
             return open_in_store(&bucket_name, &key, request).await;
         }
+        check_custom(&request.custom)?;
         let upload_id = new_upload_id();
         let envelope = Envelope {
             custom: request.custom,
@@ -511,6 +513,7 @@ pub(crate) async fn open_in_store(
     key: &str,
     request: PutRequest,
 ) -> Result<String, String> {
+    check_custom(&request.custom)?;
     let mark = new_upload_id();
     let envelope = Envelope {
         custom: request.custom,

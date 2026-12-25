@@ -375,15 +375,6 @@ async fn room(bytes: u64) -> Answer<Option<OwnedSemaphorePermit>> {
     }
 }
 
-/// Bytes on their way out, with the room that they take.
-struct Roomy(Vec<u8>, #[allow(dead_code)] Option<OwnedSemaphorePermit>);
-
-impl AsRef<[u8]> for Roomy {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
 // ---- calls to a cell ------------------------------------------------------
 
 /// Send a request to the cell of a service. `path` is the one that its `fetch` sees.

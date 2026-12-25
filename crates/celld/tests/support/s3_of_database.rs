@@ -271,6 +271,26 @@ fn refuse(status: StatusCode, code: &str) -> Answer {
     (status, Vec::new(), body.into())
 }
 
+/// A key as XML has it, and back.
+fn escaped(key: &str) -> String {
+    let key = key.replace('&', "&amp;").replace('<', "&lt;");
+    key.replace('>', "&gt;")
+}
+
+fn unescaped(text: &str) -> String {
+    let marks = [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&apos;", "'"),
+        ("&#39;", "'"),
+    ];
+    let text = marks
+        .iter()
+        .fold(text.to_owned(), |text, (is, mark)| text.replace(is, mark));
+    text.replace("&amp;", "&")
+}
+
 fn etag(object: u64) -> (String, String) {
     ("ETag".into(), format!("\"{object}\""))
 }
@@ -362,7 +382,7 @@ impl Inner {
                 let mut gone = String::new();
                 for part in body.split("<Key>").skip(1) {
                     let key = part.split("</Key>").next().unwrap();
-                    self.objects.remove(key);
+                    self.objects.remove(&unescaped(key));
                     gone += &format!("<Deleted><Key>{key}</Key></Deleted>");
                 }
                 xml(format!("<DeleteResult>{gone}</DeleteResult>"))
@@ -465,16 +485,21 @@ impl Inner {
             }
             let modified = chrono::DateTime::<chrono::Utc>::from(object.modified).to_rfc3339();
             let (etag, size) = (object.etag, object.body.len());
+            let key = escaped(key);
             listed += &format!(
                 "<Contents><Key>{key}</Key><LastModified>{modified}</LastModified>\
                  <ETag>\"{etag}\"</ETag><Size>{size}</Size></Contents>"
             );
         }
         for parent in parents {
+            let parent = escaped(&parent);
             listed += &format!("<CommonPrefixes><Prefix>{parent}</Prefix></CommonPrefixes>");
         }
         let next = match more {
-            true => format!("<NextContinuationToken>{last}</NextContinuationToken>"),
+            true => format!(
+                "<NextContinuationToken>{}</NextContinuationToken>",
+                escaped(&last)
+            ),
             false => String::new(),
         };
         xml(format!(

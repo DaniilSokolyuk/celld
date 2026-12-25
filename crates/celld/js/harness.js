@@ -8078,15 +8078,18 @@ class __QueueCell {
     const sql = this._open();
     let acked = 0;
     let retried = 0;
+    const stale = [];
     this.ctx.storage.transactionSync(() => {
       for (const { id, generation } of acks) {
-        acked += sql.exec(
+        const gone = sql.exec(
           `DELETE FROM ${__QUEUE_MESSAGES}
             WHERE id = ? AND lease_generation = ? AND dlq_target IS NULL
             RETURNING seq`,
           id,
           generation,
         ).toArray().length;
+        acked += gone;
+        if (gone === 0) stale.push(`${id}.${generation}`);
       }
       for (const { id, generation, delaySeconds } of retries) {
         sql.exec(
@@ -8095,7 +8098,7 @@ class __QueueCell {
           id,
           generation,
         );
-        retried += sql.exec(
+        const given = sql.exec(
           `UPDATE ${__QUEUE_MESSAGES}
               SET attempts = attempts + 1, visible_at = ?,
                   lease_id = NULL, leased_until = NULL
@@ -8106,10 +8109,12 @@ class __QueueCell {
           id,
           generation,
         ).toArray().length;
+        retried += given;
+        if (given === 0) stale.push(`${id}.${generation}`);
       }
     });
     await this._rearm(now);
-    return { acked, retried, ...this._metrics(now) };
+    return { acked, retried, stale };
   }
 
   async _redrive(limit) {

@@ -9,11 +9,16 @@ use celld_logic::kv::{
     list_limit, MAX_BULK_KEYS, MAX_KEY_BYTES, MAX_LIST_LIMIT, MAX_METADATA_BYTES,
 };
 use celld_logic::kv::{MAX_INLINE_VALUE_BYTES, MAX_VALUE_BYTES, MIN_EXPIRATION_TTL_MS};
+use futures_util::TryStreamExt as _;
 use serde_json::value::RawValue;
 
 use super::*;
 
 const METADATA: &str = "celld-metadata";
+/// How many keys of a list are done, as Cloudflare names it.
+const COUNT: &str = "successful_key_count";
+/// How much of a value goes into one piece of an answer to `bulk/get`.
+const PIECE: usize = 48 << 10;
 
 /// The limits of one bulk write at Cloudflare.
 const MAX_BULK_ENTRIES: usize = 10_000;
@@ -34,28 +39,39 @@ pub(super) async fn handle(id: &str, action: &str, request: Request<Upload>) -> 
     // One cell has the whole namespace.
     const { assert!(celld_logic::kv::SHARDS == 1) };
     let query = request.uri().query().unwrap_or_default().to_owned();
+    if let Some(key) = action.strip_prefix("metadata/") {
+        let key = decoded(key)?;
+        check_key(&key)?;
+        return match request.method().as_str() {
+            "GET" => namespace.metadata(key).await,
+            _ => Err(no_action()),
+        };
+    }
     if let Some(key) = action.strip_prefix("values/") {
         let key = decoded(key)?;
         check_key(&key)?;
         return match request.method().as_str() {
             "GET" => namespace.get(&key).await,
             "PUT" => namespace.put(key, &query, request).await,
-            "DELETE" => namespace.delete(&[key]).await,
+            "DELETE" => {
+                namespace.delete(&[key]).await?;
+                answer(json!({}))
+            }
             _ => Err(no_action()),
         };
     }
     match (request.method().as_str(), action) {
         ("GET", "") => namespace.info().await,
         ("GET", "keys") => namespace.list(&query).await,
-        ("POST", "get") => namespace.bulk_get(request).await,
-        ("POST", "put") => namespace.bulk_put(request).await,
-        ("POST", "delete") => {
+        ("POST", "bulk/get") => namespace.bulk_get(request).await,
+        ("PUT", "bulk") => namespace.bulk_put(request).await,
+        ("POST", "bulk/delete") => {
             let keys: Vec<String> = json_body(request).await?;
             if keys.len() > MAX_BULK_ENTRIES {
                 return Err(too_many_keys());
             }
             keys.iter().try_for_each(|key| check_key(key))?;
-            namespace.delete(&keys).await
+            done(namespace.delete(&keys).await?)
         }
         _ => Err(no_action()),
     }
@@ -283,18 +299,34 @@ impl Namespace {
 
     async fn get(&self, key: &str) -> Answer {
         let Some((mut reply, mut held)) = self.read(key).await? else {
-            return Err(Refusal::missing("no_such_key", format!("no key {key:?}")));
+            return Err(no_key(key));
         };
         // Only the answer is left, for as long as the caller takes to read it.
         if let Some(held) = &mut held {
             drop(held.split(held.num_permits() / 3 * 2));
         }
+        let headers = reply.headers_mut();
         let bytes = hyper::header::HeaderValue::from_static("application/octet-stream");
-        reply.headers_mut().insert(CONTENT_TYPE, bytes);
+        headers.insert(CONTENT_TYPE, bytes);
+        if let Some(at) = headers.remove("celld-expiration") {
+            headers.insert("expiration", at);
+        }
         Ok(held_by_body(reply, held))
     }
 
     async fn put(&self, key: String, query: &str, request: Request<Upload>) -> Answer {
+        // Cloudflare takes a form too. Taken as it is, it would become the value.
+        let kind = request.headers().get(CONTENT_TYPE);
+        if kind.is_some_and(|kind| kind.as_bytes().starts_with(b"multipart/form-data")) {
+            let status = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+            let error = format!("send the value as the body, and the metadata in {METADATA}");
+            return Err(Refusal::new(
+                status,
+                "form_not_supported",
+                State::NotRun,
+                error,
+            ));
+        }
         let metadata = request.headers().get(METADATA);
         let metadata = metadata.map(|value| {
             let text = value.to_str();
@@ -329,7 +361,7 @@ impl Namespace {
             values: value,
         };
         self.write(group).await?;
-        answer(json!({"ok": true}))
+        answer(json!({}))
     }
 
     /// One transaction of the cell, whose write is durable when this returns.
@@ -358,7 +390,7 @@ impl Namespace {
 
     async fn bulk_put(&self, request: Request<Upload>) -> Answer {
         let mut written = 0;
-        let refused = |refusal: Refusal, written| Err(refusal.after("written", written));
+        let refused = |refusal: Refusal, written| Err(refusal.after(COUNT, written));
         if request
             .body()
             .length()
@@ -367,7 +399,7 @@ impl Namespace {
             return refused(bulk_too_large(), 0);
         }
         match self.write_list(request.into_body(), &mut written).await {
-            Ok(()) => answer(json!({"written": written})),
+            Ok(()) => done(written),
             Err(refusal) => refused(refusal, written),
         }
     }
@@ -414,71 +446,95 @@ impl Namespace {
         Ok(())
     }
 
-    /// One line for each key, in the order of the request.
+    /// The metadata alone, for which no value is read.
+    async fn metadata(&self, key: String) -> Answer {
+        // In byte order a key comes before every longer one that begins with it.
+        let page = self.operate(json!({"op": "list", "prefix": key, "limit": 1, "after": ""}));
+        let page = page.await?;
+        let found = &page["keys"][0];
+        if found["name"] != key.as_str() {
+            return Err(no_key(&key));
+        }
+        let metadata = found["metadata"].as_str().map(metadata_of);
+        let metadata = metadata.unwrap_or_else(|| "null".into());
+        Ok(response(StatusCode::OK, metadata))
+    }
+
+    /// The values as one JSON object, which goes out while it is read.
     async fn bulk_get(&self, request: Request<Upload>) -> Answer {
-        let keys: Vec<String> = json_body(request).await?;
-        if !(1..=MAX_BULK_KEYS).contains(&keys.len()) {
+        let ask: Ask = json_body(request).await?;
+        if !(1..=MAX_BULK_KEYS).contains(&ask.keys.len()) {
             let error = format!("one request reads 1 to {MAX_BULK_KEYS} keys");
             return Err(Refusal::invalid("too_many_keys", error));
         }
-        keys.iter().try_for_each(|key| check_key(key))?;
-        // An error before the first line still has a status of its own.
-        let first = self.line(&keys[0]).await.map_err(Refusal::of_a_read)?;
-        let cell = self.cell.clone();
-        let rest = futures_util::stream::unfold(keys.into_iter().skip(1), move |mut keys| {
-            let cell = cell.clone();
+        ask.keys.iter().try_for_each(|key| check_key(key))?;
+        let base64 = match ask.kind.as_deref().unwrap_or("text") {
+            "text" => false,
+            "base64" => true,
+            kind => {
+                let error = format!("type is text or base64, not {kind:?}");
+                return Err(Refusal::invalid("invalid_type", error));
+            }
+        };
+        let with_metadata = ask.with_metadata;
+        // An object has each name once.
+        let mut keys = ask.keys;
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|key| seen.insert(key.clone()));
+        // An error before the first value still has a status of its own.
+        let first = self.found(&keys[0]).await.map_err(Refusal::of_a_read)?;
+        let (cell, mut first) = (self.cell.clone(), Some(first));
+        let values = futures_util::stream::iter(keys.into_iter().enumerate());
+        let values = values.then(move |(at, key)| {
+            let (cell, first) = (cell.clone(), first.take());
             async move {
-                let key = keys.next()?;
-                let line = Namespace { cell }.line(&key).await;
-                let line = line.unwrap_or_else(|refusal| {
-                    // The caller counts the lines, and nothing follows an error.
-                    keys.by_ref().for_each(drop);
-                    Bytes::from(format!("{}\n", refusal.of_a_read().json()))
-                });
-                Some((line, keys))
+                let found = match first {
+                    Some(first) => Ok(first),
+                    None => Namespace { cell }.found(&key).await,
+                };
+                // Nothing in the middle of the object could say what is wrong, so the
+                // answer breaks off, and nobody takes it for a whole one.
+                let found = found.map_err(|refusal| std::io::Error::other(refusal.error))?;
+                let name = format!("{}{}:", if at == 0 { "" } else { "," }, json!(key));
+                Ok::<_, std::io::Error>(written(name, found, base64, with_metadata))
             }
         });
-        let lines = futures_util::stream::iter([first]).chain(rest);
-        let lines = lines.map(|line| Ok(Frame::data(line)));
-        let mut reply = Response::new(StreamBody::new(lines).boxed_unsync());
-        let kind = hyper::header::HeaderValue::from_static("application/x-ndjson");
+        let text = |text: &'static str| {
+            futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+                text.as_bytes(),
+            ))])
+        };
+        let body = text("{\"values\":{").chain(values.try_flatten());
+        let body = body.chain(text("}}"));
+        let mut reply = Response::new(StreamBody::new(body.map_ok(Frame::data)).boxed_unsync());
+        let kind = hyper::header::HeaderValue::from_static("application/json");
         reply.headers_mut().insert(CONTENT_TYPE, kind);
         Ok(reply)
     }
 
-    async fn line(&self, key: &str) -> Answer<Bytes> {
+    async fn found(&self, key: &str) -> Answer<Option<Found>> {
         let Some((reply, held)) = self.read(key).await? else {
-            let line = json!({"key": key, "value": null});
-            return Ok(Bytes::from(format!("{line}\n")));
+            return Ok(None);
         };
         let metadata = text_of(&reply, METADATA).map(metadata_of);
         let expiration = text_of(&reply, "celld-expiration");
-        let expiration = expiration.and_then(|at| at.parse::<i64>().ok());
-        let value = bytes_of(reply).await?;
-        // Written by hand, so the value is there as base64 only once.
-        let mut line = Vec::with_capacity(value.len().div_ceil(3) * 4 + 2_048);
-        line.extend(format!("{{\"key\":{},\"value\":\"", json!(key)).bytes());
-        let mut text = base64::write::EncoderWriter::new(&mut line, &BASE64);
-        std::io::Write::write_all(&mut text, &value).map_err(Refusal::unsure)?;
-        text.finish().map_err(Refusal::unsure)?;
-        drop(text);
-        let metadata = metadata.as_deref().unwrap_or("null");
-        line.extend(format!("\",\"metadata\":{metadata}").bytes());
-        if let Some(expiration) = expiration {
-            line.extend(format!(",\"expiration\":{expiration}").bytes());
-        }
-        line.extend(b"}\n");
-        Ok(Bytes::from_owner(Roomy(line, held)))
+        Ok(Some(Found {
+            metadata: metadata.unwrap_or_else(|| "null".into()),
+            expiration: expiration.and_then(|at| at.parse().ok()),
+            value: bytes_of(reply).await?,
+            _held: held,
+        }))
     }
 
-    async fn delete(&self, keys: &[String]) -> Answer {
+    /// How many keys are gone. One that was not there counts too.
+    async fn delete(&self, keys: &[String]) -> Answer<usize> {
         let mut deleted = 0;
         for keys in keys.chunks(GROUP) {
             let gone = self.operate(json!({"op": "delete", "keys": keys})).await;
-            gone.map_err(|refusal| refusal.after("deleted", deleted))?;
+            gone.map_err(|refusal| refusal.after(COUNT, deleted))?;
             deleted += keys.len();
         }
-        answer(json!({"deleted": deleted}))
+        Ok(deleted)
     }
 
     async fn info(&self) -> Answer {
@@ -529,10 +585,87 @@ impl Namespace {
     }
 }
 
+/// What `bulk/get` reads, as Cloudflare names it.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+struct Ask {
+    keys: Vec<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    with_metadata: bool,
+}
+
+struct Found {
+    value: Bytes,
+    /// JSON, as text.
+    metadata: String,
+    expiration: Option<i64>,
+    _held: Option<OwnedSemaphorePermit>,
+}
+
+/// One field of the answer of `bulk/get`. The value becomes text piece by piece: as JSON
+/// it can be six times as long, and nobody has to hold all of that.
+fn written(
+    name: String,
+    found: Option<Found>,
+    base64: bool,
+    with_metadata: bool,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send {
+    let (before, after) = match (&found, with_metadata) {
+        (None, _) => (format!("{name}null"), String::new()),
+        (Some(_), false) => (format!("{name}\""), "\"".to_owned()),
+        (Some(found), true) => {
+            let expiration = found.expiration;
+            let expiration = expiration.map(|at| format!(",\"expiration\":{at}"));
+            let expiration = expiration.unwrap_or_default();
+            let after = format!("\",\"metadata\":{}{expiration}}}", found.metadata);
+            (format!("{name}{{\"value\":\""), after)
+        }
+    };
+    let pieces = futures_util::stream::unfold((found, 0), move |(found, from)| async move {
+        let value = &found.as_ref()?.value;
+        let to = piece(value, from, !base64)?;
+        let text = match base64 {
+            true => BASE64.encode(&value[from..to]),
+            false => {
+                let text = json!(String::from_utf8_lossy(&value[from..to])).to_string();
+                text[1..text.len() - 1].to_owned()
+            }
+        };
+        Some((text, (found, to)))
+    });
+    let before = futures_util::stream::iter([before]);
+    let after = futures_util::stream::iter([after]);
+    let all = before.chain(pieces).chain(after);
+    all.map(|text| Ok(Bytes::from(text)))
+}
+
+/// The end of the piece that begins at `from`. In a text it cuts no character. Else its
+/// length is a multiple of three, so the base64 of all pieces is the one of the whole.
+fn piece(value: &[u8], from: usize, text: bool) -> Option<usize> {
+    const { assert!(PIECE.is_multiple_of(3)) };
+    let most = from + PIECE;
+    if from >= value.len() || value.len() <= most {
+        return Some(value.len()).filter(|end| from < *end);
+    }
+    // A character begins at most three bytes before any place in it.
+    let begins = |at: &usize| !text || value[*at] & 0xc0 != 0x80;
+    Some((most - 3..=most).rev().find(begins).unwrap_or(most))
+}
+
+fn done(count: usize) -> Answer {
+    answer(json!({COUNT: count, "unsuccessful_keys": []}))
+}
+
+fn no_key(key: &str) -> Refusal {
+    Refusal::missing("no_such_key", format!("no key {key:?}"))
+}
+
 #[derive(serde::Serialize)]
 struct Page {
     keys: Vec<Key>,
     list_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cursor: Option<String>,
 }
 
@@ -598,6 +731,32 @@ mod tests {
             "x".repeat(1023)
         );
         assert_eq!(refused(&large), "metadata_too_large");
+    }
+
+    #[test]
+    fn a_value_goes_out_in_pieces_and_is_whole() {
+        let text = "я\"\n🙂".repeat(20_000);
+        let mut bytes = text.clone().into_bytes();
+        for (value, base64) in [(bytes.clone(), false), (bytes.split_off(1), true)] {
+            let found = Found {
+                value: value.clone().into(),
+                metadata: "[1]".into(),
+                expiration: Some(7),
+                _held: None,
+            };
+            let pieces = written("\"k\":".into(), Some(found), base64, true);
+            let pieces = futures_util::FutureExt::now_or_never(pieces.try_collect::<Vec<_>>());
+            let pieces = pieces.expect("nothing to wait for").unwrap();
+            assert!(pieces.len() > 4);
+            let json = format!("{{{}}}", String::from_utf8(pieces.concat()).unwrap());
+            let json: Value = serde_json::from_str(&json).unwrap();
+            let expected = match base64 {
+                true => BASE64.encode(&value),
+                false => text.clone(),
+            };
+            let expected = json!({"k": {"value": expected, "metadata": [1], "expiration": 7}});
+            assert!(json == expected, "base64: {base64}");
+        }
     }
 
     #[test]

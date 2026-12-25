@@ -208,6 +208,21 @@ pub(crate) fn object_json(
     json
 }
 
+/// The most that the names and the values of `customMetadata` have together on R2.
+const MAX_CUSTOM_METADATA: usize = 8_192;
+
+/// The error of R2 for more. The store would refuse it too, but later, and in words of
+/// its own.
+pub(crate) fn check_custom(custom: &BTreeMap<String, String>) -> Result<(), String> {
+    let size = custom.iter().map(|(name, value)| name.len() + value.len());
+    match size.sum::<usize>() > MAX_CUSTOM_METADATA {
+        true => Err(
+            "put: Your metadata headers exceed the maximum allowed metadata size. (10012)".into(),
+        ),
+        false => Ok(()),
+    }
+}
+
 // ---- requests ------------------------------------------------------------
 
 /// R2's `onlyIf`, already normalized by the harness: the `Headers` form
@@ -627,6 +642,7 @@ pub(crate) async fn put_once(
     body: Vec<u8>,
     request: PutRequest,
 ) -> Result<String, String> {
+    check_custom(&request.custom)?;
     let mut digests = Digests::wanted(&request.verify, true);
     digests.update(&body);
     let checksums = digests.finish();
@@ -697,6 +713,7 @@ pub(crate) fn open_put(
 ) -> Result<PutStream, String> {
     let request = serde_json::from_str::<PutRequest>(request_json)
         .map_err(|error| format!("invalid R2 put options: {error}"))?;
+    check_custom(&request.custom)?;
     // Fail before a byte moves if there is no bucket at all.
     store()?;
     let digests = Digests::wanted(&request.verify, true);
