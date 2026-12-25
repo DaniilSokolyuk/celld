@@ -276,6 +276,7 @@ impl Node {
                 while !done.load(Ordering::Relaxed) {
                     peak = peak.max(rss(pid));
                     looks += 1;
+                    std::thread::sleep(Duration::from_millis(1));
                 }
                 (peak, looks)
             }
@@ -289,20 +290,25 @@ impl Node {
     }
 }
 
-/// The resident memory of a process in MiB, from the system: a busy node answers late.
+/// The resident memory of a process in MiB, from the system: a busy node answers late. Not
+/// from `ps`: on a busy machine only a few of them ran within one request.
+#[cfg(target_os = "macos")]
 fn rss(pid: u32) -> u64 {
-    let kib = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-        Ok(status) => {
-            let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
-            line.unwrap().trim_end_matches("kB").trim().to_owned()
-        }
-        Err(_) => {
-            let mut ps = std::process::Command::new("ps");
-            let out = ps.args(["-o", "rss=", "-p", &pid.to_string()]).output();
-            String::from_utf8(out.unwrap().stdout).unwrap()
-        }
-    };
-    kib.trim().parse::<u64>().unwrap() / 1024
+    // SAFETY: the kernel writes at most `size` bytes into the plain integers of `info`.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    let into = std::ptr::from_mut(&mut info).cast();
+    let read = unsafe { libc::proc_pidinfo(pid as _, libc::PROC_PIDTASKINFO, 0, into, size) };
+    assert_eq!(read, size, "{}", std::io::Error::last_os_error());
+    info.pti_resident_size >> 20
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rss(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+    let kib = line.unwrap().trim_end_matches("kB").trim();
+    kib.parse::<u64>().unwrap() / 1024
 }
 
 /// A part that a stream brings is in memory once, and not also in the isolate, first in
