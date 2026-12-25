@@ -329,7 +329,7 @@ async fn look(
             (_, Reason::HistoryGap) => trouble.opened || matches!(seen, Ok(None)),
             // A cell that writes is open. One that only reads is seen where it is open.
             _ => {
-                let last = history.end(u64::MAX).and_then(|(_, at)| at);
+                let last = history.end_before(u64::MAX).and_then(|(_, at)| at);
                 trouble.opened || last > Some(stored.time_ms.saturating_add(CLOCKS_MS))
             }
         };

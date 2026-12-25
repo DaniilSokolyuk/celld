@@ -545,7 +545,9 @@ impl Event {
         cell: &str,
         before_ms: u64,
     ) -> anyhow::Result<Row> {
-        let end = History::read(bucket, root_of(cell)).await?.end(before_ms);
+        let end = History::read(bucket, root_of(cell))
+            .await?
+            .end_before(before_ms);
         Ok(Row {
             from: end.map(|(point, _)| bookmark(point)),
             from_ms: end.and_then(|(_, at)| at),

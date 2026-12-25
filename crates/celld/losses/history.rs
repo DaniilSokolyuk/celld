@@ -21,7 +21,7 @@ pub(super) struct Gap {
 
 impl History<'_> {
     /// The last point that had an object before a time, and when the bucket got that.
-    pub(super) fn end(&self, before_ms: u64) -> Option<(Point, Option<u64>)> {
+    pub(super) fn end_before(&self, before_ms: u64) -> Option<(Point, Option<u64>)> {
         let since = |file: &FileInfo| {
             let since = file
                 .created_at?
