@@ -133,6 +133,8 @@ pub(super) async fn handle(
         }),
     };
     match answered {
+        // The object has written a large answer already.
+        Ok(Value::String(json)) => response(StatusCode::OK, json),
         Ok(body) => response(StatusCode::OK, body.to_string()),
         Err(refusal) => response(refusal.status, refusal.body().to_string()),
     }
@@ -266,6 +268,13 @@ fn random_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// A deleted run resets its object, and that is the error of the call then. It is no answer
+/// while nobody knows whether the commit is kept. From another node both come as text.
+fn has_deleted(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("WORKFLOW_INSTANCE_DELETED") && !text.contains("durability unproven")
+}
+
 struct Runs<'a> {
     api: &'a Api,
     app: &'a AppHandle,
@@ -308,13 +317,7 @@ impl Runs<'_> {
                 let error = anyhow::anyhow!("the answer is not JSON");
                 return Err(Refusal::unanswered(&error, reads));
             }
-            // A deleted run resets its object, and this is what it says then.
-            Err(error)
-                if action == "delete"
-                    && format!("{error:#}").contains("WORKFLOW_INSTANCE_DELETED") =>
-            {
-                return Ok(Value::Null);
-            }
+            Err(error) if action == "delete" && has_deleted(&error) => return Ok(Value::Null),
             Err(error) => return Err(Refusal::unanswered(&error, reads)),
         };
         // The answer to `create` has a code for an id that is taken, which is no refusal.
@@ -355,6 +358,8 @@ impl Runs<'_> {
 
     async fn delete(&self, id: &str) -> Result<Value, Refusal> {
         self.run(id, "delete", Value::Null, false).await?;
+        // The run is gone, whatever comes of this: its object also tells the list by itself.
+        let _ = self.call(Some(id), "told", Value::Null, true).await;
         Ok(json!({"deleted": [id], "errors": []}))
     }
 

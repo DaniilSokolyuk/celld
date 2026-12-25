@@ -43,6 +43,24 @@ export class Job extends WorkflowEntrypoint {
         big: 2n ** 63n, at: new Date(0), map: new Map([["a", 1]]), nothing: undefined, null: null,
       }));
     }
+    if (kind === "parallel") {
+      await Promise.all([
+        (async () => { await step.sleep("nap", "1 second"); await step.do("after", async () => 1); })(),
+        (async () => { for (let n = 0; n < 6; n++) await step.do("b" + n, async () => n); })(),
+      ]);
+    }
+    if (kind === "hostile") {
+      const circle = {};
+      circle.again = circle;
+      let twice = "x".repeat(100);
+      for (let n = 0; n < 40; n++) twice = [twice, twice];
+      await step.do("half", async () => ({ ["k\ud83d"]: "ok \u{1f600}".slice(0, 4) }));
+      await step.do("circle", async () => circle);
+      await step.do("twice", async () => twice);
+      await step.do("bytes", async () => new Uint8Array([1, 2, 255]));
+      await step.do("large", async () => new Uint8Array((1 << 20) - 100).fill(255));
+      await step.do("wrong", async () => { throw new NonRetryableError("no \u{1f600}".slice(0, 4)); });
+    }
     if (kind === "steps") {
       for (let n = 0; n < 12; n++) await step.do("same name", async () => "x".repeat(1_000_000));
     }
@@ -124,7 +142,12 @@ impl Fleet {
     }
 
     async fn node(&self, name: &str) -> Node {
+        self.node_with(name, &[]).await
+    }
+
+    async fn node_with(&self, name: &str, env: &[(&str, &str)]) -> Node {
         let mut command = self.command(name, &["--no-control-plane"]);
+        command.envs(env.iter().copied());
         command
             .args(["--listen", "127.0.0.1:0"])
             .stdout(Stdio::piped());
@@ -558,6 +581,132 @@ async fn odd_names_and_values() {
     let (one, two) = tokio::join!(twice(), twice());
     let created = [one, two].map(|(_, made)| made["runs"][0]["created"] == true);
     assert_ne!(created[0], created[1]);
+}
+
+/// After the sleep the replay counts its calls again, and a new step gets a number that one of
+/// the other branch has had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steps_of_two_branches_are_all_there() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let new = json!([{"id": "a", "params": {"kind": "parallel"}}]);
+    fleet.post(&node, JOBS, new).await;
+    fleet.reaches(&node, "a", "complete").await;
+    let (mut names, mut ordinals, mut cursor) = (Vec::new(), Vec::new(), String::new());
+    loop {
+        let path = format!("{JOBS}/a/steps?limit=2{cursor}");
+        let page = fleet.get(&node, &path).await;
+        for step in page["steps"].as_array().unwrap() {
+            names.push(step["name"].as_str().unwrap().to_owned());
+            ordinals.push(step["ordinal"].as_u64().unwrap());
+        }
+        match page["cursor"].as_u64() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    let expected = ["first", "nap", "b0", "b1", "b2", "b3", "b4", "b5", "after"];
+    assert_eq!(names, expected);
+    assert_eq!(ordinals, (1..=9).collect::<Vec<_>>());
+}
+
+/// Values that structured clone takes, and that have no JSON or too much of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_without_json_does_not_hide_the_rest() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let new = json!([{"id": "a", "params": {"kind": "hostile"}}]);
+    fleet.post(&node, JOBS, new).await;
+    let run = fleet.reaches(&node, "a", "errored").await;
+    assert_eq!(run["error"]["message"], "no \u{fffd}");
+    let page = fleet.get(&node, &format!("{JOBS}/a/steps")).await;
+    let steps = page["steps"].as_array().unwrap();
+    let step = |name: &str| steps.iter().find(|step| step["name"] == name).unwrap();
+    assert_eq!(steps.len(), 7);
+    let half = json!({"k\u{fffd}": "ok \u{fffd}"});
+    assert_eq!(step("half")["output"], half);
+    for name in ["circle", "twice"] {
+        assert_eq!(step(name)["status"], "completed", "{name}");
+        assert_eq!(step(name)["output"], Value::Null, "{name}");
+        assert!(step(name)["output_omitted"].is_string(), "{name}");
+    }
+    let bytes = json!({"type": "Uint8Array", "base64": "AQL/"});
+    assert_eq!(step("bytes")["output"], bytes);
+    let large = step("large")["output"]["base64"].as_str().unwrap();
+    assert_eq!(large.len(), ((1_usize << 20) - 100).div_ceil(3) * 4);
+    assert_eq!(step("wrong")["error"]["message"], "no \u{fffd}");
+}
+
+/// The bucket refuses the writes of runs at rest, and what was asked of them is not kept. No
+/// answer says that it is done, and the list does not tell what the runs do not know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_not_proven_is_not_told() {
+    let fleet = Fleet::deployed().await;
+    let env = [
+        ("CELLD_DURABILITY", "bucket"),
+        ("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "1"),
+    ];
+    let node = fleet.node_with("node", &env).await;
+    let runs = ["deleted", "ended", "resumed", "again"];
+    for id in runs {
+        let kind = if id == "again" { "quick" } else { "event" };
+        let new = json!([{"id": id, "params": {"kind": kind}}]);
+        assert_eq!(fleet.post(&node, JOBS, new).await.0, 200);
+        if kind == "event" {
+            fleet.reaches(&node, id, "waiting").await;
+            let path = format!("{JOBS}/{id}/pause");
+            assert_eq!(fleet.post(&node, &path, Value::Null).await.0, 200);
+            fleet.reaches(&node, id, "paused").await;
+        } else {
+            fleet.reaches(&node, id, "complete").await;
+        }
+    }
+    let cells = runs.map(|id| {
+        let (scope, _) = celld::engine_api::workflow_cell("flows", "jobs", Some(id));
+        format!("cells/{scope}")
+    });
+    fleet.s3.misbehave(move |call| {
+        match call.is_class_a() && cells.iter().any(|cell| call.key.starts_with(cell)) {
+            true => s3::Fault::Refuse,
+            false => s3::Fault::None,
+        }
+    });
+    for (method, path) in [
+        (Method::DELETE, "deleted"),
+        (Method::POST, "ended/terminate"),
+        (Method::POST, "resumed/resume"),
+        (Method::POST, "again/restart"),
+    ] {
+        let path = format!("{JOBS}/{path}");
+        let (status, body) = fleet.ask(&node, method, &path, Value::Null).await;
+        assert_eq!(
+            (status, &body["state"]),
+            (502, &json!("unknown")),
+            "{path}: {body}"
+        );
+    }
+    fleet.s3.behave();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for id in runs {
+        loop {
+            let path = format!("{JOBS}/{id}");
+            let (status, run) = fleet.ask(&node, Method::GET, &path, Value::Null).await;
+            let listed = fleet.listed(&node, id).await;
+            let same = match status {
+                200 => listed.as_deref() == run["status"].as_str(),
+                404 => listed.is_none(),
+                _ => false,
+            };
+            if same {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{id}: {run}, listed as {listed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
 }
 
 /// The only node is killed while runs work and wait. The next one goes on with them.

@@ -86,11 +86,15 @@ through JavaScript of celld in the objects of the runs, not through code of the 
 
 A page of the list takes `limit` (100, at most 1000), `cursor` from the page before,
 `status`, and `from` and `to`, the time of creation in milliseconds. A page of steps takes
-`limit` and `cursor`, and ends early with 4 MiB of results. `complete` is false for a run
+`limit` and `cursor`, and ends before 4 MiB of JSON, but has one step at least. `complete` is false for a run
 that an older celld began, whose first steps have no order and are left out. `status` of a step is
 `running`, `retrying`, `completed`, `failed`, `sleeping` or `waiting`; `next_ms` is when a
-retry, a sleep or a wait ends. A result comes as JSON: a `Map`, a `Date` and bytes lose
-their type. The error of the last attempt stays on a step that tries again.
+retry, a sleep or a wait ends. The error of the last attempt stays on a step that tries again.
+
+A result comes as JSON. A `Date` is text, a `Map` is `{}`, a `BigInt` is text, and bytes are
+`{"type":"Uint8Array","base64":"AQL/"}`. Half of a surrogate pair becomes U+FFFD. A result that
+contains itself, or whose JSON is over 8 MiB, is `null`, and `output_omitted` says why. The
+message of an error has at most 65,536 characters here.
 
 An error has a `code` besides `error` and `state`:
 
@@ -109,8 +113,13 @@ The list:
   [retention](services/workflows.md) lasts. A run comes into the list when it has run for
   half a second, or when it sleeps or ends, if that is before. `GET …/runs/<id>` knows it at
   once.
-- `complete_since_ms` is when the list began. A run of an older celld that waits comes into
-  the list when it wakes, and one that had ended never does.
+- `complete_since_ms` is when the list began. A run of an older celld comes into the list when
+  it wakes, or if it is paused or has ended, when somebody reads it with `GET …/runs/<id>`.
+- A page has the statuses of its moment. With `status`, a run that changes between two pages
+  can come twice or be missing.
+- `pause`, `resume`, `terminate`, `restart` and a delete are in the list only after they are
+  proven durable. An answer with the state `unknown` can still take effect, and then the list
+  follows within two minutes.
 - A run does not wait for the list for longer than a second, and does not fail because of
   it. If the list does not answer, the run goes on, and its row comes one to two minutes
   later, without another run of its code.
@@ -119,7 +128,13 @@ The list:
   short wake costs no write. `GET …/runs/<id>` has the exact status.
 
 Each row is one write in the object of the list, one for a run that ends within half a
-second, and usually three for one that sleeps. With a follower it costs no `PUT` of its own.
+second, and usually three for one that sleeps. What a person does to a run costs one row and
+one more write of the run. With a follower none of this costs a `PUT` of its own. A node alone
+pays a `PUT` for a write, though writes that come together share one, and the run waits for
+its rows, for at most a second each.
+
+A Workflow that the deployment does not have any more is `no_such_workflow`. Its runs still
+leave when their retention ends. To see or delete them before, deploy it again.
 
 ## Requests to the bucket
 
