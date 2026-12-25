@@ -13,6 +13,43 @@ const CHAIN: usize = 200;
 /// Room for a call of this file and for some levels, beside what the guard keeps free.
 const STACK: usize = celld_ltx::sql_stack::LEFT + 128 * 1024;
 
+/// The lowest address of the stack of this thread, asked as `celld_ltx::sql_stack` asks.
+fn lowest_address() -> usize {
+    // SAFETY: these only read the description of the calling thread. The attributes are
+    // read after they have been filled in, and freed.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut attributes = std::mem::MaybeUninit::uninit();
+        let mut lowest = std::ptr::null_mut();
+        let mut size = 0;
+        let thread = libc::pthread_self();
+        assert_eq!(libc::pthread_getattr_np(thread, attributes.as_mut_ptr()), 0);
+        let read = libc::pthread_attr_getstack(attributes.as_ptr(), &mut lowest, &mut size);
+        libc::pthread_attr_destroy(attributes.as_mut_ptr());
+        assert_eq!(read, 0);
+        lowest.addr()
+    }
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let thread = libc::pthread_self();
+        libc::pthread_get_stackaddr_np(thread).addr() - libc::pthread_get_stacksize_np(thread)
+    }
+}
+
+/// Runs `work` with [`STACK`] left. A thread can have more than it was made with: glibc
+/// gives it the stack of one that has ended, up to four times as large.
+fn with_short_stack(lowest: usize, work: fn()) {
+    let used = std::hint::black_box([0_u8; 4096]);
+    if used.as_ptr().addr() - lowest > STACK {
+        with_short_stack(lowest, work);
+    } else {
+        work();
+    }
+    // The call above is not the last thing here, so its frame is a new one.
+    std::hint::black_box(&used);
+}
+
 const ERROR: &str = "ran too many statements inside each other";
 
 fn schema() -> String {
@@ -113,7 +150,7 @@ fn nested_chains_of_virtual_tables_end_with_an_error() {
         let cells = Cells::default();
         let _installed = cells.install();
         open_with_compat("chain", &path, true).unwrap();
-        chains_end();
+        with_short_stack(lowest_address(), chains_end);
         close("chain");
     };
     std::thread::spawn(make).join().unwrap();
