@@ -937,6 +937,17 @@ fn a_node_that_was_killed_needs_only_its_own_disk() {
     });
 }
 
+/// Whether a node that says nothing has ended, and else its state and processor time.
+/// Once such a node had written not a single line in a minute.
+fn doing(child: &mut Child) -> String {
+    let ended = child.try_wait();
+    let pid = child.id().map(|pid| pid.to_string()).unwrap_or_default();
+    let mut ps = std::process::Command::new("ps");
+    let seen = ps.args(["-o", "state=,etime=,time=", "-p", &pid]).output();
+    let seen = seen.map(|seen| String::from_utf8_lossy(&seen.stdout).trim().to_owned());
+    format!("ended: {ended:?}, process {pid}: {seen:?}")
+}
+
 /// Another node was quicker and recovers the log of the first one, whose disk it
 /// does not have. The first one comes back in the middle of that, or when the log
 /// is sealed and the loss recorded. Its rows are intact either way.
@@ -951,7 +962,7 @@ async fn another_node_recovers_the_log_first(proof: bool, sealed: bool, s3: bool
     let front = s3.then(|| SlowS3::serve(&pair.store, |_, _, _| false));
     let through = front.as_ref().map(SlowS3::env);
     let env = [&env[..], through.as_ref().map_or(&[], |env| &env[..])].concat();
-    let (child, log) = Node::spawn(root.path(), "stranger", &env);
+    let (mut child, log) = Node::spawn(root.path(), "stranger", &env);
     let lease = "SELECT count(*) FROM objects WHERE key LIKE '%nodes/first.json'
                  AND json_extract(CAST(body AS TEXT), '$.log.claimant') = 'stranger'";
     let claimed = || {
@@ -962,7 +973,8 @@ async fn another_node_recovers_the_log_first(proof: bool, sealed: bool, s3: bool
     while claimed() == 0 {
         assert!(
             started.elapsed() < RECOVERY_LIMIT,
-            "{}",
+            "no claim; {}\n{}",
+            doing(&mut child),
             log.lock().unwrap()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
