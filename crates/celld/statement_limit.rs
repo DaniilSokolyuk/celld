@@ -63,6 +63,11 @@ pub(crate) fn stop() -> Option<Instant> {
     STOP.get().copied()
 }
 
+/// Whether the handlers of a node that stops have had their time.
+pub fn stops() -> bool {
+    stop().is_some_and(|stop| Instant::now() >= stop)
+}
+
 pub(crate) fn last_statement() -> Duration {
     static LAST: OnceLock<Duration> = OnceLock::new();
     *LAST.get_or_init(|| {

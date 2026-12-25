@@ -107,7 +107,7 @@ pub(crate) async fn scans<F: std::future::Future<Output = ()>>(
 }
 
 pub(crate) async fn handle(request: Request<Incoming>, _app: AppHandle) -> HttpReply {
-    if let Err(refusal) = opened(&request) {
+    if let Err(refusal) = opened(request.headers()) {
         return *refusal;
     }
     let Some(node) = NODE.get() else {

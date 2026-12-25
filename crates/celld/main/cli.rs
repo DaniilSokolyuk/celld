@@ -346,6 +346,10 @@ ENVIRONMENT:
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
   CELLD_DATA_TOKEN_FILE           File with the token of /data/ on the internal
                                   listener (default: no such paths)
+  CELLD_DATA_IMPORT_IDLE_S        How long an import waits for the next piece of
+                                  its file (default: 60)
+  CELLD_DATA_IMPORT_TIMEOUT_S     How long an import into D1 may take
+                                  (default: 3600)
   CELLD_DATA_READ_TIMEOUT_S       How long one read under /data/ may take
                                   (default: 3600)
   CELLD_DATA_READ_WAL_MB          How much a WAL may grow beside one read under

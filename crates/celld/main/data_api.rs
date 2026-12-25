@@ -7,8 +7,10 @@
 
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
 
-use celld::data_api::{self as data, export, Snapshot};
+use celld::data_api::{self as data, export, import, Snapshot};
+use celld::js::RequestBody;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use subtle::ConstantTimeEq as _;
 
@@ -33,6 +35,9 @@ pub(crate) fn install(ownership: Option<Arc<BucketOwnership>>) -> anyhow::Result
     let Some(file) = std::env::var_os(TOKEN_FILE).map(PathBuf::from) else {
         return Ok(());
     };
+    for setting in ["CELLD_DATA_IMPORT_IDLE_S", "CELLD_DATA_IMPORT_TIMEOUT_S"] {
+        celld::env_vars::positive_or::<u64>(setting, 1)?;
+    }
     let api = Api {
         token: RwLock::new(read_token(&file)?),
         ownership: ownership.with_context(|| format!("{TOKEN_FILE} needs a bucket"))?,
@@ -148,12 +153,12 @@ fn refuse(status: StatusCode, state: State, error: impl std::fmt::Display) -> Ht
 }
 
 /// The paths of a request that has the token.
-fn opened(request: &Request<Incoming>) -> Result<&'static Api, Box<HttpReply>> {
+fn opened(headers: &hyper::HeaderMap) -> Result<&'static Api, Box<HttpReply>> {
     let Some(api) = API.get() else {
         let error = "{\"error\":\"not_found\"}";
         return Err(response(StatusCode::NOT_FOUND, error).into());
     };
-    let given = request.headers().get(AUTHORIZATION);
+    let given = headers.get(AUTHORIZATION);
     let given = given.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
     let known = given.is_some_and(|given| {
         let token = api.token.read().unwrap();
@@ -167,24 +172,43 @@ fn opened(request: &Request<Incoming>) -> Result<&'static Api, Box<HttpReply>> {
 }
 
 pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpReply {
-    let api = match opened(&request) {
+    let (request, body) = request.into_parts();
+    let mut body = Caller::new(body, UNREAD_BYTES);
+    let api = match opened(&request.headers) {
         Ok(api) => api,
         Err(refusal) => return *refusal,
     };
-    let path = request.uri().path().strip_prefix("/data/").unwrap_or("");
+    body.unread = u64::MAX;
+    let (uri, method) = (request.uri, request.method);
+    let path = uri.path().strip_prefix("/data/").unwrap_or("");
     let (cell, action) = path.split_once('/').unwrap_or((path, ""));
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, "malformed cell");
     }
-    if !["", "export"].contains(&action) {
+    if !["", "export", "import"].contains(&action) {
         return refuse(StatusCode::NOT_FOUND, State::NotRun, "no such action");
     }
-    if request.method() != hyper::Method::GET {
+    let loads = action == "import" && method == hyper::Method::POST;
+    if method != hyper::Method::GET && !loads {
         let error = "method not allowed";
         return refuse(StatusCode::METHOD_NOT_ALLOWED, State::NotRun, error);
     }
-    match exists(api, &app, cell).await {
-        Ok(true) => dispatch(&app, cell, request.uri()).await,
+    // Before the route, which creates a cell.
+    if loads && !cell.starts_with("__D1Database:") {
+        let error = "only a D1 database takes an import";
+        return refuse(StatusCode::BAD_REQUEST, State::NotRun, error);
+    }
+    // A new database can begin with an import, so there its caller can ask for the cell.
+    let creates = loads && matches!(import_options(&uri), Ok((_, true)));
+    let exists = match creates {
+        true => Ok(true),
+        false => exists(api, &app, cell).await,
+    };
+    match exists {
+        Ok(true) => match Upload::of(&method, body) {
+            Ok(upload) => dispatch(&app, cell, &uri, &upload).await,
+            Err(error) => refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
+        },
         Ok(false) => refuse(StatusCode::NOT_FOUND, State::NotRun, "no such cell"),
         Err(error) => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -204,15 +228,131 @@ async fn exists(api: &Api, app: &AppHandle, cell: &str) -> anyhow::Result<bool> 
     Ok(api.ownership.read_owner(cell).await?.is_some() || api.ownership.ltx_exists(cell).await?)
 }
 
+/// The body of a request, which is read once, by the owner of the cell. A request that
+/// nobody has read ends with this.
+struct Upload(Option<u64>);
+
+impl Upload {
+    fn of(method: &hyper::Method, body: Caller) -> Result<Self, String> {
+        if method != hyper::Method::POST {
+            return Ok(Self(None));
+        }
+        celld::js::register_body_stream(Box::pin(body)).map(|stream| Self(Some(stream)))
+    }
+
+    fn body(&self) -> RequestBody {
+        match self.0 {
+            Some(stream) => RequestBody::Stream(stream),
+            None => RequestBody::Bytes(Bytes::new()),
+        }
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0 {
+            let _ = celld::js::take_body_stream(stream);
+        }
+    }
+}
+
+/// What is read of a body after the answer to a caller without a token, and for how long.
+const UNREAD_BYTES: u64 = 64 << 20;
+const UNREAD_TIME: Duration = Duration::from_secs(10);
+
+/// The body as the caller sends it. An answer can be there before the end of the body, and
+/// a connection that closes then can take the answer with it. So what nobody has read is
+/// read when this is dropped, and thrown away.
+struct Caller {
+    body: Option<Incoming>,
+    /// The most bytes of that.
+    unread: u64,
+}
+
+impl Caller {
+    fn new(body: Incoming, unread: u64) -> Self {
+        let body = Some(body);
+        Self { body, unread }
+    }
+}
+
+impl futures_util::Stream for Caller {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        loop {
+            let Some(body) = &mut self.body else {
+                return std::task::Poll::Ready(None);
+            };
+            let frame = hyper::body::Body::poll_frame(std::pin::Pin::new(body), context);
+            match std::task::ready!(frame) {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return std::task::Poll::Ready(Some(Ok(data.to_vec())));
+                    }
+                }
+                Some(Err(error)) => {
+                    self.body = None;
+                    return std::task::Poll::Ready(Some(Err(error.to_string())));
+                }
+                None => self.body = None,
+            }
+        }
+    }
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        let rest = self
+            .body
+            .take()
+            .filter(|body| !hyper::body::Body::is_end_stream(body));
+        let (Some(mut rest), Ok(tasks)) = (rest, tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let mut left = self.unread;
+        let knows_the_token = left == u64::MAX;
+        tasks.spawn(async move {
+            let read = async {
+                while let Ok(Some(Ok(frame))) =
+                    tokio::time::timeout(import_idle(), rest.frame()).await
+                {
+                    left =
+                        left.saturating_sub(frame.data_ref().map_or(0, |data| data.len() as u64));
+                    if left == 0 {
+                        return;
+                    }
+                }
+            };
+            let longest = match knows_the_token {
+                true => import::longest().unwrap_or(Duration::from_secs(3600)),
+                false => UNREAD_TIME,
+            };
+            let stops = async {
+                while !celld::statement_limit::stops() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            celld::asyncrt::select! {
+                _ = tokio::time::timeout(longest, read) => {}
+                () = stops => {}
+            }
+        });
+    }
+}
+
 /// Carry the request out where the cell is.
-async fn dispatch(app: &AppHandle, cell: &str, uri: &hyper::Uri) -> HttpReply {
+async fn dispatch(app: &AppHandle, cell: &str, uri: &hyper::Uri, upload: &Upload) -> HttpReply {
     let mut routes = RemoteRouteRetry::new(app.operation_deadline_ms, 0);
     loop {
         let (node, addr, epoch, protocol) = match app.request(cell.to_owned()).await {
             Ok(Routed {
                 request,
                 route: Route::Local,
-            }) => return carry_out(app, request, cell, uri).await,
+            }) => return carry_out(app, request, cell, uri, upload).await,
             Ok(Routed {
                 route:
                     Route::Remote {
@@ -248,7 +388,7 @@ async fn dispatch(app: &AppHandle, cell: &str, uri: &hyper::Uri) -> HttpReply {
             addr: &addr,
             node: &node,
         };
-        let error = match peer_tunnel::data(&peer, cell, uri, epoch == 0).await {
+        let error = match peer_tunnel::data(&peer, cell, uri, upload.body(), epoch == 0).await {
             Ok(reply) if peer_tunnel::is_old_route(reply.headers()) => {
                 anyhow::Error::new(StalePeerRoute {
                     scope: cell.to_owned(),
@@ -291,9 +431,15 @@ fn pass_on(reply: Response<peer_tunnel::PooledResponseBody>) -> HttpReply {
 pub(crate) async fn from_peer(
     app: &AppHandle,
     cell: &str,
-    uri: &hyper::Uri,
+    request: Request<Incoming>,
     capacity_handoff: bool,
 ) -> HttpReply {
+    let (request, body) = request.into_parts();
+    let uri = request.uri;
+    let upload = match Upload::of(&request.method, Caller::new(body, u64::MAX)) {
+        Ok(upload) => upload,
+        Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
+    };
     let routed = match capacity_handoff {
         true => app.capacity_request(cell.to_owned()).await,
         false => app.request(cell.to_owned()).await,
@@ -302,7 +448,7 @@ pub(crate) async fn from_peer(
         Ok(Routed {
             request,
             route: Route::Local,
-        }) => carry_out(app, request, cell, uri).await,
+        }) => carry_out(app, request, cell, &uri, &upload).await,
         // The caller looks for another node, or waits for one.
         Ok(_) | Err(RequestError::CapacityExhausted | RequestError::NoPeer) => {
             peer_tunnel::old_route()
@@ -311,11 +457,27 @@ pub(crate) async fn from_peer(
     }
 }
 
-async fn carry_out(app: &AppHandle, request: u64, cell: &str, uri: &hyper::Uri) -> HttpReply {
+async fn carry_out(
+    app: &AppHandle,
+    request: u64,
+    cell: &str,
+    uri: &hyper::Uri,
+    upload: &Upload,
+) -> HttpReply {
     // The cell stays open until this is dropped.
     let activity = app.activity(request, cell.to_owned());
+    if uri.path().ends_with("/import") {
+        return match (import_options(uri).map(|(id, _)| id), upload.0) {
+            (Err(error), _) => refuse(StatusCode::BAD_REQUEST, State::NotRun, error),
+            (Ok(id), None) => import_state(app, cell, &id).await,
+            (Ok(id), Some(stream)) => run_import(app, activity, cell, id, stream).await,
+        };
+    }
     let failed = |status, error: String| refuse(status, State::Failed, error);
     let is_export = uri.path().ends_with("/export");
+    if let Some(closed) = import::closed_to_application(cell).filter(|_| is_export) {
+        return refuse(StatusCode::CONFLICT, State::NotRun, closed);
+    }
     let place = is_export.then(data::place).flatten();
     if is_export && place.is_none() {
         let error = format!("this node already runs {} exports", data::EXPORTS);
@@ -367,6 +529,237 @@ async fn carry_out(app: &AppHandle, request: u64, cell: &str, uri: &hyper::Uri) 
             "the read was given up".to_owned(),
         ),
     }
+}
+
+/// `?id=<id>`: the name that the caller gives to its import, to ask for it later. With
+/// `&create=1` a cell that does not exist is created.
+fn import_options(uri: &hyper::Uri) -> Result<(String, bool), &'static str> {
+    let (mut id, mut create) = (None, false);
+    for (name, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        let visible = value.bytes().all(|byte| byte.is_ascii_graphic());
+        match (&*name, &*value) {
+            ("id", value) if visible && (1..=100).contains(&value.len()) => {
+                id = Some(value.to_owned());
+            }
+            ("create", "0" | "1") => create = value == "1",
+            _ => return Err("an import takes id=, 1 to 100 visible ASCII characters, and create="),
+        }
+    }
+    Ok((id.ok_or("an import needs an id=")?, create))
+}
+
+fn done_line(id: &str, loaded: &import::Loaded) -> serde_json::Value {
+    let mut line = serde_json::to_value(loaded).expect("an outcome serializes");
+    line["done"] = true.into();
+    line["id"] = id.into();
+    line
+}
+
+fn progress(running: &import::Running) -> serde_json::Value {
+    use std::sync::atomic::Ordering::SeqCst;
+    let state = match running.committed.load(SeqCst) {
+        // The rows are in the database of this node, and can still be lost with it.
+        true => "unknown",
+        false => "running",
+    };
+    serde_json::json!({
+        "id": running.id,
+        "state": state,
+        "bytes": running.bytes.load(SeqCst),
+        "statements": running.statements.load(SeqCst),
+    })
+}
+
+/// `GET /data/<cell>/import?id=`: whether it runs, and else how it ended.
+async fn import_state(app: &AppHandle, cell: &str, id: &str) -> HttpReply {
+    if let Some(running) = import::running(cell).filter(|running| running.id == id) {
+        return response(StatusCode::OK, progress(&running).to_string());
+    }
+    let known = async {
+        let runtime = app.runtime.as_ref().context("no cell runtime")?;
+        let epoch = runtime.published_epoch(cell).context("the cell has gone")?;
+        // The snapshot waits until what it shows is durable.
+        let snapshot = Snapshot::take(runtime, cell, epoch).await?;
+        let asked = id.to_owned();
+        snapshot
+            .read(move |db| Ok((import::done(db, &asked)?, import::has_forgotten(db)?)))
+            .await
+    };
+    let body = match known.await {
+        Ok((Some(loaded), _)) => done_line(id, &loaded),
+        Ok((None, forgotten)) => match (import::failure(cell, id), forgotten) {
+            (Some(error), _) => serde_json::json!({"id": id, "state": "failed", "error": error}),
+            // It can still be on its way here, so it has not failed.
+            (None, false) => serde_json::json!({
+                "id": id,
+                "state": "unknown",
+                "in_database": false,
+                "error": "nothing of this import is in the database. The file can be sent \
+                          again with the same id",
+            }),
+            (None, true) => serde_json::json!({
+                "id": id,
+                "state": "unknown",
+                "error": format!(
+                    "this is none of the last {} imports that the database remembers. Look \
+                     whether its rows are there before you send the file again",
+                    import::KEPT
+                ),
+            }),
+        },
+        Err(error) => {
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            return refuse(status, State::Unknown, format!("{error:#}"));
+        }
+    };
+    response(StatusCode::OK, body.to_string())
+}
+
+/// How often an import says how far it is.
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
+/// The most that waits between the network and SQLite, in pieces of the network.
+const PIECES: usize = 4;
+
+/// Run an import on a task of its own. Its caller can go away once the file has arrived,
+/// and ask for the end later.
+async fn run_import(
+    app: &AppHandle,
+    activity: celld::actor::ActivityGuard,
+    cell: &str,
+    id: String,
+    stream: u64,
+) -> HttpReply {
+    let Some(runtime) = app.runtime.clone() else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            State::NotRun,
+            "no cell runtime",
+        );
+    };
+    let Some(epoch) = runtime.published_epoch(cell) else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            State::NotRun,
+            "the cell has gone",
+        );
+    };
+    // Before the look at what is done, so that no import ends in between.
+    let closed = match import::Closed::begin(cell, &id) {
+        Ok(closed) => closed,
+        Err(error) => return refuse(StatusCode::CONFLICT, State::NotRun, error),
+    };
+    let known = async {
+        let snapshot = Snapshot::take(&runtime, cell, epoch).await?;
+        let asked = id.clone();
+        snapshot.read(move |db| import::done(db, &asked)).await
+    };
+    match known.await {
+        Ok(None) => {}
+        // The caller lost the answer and sends the file again.
+        Ok(Some(loaded)) => {
+            return response(StatusCode::OK, format!("{}\n", done_line(&id, &loaded)));
+        }
+        Err(error) => {
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            return refuse(status, State::NotRun, format!("{error:#}"));
+        }
+    }
+    let mut chunks = match celld::js::take_body_stream(stream) {
+        Ok(chunks) => chunks,
+        Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
+    };
+    let (pieces, taken) = tokio::sync::mpsc::channel::<data::Piece>(PIECES);
+    let running = closed.running.clone();
+    let mut cancelled = activity.cancellation();
+    let ended = running.clone();
+    let read = tokio::spawn(async move {
+        let idle = import_idle();
+        loop {
+            let piece = celld::asyncrt::select! {
+                piece = tokio::time::timeout(idle, chunks.next()) => piece,
+                () = is_cancelled(&mut cancelled) => {
+                    ended.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // The import looks at this before its next piece.
+                    let _ = pieces.send(Some(Err("the cell leaves this node".into()))).await;
+                    return;
+                }
+            };
+            let piece = match piece {
+                Ok(piece) => piece,
+                Err(_) => Some(Err("nothing came for CELLD_DATA_IMPORT_IDLE_S".to_owned())),
+            };
+            let last = !matches!(piece, Some(Ok(_)));
+            if pieces.send(piece).await.is_err() || last {
+                break;
+            }
+        }
+        // The file is here, and a statement or the check can still take long.
+        is_cancelled(&mut cancelled).await;
+        ended.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let (cell, asked) = (cell.to_owned(), id.clone());
+    let import = tokio::spawn(async move {
+        let end = data::import(&runtime, &cell, epoch, closed, taken).await;
+        read.abort();
+        let line = match end {
+            Ok(data::Import::Done(loaded)) => done_line(&id, &loaded),
+            Ok(data::Import::Failed(error)) => {
+                let text = error.to_string();
+                import::remember_failure(&cell, &id, &text);
+                let mut line = serde_json::json!({"error": text, "state": "failed", "id": id});
+                if let import::Error::Statement { number, .. } = error {
+                    line["statement"] = number.into();
+                }
+                line
+            }
+            Ok(data::Import::Unknown(error)) | Err(error) => {
+                serde_json::json!({"error": format!("{error:#}"), "state": "unknown", "id": id})
+            }
+        };
+        drop(activity);
+        line
+    });
+    let lines = futures_util::stream::unfold(Some((import, running)), move |state| {
+        let asked = asked.clone();
+        async move {
+            let (mut import, running) = state?;
+            let (line, state) = match tokio::time::timeout(PROGRESS_EVERY, &mut import).await {
+                Err(_) => (progress(&running), Some((import, running))),
+                Ok(Ok(line)) => (line, None),
+                Ok(Err(error)) => {
+                    let error = error.to_string();
+                    let line = serde_json::json!({"error": error, "state": "unknown", "id": asked});
+                    (line, None)
+                }
+            };
+            Some((Ok(Frame::data(Bytes::from(format!("{line}\n")))), state))
+        }
+    });
+    let mut reply = Response::new(StreamBody::new(lines).boxed_unsync());
+    let kind = hyper::header::HeaderValue::from_static("application/x-ndjson");
+    reply.headers_mut().insert(CONTENT_TYPE, kind);
+    reply
+}
+
+/// The node takes the cell back, because it stops or changes the deployment.
+async fn is_cancelled(activity: &mut tokio::sync::watch::Receiver<bool>) {
+    let mut stops = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        celld::asyncrt::select! {
+            _ = activity.changed() => {}
+            _ = stops.tick() => {}
+        }
+        if *activity.borrow() || celld::statement_limit::stops() {
+            return;
+        }
+    }
+}
+
+/// How long an import waits for the next piece of its file.
+fn import_idle() -> Duration {
+    // `install` has reported a value that is not a number.
+    let seconds = celld::env_vars::positive_or("CELLD_DATA_IMPORT_IDLE_S", 60);
+    Duration::from_secs(seconds.unwrap_or(60))
 }
 
 fn export_options(query: &str) -> Result<export::Options, String> {

@@ -1022,9 +1022,7 @@ async fn serve_data(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             let reply = match scope {
                 _ if refuses() => old_route(),
                 None => malformed_scope(),
-                Some(scope) => {
-                    data_api::from_peer(&app, &scope, inner.uri(), capacity_handoff).await
-                }
+                Some(scope) => data_api::from_peer(&app, &scope, inner, capacity_handoff).await,
             };
             Ok::<_, Infallible>(answering.until_written(peer_response(reply)))
         }
@@ -1037,8 +1035,13 @@ pub(crate) async fn data(
     peer: &Peer<'_>,
     scope: &str,
     uri: &hyper::Uri,
+    body: celld::js::RequestBody,
     capacity_handoff: bool,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
+    let method = match body {
+        celld::js::RequestBody::Bytes(_) => "GET",
+        celld::js::RequestBody::Stream(_) => "POST",
+    };
     let control = TunnelControl {
         scope: scope.to_owned(),
         name: None,
@@ -1049,8 +1052,8 @@ pub(crate) async fn data(
     send_inner(
         peer,
         "data",
-        |body| inner_request(&control, &url, "GET", &[], body),
-        celld::js::RequestBody::Bytes(Bytes::new()),
+        |body| inner_request(&control, &url, method, &[], body),
+        body,
     )
     .await
 }

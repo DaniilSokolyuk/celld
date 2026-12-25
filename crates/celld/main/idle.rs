@@ -81,7 +81,7 @@ pub(crate) fn watch(app: &AppHandle) {
 }
 
 pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpReply {
-    let api = match opened(&request) {
+    let api = match opened(request.headers()) {
         Ok(api) => api,
         Err(refusal) => return *refusal,
     };

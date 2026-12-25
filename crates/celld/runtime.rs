@@ -1580,6 +1580,13 @@ impl RuntimeManager {
         handle.map(|handle| handle.residency.slot().clone())
     }
 
+    /// Wait until the turns of `cell` that have begun are over.
+    pub(crate) async fn turns_over(&self, cell: &str, epoch: u64) {
+        if let Some(slot) = self.slot_of(cell, epoch) {
+            slot.turn_cell(cell, |_| ()).await;
+        }
+    }
+
     /// Whether an eviction of `cell` would meet a long turn of its isolate.
     pub(crate) fn in_long_turn(&self, cell: &str, epoch: u64) -> bool {
         self.slot_of(cell, epoch)
@@ -2026,6 +2033,7 @@ impl RuntimeManager {
         args: js::RpcData,
         request_id: Option<js::RequestId>,
     ) -> anyhow::Result<js::RpcOutcome> {
+        unless_closed(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::Rpc {
             request_id,
@@ -2208,6 +2216,7 @@ impl RuntimeManager {
     /// let a caller run work that the target did not admit or release the
     /// admission before the event's asynchronous lifetime ended.
     fn admit_cell_request(&self, cell: &str) -> anyhow::Result<Option<AdmittedCellRequest>> {
+        unless_closed(cell)?;
         let cells = self.cells.lock().expect("cell registry poisoned");
         let handle = cells
             .published
@@ -2255,6 +2264,15 @@ impl RuntimeManager {
             dropped,
         )
         .await
+    }
+}
+
+/// A call to a database that an import has closed fails here, before it enters the cell:
+/// inside, its answer would wait for the proof of the rows of the import.
+fn unless_closed(cell: &str) -> anyhow::Result<()> {
+    match crate::data_api::import::closed_to_application(cell) {
+        Some(closed) => Err(anyhow!("D1_ERROR: {closed}")),
+        None => Ok(()),
     }
 }
 

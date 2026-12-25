@@ -10,8 +10,9 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use bytes::Bytes;
@@ -23,6 +24,8 @@ use tokio::sync::mpsc;
 use crate::runtime::RuntimeManager;
 
 pub mod export;
+pub mod import;
+pub mod statements;
 
 /// One state of a database. The writes that come after it do not change it.
 pub struct Snapshot {
@@ -71,6 +74,88 @@ impl Snapshot {
         self.read(|db| db.query_row(sql, [], |row| row.get(0)))
             .await
     }
+}
+
+/// What became of an import.
+pub enum Import {
+    Done(import::Loaded),
+    Failed(import::Error),
+    /// It is in the database, and nobody has proven that it stays.
+    Unknown(anyhow::Error),
+}
+
+/// A piece of a file, or why there is no more. `None` is its end: a reader that is gone
+/// must not look like one.
+pub type Piece = Option<Result<Vec<u8>, String>>;
+
+/// Load a file into a cell that is open here at `epoch`. The caller holds the activity of
+/// the cell until this returns, and `closed` ends with it.
+pub async fn import(
+    runtime: &RuntimeManager,
+    cell: &str,
+    epoch: u64,
+    closed: import::Closed,
+    mut pieces: mpsc::Receiver<Piece>,
+) -> anyhow::Result<Import> {
+    let (began, longest) = (Instant::now(), import::longest()?);
+    // A statement that began before the database was closed ends first.
+    runtime.turns_over(cell, epoch).await;
+    let path = runtime.db_path(cell, epoch);
+    let vfs = match runtime.replication() {
+        Some(replication) => replication.ltx().activation_vfs(cell, epoch)?,
+        None => None,
+    };
+    let running = closed.running.clone();
+    let loaded = crate::asyncrt::blocking(move || {
+        let limits = import::Limits::start(&path, running)?;
+        let mut db = connect(&path, vfs.as_deref())?;
+        // The replicator has the lock of the database while it shortens the WAL.
+        db.busy_timeout(Duration::from_secs(60))?;
+        crate::storage::guard_engine(&db, true)?;
+        let pieces = std::iter::from_fn(move || match pieces.blocking_recv() {
+            Some(piece) => piece,
+            None => Some(Err("its reader is gone".to_owned())),
+        });
+        // The look at the first statement can have come to the end already, and the reader
+        // says nothing after that.
+        let pieces = pieces.fuse();
+        anyhow::Ok(import::load(&mut db, pieces, limits))
+    });
+    let loaded = match loaded.await.context("the import was given up")?? {
+        Ok(loaded) => loaded,
+        Err(error) => return Ok(Import::Failed(error)),
+    };
+    closed.running.committed.store(true, Ordering::SeqCst);
+    let begun = crate::asyncrt::mono_ms();
+    if let Some(replication) = runtime.replication() {
+        // If this fails, the proof packs it again and says why it cannot.
+        if let Err(error) = replication.ltx().pack(cell, epoch).await {
+            tracing::warn!(%error, "an import could not be packed before its proof");
+        }
+    }
+    let packed = crate::asyncrt::mono_ms();
+    // The bucket can be slow at the end of a large upload. The database stays closed as
+    // long as an import may take, and the caller hears "unknown" only after that.
+    let proof = loop {
+        // Position 0 stands for all that is committed by now.
+        let proof = runtime.await_durable(cell, epoch, 0).await;
+        let gone = runtime.published_epoch(cell) != Some(epoch);
+        if proof.is_ok() || gone || closed.running.is_over() || began.elapsed() >= longest {
+            break proof;
+        }
+        crate::asyncrt::sleep(Duration::from_secs(1)).await;
+    };
+    tracing::info!(
+        event = "import_proof",
+        pack_ms = packed - begun,
+        proof_ms = crate::asyncrt::mono_ms() - packed,
+        proven = proof.is_ok(),
+        "the proof of an import has ended"
+    );
+    Ok(match proof {
+        Ok(_) => Import::Done(loaded),
+        Err(error) => Import::Unknown(error),
+    })
 }
 
 /// How many exports a node runs at once. Each has a thread, a snapshot that keeps its

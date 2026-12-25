@@ -274,6 +274,10 @@ Differences from Cloudflare:
   table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
   too many statements inside each other and was undone`. The error is celld's own. In a
   transaction of a Durable Object the object then starts again. The same holds in D1.
+- An SQL file that is [imported into D1](data-api.md#import-an-sql-file-into-d1) can begin
+  with `PRAGMA foreign_keys=OFF`, as the dumps of `sqlite3` do. celld then enforces no key
+  while the file runs, and checks the database at its end. Cloudflare enforces them all the
+  same, because each query runs in a transaction, where SQLite does not take this pragma.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
