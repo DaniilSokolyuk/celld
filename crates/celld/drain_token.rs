@@ -242,6 +242,30 @@ pub async fn renew(bucket: &Bucket, node: &str, hold: &mut Hold) -> bool {
     }
 }
 
+/// Release whatever claim of this node the bucket has, also one whose write was cut off
+/// before its answer.
+pub async fn give_back(bucket: &Bucket, node: &str) {
+    let Ok(Some(current)) = read(bucket).await else {
+        return;
+    };
+    let Some(token) = current.token else { return };
+    if token.node != node || token.expires_ms == 0 {
+        return;
+    }
+    let baseline = token.restoration_baseline.into_iter();
+    let hold = Hold {
+        etag: current.etag,
+        expires_ms: token.expires_ms,
+        restoration_baseline: baseline
+            .map(|baseline| RestorationBaselineWire {
+                node: baseline.node,
+                restoring: baseline.restoring,
+            })
+            .collect(),
+    };
+    release(bucket, node, hold).await;
+}
+
 /// Release a held claim by writing an expired record under the etag guard.
 /// An unconditional delete could erase a successor's live claim; a rejected
 /// release means exactly that and needs nothing further. An ambiguous

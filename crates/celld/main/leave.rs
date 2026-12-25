@@ -22,6 +22,9 @@ use tokio::time::Instant;
 use super::*;
 
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
+/// How long a node that stays waits at most for the bucket to take the drain token back.
+/// Without it the others see from its lease that it does not drain any more.
+const TOKEN_BACK: Duration = Duration::from_secs(2);
 
 pub(crate) struct Node {
     pub app: AppHandle,
@@ -37,10 +40,7 @@ static NODE: OnceLock<Node> = OnceLock::new();
 static STOPS: AtomicBool = AtomicBool::new(false);
 /// What a leave waits for.
 static WAITS_FOR: Mutex<String> = Mutex::new(String::new());
-/// Who changes where the node stands holds this.
-static SEAT: tokio::sync::Mutex<Option<Task>> = tokio::sync::Mutex::const_new(None);
-static STANDS: std::sync::LazyLock<watch::Sender<Stands>> =
-    std::sync::LazyLock::new(|| watch::Sender::new(Stands::Open(None)));
+static DOOR: std::sync::LazyLock<Door> = std::sync::LazyLock::new(Door::new);
 
 struct Task {
     wish: watch::Sender<Wish>,
@@ -81,12 +81,13 @@ fn hold() -> anyhow::Result<Duration> {
 /// The process stops: end the task where it stands. It opens no door after this.
 pub(crate) async fn stop() {
     STOPS.store(true, Ordering::SeqCst);
-    let mut seat = SEAT.lock().await;
-    if let Some(task) = seat.take() {
+    let mut seat = DOOR.seat.lock().await;
+    if let Some(mut task) = seat.take() {
         task.run.abort();
-        let _ = task.run.await;
+        let _ = (&mut task.run).await;
+        DOOR.stands.send_replace(Stands::Stopping);
     }
-    STANDS.send_replace(Stands::Stopping);
+    DOOR.stands.send_replace(Stands::Stopping);
 }
 
 /// Run the wake scans, which end when the node leaves, and again when it stays.
@@ -110,15 +111,19 @@ pub(crate) async fn handle(request: Request<Incoming>, _app: AppHandle) -> HttpR
         return *refusal;
     }
     let Some(node) = NODE.get() else {
-        return answer(STANDS.borrow().clone());
+        return answer(DOOR.stands());
     };
     match *request.method() {
-        hyper::Method::GET => answer(STANDS.borrow().clone()),
+        hyper::Method::GET => answer(DOOR.stands()),
         hyper::Method::POST => match options(request.uri().query().unwrap_or(""), node.within) {
-            Ok((all, within)) => leave(node, all, within).await,
+            Ok((all, within)) => {
+                let begin = |wishes| tokio::spawn(run(node, wishes, Instant::now() + within));
+                let hold = hold().expect("validated at the start");
+                answer(DOOR.leave(all, hold, begin).await)
+            }
             Err(error) => refuse(StatusCode::BAD_REQUEST, State::NotRun, error),
         },
-        hyper::Method::DELETE => stay().await,
+        hyper::Method::DELETE => answer(DOOR.stay().await),
         _ => response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
     }
 }
@@ -170,71 +175,141 @@ fn answer(stands: Stands) -> HttpReply {
     response(status, body.to_string())
 }
 
-/// Join the leave that runs, or begin one, and wait for its end. It goes on when the
-/// caller goes away.
-async fn leave(node: &'static Node, all: bool, within: Duration) -> HttpReply {
-    let mut stands = STANDS.subscribe();
-    {
-        let mut seat = SEAT.lock().await;
-        let now = stands.borrow_and_update().clone();
-        match (now, &*seat) {
-            (Stands::Stopping, _) => return answer(Stands::Stopping),
-            (Stands::Leaving, Some(task)) => {
-                task.wish.send_modify(|wish| wish.all |= all);
+/// Where the node stands, and who may change it.
+struct Door {
+    /// Whoever changes where the node stands holds this.
+    seat: tokio::sync::Mutex<Option<Task>>,
+    stands: watch::Sender<Stands>,
+}
+
+impl Door {
+    fn new() -> Self {
+        Self {
+            seat: tokio::sync::Mutex::new(None),
+            stands: watch::Sender::new(Stands::Open(None)),
+        }
+    }
+
+    fn stands(&self) -> Stands {
+        self.stands.borrow().clone()
+    }
+
+    /// Join the leave that runs, or begin one, and wait for its end. It goes on when the
+    /// caller goes away.
+    async fn leave(
+        &self,
+        all: bool,
+        hold: Duration,
+        begin: impl Fn(watch::Receiver<Wish>) -> tokio::task::JoinHandle<()>,
+    ) -> Stands {
+        let mut stands = self.stands.subscribe();
+        loop {
+            let mut seat = self.seat.lock().await;
+            let now = stands.borrow_and_update().clone();
+            match (now, &*seat) {
+                (Stands::Stopping, _) => return Stands::Stopping,
+                (_, Some(task)) if task.wish.borrow().stays => {
+                    // It is taken back: nobody gets its "yes". Begin once it is open.
+                    drop(seat);
+                    let _ = stands.changed().await;
+                    continue;
+                }
+                (Stands::Leaving, Some(task)) => {
+                    task.wish.send_modify(|wish| wish.all |= all);
+                }
+                (Stands::Left(_), Some(task)) => {
+                    let until = Instant::now() + hold;
+                    task.wish.send_modify(|wish| wish.until = Some(until));
+                    self.stands.send_replace(Stands::Left(until));
+                    return Stands::Left(until);
+                }
+                _ => {
+                    let (wish, wishes) = watch::channel(Wish {
+                        all,
+                        stays: false,
+                        until: None,
+                    });
+                    self.stands.send_replace(Stands::Leaving);
+                    let run = begin(wishes);
+                    *seat = Some(Task { wish, run });
+                }
             }
-            (Stands::Left(_), Some(task)) => {
-                let until = Instant::now() + hold().expect("validated at the start");
-                task.wish.send_modify(|wish| wish.until = Some(until));
-                STANDS.send_replace(Stands::Left(until));
-                return answer(Stands::Left(until));
+            drop(seat);
+            let ended = stands.wait_for(|stands| *stands != Stands::Leaving).await;
+            return ended.expect("the state is never dropped").clone();
+        }
+    }
+
+    /// Take the leave back, and wait until the door is open. Another leave can begin right
+    /// after that, so this waits for the end of its own one.
+    async fn stay(&self) -> Stands {
+        let task = self.seat.lock().await.as_ref().map(|task| {
+            task.wish.send_modify(|wish| wish.stays = true);
+            task.wish.subscribe()
+        });
+        if let Some(mut task) = task {
+            while task.changed().await.is_ok() {}
+        }
+        match self.stands() {
+            Stands::Leaving | Stands::Left(_) => Stands::Open(None),
+            now => now,
+        }
+    }
+
+    /// Say "yes", unless it was taken back, and wait until that is over. A "yes" that a
+    /// caller gets anew counts until the door opens under the seat that this returns.
+    async fn say_yes(
+        &self,
+        wishes: &mut watch::Receiver<Wish>,
+        hold: Duration,
+    ) -> tokio::sync::MutexGuard<'_, Option<Task>> {
+        let mut seat = self.seat.lock().await;
+        let mut until = Instant::now() + hold;
+        if wishes.borrow_and_update().stays {
+            return seat;
+        }
+        self.stands.send_replace(Stands::Left(until));
+        loop {
+            drop(seat);
+            celld::asyncrt::select! {
+                _ = tokio::time::sleep_until(until) => {}
+                _ = wishes.changed() => {}
             }
-            _ => {
-                let (wish, wishes) = watch::channel(Wish {
-                    all,
-                    stays: false,
-                    until: None,
-                });
-                STANDS.send_replace(Stands::Leaving);
-                let run = tokio::spawn(run(node, wishes, Instant::now() + within));
-                *seat = Some(Task { wish, run });
+            seat = self.seat.lock().await;
+            let wish = wishes.borrow_and_update().clone();
+            until = wish.until.unwrap_or(until);
+            if wish.stays || Instant::now() >= until {
+                return seat;
             }
         }
     }
-    let ended = stands.wait_for(|stands| *stands != Stands::Leaving).await;
-    let ended = ended.expect("the state is never dropped").clone();
-    answer(ended)
-}
-
-/// Take the leave back, and wait until the door is open.
-async fn stay() -> HttpReply {
-    let mut stands = STANDS.subscribe();
-    if let Some(task) = &*SEAT.lock().await {
-        task.wish.send_modify(|wish| wish.stays = true);
-    }
-    let ended = stands.wait_for(|stands| matches!(stands, Stands::Open(_) | Stands::Stopping));
-    let ended = ended.await.expect("the state is never dropped").clone();
-    answer(ended)
 }
 
 async fn run(node: &'static Node, mut wishes: watch::Receiver<Wish>, deadline: Instant) {
     let mut asked = wishes.clone();
+    let claims = AtomicBool::new(false);
     let ended = celld::asyncrt::select! {
-        ended = steps(node, wishes.clone(), deadline) => ended,
+        ended = steps(node, wishes.clone(), deadline, &claims) => ended,
         _ = asked.wait_for(|wish| wish.stays) => Err("it was taken back".to_string()),
         _ = tokio::time::sleep_until(deadline) => {
             Err(format!("the time is over: {}", WAITS_FOR.lock().unwrap()))
         }
     };
-    let error = match ended {
+    // The steps can have ended with the token in their hands.
+    if let (true, Some(api)) = (claims.load(Ordering::SeqCst), API.get()) {
+        let bucket = api.ownership.bucket_client();
+        let back = celld::drain_token::give_back(&bucket, &node.name);
+        let _ = tokio::time::timeout(TOKEN_BACK, back).await;
+    }
+    // A stop that comes now waits for the seat, and ends this task before it opens.
+    let (error, mut seat) = match ended {
         Ok(()) => {
             tracing::info!(event = "node_left", "the node can go with its disk");
-            hold_the_door(&mut wishes).await;
-            None
+            let hold = hold().expect("validated at the start");
+            (None, DOOR.say_yes(&mut wishes, hold).await)
         }
-        Err(error) => Some(error),
+        Err(error) => (Some(error), DOOR.seat.lock().await),
     };
-    // A stop that comes now waits for the seat, and ends this task before it opens.
-    let mut seat = SEAT.lock().await;
     if let Some(log) = &node.log {
         log.follow_again();
     }
@@ -247,25 +322,8 @@ async fn run(node: &'static Node, mut wishes: watch::Receiver<Wish>, deadline: I
     app.handlers_until_mono_ms.store(u64::MAX, Ordering::SeqCst);
     app.draining.store(false, Ordering::SeqCst);
     tracing::info!(event = "node_stays", error, "the door is open again");
-    STANDS.send_replace(Stands::Open(error));
+    DOOR.stands.send_replace(Stands::Open(error));
     *seat = None;
-}
-
-/// The "yes" is said. Wait until it is over, or taken back.
-async fn hold_the_door(wishes: &mut watch::Receiver<Wish>) {
-    let until = Instant::now() + hold().expect("validated at the start");
-    STANDS.send_replace(Stands::Left(until));
-    loop {
-        let wish = wishes.borrow_and_update().clone();
-        let until = wish.until.unwrap_or(until);
-        if wish.stays || Instant::now() >= until {
-            return;
-        }
-        celld::asyncrt::select! {
-            _ = tokio::time::sleep_until(until) => {}
-            _ = wishes.changed() => {}
-        }
-    }
 }
 
 /// See the head of this file for the twin of this order.
@@ -273,6 +331,7 @@ async fn steps(
     node: &Node,
     mut wishes: watch::Receiver<Wish>,
     deadline: Instant,
+    claims: &AtomicBool,
 ) -> Result<(), String> {
     let app = &node.app;
     let ownership = API.get().map(|api| api.ownership.clone());
@@ -313,6 +372,7 @@ async fn steps(
         let all = wishes.borrow().all;
         if let Some(ownership) = ownership.as_ref().filter(|_| !all) {
             let wait = node.token_wait.min(within / 4);
+            claims.store(true, Ordering::SeqCst);
             celld::asyncrt::select! {
                 token = claim_token(ownership, &node.name, wait) => {
                     if let celld::drain_token::Outcome::Acquired(token) = token {
@@ -349,6 +409,7 @@ async fn steps(
         if let (Some(hold), Some(ownership)) = (hold, &ownership) {
             let bucket = ownership.bucket_client();
             celld::drain_token::release(&bucket, &node.name, hold).await;
+            claims.store(false, Ordering::SeqCst);
         }
         if let Some(ownership) = ownership.filter(|_| !wishes.borrow().all) {
             // Nobody else knows yet that the alarms of these cells are nobody's.
@@ -460,4 +521,111 @@ pub(crate) async fn claim(
         "captured the pre-drain restore baseline"
     );
     celld::drain_token::acquire(bucket, node, wait, restoration_baseline).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const HOLD: Duration = Duration::from_millis(400);
+
+    /// A door whose steps are done at once. Counts how often it opened.
+    struct Case {
+        door: &'static Door,
+        opened: &'static AtomicUsize,
+    }
+
+    impl Case {
+        fn new() -> Self {
+            Self {
+                door: Box::leak(Box::new(Door::new())),
+                opened: Box::leak(Box::default()),
+            }
+        }
+
+        fn asks(&self) -> tokio::task::JoinHandle<Stands> {
+            let (door, opened) = (self.door, self.opened);
+            tokio::spawn(async move {
+                let begin = |mut wishes| {
+                    tokio::spawn(async move {
+                        let mut seat = door.say_yes(&mut wishes, HOLD).await;
+                        opened.fetch_add(1, Ordering::SeqCst);
+                        door.stands.send_replace(Stands::Open(None));
+                        *seat = None;
+                    })
+                };
+                door.leave(false, HOLD, begin).await
+            })
+        }
+
+        fn opened(&self) -> usize {
+            self.opened.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Long enough for a task to come to the seat. The seat goes in the order of asking.
+    async fn comes() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// The time of the first "yes" ends while somebody asks again.
+    #[tokio::test]
+    async fn a_yes_that_was_given_anew_is_held() {
+        let case = Case::new();
+        assert!(matches!(case.asks().await.unwrap(), Stands::Left(_)));
+        let seat = case.door.seat.lock().await;
+        let again = case.asks();
+        tokio::time::sleep(HOLD + Duration::from_millis(100)).await;
+        drop(seat);
+        let Stands::Left(until) = again.await.unwrap() else {
+            panic!("no yes");
+        };
+        tokio::time::sleep_until(until - Duration::from_millis(100)).await;
+        assert_eq!(case.opened(), 0);
+        assert!(case.door.stands() == Stands::Left(until));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(case.opened(), 1);
+    }
+
+    /// Somebody takes the leave back, and the next one asks before the door is open.
+    #[tokio::test]
+    async fn a_leave_that_was_taken_back_gives_no_yes() {
+        let case = Case::new();
+        assert!(matches!(case.asks().await.unwrap(), Stands::Left(_)));
+        let seat = case.door.seat.lock().await;
+        let door = case.door;
+        let stays = tokio::spawn(async move { door.stay().await });
+        comes().await;
+        let again = case.asks();
+        comes().await;
+        drop(seat);
+        let Stands::Left(until) = again.await.unwrap() else {
+            panic!("no yes");
+        };
+        assert_eq!(case.opened(), 1, "a yes of the leave that was taken back");
+        assert!(until > Instant::now() + HOLD / 2);
+        tokio::time::sleep_until(until - Duration::from_millis(100)).await;
+        assert!(
+            case.door.stands() == Stands::Left(until),
+            "it opened all the same"
+        );
+        assert!(stays.await.unwrap() == Stands::Open(None));
+        assert_eq!(case.opened(), 1, "it waited for the next leave");
+    }
+
+    /// The leave is taken back just before its steps are done.
+    #[tokio::test]
+    async fn a_leave_that_was_taken_back_early_says_no_yes() {
+        let case = Case::new();
+        let seat = case.door.seat.lock().await;
+        let first = case.asks();
+        let door = case.door;
+        comes().await;
+        let stays = tokio::spawn(async move { door.stay().await });
+        comes().await;
+        drop(seat);
+        assert!(first.await.unwrap() == Stands::Open(None));
+        assert!(stays.await.unwrap() == Stands::Open(None));
+    }
 }

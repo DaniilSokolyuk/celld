@@ -122,6 +122,13 @@ impl Fleet {
         serde_json::from_slice::<Value>(&record).unwrap()["log"].take()
     }
 
+    /// Who holds the drain token now.
+    async fn token_holder(&self) -> Option<String> {
+        let token = self.s3.open().get("drain/token.json").await.unwrap();
+        let token: Value = serde_json::from_slice(&token?.0).unwrap();
+        (token["expires_ms"] != 0).then(|| token["node"].as_str().unwrap().to_owned())
+    }
+
     fn losses(&self) -> Vec<String> {
         let mut keys = self.s3.keys("");
         keys.retain(|key| key.ends_with(".loss.json"));
@@ -293,6 +300,40 @@ async fn a_node_that_stays_ships_to_its_followers_again() {
     );
 }
 
+/// A leave that ends in the middle of the handoff leaves no drain token behind, whether
+/// it was taken back or its time was over. The next node that stops does not wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_that_is_taken_back_gives_the_drain_token_back() {
+    let fleet = Fleet::leaver().await;
+    let [a, b] = fleet.pair(&[]).await;
+    let refuse = || {
+        fleet
+            .s3
+            .misbehave(|call| match writes(call) && call.key.contains("cells/") {
+                true => Fault::Refuse,
+                false => Fault::None,
+            });
+    };
+    fleet.act_on(&a, "kept/write?1").await;
+    refuse();
+    let taken_back = async {
+        fleet.waits_for(&a, "cells and").await;
+        assert_eq!(fleet.token_holder().await.as_deref(), Some("a"));
+        fleet.leave(&a, "DELETE", "").await
+    };
+    let ((_, said), _) = tokio::join!(fleet.leave(&a, "POST", "?nodes=one"), taken_back);
+    assert_eq!(said, json!({"state": "open", "error": "it was taken back"}));
+    assert_eq!(fleet.token_holder().await, None);
+
+    let said = fleet.leave(&a, "POST", "?nodes=one&within_ms=3000").await.1;
+    assert_eq!(said["state"], "open", "{said}");
+    assert_eq!(fleet.token_holder().await, None);
+    fleet.s3.behave();
+    signal(&b, "-TERM");
+    let took = ends(b, Duration::from_secs(10)).await;
+    eprintln!("the other node stopped in {took:?}");
+}
+
 /// A stop takes over from where the leave stands, and opens no door.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_takes_over_from_each_step() {
@@ -322,7 +363,9 @@ async fn a_stop_takes_over_from_each_step() {
             }
             _ => {}
         }
-        let call = fleet.leave(&a, "POST", "?nodes=all");
+        // With one node the cells go under the drain token, which the stop needs too.
+        let nodes = if step == "cells and" { "?nodes=one" } else { "?nodes=all" };
+        let call = fleet.leave(&a, "POST", nodes);
         let waits = async {
             match step {
                 "left" => tokio::time::sleep(Duration::from_secs(30)).await,
@@ -332,6 +375,9 @@ async fn a_stop_takes_over_from_each_step() {
         celld::asyncrt::select! {
             (_, body) = call => assert_eq!((step, &body["state"]), ("left", &json!("left")), "{body}"),
             () = waits => assert_ne!(step, "left"),
+        }
+        if step == "cells and" {
+            assert_eq!(fleet.token_holder().await.as_deref(), Some("a"));
         }
         signal(&a, "-TERM");
         let begun = Instant::now();
