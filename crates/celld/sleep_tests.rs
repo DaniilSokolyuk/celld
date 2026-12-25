@@ -9,6 +9,9 @@ use super::*;
 
 const MIB: u64 = 1 << 20;
 
+#[path = "full_disk_tests.rs"]
+mod full_disk_tests;
+
 impl Node {
     async fn start_with_mib(mib: u64) -> Self {
         let node = Self::start(CELL).await;
@@ -1358,11 +1361,15 @@ impl Node {
     /// The cell on a node that pages it in and fills nothing by itself, with more rows
     /// than one read ahead brings.
     async fn with_holes() -> Self {
+        Self::with_holes_below(2500).await
+    }
+
+    async fn with_holes_below(last: u32) -> Self {
         let first = Node::start_for_sleep().await;
-        first.sql(
-            "WITH RECURSIVE n(id) AS (SELECT 1000 UNION ALL SELECT id + 1 FROM n WHERE id < 2500)
-             INSERT INTO base SELECT id, 0, randomblob(3000) FROM n;",
-        );
+        first.sql(&format!(
+            "WITH RECURSIVE n(id) AS (SELECT 1000 UNION ALL SELECT id + 1 FROM n WHERE id < {last})
+             INSERT INTO base SELECT id, 0, randomblob(3000) FROM n;"
+        ));
         first.capture();
         first.evict().await;
         let directory = tempfile::tempdir().unwrap();
@@ -1422,6 +1429,42 @@ fn a_paged_database_with_holes_goes_on_after_a_sleep() {
             assert_eq!(node.image(), restored, "seed {seed}");
             node.sleep().await;
             assert_eq!(node.restored().await, restored, "seed {seed}");
+        }
+    });
+}
+
+/// A part takes the room of the pages that it has. It gives that to a full disk and to the
+/// limit of the cache as a whole copy does, and what the process knows of it goes too.
+#[test]
+fn a_part_counts_and_gives_way_with_the_bytes_that_it_has() {
+    run(async {
+        for full_disk in [true, false] {
+            // APFS fills the holes of a file below about 20 MB.
+            let mut node = Node::with_holes_below(11_000).await;
+            node.sleep().await;
+            let (part, image) = (node.part(), node.restored().await);
+            let file = std::fs::metadata(&part).unwrap();
+            let real = std::os::unix::fs::MetadataExt::blocks(&file) * 512;
+            assert!(real < file.len() / 2, "{real} of {}", file.len());
+            let end = || node.ltx.preserved.lock().unwrap().end(&part).is_some();
+            // The first look walks the directory, and must know the part after that too.
+            assert_eq!(node.ltx.prune_local_cache(real).unwrap(), (1, 0, real));
+            assert!(part.exists() && end());
+            if full_disk {
+                node.ltx.preserved.lock().unwrap().disk = Box::new(|_| {
+                    Ok(crate::node_log::scratch::Space {
+                        free: 0,
+                        total: 1 << 30,
+                    })
+                });
+                assert_eq!(node.ltx.keep_disk_free().unwrap(), 1);
+                node.ltx.preserved.lock().unwrap().disk = Box::new(crate::node_log::scratch::space);
+            } else {
+                assert_eq!(node.ltx.prune_local_cache(real - 1).unwrap(), (0, 1, 0));
+            }
+            assert!(!part.exists() && !end());
+            assert!(!node.wake().await, "there is no part to go on from");
+            assert_eq!(node.image(), image);
         }
     });
 }

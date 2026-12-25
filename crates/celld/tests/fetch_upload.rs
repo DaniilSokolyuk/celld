@@ -5,7 +5,7 @@
 //! another response as its own (denoland/celld#324).
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -145,6 +145,9 @@ export default {
   },
 };"#;
 
+/// How long a sign of the end may take on a busy machine.
+const LIMIT: Duration = Duration::from_secs(10);
+
 /// What the server saw: a request, and how it ended.
 type Seen = Arc<Mutex<Vec<String>>>;
 
@@ -247,7 +250,13 @@ async fn serve(socket: TcpStream, seen: Seen) -> std::io::Result<()> {
         }
     };
     request.socket.get_mut().write_all(text.as_bytes()).await?;
-    request.socket.get_mut().flush().await
+    request.socket.get_mut().flush().await?;
+    if request.path == "/early" {
+        // A close with unread data resets the connection, and the answer can
+        // be lost with it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(())
 }
 
 async fn upstream() -> (std::net::SocketAddr, Seen) {
@@ -319,13 +328,21 @@ async fn an_upload_that_ends_early_is_not_whole() {
         get("not-bytes").await,
         "TypeError: This ReadableStream did not return bytes."
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(*seen.lock().unwrap(), ["broken", "broken"]);
+    let saw = |count: usize| {
+        let seen = &seen;
+        async move {
+            let deadline = Instant::now() + LIMIT;
+            while seen.lock().unwrap().len() < count && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(*seen.lock().unwrap(), vec!["broken"; count]);
+        }
+    };
+    saw(2).await;
 
     // Nor does a body look whole when its event is cut.
     get("cut").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(*seen.lock().unwrap(), ["broken", "broken", "broken"]);
+    saw(3).await;
 
     // A stream cannot be read a second time.
     let answer = get("redirect").await;
@@ -342,9 +359,15 @@ async fn an_upload_that_ends_early_is_not_whole() {
     ] {
         let answer = get(path).await;
         assert!(answer.contains(expected), "{path}: {answer}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let state = get("state").await;
-        assert!(!state.contains(r#""cancelled":"no""#), "{path}: {state}");
+        let deadline = Instant::now() + LIMIT;
+        let state = loop {
+            let state = get("state").await;
+            if !state.contains(r#""cancelled":"no""#) {
+                break state;
+            }
+            assert!(Instant::now() < deadline, "{path}: {state}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         let pulled = state.split([':', ',']).nth(1).unwrap();
         assert!(pulled.parse::<u32>().unwrap() < 1024, "{path}: {state}");
     }

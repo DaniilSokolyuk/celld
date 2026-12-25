@@ -95,6 +95,10 @@ struct OpenCell {
     /// read-only answer reports what it observed only above it, and a reader
     /// on a cell no handler has written asks for no proof.
     published_position: Option<u64>,
+    /// The committed-write position before the last explicit transaction began.
+    /// While one is open it is still the position: SQLite counts the rows of a
+    /// transaction at once, and no proof can cover them before the commit.
+    before_transaction: u64,
     /// When the database was last used, on the monotonic clock.
     used_ms: std::cell::Cell<u64>,
     /// The event that opened the last transaction of the application, by the id of
@@ -1231,6 +1235,7 @@ fn finish_open(
                 replicated_wake,
                 backing,
                 published_position: None,
+                before_transaction: 0,
                 used_ms: std::cell::Cell::new(crate::asyncrt::mono_ms()),
                 transaction_event: None,
             },
@@ -1713,11 +1718,44 @@ fn schema_version(connection: &Connection) -> u64 {
 /// into a "writer" whose held frames were silently lost. `None` when the scope
 /// has no open connection (a Worker with no Durable Object storage).
 pub fn write_position(scope: &str) -> anyhow::Result<Option<u64>> {
-    with(scope, |c| {
-        ensure_no_unfinished_write_cursor(c)?;
-        Ok(fingerprint(scope, c))
+    with(scope, ensure_no_unfinished_write_cursor).transpose()?;
+    Ok(committed_position(scope))
+}
+
+/// The position without the rows of a transaction that is still open. Counted
+/// there, the proof of an output that leaves during the transaction would also
+/// cover its commit, which nothing has replicated.
+fn committed_position(scope: &str) -> Option<u64> {
+    dbs(|d| {
+        let cells = d.borrow();
+        let cell = cells.get(scope)?;
+        cell.used();
+        Some(if cell.connection.is_autocommit() {
+            fingerprint(scope, &cell.connection)
+        } else {
+            cell.before_transaction
+        })
     })
-    .transpose()
+}
+
+/// Whether nothing was committed here but what celld itself wrote to activate the
+/// cell, which no reader waits for.
+pub(crate) fn is_untouched(scope: &str) -> bool {
+    committed_position(scope).is_some_and(|position| {
+        let published = dbs(|d| d.borrow().get(scope)?.published_position);
+        published.is_none_or(|published| position <= published)
+    })
+}
+
+/// This connection reopens a database that holds a commit without a proof, which
+/// the runtime before it made after its last output. Count from nothing, so that
+/// the first reader asks for the proof.
+pub(crate) fn reopened_unproven(scope: &str) {
+    dbs(|d| {
+        if let Some(cell) = d.borrow_mut().get_mut(scope) {
+            cell.published_position = Some(0);
+        }
+    });
 }
 
 fn fingerprint(scope: &str, connection: &Connection) -> u64 {
@@ -1747,7 +1785,7 @@ fn ensure_no_unfinished_write_cursor(connection: &Connection) -> anyhow::Result<
 /// promise, so a write cursor an earlier event retained does not stop the
 /// event that finishes it.
 pub fn event_start_position(scope: &str) -> Option<u64> {
-    let position = with(scope, |c| fingerprint(scope, c))?;
+    let position = committed_position(scope)?;
     dbs(|d| {
         if let Some(cell) = d.borrow_mut().get_mut(scope) {
             cell.published_position.get_or_insert(position);
@@ -3705,6 +3743,14 @@ pub fn transaction_control(
     {
         return Err("invalid storage transaction savepoint".to_string());
     }
+    if action == "start" && !nested {
+        let position = committed_position(scope);
+        dbs(|d| {
+            if let (Some(cell), Some(position)) = (d.borrow_mut().get_mut(scope), position) {
+                cell.before_transaction = position;
+            }
+        });
+    }
     let result = with_mut(scope, |connection| {
         without_sql_authorizer(connection, |connection| {
             let query = match (action, nested) {
@@ -4871,6 +4917,14 @@ pub fn finish_alarm_handler(scope: &str, succeeded: bool, now_ms: i64) {
     finish_alarm_handler_with_retry_policy(scope, succeeded, now_ms, true);
 }
 
+/// The row still says that the alarm is due, so the alarm runs again. The core
+/// sees the same row and lets it wait (`unrecorded_alarm`).
+fn warn_of_unrecorded_alarm(scope: &str, written: Option<rusqlite::Result<usize>>) {
+    if let Some(Err(error)) = written {
+        tracing::warn!(scope, %error, "the end of an alarm could not be recorded; it runs again");
+    }
+}
+
 pub fn finish_alarm_handler_with_retry_policy(
     scope: &str,
     succeeded: bool,
@@ -4886,12 +4940,13 @@ pub fn finish_alarm_handler_with_retry_policy(
         return;
     }
     if succeeded {
-        with(scope, |connection| {
+        let deleted = with(scope, |connection| {
             connection.execute(
                 "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
                 rusqlite::params![scope, active.fired_at_ms],
             )
         });
+        warn_of_unrecorded_alarm(scope, deleted);
         publish_alarm(scope);
     } else {
         bump_alarm_with_policy(scope, now_ms, retry_counts_against_limit);
@@ -4911,7 +4966,7 @@ pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
 }
 
 pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bool) {
-    with(scope, |c| {
+    let written = with(scope, |c| {
         let (retry, counted_retry): (i64, i64) = c
             .query_row(
                 "SELECT retry,counted_retry FROM _cf_ALARM WHERE scope=?1",
@@ -4922,18 +4977,15 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
         // The schedule is sans-IO (`celld_logic::alarm::alarm_retry`); this fn
         // is its executor, reading the counters and writing the new row.
         match celld_logic::alarm::alarm_retry(now_ms, retry, counted_retry, counts_against_limit) {
-            None => {
-                let _ = c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope]);
-            }
-            Some(at_ms) => {
-                let _ = c.execute(
-                    "UPDATE _cf_ALARM SET at_ms=?2, retry=retry+1, \
-                       counted_retry=counted_retry+?3 WHERE scope=?1",
-                    rusqlite::params![scope, at_ms, i64::from(counts_against_limit)],
-                );
-            }
+            None => c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope]),
+            Some(at_ms) => c.execute(
+                "UPDATE _cf_ALARM SET at_ms=?2, retry=retry+1, \
+                   counted_retry=counted_retry+?3 WHERE scope=?1",
+                rusqlite::params![scope, at_ms, i64::from(counts_against_limit)],
+            ),
         }
     });
+    warn_of_unrecorded_alarm(scope, written);
     publish_alarm(scope);
 }
 

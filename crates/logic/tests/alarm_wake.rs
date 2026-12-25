@@ -3,7 +3,7 @@
 
 use celld_logic::isolate::HeapId;
 use celld_logic::pressure::PressureConfig;
-use celld_logic::wake::AlarmSnapshot;
+use celld_logic::wake::{AlarmSnapshot, AlarmSource, PublicationId};
 use celld_logic::{
     on_event, AdoptedCell, CasOutcome, Config, Effect, Event, Failure, OwnershipOnEvict, Phase,
     RestoreOutcome, RestoredAlarm, State, Timer, WakeHintScope,
@@ -931,5 +931,80 @@ fn an_alarm_runs_soon_after_the_store_answers_again() {
         let (_, ran) = claims(restore, heals_ms);
         let late = ran.expect("the alarm runs") - heals_ms;
         assert!(late <= heals_ms - 1_000 + 100, "{late} ms after {heals_ms}");
+    }
+}
+
+/// The alarm of a resident cell fires, and the database cannot record that it
+/// ran: the row stays as it is. Each request reports it again. Returns when the
+/// handler started, in ms after the first time.
+fn unrecorded_runs(state: &mut State, source: Option<u64>, until_ms: u64) -> Vec<u64> {
+    let alarm = match source {
+        None => AlarmSnapshot::without_wake(Some(WALL_MS as i64)),
+        Some(position) => AlarmSnapshot::committed(
+            Some(WALL_MS as i64),
+            AlarmSource {
+                id: PublicationId {
+                    epoch: 1,
+                    sequence: 1,
+                },
+                position,
+            },
+        ),
+    };
+    let report = |at: u64| Event::AlarmObserved {
+        cell: CELL.into(),
+        alarm,
+        covered: true,
+        now_ms: WALL_MS + at,
+        now_mono_ms: 10 + at,
+    };
+    let mut effects = settle(state, report(0), nothing);
+    let mut timer = None;
+    let mut runs = Vec::new();
+    for at in (0..until_ms).step_by(50) {
+        effects.extend(settle(state, report(at), nothing));
+        loop {
+            for effect in effects.drain(..) {
+                if let Effect::ScheduleTimer {
+                    timer: armed @ Timer::CellAlarm { .. },
+                    at_mono_ms,
+                } = effect
+                {
+                    timer = Some((armed, at_mono_ms));
+                }
+            }
+            let Some((fired, _)) = timer.take_if(|(_, due)| *due <= 10 + at) else {
+                break;
+            };
+            effects = settle(state, due(fired, at), nothing);
+            let Some((op, _)) = fires(&effects) else {
+                break;
+            };
+            runs.push(at);
+            effects.extend(settle(
+                state,
+                Event::AlarmFinished {
+                    op,
+                    cell: CELL.into(),
+                    epoch: 1,
+                    now_ms: WALL_MS + at,
+                    now_mono_ms: 10 + at,
+                    result: Ok((alarm, true, None)),
+                },
+                nothing,
+            ));
+            assert!(runs.len() < 100, "without a pause: {runs:?}");
+        }
+    }
+    runs
+}
+
+/// On a full disk neither the end of an alarm nor its retry can be written.
+#[test]
+fn an_alarm_whose_end_is_not_recorded_waits_like_a_retry() {
+    for source in [None, Some(7)] {
+        let mut state = node();
+        let runs = unrecorded_runs(&mut state, source, 40_000);
+        assert_eq!(runs, [0, 2_000, 6_000, 14_000, 30_000], "{source:?}");
     }
 }

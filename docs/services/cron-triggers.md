@@ -51,14 +51,15 @@ cannot exceed the width of its field, so `*/60` fails in the minute field.
 `controller.scheduledTime` holds the scheduled occurrence and not the start of
 the attempt, so a late run and a retry name the same minute. celld runs the
 handlers of one script one at a time and drains the `waitUntil()` work of each
-before the next. A handler that takes longer than the interval delays the next
-occurrence. Move long work into a [queue](queues.md) or a
-[Workflow](workflows.md).
+before the next. An occurrence that comes during a run starts late, after it. It
+waits for 15 minutes at the most, the time that Cloudflare gives a run, but the
+last one of each expression runs whatever its age. Move long work into a
+[queue](queues.md) or a [Workflow](workflows.md).
 
 A handler that throws retries after 4 seconds, and the delay doubles after each
 further failure. celld gives up after six failures, or at the next occurrence,
-which never waits for a retry, so a schedule faster than the
-backoff never retries. `controller.noRetry()` stops the retries.
+which does not wait for a retry unless it is late already, so a schedule faster
+than the backoff never retries. `controller.noRetry()` stops the retries.
 
 A run can also be cut: by the handler budget (`CELLD_HANDLER_BUDGET_S`, default
 300 seconds), or by the end of its node. A node that stops gives a run 25
@@ -70,8 +71,9 @@ the run has ended. celld runs a cut run again for the same
 occurrence up after three cuts. A deployment that drops an expression also ends
 its retries.
 
-After downtime, celld runs one missed occurrence and skips the rest. Read the
-interval from `controller.scheduledTime` to catch up in application code.
+After downtime, celld runs the first missed occurrence, and of the others those
+of the last 15 minutes and the last one of each expression. Read the interval from
+`controller.scheduledTime` to catch up in application code.
 
 The node that owns the reserved cell runs the occurrence, and that node can
 change. A `triggers.crons` entry in a service-binding target never runs, and
@@ -82,8 +84,10 @@ celld logs a warning when it loads such a target.
 - celld rejects a descending range such as `SAT-SUN` and a list that contains
   `*`.
 - celld runs one handler for each occurrence across the fleet. After downtime,
-  it runs one missed occurrence and skips the rest.
-- celld serializes the handlers for one script. It retries a failure until the
+  it runs the missed occurrences of the last 15 minutes and the last one of each
+  expression.
+- celld serializes the handlers for one script, so an occurrence that comes during
+  a run is late. Cloudflare runs both at once. celld retries a failure until the
   next occurrence unless the handler calls `noRetry()`.
 - A service-binding target cannot run its own Cron Triggers.
 

@@ -104,14 +104,13 @@ async fn deploy(root: &Path) {
     deploy_with(root, CONFIG, 1, LONG_MS).await;
 }
 
-async fn deploy_with(root: &Path, config: &str, long_runs: usize, long_ms: u64) {
+fn build(root: &Path, config: &str, long_runs: usize, long_ms: u64) -> deploy::Built {
     std::fs::write(root.join("wrangler.json"), config).unwrap();
     let worker = WORKER
         .replace("LONG_RUNS", &long_runs.to_string())
         .replace("LONG_MS", &long_ms.to_string());
     std::fs::write(root.join("index.js"), worker).unwrap();
-    let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
-    let built = deploy::build(&deploy::Options {
+    deploy::build(&deploy::Options {
         config: Some(root.to_owned()),
         bucket: None,
         endpoint: None,
@@ -122,7 +121,12 @@ async fn deploy_with(root: &Path, config: &str, long_runs: usize, long_ms: u64) 
         local_images: true,
         no_activate: false,
     })
-    .unwrap();
+    .unwrap()
+}
+
+async fn deploy_with(root: &Path, config: &str, long_runs: usize, long_ms: u64) {
+    let built = build(root, config, long_runs, long_ms);
+    let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
     celld::wake_format::ensure_ready(&bucket).await.unwrap();
     deploy::write(&bucket, &built).await.unwrap();
 }
@@ -346,6 +350,37 @@ fn a_cron_that_is_cut_three_times_gives_way_to_the_next_occurrence() {
     });
 }
 
+/// The occurrences of one expression that come during a long run of the other one
+/// run after it. They were lost, and nothing said so.
+#[test]
+fn a_cron_waits_for_a_long_run_of_another() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CONFIG.replace(r#""* * * * *""#, r#""*/2 * * * *", "1-59/2 * * * *""#);
+        deploy_with(root.path(), &config, 1, 65_000).await;
+        let node = Node::start(root.path(), "node", &[]).await;
+
+        let first = time(&node.lines(1, 90).await[0]);
+        let lines = node.lines(5, 150).await;
+        let runs: Vec<_> = (lines.iter())
+            .map(|line| {
+                (
+                    line.split(' ').next().unwrap(),
+                    (time(line) - first) / 1_000,
+                )
+            })
+            .collect();
+        let wanted = [
+            ("start", 0),
+            ("end", 0),
+            ("start", 60),
+            ("end", 60),
+            ("start", 120),
+        ];
+        assert_eq!(runs[..5], wanted);
+    });
+}
+
 /// What starts the handler in the tests of a stop: the schedule, or the alarm
 /// of an object.
 #[derive(Clone, Copy)]
@@ -386,8 +421,11 @@ async fn stop_inside(
             Node::start(root.path(), "second", &env).await
         }
         Work::Alarm => {
+            // First the node, whose start can take longer than the handler on a busy
+            // machine. The stop would then find nothing to wait for.
+            let second = Node::start(root.path(), "second", &env).await;
             assert_eq!(first.get("/arm").await.unwrap().0, 200);
-            Node::start(root.path(), "second", &env).await
+            second
         }
     };
     let at = time(&second.lines(1, 90).await[0]);
@@ -576,6 +614,51 @@ fn a_stop_during_a_deployment_does_not_wait_for_it() {
     });
 }
 
+/// A node cannot read a new version at first, as when S3 fails for a moment. It
+/// stays on the old one and takes the new one when it can.
+#[test]
+fn a_node_tries_again_to_load_a_deployment() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CONFIG.replace(r#""* * * * *""#, "");
+        deploy_with(root.path(), &config, 0, 1).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        assert_eq!(node.get("/version").await.unwrap(), (200, "1".into()));
+
+        let bucket = celld::dev::open_local_bucket(&root.path().join("objects.sqlite3")).unwrap();
+        let built = build(root.path(), &config, 0, 2);
+        deploy::write_staged(&bucket, &built).await.unwrap();
+        let module = format!("{}/index.js", built.prefix);
+        let (body, _) = bucket.get(&module).await.unwrap().unwrap();
+        bucket.delete(&module).await.unwrap();
+        let version = deploy::VersionRef {
+            script: built.script_name.clone(),
+            version: built.version.clone(),
+        };
+        deploy::activate(&bucket, &[version], None).await.unwrap();
+        let started = Instant::now();
+        while !node
+            .log
+            .lock()
+            .unwrap()
+            .contains("deployment_adoption_failed")
+        {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(node.get("/version").await.unwrap(), (200, "1".into()));
+
+        bucket.put(&module, body.to_vec()).await.unwrap();
+        let started = Instant::now();
+        while node.get("/version").await.unwrap().1 != "2" {
+            let log = node.log.lock().unwrap().clone();
+            assert!(started.elapsed() < Duration::from_secs(20), "{log}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+}
+
 /// An object answers on the old version while its alarm runs, and moves when the
 /// handler has ended.
 #[test]
@@ -629,6 +712,22 @@ fn a_deployment_without_crons_ends_the_schedule() {
         assert!(lines.iter().all(|line| time(line) == first), "{lines:?}");
         let log = node.log.lock().unwrap().clone();
         assert!(!log.contains("runtime start failed"), "{log}");
+    });
+}
+
+/// The schedule is all that changes, and the node that runs takes it.
+#[test]
+fn a_deployment_of_only_a_new_cron_reaches_a_running_node() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let yearly = CONFIG.replace("* * * * *", "0 0 1 1 *");
+        deploy_with(root.path(), &yearly, 0, 0).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        assert_eq!(node.get("/").await.unwrap(), (200, String::new()));
+
+        deploy_with(root.path(), CONFIG, 0, 0).await;
+        node.lines(2, 90).await;
     });
 }
 

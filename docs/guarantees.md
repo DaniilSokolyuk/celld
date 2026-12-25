@@ -67,15 +67,16 @@ A process that stops mid-test can leave a small object under `probe/`; celld
 never reads it.
 
 celld reserves `probe/`, `cells/`, `nodes/`, `node-cells/`, `fleet/`, `deploy/`,
-`deploy-blobs/`, `log/`, `wake/`, and `telemetry/`, and deletes objects under
-some of them. An application must not write under any of them.
+`deploy-blobs/`, `log/`, `wake/`, `kv/`, `r2/`, and `telemetry/`, and deletes
+objects under some of them. An application must not write under any of them.
 
 An operator must not delete, expire, or overwrite an object under these
-prefixes, except under `probe/` and `telemetry/`. celld reads these objects to
-fence and restore cells, and celld deletes the objects that it no longer needs.
-A bucket lifecycle rule therefore must not select an object under another
-reserved prefix. With a key prefix, each reserved prefix follows the key prefix,
-for example `PREFIX/telemetry/`.
+prefixes, except under `probe/` and `telemetry/`. Large values of KV are under
+`kv/` and the objects of R2 bindings under `r2/`; nothing else has a copy of
+them. celld reads the others to fence and restore cells, and celld deletes the
+objects that it no longer needs. A bucket lifecycle rule therefore must not
+select an object under another reserved prefix. With a key prefix, each reserved
+prefix follows the key prefix, for example `PREFIX/telemetry/`.
 
 ## The supervisor
 

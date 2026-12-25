@@ -465,6 +465,62 @@ impl OutboundWebSocketSink {
     }
 }
 
+/// The end of a socket pair that is not the caller's.
+enum FarEnd {
+    Cell {
+        app: AppHandle,
+        route: SocketRoute,
+        id: u64,
+    },
+    /// A socket that a Worker made and drives itself.
+    Worker(celld::js::WorkerWebSocket),
+}
+
+impl FarEnd {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Cell { id, .. } => *id,
+            Self::Worker(worker) => worker.id(),
+        }
+    }
+
+    async fn message(&self, data: celld::js::WsIn) -> anyhow::Result<()> {
+        match self {
+            Self::Cell { app, route, id } => dispatch_ws_message(app, route, *id, data).await,
+            Self::Worker(worker) => worker
+                .inbound()
+                .send(data.into())
+                .await
+                .map_err(|_| anyhow::anyhow!("Worker stopped reading WebSocket")),
+        }
+    }
+
+    async fn closed(&self, code: u16, reason: String, clean: bool) {
+        match self {
+            Self::Cell { app, route, id } => {
+                let _ = dispatch_ws_closed(app, route, *id, code, reason, clean).await;
+            }
+            Self::Worker(worker) => {
+                let _ = worker.inbound().send_close(code, reason, clean);
+            }
+        }
+    }
+
+    /// The pair is over, by the close `own` of this end if it sent one. A cell
+    /// knows that already, while a Worker still waits for its next frame. Only
+    /// the first close that a Worker gets counts.
+    fn over(&self, own: Option<(u16, String)>) {
+        match self {
+            Self::Cell { app, route, id } => app.websocket_closed(route.cell().to_string(), *id),
+            Self::Worker(worker) => {
+                let clean = own.is_some();
+                let (code, reason) = own.unwrap_or((1006, String::new()));
+                let _ = worker.inbound().send_close(code, reason, clean);
+            }
+        }
+    }
+}
+
 /// Carry frames between a Durable Object's socket and a client end another
 /// isolate in this process kept, after a `stub.fetch` upgrade.
 ///
@@ -474,12 +530,14 @@ impl OutboundWebSocketSink {
 /// each direction takes the route an external client's frames take —
 /// `dispatch_ws_message` into the cell, a pull queue out to the caller —
 /// which is also why a hibernatable server end needs nothing special here.
+/// The socket of a Worker, such as a loaded one, has a pull queue on both ends.
 ///
 /// The task ends when either side closes, and it unregisters both.
 async fn local_websocket_pipe(
     app: AppHandle,
     id: u64,
     target: celld::js::WsTarget,
+    joined: Option<celld::js::WorkerWebSocket>,
     pull: Option<celld::js::WsPullSender>,
     reply: tokio::sync::oneshot::Sender<anyhow::Result<celld::js::OutboundWsOpen>>,
 ) -> anyhow::Result<()> {
@@ -493,9 +551,16 @@ async fn local_websocket_pipe(
     // anywhere to send: the cell's greeting frame is queued while its own
     // fetch handler still runs, and the caller can send the moment it
     // accepts.
-    let socket = SocketRoute::of(&target);
+    let far = match joined {
+        Some(worker) => FarEnd::Worker(worker),
+        None => FarEnd::Cell {
+            app,
+            route: SocketRoute::of(&target),
+            id: target.id,
+        },
+    };
     let (caller_tx, mut from_caller) = celld::js::ws_queue(id, &target.scope);
-    let (cell_tx, mut from_cell) = celld::js::ws_queue(target.id, &target.scope);
+    let (cell_tx, mut from_cell) = celld::js::ws_queue(far.id(), &target.scope);
     // An end can wait for the other while its own queue fills.
     let accounts = [from_caller.account().clone(), from_cell.account().clone()];
     let limit = || accounts.iter().find_map(|account| account.limit());
@@ -506,7 +571,7 @@ async fn local_websocket_pipe(
         }
     };
     celld::js::ws_register(id, caller_tx);
-    celld::js::ws_register(target.id, cell_tx);
+    celld::js::ws_register(far.id(), cell_tx);
     let _ = reply.send(Ok(celld::js::OutboundWsOpen {
         protocol: None,
         declined: None,
@@ -515,6 +580,7 @@ async fn local_websocket_pipe(
     // entry here: the isolate that sent it has already told the cell's own
     // handler, and telling it again would be a second `webSocketClose`.
     let mut caller_close: Option<(u16, String)> = None;
+    let mut far_close: Option<(u16, String)> = None;
     let carry = async {
         loop {
             celld::asyncrt::select! {
@@ -529,7 +595,7 @@ async fn local_websocket_pipe(
                         Some(celld::js::WsOut::Text(text)) => celld::js::WsIn::Text(text),
                         Some(celld::js::WsOut::Binary(bytes)) => celld::js::WsIn::Binary(bytes),
                     };
-                    if let Err(error) = dispatch_ws_message(&app, &socket, target.id, data).await {
+                    if let Err(error) = far.message(data).await {
                         tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
                         break;
                     }
@@ -540,6 +606,7 @@ async fn local_websocket_pipe(
                         // The limit below has its own answer for both ends.
                         Some(celld::js::WsOut::Close(..)) if limit().is_some() => break,
                         Some(celld::js::WsOut::Close(code, reason)) => {
+                            far_close = Some((code, reason.clone()));
                             let _ = pull.send_close(code, reason, true);
                             break;
                         }
@@ -561,27 +628,76 @@ async fn local_websocket_pipe(
         // The caller first: the close handler of the cell can wait for it.
         let _ = pull.send_close(limit.code(), limit.reason().into(), false);
         let reason = limit.reason().to_string();
-        let _ = dispatch_ws_closed(&app, &socket, target.id, limit.code(), reason, false).await;
+        far.closed(limit.code(), reason, false).await;
     } else if let Some((code, reason)) = caller_close {
         // The caller hears its own close, as from a socket over the network.
         let _ = pull.send_close(code, reason.clone(), true);
-        let _ = dispatch_ws_closed(&app, &socket, target.id, code, reason, true).await;
+        far.closed(code, reason, true).await;
     }
     // A pipe that ended without a close. The first close of a queue is the
     // only one, so this changes nothing after one.
     let _ = pull.send_close(1006, String::new(), false);
-    app.websocket_closed(socket.cell().to_string(), target.id);
-    celld::js::ws_unregister(target.id);
+    far.over(far_close);
+    celld::js::ws_unregister(far.id());
     celld::js::ws_unregister(id);
-    // What the cell sent before its close can still wait in the queue, and the
-    // caller asks for it by id. The queue goes when the caller read the close
-    // or retired, or after the budget of a handler: a caller that is a Durable
-    // Object leaves no other sign that it stopped reading. This is not work
-    // that a shutdown should wait for, so it does not stay in this task.
+    release_when_read(id, pull);
+    Ok(())
+}
+
+/// What the cell sent before its close can still wait in the queue, and the
+/// caller asks for it by id. The queue goes when the caller read the close
+/// or retired, or after the budget of a handler: a caller that is a Durable
+/// Object leaves no other sign that it stopped reading. This is not work
+/// that a shutdown should wait for, so it does not stay in the task of the socket.
+fn release_when_read(id: u64, pull: celld::js::WsPullSender) {
     celld::asyncrt::op_handle().spawn(async move {
         let _ = tokio::time::timeout(celld::js::handler_budget(), pull.closed()).await;
         celld::js::ws_pull_unregister(id);
     });
+}
+
+/// The same for a cell on another node. The caller is the client of the socket that
+/// comes through the tunnel, and the node of the cell serves it like any other.
+async fn remote_websocket_pipe(
+    id: u64,
+    scope: &str,
+    parked: u64,
+    pull: Option<celld::js::WsPullSender>,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<celld::js::OutboundWsOpen>>,
+) -> anyhow::Result<()> {
+    let opened = async {
+        let pull = pull.context("a bound WebSocket target needs an isolate queue")?;
+        let socket = super::peer_tunnel::claim_upgrade(parked)?
+            .into_socket()
+            .await?;
+        Ok((pull, socket))
+    };
+    let (pull, socket) = match opened.await {
+        Ok(opened) => opened,
+        Err(error) => {
+            celld::js::ws_unregister(id);
+            let _ = reply.send(Err(error));
+            return Ok(());
+        }
+    };
+    let (outbound, mut outputs) = celld::js::ws_queue(id, scope);
+    celld::js::ws_register(id, outbound);
+    let _ = reply.send(Ok(celld::js::OutboundWsOpen {
+        protocol: None,
+        declined: None,
+    }));
+    let (close, _writer) = {
+        let pull = &pull;
+        pump_cell_socket(socket, true, &mut outputs, true, move |data| async move {
+            pull.send(data.into())
+                .await
+                .map_err(|_| anyhow::anyhow!("isolate stopped reading WebSocket"))
+        })
+        .await
+    };
+    let _ = pull.send_close(close.state.0, close.state.1, close.state.2);
+    celld::js::ws_unregister(id);
+    release_when_read(id, pull);
     Ok(())
 }
 
@@ -600,11 +716,15 @@ pub(crate) async fn outbound_websocket_task(
         headers,
         want_response,
         target,
+        joined,
         facet,
         reply,
     } = request;
     if let Some(target) = target {
-        return local_websocket_pipe(app, id, target, pull, reply).await;
+        if let Some(parked) = target.tunnel {
+            return remote_websocket_pipe(id, &target.scope, parked, pull, reply).await;
+        }
+        return local_websocket_pipe(app, id, target, joined, pull, reply).await;
     }
     let sink = match pull {
         Some(pull) => OutboundWebSocketSink::Isolate(pull),
@@ -968,6 +1088,24 @@ where
     (close, writer)
 }
 
+/// What a client hears when the node that has its connection or its object stops.
+pub(crate) const SERVICE_RESTART: &str = "service restart";
+
+/// Set for good when a stop is about to close the connections of the clients.
+static CONNECTIONS_END: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// Tell the clients of the sockets that no object of this node serves. The objects have
+/// told theirs when they left.
+pub(crate) fn end_connections() {
+    CONNECTIONS_END.send_replace(true);
+}
+
+pub(crate) async fn connections_end() {
+    let mut end = CONNECTIONS_END.subscribe();
+    let _ = end.wait_for(|end| *end).await;
+}
+
 /// Carry a client socket into the top-level Worker request that returned it.
 ///
 /// A Durable Object has a stable scope, so its frames can return through a
@@ -984,7 +1122,7 @@ async fn worker_websocket_task<S>(
     let inbound = worker.inbound();
     let (outbound, mut outputs) = celld::js::ws_queue(id, "");
     celld::js::ws_register(id, outbound);
-    let (close, writer) = pump_cell_socket(socket, false, &mut outputs, true, move |data| {
+    let pump = pump_cell_socket(socket, false, &mut outputs, true, move |data| {
         let inbound = inbound.clone();
         async move {
             inbound
@@ -992,8 +1130,15 @@ async fn worker_websocket_task<S>(
                 .await
                 .map_err(|_| anyhow::anyhow!("Worker stopped reading WebSocket"))
         }
-    })
-    .await;
+    });
+    tokio::pin!(pump);
+    let (close, writer) = celld::asyncrt::select! {
+        ended = &mut pump => ended,
+        () = connections_end() => {
+            celld::js::ws_close(id, 1012, SERVICE_RESTART);
+            pump.await
+        }
+    };
     if close.initiator == CloseInitiator::Peer {
         echo_websocket_close(&writer, &close.state, false).await;
     }

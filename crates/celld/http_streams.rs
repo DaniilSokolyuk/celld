@@ -48,6 +48,8 @@ pub(crate) enum HttpStreamTerminationReason {
     Finished = 1,
     Cancelled = 2,
     Expired = 3,
+    /// The sender of a request body ended before the body did.
+    Cut = 4,
 }
 
 impl HttpStreamTerminationReason {
@@ -57,6 +59,7 @@ impl HttpStreamTerminationReason {
             1 => Self::Finished,
             2 => Self::Cancelled,
             3 => Self::Expired,
+            4 => Self::Cut,
             _ => unreachable!("invalid HTTP stream termination reason {value}"),
         }
     }
@@ -492,6 +495,9 @@ impl HttpStreamService {
                 Ok(None)
             }
             HttpStreamTerminationReason::Expired => Err(Self::expired_error(stream_id)),
+            HttpStreamTerminationReason::Cut => {
+                Err("the request body was cut: its sender has ended".into())
+            }
             HttpStreamTerminationReason::Live => Err(Self::unknown_error(stream_id)),
         }
     }
@@ -1038,6 +1044,26 @@ impl HttpStreamService {
                 HttpStreamTerminationReason::Cancelled,
                 &mut drain,
             );
+        }
+        self.sweeper_notify.notify_one();
+        drain.dispose_propagating();
+    }
+
+    /// End a body that its sender still writes. The receiver gets an error, as
+    /// a clean end would make the part look whole. A body that the sender has
+    /// closed is complete, and the receiver can take its time to read the rest.
+    pub(crate) fn cut_source(&self, stream_id: u64) {
+        let mut drain = HttpStreamDrain::default();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.response_writers.contains_key(&stream_id) {
+                Self::remove_locked(
+                    &mut state,
+                    stream_id,
+                    HttpStreamTerminationReason::Cut,
+                    &mut drain,
+                );
+            }
         }
         self.sweeper_notify.notify_one();
         drain.dispose_propagating();
@@ -1705,6 +1731,14 @@ pub(crate) struct HttpStreamClaim {
 }
 
 impl HttpStreamClaim {
+    fn is_whole(&self) -> bool {
+        let state = self.service.state.lock().unwrap();
+        state.sources.get(&self.stream_id).is_some_and(|entry| {
+            entry.generation == self.generation
+                && matches!(entry.source, HttpStreamSourceSlot::Available(_))
+        })
+    }
+
     fn take_source(mut self) -> Result<HttpTransferredStream, String> {
         let source = self
             .service
@@ -1746,7 +1780,7 @@ pub(crate) fn claim_http_stream(stream_id: u64) -> Option<HttpStreamClaim> {
 /// JS string (cheap, lossless), binary as a byte array, and a streaming body
 /// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
 /// for real DO responses. `ws_target` is carried by the paths that can answer
-/// with a WebSocket upgrade: a Durable Object call and a service-binding call.
+/// with a WebSocket upgrade, through `js::encode_subrequest_response`.
 pub(crate) fn encode_http_response(
     mut response: HttpResponse,
     ws_target: bool,
@@ -1794,6 +1828,11 @@ impl RequestBodyGuard {
 
     pub fn disarm(&mut self) {
         drop(self.0.take());
+    }
+
+    /// Whether nobody has begun to read the body.
+    pub fn is_whole(&self) -> bool {
+        self.0.as_ref().is_some_and(HttpStreamClaim::is_whole)
     }
 
     pub(crate) fn take_stream(&mut self, stream_id: u64) -> Result<HttpTransferredStream, String> {

@@ -124,6 +124,17 @@ object does not wait for them.
   rename, a class delete, and a class transfer stop the deployment.
 - A Durable Object event keeps pending I/O active after the handler returns, so
   a timer or a subrequest does not require `ctx.waitUntil()`.
+- Such work, and that of `ctx.waitUntil()`, keeps an idle object in memory until it
+  ends, each operation for at most 15 minutes from its start
+  (`CELLD_PENDING_IO_HOLD_S`), as on Cloudflare. All rounds of a `setInterval()` are
+  one operation. Memory pressure, a deployment, and a stop of the node do not wait for
+  this work.
+- What is left of this work ends with the object: when it leaves memory, after
+  `ctx.abort()`, and after a failed `blockConcurrencyWhile()`. Code of the old instance
+  that something still resumes gets an error from the storage and sends nothing.
+- An open WebSocket of `accept()`, or one that the object opened, keeps the object in
+  memory without a limit. Cloudflare evicts an idle object with an accepted socket
+  after 70 to 140 seconds, and lets an outbound connection hold it for 15 minutes.
 - The imported `waitUntil()` and `ctx.waitUntil()` can add work while previously
   registered background work remains active.
 - An RPC stub cannot cross an isolate boundary. See

@@ -135,6 +135,13 @@ pub(crate) fn run(request: &serde_json::Value) -> Result<serde_json::Value> {
             optional_integer(request, "earliestLeaseExpiry")?,
             optional_integer(request, "nextSweep")?,
         ))),
+        // The backoff of an alarm that failed: from 2 seconds to about two minutes.
+        Some("transfer-retry") => Ok(serde_json::json!(celld_logic::alarm::alarm_retry(
+            integer(request, "now")?,
+            integer(request, "failed")?,
+            0,
+            false,
+        ))),
         Some("capacity") => {
             let active = usize::try_from(integer(request, "active")?)
                 .map_err(|_| anyhow!("Queue active concurrency is out of range"))?;
@@ -293,6 +300,10 @@ pub(crate) fn run(request: &serde_json::Value) -> Result<serde_json::Value> {
                 &current, &submitted,
             )))
         }
+        Some("release") => Ok(serde_json::json!(celld_logic::queue::release_at(
+            integer(request, "now")?,
+            integer(request, "rounds")?,
+        ))),
         Some("purge") => {
             let now = integer(request, "now")?;
             let rows = request

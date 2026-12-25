@@ -152,6 +152,62 @@ fn a_near_alarm_does_not_keep_a_cell_by_default() {
     assert!(sleeps_before_an_alarm(3_600_000));
 }
 
+/// A resident cell with work that goes on until ten times the idle time.
+fn cell_with_work_after_its_answer() -> Shell {
+    let mut shell = Shell::new(Config {
+        idle_evict_ms: Some(IDLE_MS),
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        ..config()
+    });
+    let request = shell.request("a");
+    for event in [1, 2] {
+        work(&mut shell, event, Some(10 * event * IDLE_MS));
+    }
+    shell.finish(request);
+    shell
+}
+
+fn work(shell: &mut Shell, event: u64, for_ms: Option<u64>) {
+    let until_mono_ms = for_ms.map(|ms| shell.now + ms);
+    shell.send(Event::BackgroundWork {
+        cell: "a".into(),
+        event,
+        until_mono_ms,
+    });
+}
+
+/// "Pending I/O ... prevents a Durable Object from being evicted", each operation until
+/// it ends, and for a limited time.
+#[test]
+fn work_after_the_answer_keeps_a_cell() {
+    let mut shell = cell_with_work_after_its_answer();
+    shell.tick(15 * IDLE_MS);
+    assert!(!sampled(&mut shell), "the second event has work");
+    shell.tick(5 * IDLE_MS);
+    assert!(sampled(&mut shell), "the limit of both is over");
+
+    let mut shell = cell_with_work_after_its_answer();
+    shell.tick(2 * IDLE_MS);
+    work(&mut shell, 1, None);
+    assert!(!sampled(&mut shell), "the second event has work");
+    work(&mut shell, 2, None);
+    assert!(sampled(&mut shell), "all work has ended");
+}
+
+/// The next runtime of a cell has nothing of the work of the one before.
+#[test]
+fn work_after_the_answer_ends_with_its_runtime() {
+    let mut shell = cell_with_work_after_its_answer();
+    // An operator, a deployment, a stop and memory pressure do not wait for it.
+    shell.send(Event::Evict { cell: "a".into() });
+    shell.finish_eviction("a");
+    work(&mut shell, 2, Some(100 * IDLE_MS));
+    let request = shell.request("a");
+    shell.finish(request);
+    shell.tick(IDLE_MS + 1);
+    assert!(sampled(&mut shell), "the work of a runtime that is gone");
+}
+
 /// A cell with a standard WebSocket that its client closes after a minute.
 fn cell_after_its_socket() -> Shell {
     let mut shell = Shell::new(Config {

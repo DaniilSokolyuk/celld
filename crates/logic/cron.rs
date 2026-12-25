@@ -54,7 +54,7 @@ pub fn reserved_cell(script_name: &str) -> String {
 /// four, when a century skips its leap year (2096-02-29 to 2104-02-29 is 2921
 /// days), and `0 0 * 2 SUN#5` needs a 29-day February that starts on a Sunday,
 /// which is 28 years apart. Undershooting is not a late fire but a silent
-/// retirement: `next_across` returns `None`, so the cell deletes its alarm. The
+/// retirement: `plan` arms nothing, so the cell deletes its alarm. The
 /// full walk costs about a hundred thousand cheap iterations and only an
 /// unsatisfiable expression ever pays it, once, at arm time.
 const MAX_LOOKAHEAD_DAYS: usize = 146_097;
@@ -576,16 +576,6 @@ fn next_time_of_day(cron: &Cron, from: i64) -> Option<i64> {
     None
 }
 
-/// The earliest next occurrence across every expression on a script. This is
-/// what the reserved cron cell arms, because one alarm row holds one deadline
-/// however many expressions the script declares.
-pub fn next_across(crons: &[Cron], after_ms: Ms) -> Option<Ms> {
-    crons
-        .iter()
-        .filter_map(|cron| next_after(cron, after_ms))
-        .min()
-}
-
 /// Which expressions match a fired occurrence, by index. A single deadline can
 /// belong to several expressions, and Cloudflare invokes `scheduled` once per
 /// matching cron, so the fan-out happens here rather than at arm time.
@@ -598,24 +588,25 @@ pub fn matching(crons: &[Cron], at_ms: Ms) -> Vec<usize> {
         .collect()
 }
 
-/// When to re-arm after a `scheduled` handler failed.
-///
-/// A cell has one alarm row, so a retry and the next occurrence compete for
-/// the same deadline. The next occurrence wins whenever it is sooner: a
-/// failing cron then retries with the usual backoff — `alarm::alarm_retry`
-/// computes `retry_ms`, this does not fork it — but can never delay or skip a
-/// scheduled run. A cron faster than the backoff simply never retries, which
-/// is the right trade when the next attempt is seconds away anyway.
-///
-/// `retry_ms` is `None` when the retry ceiling is reached and `next_ms` is
-/// `None` when no expression matches again; with both absent there is nothing
-/// left to arm and the cell retires.
-pub fn cron_rearm(next_ms: Option<Ms>, retry_ms: Option<Ms>) -> Option<Ms> {
-    match (next_ms, retry_ms) {
-        (Some(next), Some(retry)) => Some(next.min(retry)),
-        (next, None) => next,
-        (None, retry) => retry,
+/// How long an occurrence waits for the runs before it. On Cloudflare they would
+/// run beside each other, each for 15 minutes at the most.
+const OVERDUE_MS: Ms = 15 * 60_000;
+
+/// The next occurrence of `cron` after `after_ms`, the one that the cell has just
+/// handled. One that came due meanwhile is owed. A schedule whose handler is
+/// always longer than its interval would fall behind for good, and one that was
+/// down for a day would repeat all of it, so what is older than [`OVERDUE_MS`]
+/// is left out. The last one stays whatever its age: it can be the only one of
+/// the day.
+fn next_owed(cron: &Cron, after_ms: Ms, now_ms: Ms) -> Option<Ms> {
+    let mut owed = next_after(cron, after_ms)?;
+    while owed < now_ms - OVERDUE_MS {
+        match next_after(cron, owed) {
+            Some(next) if next <= now_ms => owed = next,
+            _ => break,
+        }
     }
+    Some(owed)
 }
 
 /// The reserved cron cell's whole schedule decision, in one place so no
@@ -624,11 +615,10 @@ pub struct Plan {
     /// Which expressions the fired occurrence belongs to, by index.
     pub matching: Vec<usize>,
     /// When to arm next, or `None` when the schedule is exhausted and the
-    /// cell retires.
+    /// cell retires. An occurrence that is owed lies in the past.
     pub arm_at: Option<Ms>,
     /// Whether that deadline is the failure backoff rather than the next
-    /// occurrence. `cron_rearm` takes the earlier and gives a tie to the
-    /// occurrence, so `arm_at` alone cannot say, and the caller has to
+    /// occurrence. `arm_at` alone cannot say, and the caller has to
     /// know: a retry owes the expressions that failed, an occurrence owes
     /// the ones that match it.
     pub arm_is_retry: bool,
@@ -637,24 +627,29 @@ pub struct Plan {
 /// `fired_ms` is the occurrence being handled, or `None` when the cell is
 /// only arming. `retry` counts the failures within that occurrence and
 /// `failed` says whether any expression of it is still owed.
+///
+/// A cell has one alarm row, so a retry and the next occurrence compete for the
+/// same deadline. An occurrence that is still to come wins whenever it is
+/// sooner, and ends the retries: a failing cron can never delay or skip it. A
+/// cron faster than the backoff simply never retries, which is the right trade
+/// when the next attempt is seconds away anyway. An occurrence that is late
+/// already waits for the retry, or a long run that failed would have none.
 pub fn plan(crons: &[Cron], fired_ms: Option<Ms>, now_ms: Ms, retry: i64, failed: bool) -> Plan {
     let matching = fired_ms.map(|at| matching(crons, at)).unwrap_or_default();
-    let next = next_across(crons, now_ms);
+    let after_ms = fired_ms.map_or(now_ms, |at| at.min(now_ms));
+    let next = (crons.iter())
+        .filter_map(|cron| next_owed(cron, after_ms, now_ms))
+        .min();
     // The retry backoff is `alarm::alarm_retry`'s, not a second schedule:
-    // a cron that fails behaves like any other failing alarm, except that
-    // `cron_rearm` never lets the backoff outlast the next occurrence.
+    // a cron that fails behaves like any other failing alarm.
     let retry_at = failed
         .then(|| crate::alarm::alarm_retry(now_ms, retry, retry, true))
         .flatten();
-    let arm_at = cron_rearm(next, retry_at);
-    let arm_is_retry = match (arm_at, next) {
-        (Some(at), Some(occurrence)) => at < occurrence,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
+    let arm_is_retry =
+        retry_at.is_some_and(|retry| next.is_none_or(|next| next <= now_ms || retry < next));
     Plan {
         matching,
-        arm_at,
+        arm_at: if arm_is_retry { retry_at } else { next },
         arm_is_retry,
     }
 }

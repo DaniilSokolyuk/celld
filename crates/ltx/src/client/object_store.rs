@@ -1494,6 +1494,7 @@ impl RangeReader for S3RangeReader {
         // The error of a page is an I/O error of the request's statement, so a
         // short break of the bucket is waited out here. The first repeat comes at
         // once: a connection that the bucket had closed meanwhile looks like this.
+        #[allow(clippy::disallowed_methods)] // The thread of the statement waits.
         let started = std::time::Instant::now();
         let mut pause = std::time::Duration::ZERO;
         let mut attempt = 0;

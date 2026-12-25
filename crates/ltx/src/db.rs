@@ -31,7 +31,7 @@
 //!   re-acquire (`db.go:1875-1919`) and the two-phase WAL-restart handling
 //!   (`db.go:1808-1873`).
 //! - `checkpoint_if_needed`: the 3-tier policy + the three anti-feedback flags
-//!   (`synced_since_checkpoint`/`synced_to_wal_end`/`last_synced_wal_offset`,
+//!   (`synced_since_checkpoint`/`whole_wal`/`last_synced_wal_offset`,
 //!   issues #896/#927/#997).
 //! - Litestream #1292 / celld #150: seal passive checkpoints with a writer
 //!   barrier, retain database-growth pages, and snapshot truncate boundaries.
@@ -46,10 +46,10 @@
 //!   retention, and retry behavior are not implemented.
 //! - A `loom` model of the lock protocol.
 
-use crate::capture::{decode, foreign_salts, write_atomic, WalPages};
+use crate::capture::{decode, write_atomic, WalPages};
 use crate::error::{new_ltx_error, Error, Result};
 use crate::ltx::{self, lock_pgno, Crc64};
-use crate::wal::{WalError, WalReader};
+use crate::wal::{WalError, WalIndex, WalReader, WAL_INDEX_REGION};
 use crate::{
     ltx_file_path, ltx_level_dir, Pos, CHECKPOINT_MODE_PASSIVE, CHECKPOINT_MODE_RESTART,
     CHECKPOINT_MODE_TRUNCATE, META_DIR_SUFFIX, TXID, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
@@ -219,6 +219,21 @@ struct LastL0Header {
     final_page: Vec<u8>,
 }
 
+/// The end of a WAL of which every frame is captured and in the database file.
+///
+/// SQLite begins a WAL anew when all of it is in the database. Usually that is the work
+/// of our own checkpoint, which captures first. But a checkpoint without the write lock
+/// also moves commits that came after the capture, and one that found the lock taken
+/// goes on without it, whatever its mode. A WAL that begins anew after that has these
+/// commits in no transaction file, and nothing in it tells: the last captured frame can
+/// still be in its place. So the capture goes on in a new WAL only when it follows this
+/// one directly, and takes every page otherwise (litestream@db5db08).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WholeWal {
+    txid: TXID,
+    offset: i64,
+}
+
 /// Per-phase wall time of one `Db::sync` call, in microseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SyncTiming {
@@ -313,6 +328,11 @@ pub struct Db {
     /// We track a flag rather than holding a borrowing `rusqlite::Transaction`.
     read_lock_held: bool,
 
+    /// The capture that had every commit when a checkpoint had moved the whole WAL into
+    /// the database. Only from there may the WAL begin anew and the next capture go on
+    /// from its header. See [`WholeWal`].
+    whole_wal: Option<WholeWal>,
+
     /// The last `sync` call's per-phase wall time. Telemetry only: the
     /// closed-book capture ledger reads it; nothing branches on it.
     last_sync_timing: SyncTiming,
@@ -330,8 +350,6 @@ pub struct Db {
     // ── Anti-feedback-loop bookkeeping (issues #896/#927/#997) ──────────────
     /// True once data has synced since the last checkpoint (#896, db.go:80).
     synced_since_checkpoint: bool,
-    /// True if the last sync reached the exact WAL EOF (#927, db.go:88).
-    synced_to_wal_end: bool,
     /// Logical end of WAL content after the last sync = `WALOffset + WALSize`
     /// from the last LTX (#997, db.go:96). Used for checkpoint thresholds
     /// instead of file size (stale post-checkpoint frames inflate file size).
@@ -514,13 +532,13 @@ impl Db {
             rtx_conn,
             page_size: 0,
             read_lock_held: false,
+            whole_wal: None,
             last_sync_timing: SyncTiming::default(),
             min_checkpoint_page_n: Self::DEFAULT_MIN_CHECKPOINT_PAGE_N,
             truncate_page_n: Self::DEFAULT_TRUNCATE_PAGE_N,
             checkpoint_interval: Self::DEFAULT_CHECKPOINT_INTERVAL,
             busy_timeout: Self::DEFAULT_BUSY_TIMEOUT,
             synced_since_checkpoint: false,
-            synced_to_wal_end: false,
             last_synced_wal_offset: 0,
             last_db_pages: 0,
             checkpointed_wal_offset: 0,
@@ -884,11 +902,7 @@ impl Db {
         if txid == TXID(0) {
             return Ok(None);
         }
-        // `verify` consumes this for the sync that follows it, and none does here.
-        let synced_to_wal_end = self.synced_to_wal_end;
-        let info = self.verify();
-        self.synced_to_wal_end = synced_to_wal_end;
-        let info = info?;
+        let info = self.verify()?;
         if info.snapshotting {
             return Ok(None);
         }
@@ -1120,6 +1134,10 @@ impl Db {
         let schema_done = crate::host::telemetry_us();
         self.last_sync_timing.schema_check_us = schema_done.saturating_sub(phase);
 
+        // A checkpoint could not take it again. Whether the WAL began anew meanwhile, and
+        // what was in it, is for `verify` to find.
+        self.acquire_read_lock()?;
+
         // Ensure the WAL has at least one frame (db.go:1017-1020).
         self.ensure_wal_exists()?;
         self.last_sync_timing.wal_exists_us =
@@ -1232,43 +1250,38 @@ impl Db {
         info.salt2 = hdr.wal_salt2;
         info.prev_commit = hdr.commit;
 
-        // If the LTX WAL offset exceeds the real WAL size, the WAL was truncated.
-        let wal_size = self.wal_file_size()?;
-        if info.offset > wal_size {
-            // If we previously synced to the exact WAL end, this truncation is an
-            // expected checkpoint: reset to the header and continue incrementally
-            // rather than snapshotting (issue #927, db.go:1335-1355).
-            if self.synced_to_wal_end {
-                self.synced_to_wal_end = false;
-
-                let wal_hdr = self.wal_header_bytes()?;
-                info.offset = WAL_HEADER_SIZE as i64;
-                info.salt1 = be_u32(&wal_hdr[16..]);
-                info.salt2 = be_u32(&wal_hdr[20..]);
-                info.snapshotting = false;
-                info.reason = String::new();
-                return Ok(info);
-            }
-
-            info.reason = "wal truncated by another process".to_string();
-            return Ok(info);
-        }
-
-        // Compare WAL headers; restart from the beginning of the WAL if different.
+        // SQLite counts the first salt up when it begins a WAL anew, so a WAL that came
+        // and went in between shows.
         let wal_hdr = self.wal_header_bytes()?;
         let salt1 = be_u32(&wal_hdr[16..]);
         let salt2 = be_u32(&wal_hdr[20..]);
         let salt_match = salt1 == hdr.wal_salt1 && salt2 == hdr.wal_salt2;
+        let truncated = info.offset > self.wal_file_size()?;
+        if truncated || !salt_match {
+            let captured = WholeWal {
+                txid: pos.txid,
+                offset: info.offset,
+            };
+            info.snapshotting =
+                self.whole_wal != Some(captured) || salt1 != hdr.wal_salt1.wrapping_add(1);
+            if info.snapshotting {
+                info.reason = if truncated {
+                    "wal truncated by another process".to_string()
+                } else {
+                    "wal header salt reset, snapshotting".to_string()
+                };
+            }
+            info.offset = WAL_HEADER_SIZE as i64;
+            info.salt1 = salt1;
+            info.salt2 = salt2;
+            return Ok(info);
+        }
 
         // Edge case: LTX represents the start of the WAL (WALOffset=32, WALSize=0).
         // Handle this before computing prev_wal_offset to avoid underflow
         // (32 - 4120 = -4088). See issue #900 (db.go:1375-1383).
         if info.offset == WAL_HEADER_SIZE as i64 {
-            if salt_match {
-                info.snapshotting = false;
-                return Ok(info);
-            }
-            info.reason = "wal header salt reset, snapshotting".to_string();
+            info.snapshotting = false;
             return Ok(info);
         }
 
@@ -1276,11 +1289,7 @@ impl Db {
         // previous page (db.go:1386-1399).
         let prev_wal_offset = info.offset - frame_size;
         if prev_wal_offset == WAL_HEADER_SIZE as i64 {
-            if salt_match {
-                info.snapshotting = false;
-                return Ok(info);
-            }
-            info.reason = "wal header salt reset, snapshotting".to_string();
+            info.snapshotting = false;
             return Ok(info);
         } else if prev_wal_offset < WAL_HEADER_SIZE as i64 {
             return Err(Error::Other(
@@ -1310,23 +1319,6 @@ impl Db {
             info.reason =
                 "last page does not exist in last ltx file, wal overwritten by another process"
                     .to_string();
-            return Ok(info);
-        }
-
-        // Salt changed (possible FULL/RESTART checkpoint). With a last-page match
-        // we assume the WAL was not overwritten (db.go:1412-1431).
-        if !salt_match {
-            info.offset = WAL_HEADER_SIZE as i64;
-            info.salt1 = salt1;
-            info.salt2 = salt2;
-
-            let detected =
-                self.detect_full_checkpoint(&[(salt1, salt2), (hdr.wal_salt1, hdr.wal_salt2)])?;
-            if detected {
-                info.reason = "full or restart checkpoint detected, snapshotting".to_string();
-            } else {
-                info.snapshotting = false;
-            }
             return Ok(info);
         }
 
@@ -1399,13 +1391,6 @@ impl Db {
             && data == hdr.final_page.as_slice())
     }
 
-    /// Detects whether a FULL or RESTART checkpoint occurred (we may have missed
-    /// frames). Ported from `DB.detectFullCheckpoint` (db.go:1477-1507).
-    fn detect_full_checkpoint(&mut self, known_salts: &[(u32, u32)]) -> Result<bool> {
-        let found = self.with_wal_file(|file| foreign_salts(file, known_salts))?;
-        found.map_err(Error::from)
-    }
-
     /// Copies pending bytes from the real WAL into a new L0 LTX file.
     ///
     /// Ported from `DB.sync` (db.go:1517-1723). Returns `true` if an LTX file was
@@ -1433,6 +1418,11 @@ impl Db {
     /// One attempt of [`Self::sync_inner`]. `None` when the WAL changed under it.
     fn capture(&mut self, info: &mut SyncInfo) -> Result<Option<bool>> {
         let phase = crate::host::telemetry_us();
+        if info.snapshotting {
+            // An image needs every frame that is not in the database yet, also those
+            // before the end of the last capture (litestream@6620cc3).
+            info.offset = WAL_HEADER_SIZE as i64;
+        }
         // A capture that starts at the WAL header reads a logical WAL with no
         // backfilled prefix: the first sync, a restart, or a boundary image.
         // The checkpoint trigger counts from the backfilled boundary, so it
@@ -1468,7 +1458,9 @@ impl Db {
         ));
         #[cfg(test)]
         capture_tests::before_the_first_pass(self);
-        let mut scanned = self.with_wal_file(|file| WalPages::scan(file, resume))?;
+        let Some(scanned) = self.scan_wal(resume, info.snapshotting)? else {
+            return Ok(None);
+        };
         let started_over = match &scanned {
             Ok(wal) => resume.is_none() && wal.salts != (info.salt1, info.salt2),
             Err(error) => matches!(error, WalError::PrevFrameMismatch),
@@ -1479,11 +1471,6 @@ impl Db {
             // all that is missing. Litestream reads on from the header here
             // (db.go:1565-1581), and a copy without those commits is damaged.
             return Ok(None);
-        }
-        if resume.is_some() && scanned.is_err() && started_over {
-            info.offset = WAL_HEADER_SIZE as i64;
-            self.last_sync_timing.wal_read_kind = 3;
-            scanned = self.with_wal_file(|file| WalPages::scan(file, None))?;
         }
         let wal = scanned.map_err(Error::from)?;
         self.last_sync_timing.wal_read_us = crate::host::telemetry_us().saturating_sub(phase);
@@ -1634,12 +1621,106 @@ impl Db {
         // (db.go:1704-1718, issues #997/#927).
         let final_offset = info.offset + sz;
         self.last_synced_wal_offset = final_offset;
-        self.synced_to_wal_end = match self.wal_file_size() {
-            Ok(wal_size) => final_offset == wal_size,
-            Err(_) => false,
-        };
 
         Ok(Some(true))
+    }
+
+    /// Scan the WAL up to the last commit that SQLite knows ([`WalIndex`]). `None` when
+    /// what is there does not go on from `resume`, and the capture is no `image`.
+    #[allow(clippy::type_complexity)]
+    fn scan_wal(
+        &mut self,
+        resume: Option<(i64, u32, u32)>,
+        image: bool,
+    ) -> Result<Option<std::result::Result<WalPages, WalError>>> {
+        let frame_size = u64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as u64;
+        let end_of = |frames: u32| WAL_HEADER_SIZE as u64 + u64::from(frames) * frame_size;
+        let mut attempt = 0;
+        loop {
+            // First the index: a commit that comes after it waits for the next capture.
+            let index = self.wal_index()?;
+            let end = index.map(|index| end_of(index.frames));
+            if let (Some((from, salt1, salt2)), Some(index)) = (resume, index) {
+                if index.salts == (salt1, salt2) && from as u64 > end_of(index.frames) {
+                    // The last capture has more than SQLite has.
+                    return Ok(None);
+                }
+            }
+            let scanned = self.with_wal_file(|file| WalPages::scan(file, resume, end))?;
+            let other = match (&scanned, index) {
+                (Ok(wal), Some(index)) => wal.salts != index.salts,
+                _ => false,
+            };
+            if !other {
+                return Ok(Some(scanned));
+            }
+            // A writer starts the WAL over: it changes the index first, and the header of
+            // the file in the same call. When that write failed, the two stay apart until
+            // the next one, and the database file has everything.
+            attempt += 1;
+            if attempt < 10 {
+                std::thread::sleep(Duration::from_millis(1));
+            } else if image {
+                let nothing = Some(WAL_HEADER_SIZE as u64);
+                let scanned = self.with_wal_file(|file| WalPages::scan(file, None, nothing))?;
+                return Ok(Some(scanned));
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// The main database file of `conn`.
+    fn main_file(&self) -> Result<*mut ffi::sqlite3_file> {
+        let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+        // SAFETY: `conn` is open, and FILE_POINTER hands out the main file,
+        // which lives as long as the connection.
+        let rc = unsafe {
+            ffi::sqlite3_file_control(
+                self.conn.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_FILE_POINTER,
+                (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+            )
+        };
+        if rc != ffi::SQLITE_OK || file.is_null() {
+            return Err(std::io::Error::other("no main database file").into());
+        }
+        Ok(file)
+    }
+
+    /// The end of the WAL as SQLite knows it. `None` when the VFS has no shared memory.
+    ///
+    /// It comes from the mapping that `conn` has already. The `-shm` file itself must
+    /// not be opened: closing it would drop the locks that this process has on it.
+    fn wal_index(&self) -> Result<Option<WalIndex>> {
+        let file = self.main_file()?;
+        // SAFETY: `file` is the live main file.
+        let methods = unsafe { &*(*file).pMethods };
+        let Some(map) = methods.xShmMap.filter(|_| methods.iVersion >= 2) else {
+            return Ok(None);
+        };
+        let mut region: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: as above. SQLite asks for the region in the same way, with the same
+        // size, and keeps it mapped as long as a connection has the WAL open.
+        let rc = unsafe { map(file, 0, WAL_INDEX_REGION as c_int, 0, &mut region) };
+        if rc != ffi::SQLITE_OK {
+            return Err(sql_err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(rc),
+                Some("map the wal-index".to_string()),
+            )));
+        }
+        if region.is_null() {
+            return Ok(None);
+        }
+        for _ in 0..100 {
+            // SAFETY: the region is mapped, see above.
+            if let Some(index) = unsafe { WalIndex::read(region.cast()) } {
+                return Ok(Some(index));
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        Err(std::io::Error::other("the wal-index does not come to rest").into())
     }
 
     /// Encodes `pgnos`, which ascend, one after the other: the newest version of each
@@ -1692,20 +1773,7 @@ impl Db {
     /// epoch restored a database whose integrity_check named every overflow
     /// chain (fleet, 2026-09-02). The VFS faults the page in instead.
     fn read_db_page(&self, pgno: u32) -> Result<Vec<u8>> {
-        let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
-        // SAFETY: `conn` is open, and FILE_POINTER hands out the main file,
-        // which lives as long as the connection.
-        let rc = unsafe {
-            ffi::sqlite3_file_control(
-                self.conn.handle(),
-                c"main".as_ptr(),
-                ffi::SQLITE_FCNTL_FILE_POINTER,
-                (&mut file as *mut *mut ffi::sqlite3_file).cast(),
-            )
-        };
-        if rc != ffi::SQLITE_OK || file.is_null() {
-            return Err(std::io::Error::other("no main database file").into());
-        }
+        let file = self.main_file()?;
         let n = self.page_size as usize;
         let mut page = vec![0u8; n];
         let offset = i64::from(pgno - 1) * i64::from(self.page_size);
@@ -1749,7 +1817,7 @@ impl Db {
                 .max(MIN_TRUNCATE_PAGES)
                 .max(self.last_db_pages);
             if orig_wal_size >= calc_wal_size(self.page_size, threshold) {
-                return self.checkpoint(CheckpointMode::Truncate);
+                return self.checkpoint_unless_busy(CheckpointMode::Truncate);
             }
         }
 
@@ -1765,7 +1833,7 @@ impl Db {
         let threshold =
             calc_wal_size(self.page_size, self.min_checkpoint_page_n) - WAL_HEADER_SIZE as i64;
         if new_wal_size - backfilled_through >= threshold {
-            return self.checkpoint_passive_swallowing_busy();
+            return self.checkpoint_unless_busy(CheckpointMode::Passive);
         }
 
         // Priority 3: time-based PASSIVE, gated on data synced since last
@@ -1775,17 +1843,19 @@ impl Db {
             let elapsed = self.host.file_age(&self.path)?;
             if elapsed > self.checkpoint_interval && new_wal_size > calc_wal_size(self.page_size, 1)
             {
-                return self.checkpoint_passive_swallowing_busy();
+                return self.checkpoint_unless_busy(CheckpointMode::Passive);
             }
         }
 
         Ok(())
     }
 
-    /// PASSIVE checkpoint that swallows SQLITE_BUSY (log-and-continue, the one
-    /// sanctioned best-effort case, db.go:1118-1124).
-    fn checkpoint_passive_swallowing_busy(&mut self) -> Result<()> {
-        match self.checkpoint(CheckpointMode::Passive) {
+    /// A checkpoint that the policy wants, and that can wait for the next capture when a
+    /// long transaction has the write lock (db.go:1118-1124). The capture before it is
+    /// complete, and its rows must not wait for the lock. Litestream gives the error of
+    /// a TRUNCATE to its caller, whose capture then counts as failed.
+    fn checkpoint_unless_busy(&mut self, mode: CheckpointMode) -> Result<()> {
+        match self.checkpoint(mode) {
             Ok(()) => Ok(()),
             Err(e) if is_sqlite_busy_error(&e) => {
                 self.last_sync_timing.checkpoint_runs = 1;
@@ -1837,6 +1907,7 @@ impl Db {
             0
         };
 
+        self.whole_wal = None;
         // A passive checkpoint does not acquire SQLite's writer lock. Hold a
         // short write transaction on the dedicated read-lock connection, then
         // sync again to seal every commit before running the checkpoint on the
@@ -1856,6 +1927,18 @@ impl Db {
         // unpinned one does not retry at all.
         self.checkpointed_wal_offset =
             WAL_HEADER_SIZE as i64 + pragma.backfilled.max(0) * frame_size;
+        // `wal_frames` is what the WAL had when SQLite moved it, with commits that came
+        // after the last capture. TRUNCATE gives none.
+        let captured = (self.last_synced_wal_offset - WAL_HEADER_SIZE as i64) / frame_size;
+        if pragma.wal_frames > 0
+            && pragma.backfilled == pragma.wal_frames
+            && pragma.wal_frames <= captured
+        {
+            self.whole_wal = Some(WholeWal {
+                txid: self.pos()?.txid,
+                offset: self.last_synced_wal_offset,
+            });
+        }
         if let Some(hook) = post_barrier_hook {
             hook();
         }
@@ -1919,41 +2002,36 @@ impl Db {
 
     /// Seals and runs a passive checkpoint while holding SQLite's writer lock.
     ///
-    /// The long-lived read transaction uses `rtx_conn`, so this method releases
-    /// that read lock and temporarily reuses the same connection for the writer
-    /// barrier. The checkpoint itself runs through `conn`, as SQLite does not
-    /// permit a checkpoint on the connection that owns the write transaction.
+    /// The writer barrier is on `conn`, and the read lock stays until the barrier is
+    /// there and the WAL is sealed. Without it another connection can commit, move the
+    /// whole WAL into the database and begin it anew. When the barrier then does not
+    /// come, because the object has the lock for longer than the busy timeout, nothing
+    /// tells of the pages that were in the old WAL. Litestream has this order too
+    /// (`checkpointWithExecutor`, db.go). The checkpoint runs through `rtx_conn`, as
+    /// SQLite does not permit it on the connection that owns the write transaction.
     fn exec_passive_checkpoint_with_barrier(
         &mut self,
         pre_checkpoint_header: [u8; WAL_HEADER_SIZE],
         hook: Option<Box<dyn FnOnce() + Send>>,
-        unlocked_hook: Option<Box<dyn FnOnce() + Send>>,
+        before_the_barrier: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<CheckpointPragma> {
-        self.release_read_lock()?;
-        if let Some(hook) = unlocked_hook {
+        if let Some(hook) = before_the_barrier {
             hook();
         }
 
         let result = (|| -> Result<CheckpointPragma> {
-            self.rtx_conn
+            self.conn
                 .prepare_cached("BEGIN")
                 .and_then(|mut statement| statement.execute([]))
                 .map_err(sql_err)?;
-            self.rtx_conn
+            self.conn
                 .prepare_cached("INSERT INTO _litestream_lock (id) VALUES (1)")
                 .and_then(|mut statement| statement.execute([]))
                 .map_err(sql_err)?;
 
-            // Writers can cross their own autocheckpoint threshold after the
-            // read lock is released but before this barrier wins SQLite's
-            // writer lock. A changed WAL header means some of those commits
-            // can already live only in the database file. The normal
-            // synced-to-end shortcut cannot distinguish that race from our own
-            // completed checkpoint, so an incremental LTX can omit the
-            // checkpointed pages and produce a malformed restore. Seal the
-            // complete boundary while the writer lock makes the database file
-            // and the new WAL tail a stable pair. The cost is one database-size
-            // LTX file only when another checkpoint wins this narrow gap.
+            // The WAL can start over under a read lock that was taken when every frame
+            // was in the database. A complete image is right in every case, and this
+            // one is rare.
             let barrier_header = self.wal_header_bytes()?;
             if barrier_header != pre_checkpoint_header {
                 let info = SyncInfo {
@@ -1974,21 +2052,20 @@ impl Db {
             if let Some(hook) = hook {
                 hook();
             }
-            self.run_checkpoint_pragma(CheckpointMode::Passive)
+            // Nobody commits until the barrier goes, and the read lock is back by then.
+            self.release_read_lock()?;
+            let pragma = Self::checkpoint_pragma_on(&self.rtx_conn, CheckpointMode::Passive);
+            let reacquired = self.acquire_read_lock();
+            let pragma = pragma?;
+            reacquired?;
+            Ok(pragma)
         })();
 
-        // Release the writer barrier before restoring the long-lived read lock.
         // Preserve the operation error if both the operation and cleanup fail.
-        let rollback_result = rollback(&self.rtx_conn);
-        let reacquire_result = self.acquire_read_lock();
-        match result {
-            Err(error) => Err(error),
-            Ok(pragma) => {
-                rollback_result?;
-                reacquire_result?;
-                Ok(pragma)
-            }
-        }
+        let rollback_result = rollback(&self.conn);
+        let pragma = result?;
+        rollback_result?;
+        Ok(pragma)
     }
 
     /// Releases the read lock, runs `PRAGMA wal_checkpoint(<mode>)`, and
@@ -2016,9 +2093,12 @@ impl Db {
 
     /// Runs the raw `PRAGMA wal_checkpoint(<mode>)` and reads its 3-int result.
     fn run_checkpoint_pragma(&self, mode: CheckpointMode) -> Result<CheckpointPragma> {
+        Self::checkpoint_pragma_on(&self.conn, mode)
+    }
+
+    fn checkpoint_pragma_on(conn: &Connection, mode: CheckpointMode) -> Result<CheckpointPragma> {
         let sql = format!("PRAGMA wal_checkpoint({mode})");
-        self.conn
-            .prepare_cached(&sql)
+        conn.prepare_cached(&sql)
             .map_err(sql_err)?
             .query_row([], |row| {
                 Ok(CheckpointPragma {
@@ -2072,8 +2152,11 @@ impl Db {
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
 
+        let scanned = self.scan_wal(None, true)?;
+        let wal = scanned
+            .expect("an image has no other way")
+            .map_err(Error::from)?;
         let mut wal_file = self.host.open(&self.wal_path())?;
-        let wal = WalPages::scan(&mut wal_file, None)?.map_err(Error::from)?;
         if wal.commit > 0 {
             commit = wal.commit;
         }
@@ -2194,7 +2277,7 @@ fn commit_after(file: &mut crate::HostFile, info: &SyncInfo, page_size: u32) -> 
     let first = WAL_HEADER_SIZE as i64;
     let frame = page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
     let resume = (info.offset != first).then_some((info.offset, info.salt1, info.salt2));
-    let wal = WalPages::scan(file, resume)?.map_err(Error::from)?;
+    let wal = WalPages::scan(file, resume, None)?.map_err(Error::from)?;
     if resume.is_none() && wal.file_len < (first + frame) as u64 {
         // No frame at all says nothing about a commit.
         return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());

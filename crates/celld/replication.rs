@@ -5,10 +5,11 @@
 //! `<watch>/<cell>/ltx/e<epoch>/db.sqlite` and replicates to
 //! `cells/<cell>/ltx/e<epoch>/` in the bucket — epoch-in-prefix is the
 //! data-path fence: a stale owner writes a dead prefix.
+use crate::node_log::scratch::Space;
 use celld_ltx::paged_vfs::Cut;
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The first retry delay for a cell-release operation.
@@ -242,6 +243,31 @@ pub(crate) struct PreservedCache {
     /// `None` until the first adoption or while a failed mutation requires a
     /// rescan.
     since_resync: Option<u32>,
+    /// The directory of the snapshots.
+    watch: PathBuf,
+    /// What clones that run now still may write.
+    claimed: u64,
+    /// How full the disk is. A test has a disk of its own.
+    pub(crate) disk: DiskOf,
+}
+
+/// The cache leaves an eighth of the disk free. By default a kubelet deletes images from
+/// 85 % on and evicts pods from 90 % on, so it gives way between the two.
+fn reserve(total: u64) -> u64 {
+    (total / 8).max(64 << 20)
+}
+
+/// Room on the disk that a clone has until this is dropped.
+pub(crate) struct Room {
+    cache: Arc<Mutex<PreservedCache>>,
+    bytes: u64,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().expect("preserved cache poisoned");
+        cache.claimed -= self.bytes;
+    }
 }
 
 /// Rebuild after this many prunes. The index is maintained at every point that
@@ -252,8 +278,11 @@ pub(crate) struct PreservedCache {
 /// re-read periodically. At the 60 s prune period this is hourly.
 const RESYNC_EVERY: u32 = 60;
 
+type DiskOf = Box<dyn Fn(&std::path::Path) -> std::io::Result<Space> + Send>;
+
 struct Left {
-    file: celld_logic::cache::CacheEntry,
+    /// The time and the length of the file.
+    file: (i64, u64),
     end: Option<crate::chain_end::ChainEnd>,
     /// Which pages the file has, and where the others are, if it is a part.
     cut: Option<Cut>,
@@ -262,12 +291,17 @@ struct Left {
 fn cache_entry(meta: &celld_ltx::HostMetadata) -> celld_logic::cache::CacheEntry {
     celld_logic::cache::CacheEntry {
         last_used_ms: meta.modified_unix_millis,
-        bytes: meta.len,
+        // The holes of a part take no room, and its removal gives none for them.
+        bytes: meta.allocated,
     }
 }
 
 impl PreservedCache {
-    pub(crate) fn new(filesystem: Arc<dyn celld_ltx::FileSystem>, parts_memory: u64) -> Self {
+    pub(crate) fn new(
+        filesystem: Arc<dyn celld_ltx::FileSystem>,
+        watch: PathBuf,
+        parts_memory: u64,
+    ) -> Self {
         Self {
             filesystem,
             entries: std::collections::BTreeMap::new(),
@@ -275,7 +309,102 @@ impl PreservedCache {
             bytes: 0,
             parts_memory,
             since_resync: None,
+            watch,
+            claimed: 0,
+            disk: Box::new(crate::node_log::scratch::space),
         }
+    }
+
+    fn claim_room(&mut self, cache: &Arc<Mutex<Self>>, bytes: u64) -> Room {
+        self.claimed += bytes;
+        Room {
+            cache: cache.clone(),
+            bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claimed(&self) -> u64 {
+        self.claimed
+    }
+
+    /// Whether the disk has `bytes` free beside what the clones claim. Without an answer
+    /// of the disk the write finds out itself.
+    fn has_room(&self, bytes: u64) -> Result<(), u64> {
+        let free = (self.disk)(&self.watch).map_or(u64::MAX, |disk| disk.free);
+        match bytes.saturating_sub(free.saturating_sub(self.claimed)) {
+            0 => Ok(()),
+            short => Err(short),
+        }
+    }
+
+    /// Delete what was used longest ago until the disk has `bytes` free. When the whole
+    /// cache is not enough for that, it stays.
+    pub(crate) fn make_room(&mut self, bytes: u64) -> std::io::Result<bool> {
+        let Err(short) = self.has_room(bytes) else {
+            return Ok(true);
+        };
+        self.know_the_files()?;
+        if self.bytes < short {
+            return Ok(false);
+        }
+        let (evicted, error) = self.shrink(self.bytes - short);
+        tracing::info!(
+            event = "local_cache_gave_way",
+            evicted,
+            bytes = self.bytes,
+            "deleted eviction snapshots for a file that needs their room"
+        );
+        error.map_or(Ok(self.has_room(bytes).is_ok()), Err)
+    }
+
+    /// Delete what was used longest ago when the disk is nearly full, whoever fills it.
+    /// Returns how many files went.
+    pub(crate) fn keep_disk_free(&mut self) -> std::io::Result<usize> {
+        let Ok(disk) = (self.disk)(&self.watch) else {
+            return Ok(0);
+        };
+        let short = reserve(disk.total).saturating_sub(disk.free);
+        if short == 0 {
+            return Ok(0);
+        }
+        self.know_the_files()?;
+        let (evicted, error) = self.shrink(self.bytes.saturating_sub(short));
+        error.map_or(Ok(evicted), Err)
+    }
+
+    /// An earlier process can have left files that no prune has seen yet.
+    fn know_the_files(&mut self) -> std::io::Result<()> {
+        match self.since_resync {
+            None => self.adopt(),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Room for a clone of `bytes` that leaves `spare` free, if the disk has it or the
+    /// cache can give it. Cells that open at once do not count on the same bytes.
+    pub(crate) async fn claim(
+        cache: &Arc<Mutex<Self>>,
+        bytes: u64,
+        spare: u64,
+    ) -> std::io::Result<Option<Room>> {
+        let need = bytes.saturating_add(spare);
+        {
+            let mut held = cache.lock().expect("preserved cache poisoned");
+            if held.has_room(need).is_ok() {
+                return Ok(Some(held.claim_room(cache, bytes)));
+            }
+        }
+        let cache = cache.clone();
+        let make_room = move || {
+            let mut held = cache.lock().expect("preserved cache poisoned");
+            Ok(match held.make_room(need)? {
+                true => Some(held.claim_room(&cache, bytes)),
+                false => None,
+            })
+        };
+        let made = crate::asyncrt::blocking(make_room).await;
+        made.map_err(std::io::Error::other)?
     }
 
     /// Record a snapshot this process just created.
@@ -295,7 +424,7 @@ impl PreservedCache {
                 self.forget(&path);
                 return self.filesystem.remove_file(&path);
             }
-            self.make_room(bytes);
+            self.make_room_in_memory(bytes);
         }
         self.left.remove(&path);
         let meta = match self.filesystem.metadata(&path) {
@@ -317,7 +446,7 @@ impl PreservedCache {
             }
         };
         let entry = cache_entry(&meta);
-        let file = entry;
+        let file = (meta.modified_unix_millis, meta.len);
         self.left.insert(path.clone(), Left { file, end, cut });
         if let Some(previous) = self.entries.insert(path, entry) {
             self.bytes = self.bytes.saturating_sub(previous.bytes);
@@ -328,32 +457,53 @@ impl PreservedCache {
 
     /// Give parts up, the one that sleeps the longest first, until another cut of so many
     /// bytes fits.
-    fn make_room(&mut self, bytes: u64) {
+    fn make_room_in_memory(&mut self, bytes: u64) {
         loop {
             let parts = self.left.iter().filter_map(|(path, left)| {
                 let cut = left.cut.as_ref()?;
-                Some((left.file.last_used_ms, path, cut.memory_bytes()))
+                Some((left.file.0, path, cut.memory_bytes()))
             });
             let held: u64 = parts.clone().map(|(_, _, bytes)| bytes).sum();
             let oldest = parts.min().map(|(_, path, _)| path.clone());
             let Some(oldest) = oldest.filter(|_| held + bytes > self.parts_memory) else {
                 return;
             };
-            let _ = self.filesystem.remove_file(&oldest);
-            self.forget(&oldest);
+            match self.filesystem.remove_file(&oldest) {
+                Ok(()) => self.forget(&oldest),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.forget(&oldest),
+                // It is garbage that still takes room, until a prune can remove it.
+                Err(_) => drop(self.left.remove(&oldest)),
+            }
         }
     }
 
-    /// The part at `path`, if it is the one that a close of this process left there. The
-    /// caller moves the file away.
+    /// Move the part at `path` to `live`, if it is there and is the one that a close of
+    /// this process left. Any other one is garbage and goes. The cache can give the file
+    /// up at any time before, so the caller holds the lock from the look to the move.
     pub(crate) fn take_part(
         &mut self,
         path: &std::path::Path,
-    ) -> Option<(crate::chain_end::ChainEnd, Cut)> {
+        live: &std::path::Path,
+    ) -> std::io::Result<Option<(crate::chain_end::ChainEnd, Cut)>> {
         let end = self.end(path);
         let cut = self.left.get(path).and_then(|left| left.cut.clone());
-        self.forget(path);
-        end.zip(cut)
+        let part = end.zip(cut);
+        let moved = match &part {
+            Some(_) => self.filesystem.rename(path, live),
+            None => self.filesystem.remove_file(path),
+        };
+        match moved {
+            Ok(()) => {
+                self.forget(path);
+                Ok(part)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.forget(path);
+                Ok(None)
+            }
+            Err(error) if part.is_some() => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Drop a snapshot that has been consumed or deleted.
@@ -369,7 +519,7 @@ impl PreservedCache {
     pub(crate) fn changed(&self, path: &std::path::Path) -> bool {
         self.left.get(path).is_some_and(|left| {
             let now = self.filesystem.metadata(path);
-            !now.is_ok_and(|now| cache_entry(&now) == left.file)
+            !now.is_ok_and(|now| (now.modified_unix_millis, now.len) == left.file)
         })
     }
 
@@ -384,18 +534,14 @@ impl PreservedCache {
     ///
     /// Answers without touching the filesystem whenever the cache already
     /// fits, which is the steady state.
-    pub(crate) fn prune(
-        &mut self,
-        watch: &std::path::Path,
-        max_bytes: u64,
-    ) -> std::io::Result<(usize, usize, u64)> {
+    pub(crate) fn prune(&mut self, max_bytes: u64) -> std::io::Result<(usize, usize, u64)> {
         let mut first_error = None;
         match self.since_resync {
             // First prune of the process: adopt whatever a previous process
             // left behind. The walk rebuilds from ground truth, so anything
             // inserted before now is corrected rather than double-counted.
             None | Some(RESYNC_EVERY..) => {
-                if let Err(error) = self.adopt(watch) {
+                if let Err(error) = self.adopt() {
                     // Adoption is transactional, so its failure leaves only
                     // entries that this process inserted or a prior complete
                     // scan installed. Deleting any such cache entry is safe.
@@ -406,13 +552,21 @@ impl PreservedCache {
             }
             Some(count) => self.since_resync = Some(count + 1),
         }
-        if self.bytes <= max_bytes {
-            return match first_error {
-                Some(error) => Err(error),
-                None => Ok((self.entries.len(), 0, self.bytes)),
-            };
+        let (evicted, error) = self.shrink(max_bytes);
+        match first_error.or(error) {
+            Some(error) => Err(error),
+            None => Ok((self.entries.len(), evicted, self.bytes)),
         }
+    }
+
+    /// Delete known snapshots until they fit `max_bytes`. Returns how many went, and the
+    /// first error.
+    fn shrink(&mut self, max_bytes: u64) -> (usize, Option<std::io::Error>) {
+        let mut first_error = None;
         let mut evicted = 0;
+        if self.bytes <= max_bytes {
+            return (evicted, first_error);
+        }
         let mut failed_paths = std::collections::BTreeSet::new();
         loop {
             // A failed deletion remains part of the byte total and is pinned
@@ -458,10 +612,7 @@ impl PreservedCache {
                 }
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok((self.entries.len(), evicted, self.bytes)),
-        }
+        (evicted, first_error)
     }
 
     /// Read one directory for an adoption without treating an aggregated
@@ -508,7 +659,9 @@ impl PreservedCache {
     /// entry itself, so a `stat` is spent only on the files that are actually
     /// candidates -- the live databases, their WALs, their shared-memory
     /// indexes and the meta directories are skipped on their names.
-    fn adopt(&mut self, watch: &std::path::Path) -> std::io::Result<()> {
+    fn adopt(&mut self) -> std::io::Result<()> {
+        let watch = self.watch.clone();
+        let watch = watch.as_path();
         let mut entries = std::collections::BTreeMap::new();
         let mut bytes = 0_u64;
         let mut stack = vec![watch.to_path_buf()];

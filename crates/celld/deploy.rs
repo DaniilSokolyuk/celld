@@ -3419,6 +3419,11 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         // deploy from reusing the previous code-and-bindings version.
         metadata.insert("queue_consumers".into(), json!(queue_consumers));
     }
+    if !crons.is_empty() {
+        // For the same reason: a node adopts another version, and a version that
+        // serves is not written again.
+        metadata.insert("crons".into(), json!(crons));
+    }
     if !sqlite_classes.is_empty() {
         metadata.insert(
             "migrations".into(),

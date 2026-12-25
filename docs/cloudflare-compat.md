@@ -76,6 +76,8 @@ An unsupported feature that does not cause an error is a defect.
   response.
 - A remote Durable Object call cannot retry after request-body transmission
   starts because celld keeps no replay copy.
+  celld waits up to 10 ms for the first 64 KiB of a stream. A body that is
+  complete by then goes as bytes, which celld can send again.
 - A remote Durable Object call waits for a rejected owner generation to change
   for at most `CELLD_OPERATION_DEADLINE_MS`. It waits as long when the owner
   takes no connection, because it has left or died. A node keeps at most 512
@@ -106,6 +108,9 @@ The `tail` and `email` handlers are unavailable.
 
 ### [RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/)
 
+- A Durable Object stub outlives a reset of its object: its next call, over
+  `fetch()` or RPC, reaches a new instance. On Cloudflare that stub can go on
+  to throw the old error, and a new stub reaches the new instance.
 - An RPC stub cannot cross an isolate boundary.
 - An `AbortSignal` in a Durable Object RPC call does not cross a node boundary.
 - A remote RPC retries only when the failed peer attempt did not start the
@@ -117,17 +122,25 @@ The `tail` and `email` handlers are unavailable.
   long for each next part of its body. A body that goes on has no limit.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
-- A `fetch()` sends a stream as it is read. A Durable Object, a service binding,
-  a facet, and a loaded Worker get the body of a request, of a `fetch()` response,
-  or of an R2 object that way too, but any other stream is first collected in memory.
+- A `fetch()` sends a stream as it is read, and so does a call to a Durable Object,
+  a service binding, a facet, or a loaded Worker, also when the object is on another
+  node.
 - `fetch()` follows a 301 or a 302 with a stream as the body, and drops the body.
   Cloudflare rejects as for a 307, because it cannot send the stream again.
+- A write into a `TransformStream` waits until somebody reads, as in workerd.
+  `CompressionStream` and `DecompressionStream` do not wait there either, so
+  their output is in memory until it is read. `TextEncoderStream` and
+  `TextDecoderStream` take one chunk ahead of the reader. On Cloudflare they take
+  none from the compatibility date 2026-03-24 on.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
+- An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the
+  object in memory without a limit, because its end would close the socket. Cloudflare
+  evicts the object after 70 to 140 idle seconds, and after 15 minutes.
 - An outbound Worker socket closes when its event and `waitUntil` work end. A
   socket returned in the response stays open.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A
@@ -161,12 +174,17 @@ The `tail` and `email` handlers are unavailable.
 - A tunneled connection forwards the owner's Close without an additional Close.
   If the owner connection fails between frames before a Close, the ingress sends
   code 1012. If a frame is incomplete, the ingress closes the transport instead.
+  If the ingress itself stops, it ends the frame on its way and sends code 1012,
+  `service restart`. The object gets that close when the client answers it.
 - An outbound WebSocket uses the proxy from the environment, as `fetch()` does.
   `wss:` follows `HTTPS_PROXY` and `ws:` follows `HTTP_PROXY`. Both go through a
   `CONNECT` tunnel, so the proxy must permit `CONNECT` to the destination port.
   See [TCP sockets](#tcp-sockets) for the limits.
 - `serializeAttachment()` has no limit of size. Cloudflare throws above 16,384
   bytes, and a Worker that is to run there too must stay below it.
+- A Durable Object can answer with a socket that it got from a loaded Worker or a
+  service binding only when its caller is on the same node. Otherwise the call
+  fails. A socket that the object itself makes has no such limit.
 - `acceptWebSocket()` throws above 90 percent of the V8 heap limit.
 - A response with a WebSocket to a request without `Upgrade: websocket` fails,
   as in workerd. A Durable Object's `stub.fetch()` call then rejects, and an

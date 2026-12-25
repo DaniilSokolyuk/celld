@@ -507,6 +507,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::OwnershipVerified { .. }
         | Event::WebSocketOpened { .. }
         | Event::WebSocketClosed { .. }
+        | Event::BackgroundWork { .. }
         | Event::WakeHint { .. }
         | Event::NodeLogRecovered { .. }
         | Event::OwnerCasCompleted { .. }

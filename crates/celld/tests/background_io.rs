@@ -44,6 +44,31 @@ let shared;
 
 export class Cell extends DurableObject {
   state = "idle";
+  // The event that runs the constructor starts this, and has ended when a
+  // later request resumes it.
+  constructor(ctx, env) {
+    super(ctx, env);
+    const resolved = new Promise((resolve) => { this.resolve = resolve; });
+    ctx.blockConcurrencyWhile(async () => {
+      void (async () => {
+        try {
+          const upstream = await resolved;
+          this.state = "awaited";
+          this.state += " " + await (await fetch(`${upstream}/50`)).text();
+          await ctx.storage.put("result", "stored");
+          this.state += " " + await ctx.storage.get("result");
+          ctx.storage.sql.exec("CREATE TABLE t (v)");
+          await ctx.storage.transaction(async () => {
+            await sleep(10);
+            ctx.storage.sql.exec("INSERT INTO t VALUES ('committed')");
+          });
+          this.state += " " + ctx.storage.sql.exec("SELECT v FROM t").one().v;
+        } catch (error) {
+          this.state += " error: " + error.message;
+        }
+      })();
+    });
+  }
   ping() { return "ok"; }
   // "run" leaves a transaction that a later message drives. The transaction
   // waits for a timer that belongs to "run", whose own timer has ended.
@@ -86,6 +111,9 @@ export class Cell extends DurableObject {
         })();
         return new Response("started");
       }
+      case "/cell/resolve":
+        this.resolve(upstream);
+        return new Response("resolved");
       case "/cell/release":
         this.release();
         return new Response("released");
@@ -392,6 +420,21 @@ fn work_resumed_after_its_request_ended_keeps_its_io() {
         assert_eq!(node.get(&format!("/cell/release{query}")), "released");
         node.wait_for(&format!("/cell/state{query}"), "done ok");
     }
+    node.wait_for_no_requests();
+}
+
+/// denoland/celld#277: the constructor's event started the work, and a later
+/// request resumes it. Its storage has to wait at the input gate of an event
+/// that is still there.
+#[test]
+fn work_resumed_after_its_constructor_ended_can_write() {
+    let node = Node::start(&[]);
+    let query = format!("?cell=constructed&upstream={}", upstream());
+    assert_eq!(node.get(&format!("/cell/state{query}")), "idle");
+    node.wait_for_no_requests();
+    assert_eq!(node.get(&format!("/cell/resolve{query}")), "resolved");
+    let state = format!("/cell/state{query}");
+    node.wait_for(&state, "awaited ok stored committed");
     node.wait_for_no_requests();
 }
 
