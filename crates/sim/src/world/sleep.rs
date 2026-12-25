@@ -27,6 +27,7 @@ use celld_logic::{Epoch, Event, Phase, Timer, WebSocketKind};
 
 use super::node_log::CLAIM_TTL_MS;
 use super::{Pending, Time, World, OPERATION_DEADLINE_MS, WALL_EPOCH_MS};
+use crate::Mutation;
 
 /// Rounds of wake and sleep without any work that make a loop. A scan that looks
 /// ahead can start a cell once for nothing on each node, and once more on each that
@@ -348,6 +349,15 @@ impl World {
     /// runtime.
     pub(super) fn sleeps(&self, node: usize, cell: &str) -> bool {
         (self.machines[node].proc().sleep.get(cell)).is_some_and(|spell| spell.at == Where::Away)
+    }
+
+    /// Whether a planted bug keeps the alarm of `cell` from the core of `node`.
+    pub(super) fn alarm_lost(&self, node: usize, cell: &str) -> bool {
+        match self.config.mutation {
+            Some(Mutation::SleepingAlarmLost) => self.sleeps(node, cell),
+            Some(Mutation::ReleasedAlarmLost) => self.let_go.contains(cell),
+            _ => false,
+        }
     }
 
     /// The core stops the runtime of `cell` for an eviction. A drain keeps the

@@ -1,6 +1,6 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm | --rollout]
 //! [--killed SHARE] [--pod-start LO..HI] [--nodes N] [--surge true|false] [--fleet] [--memory ROOM] [--page-cache] [--mutation NAME] [--coverage] [--trace]
-//! [--strict] [--slow-store] [--short-sleep]`
+//! [--strict] [--slow-store] [--short-sleep] [--releases PER_MINUTE]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
 //! with its first violation or panic, and one line per watched property a
@@ -28,6 +28,7 @@ fn main() {
     let mut config = SimConfig::calm();
     let (mut swarm, mut trace, mut fleet) = (false, false, false);
     let mut rollout = false;
+    let mut releases = None;
     let (mut killed, mut pod_start) = (None::<f64>, None);
     let mut mutation = None;
     let mut coverage = false;
@@ -81,6 +82,8 @@ fn main() {
             "--nodes" => nodes = args.next().and_then(|s| s.parse().ok()),
             "--surge" => surge = args.next().and_then(|s| s.parse().ok()),
             "--strict" => strict = true,
+            // An operator evicts cells and releases their records.
+            "--releases" => releases = args.next().and_then(|s| s.parse().ok()),
             // Objects that sleep after 1 to 10 seconds; each seed draws the rest.
             "--short-sleep" => short_sleep = true,
             // Some requests to the store take seconds.
@@ -106,6 +109,10 @@ fn main() {
             config.clone()
         };
         let base = if slow_store { base.slow_store() } else { base };
+        let base = match releases {
+            Some(per_minute) => base.releases(seed, per_minute),
+            None => base,
+        };
         let mut operator = base.operator.clone();
         operator.surge = surge.unwrap_or(operator.surge);
         operator.killed = killed.unwrap_or(operator.killed);
@@ -148,6 +155,8 @@ fn main() {
             sum.longest_gate_ms = sum.longest_gate_ms.max(s.longest_gate_ms);
             halts += outcome.halts.len();
             sum.sleep.add(&s.sleep);
+            sum.releases += s.releases;
+            sum.near_releases += s.near_releases;
             sum.long_tasks += s.long_tasks;
             sum.dead_calls += s.dead_calls;
             sum.long_turns += s.long_turns;
@@ -233,6 +242,12 @@ fn main() {
                 sum.stops_behind_a_turn,
                 sum.mailbox_waits,
                 sum.longest_stop_pause_ms
+            );
+        }
+        if sum.releases > 0 {
+            println!(
+                "records asked for {}, given back beside a near alarm {}",
+                sum.releases, sum.near_releases
             );
         }
         println!("{failed} of {total} seeds failed");

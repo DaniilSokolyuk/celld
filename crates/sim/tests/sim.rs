@@ -600,7 +600,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::FlushWhileClosing => &["sealed-over-bundle"],
         Mutation::RequestLostInEviction => &["evicted-while-waiting", "request-lost"],
         Mutation::KeepWakeEntries => &["wake-loop"],
-        Mutation::SleepingAlarmLost => &["alarm-late"],
+        Mutation::SleepingAlarmLost | Mutation::ReleasedAlarmLost => &["alarm-late"],
         Mutation::EntryUnconfirmed => &["alarm-without-entry"],
         Mutation::IdleClockAhead => &["slept-early"],
         Mutation::SleepClosesSockets => &["socket-forgotten"],
@@ -949,6 +949,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             websocket_probability: 0.0,
             ..sleeping()
         },
+        Mutation::ReleasedAlarmLost => releasing(),
         _ => crashing_and_pausing(),
     };
     let config = SimConfig {
@@ -1082,6 +1083,36 @@ fn sleeping() -> SimConfig {
         operator: Operator::default(),
         ..SimConfig::calm()
     }
+}
+
+/// A fleet that sleeps, whose nodes keep a cell for an alarm of the next minute, and an
+/// operator who takes the records of its cells back.
+fn releasing() -> SimConfig {
+    SimConfig {
+        request_gap_ms: (2, 20_000),
+        websocket_probability: 0.0,
+        alarm_resident_ms: 60_000,
+        operator: Operator {
+            evictions: 20.0,
+            release: 1.0,
+            finds_the_cell: true,
+            ..Operator::default()
+        },
+        ..sleeping()
+    }
+}
+
+/// An operator gets the record of a cell also when its alarm is near, and the alarm rings
+/// in time: here, or on the node that has the cell then.
+#[test]
+fn a_release_beside_a_near_alarm_loses_no_alarm() {
+    let mut near = 0;
+    for seed in 0..40 {
+        let outcome = run(seed, &releasing());
+        assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
+        near += outcome.stats.near_releases;
+    }
+    assert!(near > 50, "only {near} releases met a near alarm");
 }
 
 /// Runs `seeds` of `config_of` on [`THREADS`] threads. Returns every failure that no

@@ -562,6 +562,8 @@ pub struct World {
     long_rng: Rng,
     /// Which evictions release the record.
     release_rng: Rng,
+    /// Cells whose record an operator released, and that have not started since.
+    let_go: BTreeSet<String>,
     /// Which uploads are large, how long their parts take, and where they stop.
     part_rng: Rng,
     /// Which steps of an activation are slow, and how slow.
@@ -661,6 +663,7 @@ impl World {
             replacement: None,
             long_rng,
             release_rng,
+            let_go: BTreeSet::new(),
             part_rng,
             // Streams that `master` does not know, so that the others stay.
             slow_rng: Rng::new(seed ^ 0x534c_4f57_5741_4b45),

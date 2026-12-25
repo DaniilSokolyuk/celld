@@ -128,7 +128,9 @@ impl World {
         let up: Vec<usize> = (0..self.machines.len())
             .filter(|&node| self.machines[node].up())
             .collect();
-        if let Some(&node) = self.op_rng.pick(&up) {
+        if matches!(act, Act::Evict) && self.config.operator.finds_the_cell {
+            self.evict_where_it_is(&up);
+        } else if let Some(&node) = self.op_rng.pick(&up) {
             let work = match act {
                 Act::Evict => {
                     let cell = format!("c{}", self.op_rng.below(self.config.cells as u64));
@@ -152,6 +154,21 @@ impl World {
         }
         let gap = self.act_gap(act);
         self.after(gap, Item::Operator(act));
+    }
+
+    /// The operator evicts a cell on the node that has it in memory.
+    fn evict_where_it_is(&mut self, up: &[usize]) {
+        let here = |&node: &usize| {
+            let cells = self.machines[node].proc().published.keys();
+            cells.map(move |cell| (node, cell.clone()))
+        };
+        let here: Vec<(usize, String)> = up.iter().flat_map(here).collect();
+        let Some((node, cell)) = self.op_rng.pick(&here).cloned() else {
+            return;
+        };
+        let release = self.release_rng.chance(self.config.operator.release);
+        let work = OperatorWork::Evict { cell, release };
+        self.work(node, 0, Work::Operator(work));
     }
 
     /// The operator's eviction reaches the core.
@@ -190,6 +207,7 @@ impl World {
     fn release_due(&mut self, node: usize, cell: &str) {
         let p = self.machines[node].proc_mut();
         if let Some(epoch) = p.releasing.remove(cell) {
+            self.let_go.insert(cell.to_string());
             let cell = cell.to_string();
             let work = OperatorWork::ReleaseDue { cell, epoch };
             self.work(node, RELEASE_MS, Work::Operator(work));
@@ -266,6 +284,10 @@ impl World {
         let Some(cell) = p.take_eviction(request) else {
             return;
         };
+        let released = p.releasing.contains_key(&cell);
+        let alarm = p.alarms.told.get(&cell).and_then(|(_, at_ms)| *at_ms);
+        let kept_until = self.wall(node) + self.config.alarm_resident_ms;
+        let near = alarm.is_some_and(|at_ms| at_ms <= kept_until as i64);
         if result.is_ok() {
             self.release_due(node, &cell);
         } else {
@@ -273,6 +295,7 @@ impl World {
         }
         if result == Ok(EvictSuccess::Evicted) {
             self.stats.evicted += 1;
+            self.stats.near_releases += u64::from(released && near);
             let serving = self.machines[node].proc().published.contains_key(&cell);
             let who = self.who(node);
             self.checker.evicted(self.t, &who, &cell, serving);
