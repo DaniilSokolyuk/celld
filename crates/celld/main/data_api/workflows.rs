@@ -182,7 +182,7 @@ async fn answer(
     path: &str,
 ) -> Result<Value, Refusal> {
     let parts: Vec<&str> = path.split('/').collect();
-    let [script, name, "instances", rest @ ..] = parts[..] else {
+    let [script, name, "instances", rest @ ..] = &parts[..] else {
         return Err(Refusal {
             status: StatusCode::NOT_FOUND,
             ..Refusal::invalid("the path is /data/workflows/<script>/<workflow>/instances")
@@ -484,17 +484,17 @@ impl Runs<'_> {
         if let Some(wrong) = ids.iter().find(|id| !valid_id(id)) {
             return Err(Refusal::invalid_id(wrong));
         }
-        let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
-        let results: HashMap<&String, Result<Value, Refusal>> = futures_util::stream::iter(unique)
-            .map(|id| async move { (id, self.delete(id).await) })
+        let unique: std::collections::BTreeSet<String> = ids.iter().cloned().collect();
+        let results = futures_util::stream::iter(unique)
+            .map(|id| async move { (self.delete(&id).await, id) })
             .buffer_unordered(AT_ONCE)
-            .collect()
-            .await;
+            .map(|(result, id)| (id, result.err()));
+        let results: std::collections::HashMap<String, Option<Refusal>> = results.collect().await;
         let (mut deleted, mut errors) = (Vec::new(), Vec::new());
         for id in &ids {
             match &results[id] {
-                Ok(_) => deleted.push(json!({ "id": id })),
-                Err(refusal) => errors.push(refusal.of_batch(id)),
+                None => deleted.push(json!({ "id": id })),
+                Some(refusal) => errors.push(refusal.of_batch(id)),
             }
         }
         Ok(json!({"deleted": deleted, "errors": errors}))

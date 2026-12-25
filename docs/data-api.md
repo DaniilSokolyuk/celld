@@ -136,8 +136,9 @@ The list:
   proven durable. An answer with the state `unknown` can still take effect, and then the list
   follows within two minutes.
 - A run does not wait for the list for longer than a second, and does not fail because of
-  it. If the list does not answer, the run goes on, and its row comes one to two minutes
-  later, without another run of its code.
+  it. If the list does not answer, the run goes on, and its row comes five to ten seconds
+  later, without another run of its code. If the list stays silent, the run asks it less and
+  less often, up to every two minutes. Each time is one more write of the run.
 - Rows of runs whose retention has ended are hidden, and leave with later writes.
 - After a sleep a run is `waiting` in the list until it has run for half a second, so that a
   short wake costs no write. `GET …/instances/<id>` has the exact status.

@@ -9461,9 +9461,12 @@ const __wfMakeStep = (driver) => {
 // an alarm brings it later, without a replay of the run.
 const __WF_LIST_AFTER_MS = 500;
 const __WF_LIST_WAIT_MS = 1000;
-const __WF_LIST_SILENT_MS = 10000;
-// Between one and two minutes, so that many runs do not come at once.
-const __wfListAgain = () => Date.now() + 60000 * (1 + Math.random());
+const __WF_LIST_SILENT_MS = 5000;
+// A list that was only slow has the row after five to ten seconds. One that stays silent is
+// asked less and less often, up to every one to two minutes, because each time is a write of
+// the run. The chance keeps many runs from coming at once.
+const __wfListAgain = (tries) =>
+  Date.now() + Math.min(5000 * 2 ** tries, 60000) * (1 + Math.random());
 const __WF_PAGE_BYTES = 4 << 20;
 // A row whose run is gone stays hidden for so long, or a late one would bring it back.
 const __WF_LATE_MS = 86400000;
@@ -9637,11 +9640,11 @@ const __WorkflowCell = (() => {
       if (owed === undefined) return __alarm_get(this._scope);
       return owed.runAt === fired ? null : owed.runAt;
     }
-    owe(row, at = __wfListAgain()) {
+    owe(row, at = __wfListAgain(0)) {
       const owed = this.kv.get(__WF_OWED);
       const runAt = owed === undefined ? __alarm_get(this._scope) : owed.runAt;
       const others = (owed?.rows ?? []).filter((other) => other.createdMs !== row.createdMs);
-      this.kv.put(__WF_OWED, { rows: [...others, row], at, runAt });
+      this.kv.put(__WF_OWED, { rows: [...others, row], at, runAt, tries: 0 });
       this._wakeAt(runAt);
     }
     // The list has a row of this life of the run that is newer than what is owed.
@@ -9843,8 +9846,10 @@ const __WorkflowCell = (() => {
         const due = owed.runAt !== null && owed.runAt <= Date.now();
         if (rows.length === 0) transaction.kv.delete(__WF_OWED);
         else {
-          const at = owed.at <= Date.now() ? __wfListAgain() : owed.at;
-          transaction.kv.put(__WF_OWED, { ...owed, rows, at });
+          const again = owed.at <= Date.now();
+          const tries = owed.tries + (again ? 1 : 0);
+          const at = again ? __wfListAgain(tries) : owed.at;
+          transaction.kv.put(__WF_OWED, { ...owed, rows, at, tries });
         }
         // The alarm that rings stays as it is for a run that is due: if the drive is cut,
         // it rings again.
