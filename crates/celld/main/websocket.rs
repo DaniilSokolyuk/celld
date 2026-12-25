@@ -585,9 +585,6 @@ async fn local_websocket_pipe(
         headers: Vec::new(),
         declined: None,
     }));
-    // Set only by a close the caller sent. A close from the cell needs no
-    // entry here: the isolate that sent it has already told the cell's own
-    // handler, and telling it again would be a second `webSocketClose`.
     let mut caller_close: Option<(u16, String)> = None;
     let mut caller_gone = false;
     let mut far_close: Option<(u16, String)> = None;
@@ -648,6 +645,9 @@ async fn local_websocket_pipe(
         far.closed(code, reason, true).await;
     } else if caller_gone {
         far.closed(1006, String::new(), false).await;
+    } else if let (Some((code, reason)), FarEnd::Cell { .. }) = (&far_close, &far) {
+        // The caller answers a close with the same one, as a client over the network.
+        far.closed(*code, reason.clone(), true).await;
     }
     // A pipe that ended without a close. The first close of a queue is the
     // only one, so this changes nothing after one.
@@ -704,7 +704,7 @@ async fn remote_websocket_pipe(
     }));
     let (close, _writer) = {
         let pull = &pull;
-        pump_cell_socket(socket, true, &mut outputs, true, move |data| async move {
+        pump_cell_socket(socket, true, &mut outputs, None, move |data| async move {
             pull.send(data.into())
                 .await
                 .map_err(|_| anyhow::anyhow!("isolate stopped reading WebSocket"))
@@ -860,7 +860,7 @@ pub(crate) async fn outbound_websocket_task(
     // replies on the same socket, so nothing about that changes here.
     let (close, _writer) = {
         let sink = &sink;
-        pump_cell_socket(socket, true, &mut outputs, true, move |data| {
+        pump_cell_socket(socket, true, &mut outputs, None, move |data| {
             sink.message(id, data)
         })
         .await
@@ -968,10 +968,10 @@ async fn echo_websocket_close<S>(
 /// says so instead of what waited for it. The frame on its way goes first, but a
 /// peer that takes nothing does not hold the pump.
 ///
-/// `outbound_close_is_clean` reports a close that the application sends as the
-/// close state of the socket. The local path leaves that false, because it
-/// answers an unclean end with its own protocol echo after the pump returns.
-/// The initiator remains separate because only a peer close needs that echo.
+/// With `patience` the pump reads on after a close that the application sends, until
+/// the peer has answered it or `patience` is over. The close state is then the answer,
+/// or 1006 without one. Otherwise the close itself is the state.
+/// The initiator remains separate because only a peer close needs a protocol echo.
 ///
 /// The returned writer is still live, so the caller can write the close frames
 /// that follow.
@@ -979,7 +979,7 @@ async fn pump_cell_socket<S, F, Fut>(
     socket: fastwebsockets::WebSocket<S>,
     auto_close: bool,
     outputs: &mut celld::js::WsReceiver,
-    outbound_close_is_clean: bool,
+    patience: Option<Patience>,
     mut inbound: F,
 ) -> (PumpClose, SocketWriter<S>)
 where
@@ -989,6 +989,7 @@ where
 {
     use celld::ws_message::{WsMessageReader, WsRead};
 
+    let own_close_is_the_state = patience.is_none();
     let account = outputs.account().clone();
     // The library writes, and a reader of our own reads. Nobody read from this
     // socket yet, so its half of the library holds no bytes.
@@ -1060,7 +1061,7 @@ where
                         let output = output?;
                         let closed = match &output {
                             celld::js::WsOut::Close(code, reason) => Some(PumpClose {
-                                state: if outbound_close_is_clean {
+                                state: if own_close_is_the_state {
                                     (*code, reason.clone(), true)
                                 } else {
                                     (1006, String::new(), false)
@@ -1089,7 +1090,16 @@ where
                 }
             }
             result = &mut write => {
+                let closed = result.is_some();
                 if let Some(details) = result { close = details; }
+                if let (true, None, Some(patience)) = (closed, account.limit(), patience) {
+                    celld::asyncrt::select! {
+                        answer = &mut read => {
+                            if let Some(answer) = answer { close.state = answer.state; }
+                        }
+                        () = patience => {}
+                    }
+                }
                 if account.limit().is_some() {
                     // Let the close arrive before the connection goes.
                     let linger = std::time::Duration::from_secs(1);
@@ -1144,7 +1154,7 @@ async fn worker_websocket_task<S>(
     let inbound = worker.inbound();
     let (outbound, mut outputs) = celld::js::ws_queue(id, "");
     celld::js::ws_register(id, outbound);
-    let pump = pump_cell_socket(socket, false, &mut outputs, true, move |data| {
+    let pump = pump_cell_socket(socket, false, &mut outputs, None, move |data| {
         let inbound = inbound.clone();
         async move {
             inbound
@@ -1169,6 +1179,17 @@ async fn worker_websocket_task<S>(
         .send_close(close.state.0, close.state.1, close.state.2);
 }
 
+type Patience = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// How long the peer has to answer the close of an object. workerd waits without an end.
+/// A node that stops does not wait: it hands its objects over, and the peer has its close.
+async fn patience(app: AppHandle) {
+    let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.is_draining() && tokio::time::Instant::now() < limit {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 pub(super) async fn websocket_task<S>(
     app: AppHandle,
     target: celld::js::WsTarget,
@@ -1184,14 +1205,14 @@ pub(super) async fn websocket_task<S>(
     if !celld::js::ws_is_registered(target.id) {
         celld::js::ws_unregister(target.id);
     }
-    // A close the cell sends does not become the close state here: the echo
-    // below decides what the peer observes, so the pump must not claim the
-    // close was clean.
+    // A close the cell sends does not become the close state here: as in workerd, the
+    // cell hears the code of the peer's answer.
     let (close, writer) = {
         let app = &app;
         let route = &route;
         let id = target.id;
-        pump_cell_socket(socket, false, &mut outputs, false, move |data| {
+        let patience = Box::pin(patience(app.clone()));
+        pump_cell_socket(socket, false, &mut outputs, Some(patience), move |data| {
             dispatch_ws_message(app, route, id, data)
         })
         .await
@@ -1212,6 +1233,14 @@ pub(super) async fn websocket_task<S>(
             websocket = target.id,
             "WebSocket close dispatch failed"
         );
+    }
+
+    if close.initiator == CloseInitiator::Application && outputs.account().limit().is_none() {
+        // The peer has the close of the cell. What the handler of the answer sends, often
+        // a close again, comes too late.
+        app.websocket_closed(route.cell().to_string(), target.id);
+        celld::js::ws_unregister(target.id);
+        return;
     }
 
     // The close handler is allowed to choose the response code and reason.

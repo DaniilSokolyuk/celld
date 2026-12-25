@@ -188,6 +188,12 @@ The `tail` and `email` handlers are unavailable.
   and the close, if that frame has at most 1 MiB. The frame counts for the node
   meanwhile. If the sockets need its room, it goes first, and the peer sees the
   connection end without a close.
+- An object that closes a socket of `acceptWebSocket()` gets `webSocketClose()`
+  with the code of the peer's answer, as in workerd. It waits at most 10 seconds
+  for the answer, and not at all on a node that stops; workerd waits without an
+  end. A connection that is lost is `webSocketClose()` with 1006 and not clean.
+  `webSocketError()` gets only faults, such as a message over the limit. The
+  sockets of `accept()` fire no `close` event for their own close.
 - The object or the Worker gets these codes in an unclean close. The log has one
   line, `closed a WebSocket at a memory limit`, with the code and the cell.
 - `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,

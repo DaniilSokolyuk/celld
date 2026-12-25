@@ -6213,16 +6213,20 @@ __celld.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
     const socket = inst.__celldState._socket(wsId);
     if (!socket._hibernatable && typeof socket._dispatchClose === "function")
       socket._dispatchClose(code, reason, wasClean);
-    else if (!wasClean && typeof inst.webSocketError === "function")
-      // A hibernatable socket reports an abnormal closure through
-      // webSocketError, which celld listed as a handler name and never
-      // called.
+    else if (!wasClean && code !== 1006 && typeof inst.webSocketError === "function")
+      // A fault of the socket, such as a message over the limit. A connection
+      // that was lost is no error to workerd but a close with 1006.
       await inst.webSocketError(
         socket,
         new Error(reason ? `WebSocket closed abnormally: ${reason}` : "WebSocket closed abnormally"),
       );
     else if (typeof inst.webSocketClose === "function")
-      await inst.webSocketClose(socket, code, reason, wasClean);
+      await inst.webSocketClose(
+        socket,
+        code,
+        reason || (wasClean ? "" : "WebSocket disconnected without sending Close frame."),
+        wasClean,
+      );
   } finally {
     __endActorEvent(actorEvent);
   }
