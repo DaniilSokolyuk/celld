@@ -404,3 +404,66 @@ fn two_nodes_that_leave_do_not_pass_a_request_to_and_fro() {
     assert_eq!(answer(&mut a), Some(Err(RequestError::NoPeer)));
     assert!(claims_nothing(&a) && claims_nothing(&b));
 }
+
+/// The node stops, and nobody has taken the cell when the offers end. A request
+/// that waited for them did not run, so it goes the way of one that comes now.
+#[test]
+fn a_request_that_waited_for_a_failed_handoff_goes_to_a_later_peer() {
+    for lookup in [Vec::new(), vec![peer("c", 0)]] {
+        let mut shell = node("a", config());
+        let first = shell.request(CELL);
+        shell.finish(first);
+        shell.send(Event::ReleaseAll);
+        shell.finish_eviction(CELL);
+        let op = shell.expect("a release", |effect| match effect {
+            Effect::ReleaseOwner { op, .. } => Some(*op),
+            _ => None,
+        });
+        shell.send(Event::OwnerReleased {
+            op,
+            result: Ok(CasOutcome::Applied),
+        });
+        let adopt = shell.expect("an offer", |effect| match effect {
+            Effect::AdoptReleased { op, .. } => Some(*op),
+            _ => None,
+        });
+        let event = from_client(&shell);
+        shell.send(event);
+        assert_eq!(answer(&mut shell), None, "it waits for the handoff");
+        shell.send(Event::SuccessorAdopted {
+            op: adopt,
+            result: Err(Failure::Definite),
+        });
+
+        let op = shell.expect("an owner read", |effect| match effect {
+            Effect::ReadOwner { op, .. } => Some(*op),
+            _ => None,
+        });
+        let now_ms = shell.now;
+        shell.send(Event::OwnerRead {
+            op,
+            now_ms,
+            result: Ok(Some(released())),
+        });
+        let peers: Vec<_> = (lookup.into_iter())
+            .map(|found| peer(&found.node, now_ms))
+            .collect();
+        if peers.is_empty() {
+            let op = shell.expect("a lookup", |effect| match effect {
+                Effect::ReadCapacityPeers { op, .. } => Some(*op),
+                _ => None,
+            });
+            shell.send(Event::CapacityPeersRead {
+                op,
+                now_ms,
+                result: Ok(peers),
+            });
+            // The caller waits for a peer after this answer, and only this one.
+            assert_eq!(answer(&mut shell), Some(Err(RequestError::NoPeer)));
+        } else {
+            assert_eq!(placed_on(&mut shell, peers).as_deref(), Some("c"));
+        }
+        assert!(claims_nothing(&shell));
+        assert_eq!(shell.state.activating(), 0, "the drain does not wait");
+    }
+}
