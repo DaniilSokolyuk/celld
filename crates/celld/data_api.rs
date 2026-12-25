@@ -171,6 +171,9 @@ pub async fn import(
             Some(piece) => piece,
             None => Some(Err("its reader is gone".to_owned())),
         });
+        // The look at the first statement can have come to the end already, and the reader
+        // says nothing after that.
+        let pieces = pieces.fuse();
         anyhow::Ok(import::load(&mut db, pieces, limits))
     });
     let loaded = match loaded.await.context("the import was given up")?? {
