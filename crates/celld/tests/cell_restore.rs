@@ -474,6 +474,54 @@ fn a_restored_alarm_rings_once_the_cell_is_open() {
     });
 }
 
+/// A cell gives its record up although its alarm is near, and nobody asks for it then. The
+/// alarm rings once: on this node, and on another one if this node is gone.
+#[test]
+fn a_released_cell_rings_its_near_alarm_once() {
+    RUNTIME.block_on(async {
+        for dies in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let bucket = deploy(root.path()).await;
+            let (mut child, mut address, internal) = node(root.path()).await;
+            let (_, scope) = said(&address, "?say=a&alarm=5000").await;
+            let armed = std::time::Instant::now();
+            let owner = async || {
+                let key = format!("cells/{scope}/own.json");
+                let (record, _) = bucket.get(&key).await.unwrap().unwrap();
+                let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+                (
+                    record["node"].as_str().unwrap().to_owned(),
+                    record["epoch"].as_u64(),
+                )
+            };
+            evict(&internal, &scope, "?release").await;
+            while owner().await != (String::new(), Some(1)) {
+                assert!(armed.elapsed().as_secs() < 4, "{:?}", owner().await);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let mut other = None;
+            if dies {
+                child.kill().await.unwrap();
+                let (child, public, _) = node_with(root.path(), "other", "bucket", &[]).await;
+                address = public;
+                other = Some(child);
+            }
+            // Only the alarm opens it. Another node can start it a little ahead.
+            let begun = std::time::Instant::now();
+            while owner().await.1 == Some(1) {
+                assert!(begun.elapsed().as_secs() < 30, "nobody wakes the cell");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let rest = std::time::Duration::from_secs(7).saturating_sub(armed.elapsed());
+            tokio::time::sleep(rest).await;
+            assert_eq!(said(&address, "").await.0, "a,rang", "it dies: {dies}");
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            assert_eq!(said(&address, "").await.0, "a,rang", "it dies: {dies}");
+            drop(other);
+        }
+    });
+}
+
 #[test]
 fn a_d1_database_goes_back() {
     RUNTIME.block_on(async {
