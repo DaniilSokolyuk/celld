@@ -22,6 +22,7 @@ use crate::bucket::BlobMeta;
 use crate::bucket::BlobRange;
 use crate::bucket::BlobRead;
 use object_store::MultipartUpload;
+use object_store::PutPayload;
 use std::collections::BTreeMap;
 
 pub use crate::host_channels::set_r2_store;
@@ -320,7 +321,7 @@ struct UploadEntry {
     flushed: Vec<u32>,
     /// Parts that arrived before the one in front of them, held until
     /// their turn. A caller uploading parts sequentially never fills this.
-    pending: BTreeMap<u32, Vec<u8>>,
+    pending: BTreeMap<u32, PutPayload>,
     /// Bytes in `pending`, against [`PART_BACKLOG`].
     held: usize,
     /// The record the object was opened with, answered again by the
@@ -346,10 +347,10 @@ impl UploadEntry {
             let Some(bytes) = self.pending.remove(&next) else {
                 return Ok(());
             };
-            self.held -= bytes.len();
-            self.written += bytes.len() as u64;
+            self.held -= bytes.content_length();
+            self.written += bytes.content_length() as u64;
             self.upload
-                .put_part(bytes.into())
+                .put_part(bytes)
                 .await
                 .map_err(|error| format!("R2 multipart part {next} of {}: {error}", self.key))?;
             self.flushed.push(next);
@@ -480,7 +481,35 @@ pub(super) fn op_r2_mp_resume(
     rv.set(promise_for(scope, id));
 }
 
-/// `__r2_mp_part(uploadId, partNumber, bytes)`. A part that arrives before
+/// `__r2_mp_chunk(bodyId, bytes)`. Take in the next chunk of a streamed part, and answer
+/// the id of its body. Without an id it opens one, and without bytes it drops one. The
+/// part goes to the store only when the caller has seen the end of the stream, so one
+/// that breaks off is never in the upload.
+pub(super) fn op_r2_mp_chunk(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let context = event_context(scope);
+    let mut parts = context.r2_parts.lock().unwrap();
+    let id = args.get(0).integer_value(scope).filter(|id| *id > 0);
+    let body_id = id.map_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed), |id| id as u64);
+    if id.is_none() {
+        parts.insert(body_id, Vec::new());
+    }
+    let Some(chunk) = view_bytes(args.get(1)) else {
+        parts.remove(&body_id);
+        return;
+    };
+    // Never go on with half a body. The caller sees no id and gives the part up.
+    if let Some(body) = parts.get_mut(&body_id) {
+        body.push(chunk.into());
+        rv.set_double(body_id as f64);
+    }
+}
+
+/// `__r2_mp_part(uploadId, partNumber, bytes)`, with the id of a body from
+/// [`op_r2_mp_chunk`] in the place of the bytes of a streamed part. A part that arrives before
 /// the one in front of it waits in memory: the object store concatenates
 /// parts in the order it is given them, so the order is restored here
 /// rather than left to the store. Uploading a part number again replaces
@@ -494,8 +523,16 @@ pub(super) fn op_r2_mp_part(
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let part_number = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u32;
-    let bytes = view_bytes(args.get(2));
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
+    let context = event_context(scope);
+    let bytes = match args.get(2).is_number() {
+        true => {
+            let body_id = args.get(2).integer_value(scope).unwrap_or(0).max(0) as u64;
+            let body = context.r2_parts.lock().unwrap().remove(&body_id);
+            body.map(PutPayload::from_iter)
+        }
+        false => view_bytes(args.get(2)).map(PutPayload::from),
+    };
+    let gate = egress_gate_request(&context, celld_logic::Channel::R2);
     let id = asyncrt::enqueue(async move {
         let Some(bytes) = bytes else {
             return Err(format!(
@@ -526,8 +563,11 @@ pub(super) fn op_r2_mp_part(
             // displaces leave the backlog with it: counting the replacement
             // without discounting the replaced would grow `held` past what
             // is actually held and refuse an upload well inside the limit.
-            let replaced = entry.pending.get(&part_number).map_or(0, Vec::len);
-            let held = entry.held - replaced + bytes.len();
+            let replaced = entry
+                .pending
+                .get(&part_number)
+                .map_or(0, PutPayload::content_length);
+            let held = entry.held - replaced + bytes.content_length();
             if held > PART_BACKLOG {
                 return Err(format!(
                     "R2 multipart upload {upload_id} is holding {} bytes of parts waiting for \
@@ -607,9 +647,9 @@ async fn complete(
                  uploaded"
             ));
         };
-        entry.held -= bytes.len();
-        entry.written += bytes.len() as u64;
-        entry.upload.put_part(bytes.into()).await.map_err(|error| {
+        entry.held -= bytes.content_length();
+        entry.written += bytes.content_length() as u64;
+        entry.upload.put_part(bytes).await.map_err(|error| {
             format!("R2 multipart part {number} of upload {upload_id}: {error}")
         })?;
         entry.flushed.push(*number);

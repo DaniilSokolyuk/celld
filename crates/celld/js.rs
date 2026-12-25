@@ -7407,6 +7407,7 @@ ops! { OP_NAMES, install_op_functions,
         "__r2_list" => r2_ops::op_r2_list,
         "__r2_mp_begin" => r2_ops::op_r2_mp_begin,
         "__r2_mp_resume" => r2_ops::op_r2_mp_resume,
+        "__r2_mp_chunk" => r2_ops::op_r2_mp_chunk,
         "__r2_mp_part" => r2_ops::op_r2_mp_part,
         "__r2_mp_complete" => r2_ops::op_r2_mp_complete,
         "__r2_mp_abort" => r2_ops::op_r2_mp_abort,
@@ -11894,6 +11895,9 @@ pub struct IoContext {
     tcp_sockets: Mutex<Vec<u64>>,
     /// Bodies that this event sends from a JavaScript stream.
     uploads: Mutex<Vec<u64>>,
+    /// The chunks of R2 parts that still arrive from a stream, by the id of the
+    /// part's body. They go with the event, however it ends.
+    r2_parts: Mutex<HashMap<u64, Vec<bytes::Bytes>>>,
     /// Input-gate holds and pending acquisitions for this event.
     ///
     /// The event owns the cell and host id together, and retirement wakes a
@@ -12133,6 +12137,7 @@ impl IoContext {
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
+            r2_parts: Mutex::new(HashMap::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -12197,6 +12202,7 @@ impl IoContext {
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
+            r2_parts: Mutex::new(HashMap::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
