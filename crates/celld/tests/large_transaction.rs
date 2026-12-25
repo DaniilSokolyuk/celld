@@ -216,7 +216,9 @@ impl Pair {
             Node::start(root.path(), &s3, "first", env),
             Node::start(root.path(), &s3, "second", env)
         );
-        first.wait_for("fleet acks enabled").await;
+        if !env.contains(&BUCKET_ONLY) {
+            first.wait_for("fleet acks enabled").await;
+        }
         assert_eq!(first.get("/room?put=a").await.unwrap(), "a:1");
         Pair {
             root,
@@ -369,6 +371,9 @@ const SHORT: [(&str, &str); 2] = [
     ("CELLD_OPERATION_DEADLINE_MS", "4000"),
 ];
 
+/// No follower takes the transaction when the bucket refuses it.
+const BUCKET_ONLY: (&str, &str) = ("CELLD_DURABILITY", "bucket");
+
 /// Each part comes well within the budget, and all of them together do not.
 #[test]
 fn an_upload_that_moves_is_waited_for() {
@@ -397,7 +402,7 @@ fn an_upload_that_stands_still_fails_in_time() {
     run(async {
         let hang = Fault::Slow(Duration::from_secs(100));
         let tries = [hang, Fault::Refuse].map(|fault| async move {
-            let pair = Pair::start(&SHORT).await;
+            let pair = Pair::start(&[SHORT[0], SHORT[1], BUCKET_ONLY]).await;
             pair.s3.misbehave(move |call| match call.op {
                 "PART" if is_row(call) && call.part != 1 => fault,
                 _ => Fault::None,

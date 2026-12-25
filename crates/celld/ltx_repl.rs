@@ -1181,6 +1181,11 @@ impl Cell {
         self.durable_txid.load(Ordering::SeqCst) < self.direct_txid.load(Ordering::SeqCst)
     }
 
+    /// Whether the replica is gone. While a capture has it, it is not.
+    fn is_closed(&self) -> bool {
+        (self.replica.try_lock()).is_ok_and(|replica| replica.is_none())
+    }
+
     /// The next row of a round, or `None` when it is for the bucket alone.
     fn read_row(
         &self,
@@ -4134,6 +4139,10 @@ impl LtxRepl {
             // past fails the proof.
             if handle.packed_seq.load(Ordering::SeqCst) >= ticket {
                 packed_ms.get_or_insert_with(asyncrt::mono_ms);
+            }
+            // Nobody packs it any more. What is packed can still arrive.
+            if packed_ms.is_none() && handle.is_closed() {
+                anyhow::bail!("{cell} epoch {epoch} closed before the capture of a write");
             }
             let moved_ms = match packed_ms {
                 None => handle.captures.lock().unwrap().at_ms(),
@@ -7443,6 +7452,8 @@ fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
 fn close_replica_staged(handle: &CellHandle) -> (Closed, anyhow::Result<()>) {
     cancel_compaction(handle);
     let replica = handle.replica.lock().unwrap().take();
+    // A write that no capture took yet waits for nothing now.
+    handle.ready.notify_waiters();
     let Some(mut db) = replica.and_then(Replica::into_db) else {
         return (Closed::default(), Ok(()));
     };
