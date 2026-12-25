@@ -131,6 +131,12 @@ impl S3 {
         keys.cloned().collect()
     }
 
+    /// The uploads in parts that nobody has completed or aborted.
+    #[allow(dead_code)]
+    pub fn open_uploads(&self) -> usize {
+        self.inner.lock().unwrap().uploads.len()
+    }
+
     pub fn misbehave(&self, rule: impl Fn(&Call) -> Fault + Send + 'static) {
         *self.rule.lock().unwrap() = Some(Box::new(rule));
     }

@@ -171,6 +171,14 @@ nodes, its followers (together, the ensemble), and every follower must fsync it.
 A takeover seals the prior node-log session before it restores, so a stale owner
 cannot complete another fleet proof.
 
+A transaction of 4 MiB and more (`CELLD_LOG_DIRECT_MB`) takes a bucket proof also with a
+follower: it goes to the bucket from the disk, part by part, and is proven when the
+bucket has the whole of it. The followers get no later write of that object before
+that, so they never hold one whose predecessor is missing. The price is that such a
+transaction fails while the bucket takes nothing. When the node knows that from an
+upload that failed, a transaction that fits into a sixteenth of its memory goes to the
+followers nevertheless.
+
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
 `storage.sync()`; celld rejects output while a write cursor is unfinished.

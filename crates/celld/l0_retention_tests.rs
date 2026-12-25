@@ -1238,7 +1238,7 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let capture = |max_bytes| {
             let work = vec![((node.cell.clone(), node.epoch), handle.clone())];
-            capture_bundle(work, max_bytes)
+            capture_bundle(work, max_bytes, &node.ltx.direct)
         };
         let first = capture(1);
         assert_eq!((first.entries.len(), first.credits[0].1), (1, None));
@@ -1250,6 +1250,31 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         assert!(all.full.is_none());
         assert_eq!(handle.capture_seq.load(Ordering::SeqCst), ticket);
     });
+}
+
+/// Only an outage lets a large row go to a follower, and only one that fits.
+#[test]
+fn an_outage_moves_the_size_that_only_the_bucket_proves() {
+    let of = |megabytes: Option<&str>| {
+        let config = LtxConfig {
+            memory_bytes: Some(256 << 20),
+            ..LtxConfig::from_lookup(|name| {
+                Ok(megabytes
+                    .filter(|_| name == "CELLD_LOG_DIRECT_MB")
+                    .map(Into::into))
+            })
+        };
+        Direct::new(&config)
+    };
+    let direct = of(None);
+    let takes = |sizes: [u64; 4]| sizes.map(|bytes| direct.takes(bytes));
+    let sizes = [(4 << 20) - 1, 4 << 20, 16 << 20, (16 << 20) + 1];
+    assert_eq!(takes(sizes), [false, true, true, true]);
+    direct.note_upload(false);
+    assert_eq!(takes(sizes), [false, false, false, true]);
+    direct.note_upload(true);
+    assert_eq!(takes(sizes), [false, true, true, true]);
+    assert!(!of(Some("0")).takes(1 << 40));
 }
 
 /// Pages of zeros take little room in the bucket, and all of it in memory.

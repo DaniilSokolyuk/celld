@@ -7919,6 +7919,7 @@ impl NodeLogManager {
         let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
         let bytes = body.len();
         let put = self.bucket.put(&key, body).await;
+        self.ltx.direct.note_upload(put.is_ok());
         // The rows and the bundle.
         crate::memory::large_buffers_freed(2 * bytes);
         match put {
