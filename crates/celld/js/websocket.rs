@@ -688,7 +688,6 @@ pub(super) fn op_ws_accept(
             .or_insert(WsMeta {
                 scope: cell.clone(),
                 hibernatable: true,
-                outbound: false,
                 tags,
                 attachment: None,
                 pending: Vec::new(),
@@ -726,7 +725,6 @@ pub(super) fn op_ws_accept_regular(
         let meta = sockets.entry(id).or_insert_with(|| WsMeta {
             scope: cell.clone(),
             hibernatable: false,
-            outbound: false,
             tags: Vec::new(),
             attachment: None,
             pending: Vec::new(),

@@ -67,6 +67,10 @@ async fn dispatch_ws_message(
     data: celld::js::WsIn,
 ) -> anyhow::Result<()> {
     let scope = socket.scope();
+    anyhow::ensure!(
+        celld::js::ws_is_registered(ws_id),
+        "the instance that had the WebSocket has ended"
+    );
     // The auto-response short circuit: a matched text frame is answered here
     // in the shell and never becomes a `webSocketMessage`. No routing, no
     // activity, no wake — a hibernated cell stays hibernated, which is the
@@ -194,6 +198,10 @@ async fn dispatch_ws_closed(
     reason: String,
     was_clean: bool,
 ) -> anyhow::Result<()> {
+    // The next instance has never heard of a socket that ended with the one before it.
+    if !celld::js::ws_is_registered(ws_id) {
+        return Ok(());
+    }
     let scope = socket.scope();
     let Routed { request, route } = app
         .websocket_request(socket.cell().to_string(), ws_id)
@@ -416,13 +424,7 @@ impl OutboundWebSocketSink {
 
     async fn message(&self, websocket: u64, data: celld::js::WsIn) -> anyhow::Result<()> {
         match self {
-            Self::Cell { app, socket } => {
-                anyhow::ensure!(
-                    celld::js::ws_is_registered(websocket),
-                    "the instance that opened the WebSocket has ended"
-                );
-                dispatch_ws_message(app, socket, websocket, data).await
-            }
+            Self::Cell { app, socket } => dispatch_ws_message(app, socket, websocket, data).await,
             Self::Isolate(tx) => tx
                 .send(data.into())
                 .await
@@ -439,14 +441,8 @@ impl OutboundWebSocketSink {
     ) -> anyhow::Result<()> {
         match self {
             Self::Cell { app, socket } => {
-                // The next instance has never heard of a socket that ended with the one
-                // before it.
-                let result = match celld::js::ws_is_registered(websocket) {
-                    true => {
-                        dispatch_ws_closed(app, socket, websocket, code, reason, was_clean).await
-                    }
-                    false => Ok(()),
-                };
+                let result =
+                    dispatch_ws_closed(app, socket, websocket, code, reason, was_clean).await;
                 app.websocket_closed(socket.cell().to_string(), websocket);
                 result
             }
@@ -1179,6 +1175,11 @@ pub(super) async fn websocket_task<S>(
     let route = SocketRoute::of(&target);
     let (outbound, mut outputs) = celld::js::ws_queue(target.id, &target.scope);
     celld::js::ws_register(target.id, outbound);
+    // Its instance ended while the 101 was on its way. What is left is a close, if it got
+    // one, and then the connection drops.
+    if !celld::js::ws_is_registered(target.id) {
+        celld::js::ws_unregister(target.id);
+    }
     // A close the cell sends does not become the close state here: the echo
     // below decides what the peer observes, so the pump must not claim the
     // close was clean.

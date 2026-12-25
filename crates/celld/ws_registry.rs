@@ -511,8 +511,6 @@ impl From<WsIn> for WsPull {
 pub struct WsMeta {
     pub scope: String,
     pub hibernatable: bool,
-    /// The object of `scope` opened it, and so it ends with the instance.
-    pub outbound: bool,
     pub tags: Vec<String>,
     /// Structured-clone bytes, not JSON: `serializeAttachment` accepts
     /// anything cloneable, so Date, Map and Set must survive a round trip.
@@ -846,7 +844,6 @@ pub(crate) fn ws_register_hibernatable_for_test(id: u64, scope: &str, tx: WsSend
         WsMeta {
             scope: scope.to_string(),
             hibernatable: true,
-            outbound: false,
             tags: Vec::new(),
             attachment: None,
             pending: Vec::new(),
@@ -867,7 +864,6 @@ pub fn ws_register_outbound(id: u64, scope: &str, facet: Option<FacetSocket>) {
             entry.insert(WsMeta {
                 scope: scope.to_string(),
                 hibernatable: false,
-                outbound: true,
                 tags: Vec::new(),
                 attachment: None,
                 pending: Vec::new(),
@@ -895,15 +891,15 @@ pub fn ws_is_registered(id: u64) -> bool {
     ws_registry().lock().unwrap().metadata.contains_key(&id)
 }
 
-/// End the sockets that the instance of `scope` opened: it is over, and no later one can
-/// use them. Without a sender the task of a socket drops the connection. As in workerd,
-/// whose sockets go with their context, no Close frame says so, and the other end hears
-/// 1006.
-pub(crate) fn ws_drop_outbound(scope: &str) {
+/// End the sockets of the instance of `scope`, but those that hibernate: it is over, and no
+/// later one knows them. Without a sender the task of a socket drops the connection. As in
+/// workerd, whose sockets go with their context, no Close frame says so, and the other end
+/// hears 1006. A socket that got a close before still sends that.
+pub(crate) fn ws_drop_regular(scope: &str) {
     let ids: Vec<u64> = {
         let registry = ws_registry();
         let registry = registry.lock().unwrap();
-        let of_scope = |meta: &WsMeta| meta.outbound && meta.scope == scope;
+        let of_scope = |meta: &WsMeta| !meta.hibernatable && meta.scope == scope;
         let sockets = registry.metadata.iter();
         sockets
             .filter(|(_, meta)| of_scope(meta))
@@ -1452,7 +1448,7 @@ pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
 /// would accept frames that no handler can receive. 1001 is the code for an
 /// endpoint that is going away.
 pub(crate) fn ws_close_facet(scope: &str, reason: &str) {
-    ws_drop_outbound(scope);
+    ws_drop_regular(scope);
     ws_auto_responses().lock().unwrap().remove(scope);
     let registry = ws_registry();
     let mut registry = registry.lock().unwrap();

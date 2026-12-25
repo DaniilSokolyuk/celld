@@ -3,8 +3,8 @@
 // The test drives a real `celld dev` process outside the execution domain.
 #![allow(clippy::disallowed_methods)]
 
-//! A WebSocket that an object opened ends with the instance that opened it, and the other
-//! end hears it. As in workerd, the connection just drops: code 1006, and not clean.
+//! A WebSocket that an object opened or accepted ends with its instance, unless it
+//! hibernates, and the other end hears it. As in workerd, the connection just drops: code 1006, and not clean.
 
 mod support;
 
@@ -64,7 +64,14 @@ class Base extends DurableObject {
     }
   }
 }
-export class Child extends Base {}
+export class Child extends Base {
+  fetch() {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.addEventListener("message", () => server.send(this.me));
+    return new Response(null, { status: 101, webSocket: client });
+  }
+}
 export class Room extends Base {
   async fetch(request) {
     const url = new URL(request.url);
@@ -84,6 +91,16 @@ export class Room extends Base {
       case "end": return new Response(await this.end(a));
       case "child-dial": return new Response(await child().dial(a, name, url.origin));
       case "child-end": return new Response(await child().end(a));
+      case "child-accept": return child().fetch(request);
+      case "accept": {
+        const [client, server] = Object.values(new WebSocketPair());
+        server.accept();
+        server.addEventListener("message", () => server.send(this.me));
+        server.addEventListener("close", told("accepting " + name));
+        // The instance can end before the client has its 101.
+        if (a === "ending") setTimeout(() => this.ctx.abort("ended"), 0);
+        return new Response(null, { status: 101, webSocket: client });
+      }
       case "peer": return peer(url.searchParams.get("for"));
       case "sleeper":
       case "hibernate": {
@@ -209,6 +226,15 @@ async fn a_socket_that_opens_after_the_end_of_its_instance_ends_too() {
     assert_eq!(dev.get("/a/me").await, me);
 }
 
+async fn reload(dev: &Dev) {
+    let log = dev.log();
+    let internal = log.split_once("internal listening on ").unwrap().1;
+    let internal = internal.split_whitespace().next().unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let reload = client.post(format!("http://{internal}/reload")).send();
+    assert!(reload.await.unwrap().status().is_success());
+}
+
 /// A deployment gives the object another instance as well. The far end of a socket over
 /// the network is left out: here it would be an object that the deployment moves too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -221,12 +247,7 @@ async fn a_socket_that_an_object_opened_ends_at_a_deployment() {
         assert_eq!(status, 200, "{me}");
         assert!(logged(&dev, &format!("[{kind}] heard hello")).await);
     }
-    let log = dev.log();
-    let internal = log.split_once("internal listening on ").unwrap().1;
-    let internal = internal.split_whitespace().next().unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let reload = client.post(format!("http://{internal}/reload")).send();
-    assert!(reload.await.unwrap().status().is_success());
+    reload(&dev).await;
     for kind in kinds {
         assert!(
             logged(&dev, &format!("[{kind}] heard close 1006 false")).await,
@@ -249,4 +270,61 @@ async fn the_sockets_of_the_clients_stay_as_they_were() {
         assert_ne!(next, first);
         assert_eq!(say(&mut sleeper).await, Ok(next), "{how}");
     }
+}
+
+/// A client whose socket cannot hibernate has nobody any more, and neither the old instance
+/// nor the next one answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_client_is_dropped_with_the_instance() {
+    let dev = Dev::start(CONFIG, WORKER, &[]).await;
+    let mut clients = Vec::new();
+    for of in ["", "child-"] {
+        for how in ["abort", "timer", "block", "late-block"] {
+            let name = format!("{of}{how}");
+            let mut client = open(&dev, &format!("/{name}/{of}accept")).await;
+            say(&mut client).await.unwrap();
+            dev.get(&format!("/{name}/{of}end/{how}")).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let end = say(&mut client).await.unwrap_err();
+            assert!(!end.contains("Close") && end != "silence", "{name}: {end}");
+            // The next instance has a client of its own.
+            let me = dev.get(&format!("/{name}/me")).await;
+            assert_eq!(me.0, 200, "{name}");
+            let mut next = open(&dev, &format!("/{name}/{of}accept")).await;
+            say(&mut next).await.unwrap();
+            clients.push(next);
+        }
+    }
+    assert!(!dev.log().contains("[accepting "), "{}", dev.log());
+    for client in &mut clients {
+        say(client).await.unwrap();
+    }
+    for _ in 0..10 {
+        let url = format!("ws://127.0.0.1:{}/a/accept/ending", dev.port);
+        if let Ok(mut client) = ws_client::connect(&url, Default::default()).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let end = say(&mut client).await.unwrap_err();
+            assert!(end != "silence", "{end}");
+        }
+    }
+    assert_eq!(dev.get("/a/me").await.0, 200);
+}
+
+/// A deployment tells such a client why. The one that hibernates stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_closes_an_accepted_client_with_1012() {
+    let env = [("CELLD_DEPLOY_MAX_AGE_S", "1")];
+    let dev = Dev::start(CONFIG, WORKER, &env).await;
+    let mut accepted = open(&dev, "/a/accept").await;
+    let mut sleeper = open(&dev, "/a/hibernate").await;
+    let first = say(&mut accepted).await.unwrap();
+    assert_eq!(say(&mut sleeper).await.as_ref(), Ok(&first));
+    reload(&dev).await;
+    let frame = tokio::time::timeout(Duration::from_secs(10), accepted.socket.read_frame());
+    let frame = frame.await.expect("the client hears nothing").unwrap();
+    assert_eq!(frame.opcode, OpCode::Close);
+    assert_eq!(frame.payload[..2], 1012_u16.to_be_bytes());
+    assert_eq!(&frame.payload[2..], b"service restart");
+    let next = say(&mut sleeper).await.unwrap();
+    assert_ne!(next, first);
 }
