@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+#[path = "data_api/import.rs"]
+mod import;
 #[allow(dead_code)]
 #[path = "support/s3_of_database.rs"]
 mod s3;
@@ -32,8 +34,16 @@ const CONFIG: &str = r#"{
 const WORKER: &str = r#"
 export default {
   async fetch(request, env) {
+    if (new URL(request.url).pathname === "/rows") {
+      const { results } = await env.AGAIN.prepare("SELECT * FROM kept ORDER BY 1").all();
+      return Response.json(results);
+    }
     if (new URL(request.url).pathname === "/exec") {
-      return Response.json(await env.AGAIN.exec(await request.text()));
+      try {
+        return Response.json(await env.AGAIN.exec(await request.text()));
+      } catch (error) {
+        return new Response(error.message, { status: 409 });
+      }
     }
     return env.ROOM.get(env.ROOM.idFromName("one")).fetch(request);
   },
@@ -513,7 +523,16 @@ async fn a_d1_database_goes_out_and_back_in() {
         "{sql:.3000}"
     );
     execute("copy", &sql).await;
-    assert!(text(&created()).await == sql);
+    let copy = created();
+    assert!(text(&copy).await == sql);
+    // The import takes the file too, into a database that has nothing left.
+    let empty = "DROP TABLE egg; DROP TABLE hen; DROP TABLE area; DROP TABLE long;
+        DROP TABLE docs; DROP TABLE vecs; DROP VIEW names; DELETE FROM sqlite_sequence";
+    let end = fleet.import(&node, &copy, "id=empty", empty).await;
+    assert_eq!(end.1["done"], true, "{end:?}");
+    let end = fleet.import(&node, &copy, "id=back", sql.clone()).await;
+    assert_eq!(end.1["done"], true, "{end:?}");
+    assert!(text(&copy).await == sql);
 
     let exec = fleet.http.post(format!("{}/exec", node.public));
     let exec = exec.body(sql.clone()).send().await.unwrap();

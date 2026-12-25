@@ -99,7 +99,8 @@ What the file has:
   comes in parts: the file creates the table `celld_export_parts`, puts the row together
   from it, and drops it at the end.
 
-Run the file in one transaction. Rows can refer to rows that come later.
+Run the file in one transaction, or [import](#import-an-sql-file-into-d1) it. Rows can refer
+to rows that come later.
 
 ### Limits of an export
 
@@ -116,6 +117,75 @@ database ([guarantees](guarantees.md)).
 The cell stays open meanwhile, so it is not evicted for being idle. A new deployment takes
 it after `CELLD_DEPLOY_MAX_AGE_S`, as it does with a cell that has a long request. A node
 that stops ends the export with its other requests.
+
+## Import an SQL file into D1
+
+`POST /data/<cell>/import?id=<id>` runs the SQL text of its body in a D1 database. All of
+the file is in the database afterwards, or nothing of it:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -T db.sql -X POST \
+  "http://10.0.0.12:8081/data/__D1Database:9f.../import?id=load-7"
+```
+
+| Parameter | Meaning |
+|---|---|
+| `id` | A name for this import, 1 to 100 visible ASCII characters. Use a new one for each file |
+| `create=1` | Create the cell if it does not exist. Without it the answer is 404 |
+
+The answer has one line of JSON for each second, and the last line says how it ended:
+
+```json
+{"bytes":73400320,"id":"load-7","state":"running","statements":81233}
+{"changes":190412,"done":true,"id":"load-7","size":209715200,"statements":190420}
+```
+
+| Last line | Meaning |
+|---|---|
+| `"done": true` | All of it is in the database and durable. `changes` counts rows, and `size` is the size of the database in bytes |
+| `"state": "failed"` | The database is as it was before. `error` says why, and `statement` is the number of the statement, from 1 |
+| `"state": "unknown"` | The rows were written, and nobody has proven that they stay |
+| No such line | The connection broke. Ask, as below |
+
+An import that did not begin has a status other than 200 and `not_run`.
+
+**Ask for the end** with `GET /data/<cell>/import?id=<id>`. The answer is a line as above,
+also from the next owner after a crash: the outcome is written in the transaction of the
+file. `running` has a file on its way, and `unknown` waits until the rows are durable. A
+database remembers its last 16 imports. A file that is sent again with the `id` of an
+import that is done does not run, and gets the outcome of the first.
+
+### What the application sees
+
+The database is closed from the beginning until the rows are durable. Each query of the
+application, to read or to write, fails at once with `an import into this database is
+running, try again later`. Other databases and objects go on.
+
+### What a file can have
+
+- The statements have the limits of an application: 100,000 bytes for one, no `ATTACH` and
+  no tables of celld (`_cf_*`).
+- `BEGIN`, `COMMIT`, `ROLLBACK` and `SAVEPOINT` are errors, because the import is one
+  transaction. `PRAGMA foreign_keys` and `PRAGMA defer_foreign_keys` have no effect.
+- Foreign keys are checked after the last statement, so a row can come before the one that
+  it refers to, and a table before its parent. Only what the file breaks is an error. Rows
+  that referred to nothing before it stay as they are. In a table without rowids only
+  their number is compared.
+
+### Limits of an import
+
+A node runs one import at a time. One more gets 409 with `not_run`. An import ends, and the
+database is as before, when:
+
+- it takes longer than `CELLD_DATA_IMPORT_TIMEOUT_S` (3600);
+- nothing of the file comes for `CELLD_DATA_IMPORT_IDLE_S` (60);
+- the disk of the node gets short. The new rows need up to three times their size there:
+  in the WAL, in the database, and in the file for the bucket. 512 MiB stay free for the
+  other cells;
+- the node stops, or takes a new deployment for this database.
+
+SQLite cannot be interrupted while it sorts for a `CREATE INDEX`, so such a statement ends
+before a limit is seen.
 
 ## Requests to the bucket
 

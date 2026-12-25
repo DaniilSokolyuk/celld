@@ -10,6 +10,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,6 +74,59 @@ impl Snapshot {
         self.read(|db| db.query_row(sql, [], |row| row.get(0)))
             .await
     }
+}
+
+/// What became of an import.
+pub enum Import {
+    Done(import::Loaded),
+    Failed(import::Error),
+    /// It is in the database, and nobody has proven that it stays.
+    Unknown(anyhow::Error),
+}
+
+/// A piece of a file, or why there is no more. `None` is its end: a reader that is gone
+/// must not look like one.
+pub type Piece = Option<Result<Vec<u8>, String>>;
+
+/// Load a file into a cell that is open here at `epoch`. The caller holds the activity of
+/// the cell until this returns, and `closed` ends with it.
+pub async fn import(
+    runtime: &RuntimeManager,
+    cell: &str,
+    epoch: u64,
+    closed: import::Closed,
+    mut pieces: mpsc::Receiver<Piece>,
+) -> anyhow::Result<Import> {
+    // A statement that began before the database was closed ends first.
+    runtime.turns_over(cell, epoch).await;
+    let path = runtime.db_path(cell, epoch);
+    let vfs = match runtime.replication() {
+        Some(replication) => replication.ltx().activation_vfs(cell, epoch)?,
+        None => None,
+    };
+    let running = closed.running.clone();
+    let loaded = crate::asyncrt::blocking(move || {
+        let limits = import::Limits::start(&path, running)?;
+        let mut db = connect(&path, vfs.as_deref())?;
+        // The replicator has the lock of the database while it shortens the WAL.
+        db.busy_timeout(Duration::from_secs(60))?;
+        crate::storage::guard_engine(&db, true)?;
+        let pieces = std::iter::from_fn(move || match pieces.blocking_recv() {
+            Some(piece) => piece,
+            None => Some(Err("its reader is gone".to_owned())),
+        });
+        anyhow::Ok(import::load(&mut db, pieces, limits))
+    });
+    let loaded = match loaded.await.context("the import was given up")?? {
+        Ok(loaded) => loaded,
+        Err(error) => return Ok(Import::Failed(error)),
+    };
+    closed.running.committed.store(true, Ordering::SeqCst);
+    // Position 0 stands for all that is committed by now.
+    Ok(match runtime.await_durable(cell, epoch, 0).await {
+        Ok(_) => Import::Done(loaded),
+        Err(error) => Import::Unknown(error),
+    })
 }
 
 /// How many exports a node runs at once. Each has a thread, a snapshot that keeps its

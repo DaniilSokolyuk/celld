@@ -9,7 +9,7 @@ use std::hash::Hasher as _;
 
 /// Free space that no recovery touches. The databases of the live cells and the
 /// appends of the followed logs need it meanwhile.
-const FREE_BYTES: u64 = 512 << 20;
+pub(crate) const FREE_BYTES: u64 = 512 << 20;
 
 /// What all recoveries of this node, and the folds of its chains, may have on its disk
 /// together.

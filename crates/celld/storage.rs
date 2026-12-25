@@ -3558,6 +3558,9 @@ pub fn set_d1_rollback_fault_for_test(result_code: i32) {
 /// inside the same execution, on the same connection.
 pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure> {
     require_sql_healthy(scope).map_err(d1_error)?;
+    if let Some(closed) = crate::data_api::import::closed_to_application(scope) {
+        return Err(d1_error(closed));
+    }
     let started = std::time::Instant::now();
     match request {
         D1Request::Prepared { sql, params, first } => {
