@@ -3852,3 +3852,53 @@ fn a_call_that_meets_a_full_node_goes_on() {
         }
     });
 }
+
+/// Kill a node that stops while it has the drain token. A request that never ends
+/// keeps its cell, and so the token, for as long as a handler gets.
+async fn kill_with_the_token(node: Node) {
+    let hanging = format!("http://{}/hanging?hang", node.address);
+    let client = node.client.clone();
+    let request = tokio::spawn(async move { client.get(hanging).send().await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pid = node.child.id().unwrap().to_string();
+    let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+    assert!(kill.unwrap().success());
+    node.wait_for("drain_token_acquired").await;
+    assert!(!node.logged("drain_token_released"));
+    node.kill().await;
+    request.abort();
+}
+
+/// The lease of the dead donor ends after 10 seconds, its token after 120. Readiness
+/// is what the fleet waits for, so an application of two nodes is away meanwhile.
+#[test]
+fn a_new_pod_does_not_wait_for_the_token_of_a_dead_donor() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, &POD);
+        let (first, _second) = tokio::join!(start("first"), start("second"));
+        kill_with_the_token(first).await;
+        let started = Instant::now();
+        let _third = start("third").await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(60), "{took:?}");
+    });
+}
+
+/// The next node that stops has 40 seconds for all, and spent 30 of them on the token.
+#[test]
+fn a_stop_does_not_wait_for_the_token_of_a_dead_donor() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let ungated = [&POD[..], &[("CELLD_READY_FLEET_GATE_MS", "0")]].concat();
+        let start = |name| Node::start_with(root.path(), name, &ungated);
+        let (first, second, _third) = tokio::join!(start("first"), start("second"), start("third"));
+        kill_with_the_token(first).await;
+        store.end_lease("first", 0);
+        let log = second.stop().await;
+        assert!(log.contains("drain_token_acquired"), "{log}");
+        assert!(!log.contains("drain_token_bypassed"), "{log}");
+    });
+}

@@ -4,7 +4,7 @@
 //! its neighbours must not hold it back, nor a neighbour that only its own
 //! replacement relieves.
 
-use celld_logic::drain::{fleet_status, FleetUnsettled};
+use celld_logic::drain::{fleet_status, DrainToken, FleetUnsettled};
 use celld_logic::pressure::{Load, PressureConfig};
 use celld_logic::CapacityPeer;
 
@@ -148,4 +148,30 @@ fn in_a_larger_fleet_only_file_cache_does_not_hold_a_new_node_back() {
     // The new node has as many cells as the others, so it is no better place.
     let busy = [peer("new", 10), cached("old"), peer("third", 10)];
     assert_eq!(gate(&busy), waits_for("old"));
+}
+
+/// The token of a donor that was killed outlives its lease by far. It holds nobody
+/// back once that lease is over, or once another process has the name of the donor.
+#[test]
+fn the_token_of_a_dead_donor_does_not_hold_a_new_node_back() {
+    let token = DrainToken {
+        node: "donor".into(),
+        expires_ms: 120_000,
+        restoration_baseline: Vec::new(),
+    };
+    let new = CapacityPeer {
+        expires_ms: 20_000,
+        ..peer("new", 0)
+    };
+    let donor = |expires_ms, draining| CapacityPeer {
+        expires_ms,
+        draining,
+        ..peer("donor", 10)
+    };
+    let at = |peers: &[CapacityPeer]| fleet_status(Some(&token), "new", 11_000, peers, 1);
+    let drains = [new.clone(), donor(12_000, true)];
+    assert_eq!(at(&drains), Err(FleetUnsettled::Drain));
+    assert_eq!(at(&[new.clone(), donor(11_000, true)]), Ok(()));
+    assert_eq!(at(&[new.clone(), donor(12_000, false)]), Ok(()));
+    assert_eq!(at(&[new]), Ok(()));
 }
