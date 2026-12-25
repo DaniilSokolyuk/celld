@@ -171,22 +171,36 @@ fn hundreds_of_sleeps_make_no_opening_of_a_facet_much_dearer() {
     });
 }
 
-/// Each sleep opens another epoch, and the process remembers how far the bucket has it.
+/// Each sleep opens another epoch, and the process remembers how far the bucket has it. It
+/// forgets those that nobody asks for, and the bucket answers for them.
 #[test]
-#[ignore = "a defect: `covered_by_cell` keeps an entry for every sleep of the process"]
-fn a_node_remembers_nothing_of_the_epochs_that_are_over() {
+fn a_node_forgets_the_epochs_that_are_over() {
     run(async {
         let mut node = Node::start_large().await;
-        for value in 4..104 {
+        *node.ltx.covered_by_cell.lock().unwrap() = Recent::new(20);
+        let mut ends = Vec::new();
+        for value in 4..64 {
             node.write(value..=value);
             node.sleep().await;
+            let known = node.ltx.covered_by_cell.lock().unwrap();
+            let known = { known }.get(&(node.cell.clone(), node.epoch)).copied();
+            ends.push((node.epoch, known.unwrap()));
             assert!(node.wake().await);
+            assert!(node.ltx.covered_by_cell.lock().unwrap().len() <= 20);
         }
-        let covered = node.ltx.covered_by_cell.lock().unwrap().len();
-        assert!(
-            covered < 10,
-            "{covered} entries after 100 sleeps of one cell"
-        );
+        for (listings, (epoch, end)) in [(1, ends[0]), (0, ends[0]), (0, ends[58])] {
+            let asked = node.ltx.covered_txid(&node.cell, epoch, end);
+            assert_eq!(node.listings(asked).await, (end, listings), "e{epoch}");
+        }
+        // Epoch GC deletes the first ones, and a mark in the bucket says so.
+        node.write(64..=64);
+        node.synced().await;
+        let deleted = node.collect().await.unwrap().deleted;
+        assert!(deleted.contains(&ends[0].0), "{deleted:?}");
+        *node.ltx.covered_by_cell.lock().unwrap() = Recent::new(20);
+        *node.ltx.retired_marks.lock().unwrap() = Recent::new(20);
+        let asked = node.ltx.covered_txid(&node.cell, ends[0].0, ends[0].1);
+        assert_eq!(asked.await, u64::MAX);
     });
 }
 
