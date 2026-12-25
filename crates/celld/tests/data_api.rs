@@ -451,6 +451,45 @@ async fn a_slow_reader_ends_at_the_limits() {
     }
 }
 
+/// The caller of an export does not read on. The node gives it the time of its handlers,
+/// and then the cell can go to another node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_stops_ends_an_export() {
+    let fleet = Fleet::deployed().await;
+    // The handlers have five eighths of this.
+    let env = [("CELLD_SHUTDOWN_TOTAL_MS", "16000")];
+    let mut node = fleet.node_with("a", &env).await;
+    let (scope, _) = fleet.visit(&node).await;
+    fleet.fill(&node, MANY).await;
+    let answer = fleet.export(&node, &scope, "").await;
+    let (bucket, record) = (fleet.s3.open(), format!("cells/{scope}/own.json"));
+    let (before, _) = bucket.get(&record).await.unwrap().unwrap();
+    let pid = node.process.id().unwrap().to_string();
+    let begun = std::time::Instant::now();
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status();
+    assert!(sent.unwrap().success());
+    loop {
+        let now = bucket.get(&record).await.unwrap();
+        if now.is_none_or(|(now, _)| now != before) {
+            break;
+        }
+        assert!(begun.elapsed().as_millis() < 12_500, "it holds the cell");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("the cell was free after {:?}", begun.elapsed());
+    let ended = tokio::time::timeout(Duration::from_secs(20), node.process.wait()).await;
+    assert!(ended.expect("it does not stop").unwrap().success());
+    // What the caller has is not taken for the whole database.
+    if let Ok(sql) = answer.text().await {
+        assert!(
+            !sql.contains("\n-- complete: "),
+            "it says that it is complete"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_that_is_killed_leaves_no_complete_answer() {
     let fleet = Fleet::deployed().await;

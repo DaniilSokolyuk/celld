@@ -178,20 +178,23 @@ pub type Text = futures_util::stream::BoxStream<'static, Bytes>;
 
 impl Snapshot {
     /// The database as SQL. The text is read as it is taken, and its last line says
-    /// whether it is complete.
+    /// whether it is complete. `held` is given back as soon as the snapshot is closed,
+    /// also when the caller has not yet taken what was read.
     pub async fn export(
         self,
         options: export::Options,
-        place: Place,
+        held: impl Send + 'static,
     ) -> Result<Text, export::Error> {
         let plan = crate::asyncrt::blocking(move || {
             export::Plan::read(&self.connection, &options).map(|plan| (self, plan))
         });
-        let (mut snapshot, plan) = plan.await.map_err(|_| export::Error::Closed)??;
+        let (snapshot, plan) = plan.await.map_err(|_| export::Error::Closed)??;
         let limit = snapshot.limit.clone();
         let (chunks, mut taken) = mpsc::channel(CHUNKS);
         let written = crate::asyncrt::blocking(move || {
-            let _place = place;
+            // What is declared last is dropped first.
+            let _held = held;
+            let mut snapshot = snapshot;
             let mut chunks = Chunks {
                 text: String::new(),
                 to: chunks,
@@ -293,6 +296,10 @@ impl Limit {
     }
 
     fn reached(&self) -> Option<String> {
+        // Its cell cannot go to another node before the read ends.
+        if crate::statement_limit::stops() {
+            return Some("the node stops".to_owned());
+        }
         if crate::asyncrt::mono_ms() >= self.until_ms {
             return Some("it took longer than CELLD_DATA_READ_TIMEOUT_S".to_owned());
         }
