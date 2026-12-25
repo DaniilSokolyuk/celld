@@ -18,7 +18,12 @@ mod s3;
 
 const CONFIG: &str = r#"{
   "name":"data", "main":"index.js", "no_bundle":true,
-  "compatibility_date":"2026-01-01",
+  "compatibility_date":"2026-01-01", "compatibility_flags":["sqlite_vec"],
+  "d1_databases":[
+    {"binding":"DB","database_name":"db","database_id":"db"},
+    {"binding":"COPY","database_name":"copy","database_id":"copy"},
+    {"binding":"AGAIN","database_name":"again","database_id":"again"}
+  ],
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
   "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
 }"#;
@@ -26,7 +31,12 @@ const CONFIG: &str = r#"{
 /// Answers with the scope of the object, which has counted its constructions.
 const WORKER: &str = r#"
 export default {
-  fetch: (request, env) => env.ROOM.get(env.ROOM.idFromName("one")).fetch(request),
+  async fetch(request, env) {
+    if (new URL(request.url).pathname === "/exec") {
+      return Response.json(await env.AGAIN.exec(await request.text()));
+    }
+    return env.ROOM.get(env.ROOM.idFromName("one")).fetch(request);
+  },
 };
 export class Room {
   constructor(state) {
@@ -35,7 +45,14 @@ export class Room {
     this.sql.exec("CREATE TABLE IF NOT EXISTS built (x)");
     this.sql.exec("INSERT INTO built VALUES (1)");
   }
-  fetch() {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/fill") {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS big (id INTEGER PRIMARY KEY, body TEXT)");
+      this.sql.exec(`INSERT INTO big (body)
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+        SELECT hex(randomblob(500)) FROM n`, Number(url.searchParams.get("rows")));
+    }
     const { n } = this.sql.exec("SELECT count(*) AS n FROM built").one();
     return new Response(`Room:${this.id} ${n}`);
   }
@@ -48,7 +65,7 @@ struct Fleet {
 }
 
 struct Node {
-    _process: Child,
+    process: Child,
     public: String,
     internal: String,
 }
@@ -99,7 +116,12 @@ impl Fleet {
     }
 
     async fn node(&self, name: &str) -> Node {
+        self.node_with(name, &[]).await
+    }
+
+    async fn node_with(&self, name: &str, env: &[(&str, &str)]) -> Node {
         let mut command = self.node_command(name);
+        command.envs(env.iter().copied());
         command.env("CELLD_DATA_TOKEN_FILE", self.root.path().join("token"));
         Self::start(command).await
     }
@@ -127,7 +149,7 @@ impl Fleet {
             false => format!("http://{address}"),
         };
         Node {
-            _process: process,
+            process,
             public: url(public),
             internal: url(internal),
         }
@@ -148,6 +170,24 @@ impl Fleet {
         }
         let answer = request.send().await.unwrap();
         (answer.status().as_u16(), answer.json().await.unwrap())
+    }
+
+    /// Write rows of 1000 characters.
+    async fn fill(&self, node: &Node, rows: u32) {
+        let url = format!("{}/fill?rows={rows}", node.public);
+        let answer = self.http.get(url).send().await.unwrap();
+        assert_eq!(answer.status(), 200, "{}", answer.text().await.unwrap());
+    }
+
+    async fn export(&self, node: &Node, scope: &str, query: &str) -> reqwest::Response {
+        let url = format!("{}/data/{scope}/export{query}", node.internal);
+        let answer = self.http.get(url).bearer_auth("first").send().await;
+        answer.unwrap()
+    }
+
+    async fn evict(&self, node: &Node, scope: &str) -> u16 {
+        let request = self.http.post(format!("{}/evict/{scope}", node.internal));
+        request.send().await.unwrap().status().as_u16()
     }
 
     async fn reload(&self, node: &Node) -> u16 {
@@ -264,4 +304,242 @@ async fn any_node_answers_and_the_object_is_not_constructed() {
     assert_eq!((status, &body["node"]), (200, &json!("other")), "{body}");
     // This visit constructs it for the second time, and the request before it did not.
     assert_eq!(fleet.visit(&other).await, (scope, 2));
+}
+
+/// More than the buffers between a node and its client hold.
+const MANY: u32 = 30_000;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_is_one_state_while_the_application_writes() {
+    let fleet = Fleet::deployed().await;
+    let owner = fleet.node("owner").await;
+    let (scope, _) = fleet.visit(&owner).await;
+    fleet.fill(&owner, MANY).await;
+    let other = fleet.node("other").await;
+
+    let mut answer = fleet.export(&other, &scope, "").await;
+    assert_eq!(answer.status(), 200);
+    let mut sql = answer.chunk().await.unwrap().unwrap().to_vec();
+    for _ in 0..20 {
+        let started = std::time::Instant::now();
+        fleet.fill(&owner, 1).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    while let Some(chunk) = answer.chunk().await.unwrap() {
+        sql.extend(chunk);
+    }
+    let sql = String::from_utf8(sql).unwrap();
+    let end = format!("-- complete: 2 tables, {} rows", MANY + 1);
+    assert_eq!(sql.lines().last(), Some(&*end));
+
+    let copy = rusqlite::Connection::open_in_memory().unwrap();
+    copy.execute_batch(&format!("BEGIN;\n{sql}COMMIT;"))
+        .unwrap();
+    let count = |sql: &str| copy.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM big WHERE length(body) = 1000"),
+        MANY
+    );
+    assert_eq!(count("SELECT count(*) FROM sqlite_schema"), 2);
+
+    let one = fleet.export(&other, &scope, "?table=built&schema=0").await;
+    let one = one.text().await.unwrap();
+    assert!(one.ends_with("-- complete: 1 tables, 1 rows\n"), "{one}");
+    for query in ["?table=nowhere", "?schema=0&data=0", "?schema=yes"] {
+        let refused = fleet.export(&other, &scope, query).await;
+        assert_eq!(refused.status(), 400, "{query}");
+        assert_eq!(refused.json::<Value>().await.unwrap()["state"], "failed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_leaves_sets_the_cell_free() {
+    let fleet = Fleet::deployed().await;
+    let owner = fleet.node("owner").await;
+    let (scope, _) = fleet.visit(&owner).await;
+    fleet.fill(&owner, MANY).await;
+    let other = fleet.node("other").await;
+    for node in [&owner, &other] {
+        fleet.visit(node).await;
+        let mut answer = fleet.export(node, &scope, "").await;
+        answer.chunk().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fleet.evict(&owner, &scope).await, 409);
+        drop(answer);
+        let left = std::time::Instant::now();
+        while fleet.evict(&owner, &scope).await != 200 {
+            assert!(left.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_reader_ends_at_the_limits() {
+    let fleet = Fleet::deployed().await;
+    for (name, limit, rows, reason) in [
+        (
+            "a",
+            ("CELLD_DATA_READ_WAL_MB", "2"),
+            // The first of these go where the WAL has room from before.
+            MANY + 5000,
+            "wrote more than",
+        ),
+        (
+            "b",
+            ("CELLD_DATA_READ_TIMEOUT_S", "2"),
+            1,
+            "took longer than",
+        ),
+    ] {
+        let mut node = fleet.node_with(name, &[limit]).await;
+        let (scope, _) = fleet.visit(&node).await;
+        fleet.fill(&node, MANY).await;
+        let answer = fleet.export(&node, &scope, "").await;
+        fleet.fill(&node, rows).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let sql = answer.text().await.unwrap();
+        let end = sql.lines().last().unwrap();
+        assert!(
+            end.starts_with("-- not complete: ") && end.contains(reason),
+            "{end}"
+        );
+        assert_eq!(fleet.evict(&node, &scope).await, 200);
+        node.process.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_that_is_killed_leaves_no_complete_answer() {
+    let fleet = Fleet::deployed().await;
+    let bucket = [("CELLD_DURABILITY", "bucket")];
+    let mut owner = fleet.node_with("owner", &bucket).await;
+    let (scope, _) = fleet.visit(&owner).await;
+    fleet.fill(&owner, MANY).await;
+    let other = fleet.node_with("other", &bucket).await;
+
+    let mut answer = fleet.export(&other, &scope, "").await;
+    answer.chunk().await.unwrap().unwrap();
+    // The answer waits for the proof of a write, and that for the bucket.
+    let cell = format!("cells/{scope}/ltx");
+    fleet
+        .s3
+        .misbehave(move |call| match call.key.starts_with(&cell) {
+            true => s3::Fault::Slow(Duration::from_secs(60)),
+            false => s3::Fault::None,
+        });
+    let path = format!("/data/{scope}");
+    let write = fleet
+        .http
+        .get(format!("{}/fill?rows=1", owner.public))
+        .send();
+    let question = fleet.get(&other, &path, Some("first"));
+    let kill = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        owner.process.kill().await.unwrap();
+    };
+    let write = async {
+        tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .ok();
+    };
+    let question = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        question.await
+    };
+    let (_, (status, body), ()) = tokio::join!(write, question, kill);
+    assert_eq!((status, &body["state"]), (502, &json!("unknown")), "{body}");
+    let mut text = Vec::new();
+    while let Ok(Some(chunk)) = answer.chunk().await {
+        text.extend(chunk);
+    }
+    assert!(!String::from_utf8_lossy(&text).contains("-- complete"));
+}
+
+/// Holds what an application can put into a D1 database.
+const DATABASE: &str = r#"
+CREATE TABLE egg (id INTEGER PRIMARY KEY AUTOINCREMENT, hen REFERENCES hen(id));
+CREATE TABLE hen (id INTEGER PRIMARY KEY, egg REFERENCES egg(id), name TEXT NOT NULL);
+CREATE TABLE area (w INTEGER, h INTEGER, both INTEGER GENERATED ALWAYS AS (w * h) STORED);
+CREATE TABLE long (id INTEGER PRIMARY KEY, body TEXT CHECK (length(body) > 9));
+CREATE VIRTUAL TABLE docs
+USING fts5(title, body);
+CREATE VIRTUAL TABLE vecs
+USING vec0(embedding float[2]);
+CREATE INDEX of_name ON hen (name);
+CREATE VIEW names AS SELECT name FROM hen;
+INSERT INTO hen VALUES (1, NULL, 'Ä''s'), (2, NULL, 'b');
+INSERT INTO egg VALUES (9223372036854775806, 2);
+UPDATE hen SET egg = 9223372036854775806;
+INSERT INTO area (w, h) VALUES (3, 4);
+INSERT INTO long VALUES (1, hex(randomblob(500000)));
+INSERT INTO docs VALUES ('Moby', 'call me ishmael');
+INSERT INTO vecs (rowid, embedding) VALUES (7, '[1,2]');
+CREATE TRIGGER of_hen AFTER INSERT ON hen BEGIN DELETE FROM egg; END;
+"#;
+
+/// The file goes back in through the ways of an application, with their limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_d1_database_goes_out_and_back_in() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let execute = async |database: &str, sql: &str| {
+        std::fs::write(fleet.root.path().join("file.sql"), sql).unwrap();
+        let arguments = ["d1", "execute", database, "--file", "file.sql"];
+        let done = fleet.command("cli", &arguments).output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{database}: {stderr}");
+    };
+    // The names of the cells are hashes, so each new cell is the next database.
+    let mut known = std::collections::BTreeSet::new();
+    let mut created = || {
+        let keys = fleet.s3.keys("cells/__D1Database:");
+        let scopes = keys
+            .iter()
+            .map(|key| key.split('/').nth(1).unwrap().to_owned());
+        let new: Vec<_> = scopes.filter(|scope| known.insert(scope.clone())).collect();
+        new.into_iter().next().expect("a new database")
+    };
+    let text = async |scope: &str| {
+        let answer = fleet.export(&node, scope, "").await;
+        assert_eq!(answer.status(), 200);
+        answer.text().await.unwrap()
+    };
+
+    execute("db", DATABASE).await;
+    let sql = text(&created()).await;
+    assert!(
+        sql.ends_with("-- complete: 6 tables, 7 rows\n"),
+        "{sql:.3000}"
+    );
+    execute("copy", &sql).await;
+    assert!(text(&created()).await == sql);
+
+    let exec = fleet.http.post(format!("{}/exec", node.public));
+    let exec = exec.body(sql.clone()).send().await.unwrap();
+    assert_eq!(exec.status(), 200, "{}", exec.text().await.unwrap());
+    assert!(text(&created()).await == sql);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_export_too_many_is_refused() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let (scope, _) = fleet.visit(&node).await;
+    fleet.fill(&node, MANY).await;
+    let mut running = Vec::new();
+    for _ in 0..4 {
+        let answer = fleet.export(&node, &scope, "").await;
+        assert_eq!(answer.status(), 200);
+        running.push(answer);
+    }
+    let refused = fleet.export(&node, &scope, "").await;
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.json::<Value>().await.unwrap()["state"], "not_run");
+    // It needs no place to look at the cell.
+    let path = format!("/data/{scope}");
+    assert_eq!(fleet.get(&node, &path, Some("first")).await.0, 200);
+    let one = running.pop().unwrap().text().await.unwrap();
+    assert!(one.contains("-- complete"));
+    assert_eq!(fleet.export(&node, &scope, "").await.status(), 200);
 }

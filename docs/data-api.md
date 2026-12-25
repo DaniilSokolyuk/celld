@@ -58,9 +58,72 @@ database in bytes, without the WAL:
 {"cell":"__D1Database:9f...","node":"node-1","bytes":49152}
 ```
 
+## Export a database as SQL
+
+`GET /data/<cell>/export` answers with SQL text that builds an equal database in an empty
+one:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -o db.sql \
+  http://10.0.0.12:8081/data/__D1Database:9f.../export
+```
+
+| Parameter | Meaning |
+|---|---|
+| `table=<name>` | Only this table, with its indexes and triggers. Give it once for each table. Without it all tables and views are exported. A table that is not there gets 400, with the names of those that are |
+| `schema=0` | No `CREATE` statements |
+| `data=0` | No rows |
+
+**The last line says whether the file is complete:**
+
+```sql
+-- complete: 12 tables, 48210 rows
+```
+
+A file that ends in `-- not complete: <reason>`, or without such a line, is cut off. Its
+status is 200 all the same, because the status goes out before the rows.
+
+What the file has:
+
+- All of it belongs to one state of the database. The application reads and writes
+  meanwhile, and nothing of that is in the file.
+- Tables come first, then rows, then indexes, triggers and views. Each value reads back as
+  it was: large integers, every bit of a floating-point number, infinities, text with a
+  zero byte, and text that is not UTF-8.
+- The rowid of a table is kept where no column has it.
+- Generated columns are left out of the rows. So are the tables of celld (`_cf_*`), of
+  SQLite, and those in which a virtual table keeps its data. The rows of `fts5` and `vec0`
+  tables are there. An `fts5` table with `content=''` does not store its rows, and a
+  comment says so.
+- No statement is longer than the limit of a cell, 100,000 bytes. A row that needs more
+  comes in parts: the file creates the table `celld_export_parts`, puts the row together
+  from it, and drops it at the end.
+
+Run the file in one transaction. Rows can refer to rows that come later.
+
+### Limits of an export
+
+The text goes out as it is read. The node holds a few pieces of 64 KiB and one row of it,
+never a whole table, and needs no disk for a copy. A slow reader makes the export wait.
+The owner of the cells runs four exports at once. One more gets 503 with `not_run`.
+
+While it lasts, SQLite cannot start the WAL of the database over, so what the application
+writes takes more disk. The export ends when the WAL has grown by
+`CELLD_DATA_READ_WAL_MB` (512), or after `CELLD_DATA_READ_TIMEOUT_S` (3600). After an
+export beside many writes celld can shorten the WAL, which uploads an image of the
+database ([guarantees](guarantees.md)).
+
+The cell stays open meanwhile, so it is not evicted for being idle. A new deployment takes
+it after `CELLD_DEPLOY_MAX_AGE_S`, as it does with a cell that has a long request. A node
+that stops ends the export with its other requests.
+
 ## Requests to the bucket
 
 A request costs one `GET` to see that the cell exists, and nothing if the node that is
 asked has it open. A cell that no node has open costs its activation as well. The
 answer waits until every write that it shows is durable, as an answer of the application
 does.
+
+An export of a database that is on the disk of the node costs nothing more. If celld has
+opened a large database without loading it whole, the export loads the pages that the
+node does not have yet.

@@ -995,7 +995,7 @@ fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
 /// Install sqlite-vec on one cell connection. Other SQLite users in the
 /// process do not need the module and must not inherit it through a global
 /// `sqlite3_auto_extension` hook.
-fn register_vec0_extension(connection: &Connection) -> anyhow::Result<()> {
+pub(crate) fn register_vec0_extension(connection: &Connection) -> anyhow::Result<()> {
     type ExtensionInit = unsafe extern "C" fn(
         *mut rusqlite::ffi::sqlite3,
         *mut *mut std::os::raw::c_char,

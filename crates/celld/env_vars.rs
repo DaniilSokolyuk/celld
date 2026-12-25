@@ -242,6 +242,8 @@ pub fn validate() -> anyhow::Result<()> {
 
     for name in [
         "CELLD_ACTIVATIONS",
+        "CELLD_DATA_READ_TIMEOUT_S",
+        "CELLD_DATA_READ_WAL_MB",
         "CELLD_DEPLOY_POLL_S",
         "CELLD_FETCH_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",
