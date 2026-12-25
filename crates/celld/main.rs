@@ -6407,11 +6407,21 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // must not leave its container running until the next start of this
     // node reaps it. Idempotent after the preserve drain's own call.
     before_process_deadline(process_deadline, celld::container::shutdown()).await;
+    websocket::end_connections();
     let flush_connections = async {
-        while drain_connections.next().await.is_some() {}
-        while connections.next().await.is_some() {}
-        while websockets.next().await.is_some() {}
-        peer_tunnel::answers_gone().await;
+        let answers = async {
+            while drain_connections.next().await.is_some() {}
+            while connections.next().await.is_some() {}
+            peer_tunnel::answers_gone().await;
+        };
+        // A connection that hangs must not keep the others from their close.
+        let sockets = async {
+            while let Ok(socket) = websocket_rx.try_recv() {
+                websockets.push(socket);
+            }
+            while websockets.next().await.is_some() {}
+        };
+        tokio::join!(answers, sockets);
     };
     flush_shutdown_connections(
         process_deadline,

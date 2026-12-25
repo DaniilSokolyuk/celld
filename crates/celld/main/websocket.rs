@@ -1088,6 +1088,24 @@ where
     (close, writer)
 }
 
+/// What a client hears when the node that has its connection or its object stops.
+pub(crate) const SERVICE_RESTART: &str = "service restart";
+
+/// Set for good when a stop is about to close the connections of the clients.
+static CONNECTIONS_END: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// Tell the clients of the sockets that no object of this node serves. The objects have
+/// told theirs when they left.
+pub(crate) fn end_connections() {
+    CONNECTIONS_END.send_replace(true);
+}
+
+pub(crate) async fn connections_end() {
+    let mut end = CONNECTIONS_END.subscribe();
+    let _ = end.wait_for(|end| *end).await;
+}
+
 /// Carry a client socket into the top-level Worker request that returned it.
 ///
 /// A Durable Object has a stable scope, so its frames can return through a
@@ -1104,7 +1122,7 @@ async fn worker_websocket_task<S>(
     let inbound = worker.inbound();
     let (outbound, mut outputs) = celld::js::ws_queue(id, "");
     celld::js::ws_register(id, outbound);
-    let (close, writer) = pump_cell_socket(socket, false, &mut outputs, true, move |data| {
+    let pump = pump_cell_socket(socket, false, &mut outputs, true, move |data| {
         let inbound = inbound.clone();
         async move {
             inbound
@@ -1112,8 +1130,15 @@ async fn worker_websocket_task<S>(
                 .await
                 .map_err(|_| anyhow::anyhow!("Worker stopped reading WebSocket"))
         }
-    })
-    .await;
+    });
+    tokio::pin!(pump);
+    let (close, writer) = celld::asyncrt::select! {
+        ended = &mut pump => ended,
+        () = connections_end() => {
+            celld::js::ws_close(id, 1012, SERVICE_RESTART);
+            pump.await
+        }
+    };
     if close.initiator == CloseInitiator::Peer {
         echo_websocket_close(&writer, &close.state, false).await;
     }
