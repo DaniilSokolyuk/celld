@@ -22,11 +22,12 @@ their addresses. An image has celld as its entry point and is named by its tag:
     scripts/pods.py <run> killed new <seconds>|never [times]
     scripts/pods.py <run> third new [times]
     scripts/pods.py <run> update old,new term|kill keep|empty
-    scripts/pods.py <run> import new rows|large|index|create <MiB> pair|alone [kill]
+    scripts/pods.py <run> import new rows|large|index|create|self|self-off <MiB> pair|alone [kill]
 
 `import` loads a file of SQL into a D1 database while clients write to objects: small rows
 with a foreign key, rows of 1 MB, rows into a table with an index of 35 MB, or small rows
-and a CREATE INDEX at the end. It gives the memory, the disk, the time of each phase, and
+and a CREATE INDEX at the end. `self` deletes 16,000 rows of a table that refers to itself
+without an index, with foreign keys, and `self-off` without. It gives the memory, the disk, the time of each phase, and
 what the clients waited. `kill` ends the node when half of the file is there.
 
 The three before it keep the volume of a container that ends, as an emptyDir does.
@@ -556,7 +557,11 @@ def lease():
 ROWS = "INSERT INTO load VALUES "
 def sql_file(kind, size):
     """Pieces of a file of about `size` bytes."""
-    yield b"PRAGMA foreign_keys=OFF;\n"
+    if kind != "self": yield b"PRAGMA foreign_keys=OFF;\n"
+    if kind.startswith("self"):
+        yield b"CREATE TABLE nodes (id INTEGER PRIMARY KEY, next REFERENCES nodes(id));\n"
+        yield b"INSERT INTO nodes WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16000) SELECT i, nullif(i - 1, 0) FROM n;\nDELETE FROM nodes;\n"
+        return
     if kind != "index": yield b"CREATE TABLE load (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id), body TEXT);\n"
     sent = id = 0
     while sent < size:

@@ -534,7 +534,7 @@ pub fn running(cell: &str) -> Option<Arc<Running>> {
 }
 
 /// What a statement of the application gets while its database is closed.
-pub(crate) fn closed_to_application(cell: &str) -> Option<&'static str> {
+pub fn closed_to_application(cell: &str) -> Option<&'static str> {
     if CLOSED_NOW.load(Ordering::SeqCst) == 0 {
         return None;
     }

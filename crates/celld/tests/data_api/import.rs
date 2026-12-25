@@ -116,6 +116,14 @@ async fn the_database_is_closed_until_all_of_the_file_is_there() {
         assert!(status == 409 && text.contains(CLOSED), "{text}");
         assert!(fleet.rows(node).await.is_err());
     }
+    let export = fleet.export(&other, &cell, "").await;
+    assert_eq!(export.status(), 409);
+    let export: Value = export.json().await.unwrap();
+    assert!(
+        export["error"].as_str().unwrap().contains(CLOSED),
+        "{export}"
+    );
+    assert_eq!(export["state"], "not_run");
     // Another import waits its turn, and other objects go on.
     let (status, second) = fleet.import(&owner, &cell, "id=b", "SELECT 1").await;
     assert_eq!((status, &second["state"]), (409, &json!("not_run")));
@@ -295,6 +303,7 @@ async fn the_end_is_unknown_until_the_bucket_has_the_rows() {
         "{refused:?}"
     );
     assert!(asked.elapsed() < Duration::from_secs(1));
+    assert_eq!(fleet.export(&node, &cell, "").await.status(), 409);
     fleet.s3.behave();
     let (_, end) = end.await.unwrap();
     assert_eq!(end["done"], true, "{end}");
@@ -326,6 +335,69 @@ async fn a_node_that_stops_gives_the_import_up() {
     let next = fleet.node("next").await;
     assert_eq!(fleet.rows(&next).await.unwrap(), [1]);
     assert_eq!(fleet.asks(&next, &cell, "a").await["state"], "failed");
+}
+
+/// The reader of an export is slow, and the import does not wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_that_runs_neither_sees_an_import_nor_holds_it() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let cell = fleet.database(&node).await;
+    // More than the buffers between a node and its client hold.
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000)
+        INSERT INTO big SELECT hex(randomblob(500)) FROM n;";
+    let made = format!("CREATE TABLE big (body TEXT); {rows}");
+    assert_eq!(
+        fleet.import(&node, &cell, "id=before", made).await.1["done"],
+        true
+    );
+    let mut export = fleet.export(&node, &cell, "").await;
+    let mut sql = export.chunk().await.unwrap().unwrap().to_vec();
+
+    let more = format!("INSERT INTO kept VALUES (2); {rows}");
+    let (_, end) = fleet.import(&node, &cell, "id=beside", more).await;
+    assert_eq!(end["done"], true, "{end}");
+    assert_eq!(fleet.rows(&node).await.unwrap(), [1, 2]);
+
+    while let Some(chunk) = export.chunk().await.unwrap() {
+        sql.extend(chunk);
+    }
+    let sql = String::from_utf8(sql).unwrap();
+    assert_eq!(
+        sql.lines().last(),
+        Some("-- complete: 2 tables, 30001 rows")
+    );
+}
+
+/// Each row that goes asks the whole table for those that refer to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_that_refers_to_itself_without_an_index_goes_back() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let cell = fleet.database(&node).await;
+    let nodes = "CREATE TABLE nodes (id INTEGER PRIMARY KEY, next REFERENCES nodes(id));
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16000)
+        INSERT INTO nodes SELECT i, nullif(i - 1, 0) FROM n;";
+    assert_eq!(
+        fleet.import(&node, &cell, "id=nodes", nodes).await.1["done"],
+        true
+    );
+    let before = fleet.export(&node, &cell, "").await.text().await.unwrap();
+    for (id, begin) in [
+        ("plain", ""),
+        ("defer", "PRAGMA defer_foreign_keys=TRUE;"),
+        ("off", "PRAGMA foreign_keys=OFF;"),
+    ] {
+        let file = format!(
+            "{begin} DELETE FROM nodes; INSERT INTO nodes VALUES (1, NULL);
+             INSERT INTO nowhere VALUES (1);"
+        );
+        let (_, end) = fleet.import(&node, &cell, &format!("id={id}"), file).await;
+        let error = end["error"].as_str().unwrap();
+        assert!(error.contains("no such table: nowhere"), "{id}: {end}");
+        let after = fleet.export(&node, &cell, "").await.text().await.unwrap();
+        assert!(after == before, "{id}");
+    }
 }
 
 /// A new deployment does not wait for a file that is still on its way.

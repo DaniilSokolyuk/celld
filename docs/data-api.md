@@ -159,7 +159,12 @@ import that is done does not run, and gets the outcome of the first.
 
 The database is closed from the beginning until the rows are durable. Each query of the
 application, to read or to write, fails at once with `an import into this database is
-running, try again later`. Other databases and objects go on.
+running, try again later`. An export gets the same error, with 409 and `not_run`. Other
+databases and objects go on.
+
+An export that runs already goes on, and has nothing of the import. The import does not
+wait for it. Its rows stay in the WAL for as long as the export reads, and if they are more
+than `CELLD_DATA_READ_WAL_MB`, the export ends as not complete.
 
 ### What a file can have
 

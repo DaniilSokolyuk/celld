@@ -307,6 +307,9 @@ async fn carry_out(
     }
     let failed = |status, error: String| refuse(status, State::Failed, error);
     let is_export = uri.path().ends_with("/export");
+    if let Some(closed) = import::closed_to_application(cell).filter(|_| is_export) {
+        return refuse(StatusCode::CONFLICT, State::NotRun, closed);
+    }
     let place = is_export.then(data::place).flatten();
     if is_export && place.is_none() {
         let error = format!("this node already runs {} exports", data::EXPORTS);
