@@ -337,6 +337,7 @@ fn latch_critical_error(scope: &str, error: &str) {
         first
     });
     if first {
+        let (error, _) = crate::engine_api::take_mark(error);
         tracing::warn!(scope, error, "the database of a cell failed");
         let root = cells(|c| c.facet_roots.borrow().get(scope).cloned());
         crate::host_channels::report_broken_cell(root.unwrap_or_else(|| scope.to_string()));
@@ -3760,7 +3761,7 @@ fn d1_database_size(connection: &mut Connection) -> u64 {
 }
 
 /// The string-in, string-out wrapper the V8 op calls: `{ok: ...}` or
-/// `{error: {family, message}}`.
+/// `{error: {family, message, cut}}`.
 pub fn d1_run_json(scope: &str, request: &str) -> String {
     let response = match serde_json::from_str::<D1Request>(request) {
         Ok(request) => d1_run(scope, &request),
@@ -3768,10 +3769,13 @@ pub fn d1_run_json(scope: &str, request: &str) -> String {
     };
     match response {
         Ok(response) => serde_json::json!({ "ok": response }).to_string(),
-        Err(failure) => serde_json::json!({
-            "error": { "family": failure.family, "message": failure.message },
-        })
-        .to_string(),
+        Err(failure) => {
+            let (message, cut) = crate::engine_api::take_mark(&failure.message);
+            serde_json::json!({
+                "error": { "family": failure.family, "message": message, "cut": cut },
+            })
+            .to_string()
+        }
     }
 }
 
@@ -4332,7 +4336,25 @@ fn sqlite_failure(database: *mut rusqlite::ffi::sqlite3, operation: &str) -> any
 }
 
 pub fn sql_critical_error(scope: &str) -> Option<String> {
-    sql_critical_errors(|errors| errors.borrow().get(scope).cloned())
+    latched_error(scope).map(|(error, _)| error)
+}
+
+/// The error of the database of `scope`, and whether the stop of the node caused it.
+fn latched_error(scope: &str) -> Option<(String, bool)> {
+    sql_critical_errors(|errors| {
+        let errors = errors.borrow();
+        errors
+            .get(scope)
+            .map(|error| crate::engine_api::take_mark(error))
+    })
+}
+
+/// [`sql_critical_error`] for the caller of the cell.
+pub(crate) fn sql_critical_failure(scope: &str) -> Option<anyhow::Error> {
+    latched_error(scope).map(|(error, cut)| match cut {
+        true => crate::engine_api::CutByStop(error).into(),
+        false => anyhow::anyhow!(error),
+    })
 }
 
 fn require_sql_healthy(scope: &str) -> Result<(), String> {

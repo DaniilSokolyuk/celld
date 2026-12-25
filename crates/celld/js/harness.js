@@ -1675,9 +1675,7 @@ class SqlStorage {
   }
   ingest(input) {
     this._storage._assertTransactionActive("sql.ingest");
-    const result = JSON.parse(__sql_ingest(this._scope, String(input)));
-    if (result.error) throw new Error("SQL error: " + result.error);
-    return result;
+    return JSON.parse(__sql_ingest(this._scope, String(input)));
   }
   get databaseSize() {
     this._storage._assertTransactionActive("sql.databaseSize");
@@ -5450,18 +5448,20 @@ const __rpcOut = (value, lift) => {
   }
 };
 // A callee exception as tagged bytes: the Error crosses by value
-// (V8 serializes Error natively), custom own properties beside it.
+// (V8 serializes Error natively), custom own properties beside it. The mark of a
+// call that the stop of the node cut is a private property, so it goes on its own.
 const __rpcErrOut = (error) => {
   // `name` rides in the props: V8 only round-trips the standard
   // Error subclass names, and e.g. DataCloneError must survive.
   const props = error instanceof Error
     ? { ...error, name: error.name } : {};
+  const cut = __is_cut(error);
   let sc;
   try {
-    sc = __sc_encode([error, props]);
+    sc = __sc_encode([error, props, cut]);
   } catch {
     const error_ = new Error(String(error?.message ?? error));
-    sc = __sc_encode([error_, { name: String(error?.name ?? "Error") }]);
+    sc = __sc_encode([error_, { name: String(error?.name ?? "Error") }, cut]);
   }
   return __tagged(0, sc);
 };
@@ -5503,13 +5503,14 @@ const __rpcDes = (bytes) => {
     }
     return value;
   }
-  const [error, props] = __sc_decode(bytes.subarray(1));
+  const [error, props, cut] = __sc_decode(bytes.subarray(1));
   if (error instanceof Error) {
     Object.assign(error, props);
     error.remote = true;
     const local = new Error().stack;
     error.stack = error.name + ": " + error.message +
       local.slice(local.indexOf("\n"));
+    if (cut) __mark_cut(error);
   }
   throw error;
 };
@@ -8145,11 +8146,23 @@ const __d1Error = (message, cause) => {
   return error;
 };
 
+// The error of a call to the database cell. One that the stop of a node cut keeps its
+// object, on which celld recognizes it when the application lets it through.
+const __d1CallError = (error) => {
+  const message = String(error && error.message || error);
+  if (__d1IsFamilyError(error && error.message)) return error;
+  if (!(error && error.durableObjectReset)) return __d1Error(message, error);
+  error.message = "D1_ERROR: " + message;
+  error.cause = new Error(message);
+  return error;
+};
+
 // A typed refusal from the engine: `{family, message}` becomes the Error the
 // application sees, with `.cause` carrying the bare message as upstream does.
 const __d1Failure = (failure) => {
   const error = new Error(failure.family + ": " + failure.message);
   error.cause = new Error(failure.message);
+  if (failure.cut) __mark_cut(error);
   return error;
 };
 
@@ -8436,8 +8449,7 @@ class D1Database {
     try {
       return await this._stub.__d1Query(statements);
     } catch (error) {
-      if (__d1IsFamilyError(error && error.message)) throw error;
-      throw __d1Error(String(error && error.message || error), error);
+      throw __d1CallError(error);
     }
   }
   async _batch(statements) {
@@ -8449,8 +8461,7 @@ class D1Database {
       const results = await this._stub.__d1Batch(encoded);
       return results.map(__d1PublicResult);
     } catch (error) {
-      if (__d1IsFamilyError(error && error.message)) throw error;
-      throw __d1Error(String(error && error.message || error), error);
+      throw __d1CallError(error);
     }
   }
   prepare(sql) {
@@ -8460,8 +8471,7 @@ class D1Database {
     try {
       return await this._stub.__d1Exec(String(sql));
     } catch (error) {
-      if (__d1IsFamilyError(error && error.message)) throw error;
-      throw __d1Error(String(error && error.message || error), error);
+      throw __d1CallError(error);
     }
   }
   async batch(statements) {

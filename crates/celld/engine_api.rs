@@ -284,6 +284,19 @@ pub(crate) fn call_error(error: &anyhow::Error) -> String {
     }
 }
 
+/// The text of an error of SQLite that the stop of the node caused. The operation that
+/// failed puts its name before it, and [`take_mark`] takes the mark out again before
+/// anybody reads the text.
+pub(crate) fn marked_as_cut(text: &str) -> String {
+    format!("{CUT_BY_STOP_MARK}{text}")
+}
+
+/// The text without the mark of a cut, and whether it had one.
+pub(crate) fn take_mark(text: &str) -> (String, bool) {
+    let cut = text.contains(CUT_BY_STOP_MARK);
+    (text.replace(CUT_BY_STOP_MARK, ""), cut)
+}
+
 /// The text of [`call_error`] without its mark, if it has one.
 pub(crate) fn text_of_a_cut(error: &str) -> Option<&str> {
     error.strip_prefix(CUT_BY_STOP_MARK)
