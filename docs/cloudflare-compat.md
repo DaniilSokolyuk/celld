@@ -76,6 +76,8 @@ An unsupported feature that does not cause an error is a defect.
   response.
 - A remote Durable Object call cannot retry after request-body transmission
   starts because celld keeps no replay copy.
+  celld waits up to 10 ms for the first 64 KiB of a stream. A body that is
+  complete by then goes as bytes, which celld can send again.
 - A remote Durable Object call waits for a rejected owner generation to change
   for at most `CELLD_OPERATION_DEADLINE_MS`. It waits as long when the owner
   takes no connection, because it has left or died. A node keeps at most 512
@@ -117,9 +119,9 @@ The `tail` and `email` handlers are unavailable.
   long for each next part of its body. A body that goes on has no limit.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
-- A `fetch()` sends a stream as it is read. A Durable Object, a service binding,
-  a facet, and a loaded Worker get the body of a request, of a `fetch()` response,
-  or of an R2 object that way too, but any other stream is first collected in memory.
+- A `fetch()` sends a stream as it is read, and so does a call to a Durable Object,
+  a service binding, a facet, or a loaded Worker, also when the object is on another
+  node.
 - `fetch()` follows a 301 or a 302 with a stream as the body, and drops the body.
   Cloudflare rejects as for a 307, because it cannot send the stream again.
 - A write into a `TransformStream` waits until somebody reads, as in workerd.

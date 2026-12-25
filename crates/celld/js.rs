@@ -7263,6 +7263,7 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_write" => op_response_stream_write,
         "__fetch_stream_create" => op_fetch_stream_create,
         "__fetch_stream_write" => op_fetch_stream_write,
+        "__fetch_stream_cut" => op_fetch_stream_cut,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
@@ -10021,8 +10022,8 @@ fn op_http_stream_cancel(
     http_stream_service().cancel_source(stream_id);
 }
 
-/// A stream for the body of a `fetch()`. It ends with the event that feeds it:
-/// the connection holds the other end, and would wait for ever.
+/// A stream for the body of a `fetch()` or of a call. It ends with the event
+/// that feeds it: the receiver holds the other end, and would wait for ever.
 fn op_fetch_stream_create(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
@@ -10066,6 +10067,15 @@ fn op_response_stream_write(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     stream_write(scope, args, rv, celld_logic::Channel::Response);
+}
+
+fn op_fetch_stream_cut(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    http_stream_service().cut_source(stream_id);
 }
 
 /// Not the channel of a response: that one says that the handler has ended.
@@ -11641,7 +11651,7 @@ pub struct IoContext {
     /// its event: retirement drops the registry entries, which closes
     /// the connections.
     tcp_sockets: Mutex<Vec<u64>>,
-    /// Bodies that this event sends with `fetch()` from a JavaScript stream.
+    /// Bodies that this event sends from a JavaScript stream.
     uploads: Mutex<Vec<u64>>,
     /// Input-gate holds and pending acquisitions for this event.
     ///
@@ -12204,7 +12214,7 @@ impl IoContext {
         }
         let uploads: Vec<u64> = self.uploads.lock().unwrap().drain(..).collect();
         for id in uploads {
-            http_stream_service().cancel_source(id);
+            http_stream_service().cut_source(id);
         }
     }
 
