@@ -168,6 +168,9 @@ impl World {
         self.judge_death(node);
         self.died_on_the_way(node);
         let dead = self.machines[node].proc.take().expect("up");
+        // It halts, and has renewed nothing since a pause: it slept past its lease. The
+        // pause was a fault of the run, and it can end after the chaos.
+        let slept = dead.halting && dead.woke_at.is_some();
         self.note(|| format!("crash {who}{}", if wipe { " (disk wiped)" } else { "" }));
         self.close_replicas(node, dead.replicas);
         self.forget_asks(node, wipe);
@@ -193,7 +196,7 @@ impl World {
         if self.machines[node].leaving && !self.machines[node].retired {
             self.pod_gone(node);
         } else if !self.machines[node].retired {
-            self.schedule_restart(node);
+            self.schedule_restart(node, slept);
         }
     }
 }

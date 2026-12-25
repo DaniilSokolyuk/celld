@@ -5,7 +5,9 @@
 //!
 //! 1. **Probe.** The workload stops, every fault has healed and every
 //!    restart it caused has happened, and every cell must take a write
-//!    within `PROBE_WINDOW_MS`.
+//!    within `PROBE_WINDOW_MS`. A process that slept through the end of its lease
+//!    can halt after the probe began. Its restart is part of the pause, and what is not
+//!    served yet has the whole window again from there.
 //! 2. **Audit.** Every machine retires: its process dies and never comes
 //!    back, so nothing on its disk can help. One fresh node joins and must
 //!    serve every cell, restoring it from the bucket alone.
@@ -32,6 +34,8 @@ pub(super) struct Goal {
     ingress: Option<usize>,
     deadline: Time,
     served: bool,
+    /// The last attempt failed at the deadline, and none follows.
+    given_up: bool,
 }
 
 impl World {
@@ -90,6 +94,7 @@ impl World {
         }
         self.note(|| "probe: every cell must take a write".into());
         let window = self.probe_window();
+        self.probe_from = self.t;
         let deadline = self.t + window;
         for cell in 0..self.config.cells {
             self.add_goal("probe", cell, true, None, deadline);
@@ -97,7 +102,35 @@ impl World {
         self.after(window, Item::Audit);
     }
 
+    /// When the probe ends, as far as the run tells now. Only a goal or an alarm that
+    /// is still open gives it more time.
+    fn probe_ends(&self) -> Time {
+        let window = self.probe_window();
+        let due = self.probe_from + window;
+        let open = self.goals.iter().any(|goal| !goal.served) || !self.alarms_late().is_empty();
+        match open {
+            true => due.max(self.quiet_from + window),
+            false => due,
+        }
+    }
+
+    /// The goals that are still open have until `deadline`.
+    fn go_on(&mut self, deadline: Time) {
+        self.note(|| format!("probe: goes on until {deadline}"));
+        for goal in 0..self.goals.len() {
+            self.goals[goal].deadline = deadline;
+            if std::mem::take(&mut self.goals[goal].given_up) {
+                self.after(0, Item::GoalSend { goal });
+            }
+        }
+        self.after(deadline - self.t, Item::Audit);
+    }
+
     pub(super) fn audit(&mut self) {
+        let ends = self.probe_ends();
+        if self.t < ends {
+            return self.go_on(ends);
+        }
         // The probe is over: every alarm due well before now has fired.
         self.judge_alarms(false);
         self.judge_unanswered();
@@ -133,6 +166,7 @@ impl World {
             ingress,
             deadline,
             served: false,
+            given_up: false,
         });
         let delay = self.work_rng.range(1, 100);
         self.after(delay, Item::GoalSend { goal });
@@ -161,6 +195,8 @@ impl World {
         } else if self.t < g.deadline {
             let delay = self.work_rng.range(200, 500);
             self.after(delay, Item::GoalSend { goal });
+        } else {
+            g.given_up = true;
         }
     }
 

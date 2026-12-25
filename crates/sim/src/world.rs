@@ -67,8 +67,8 @@ use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use celld_logic::{
-    on_event, pressure, Config, Effect, Epoch, Event, OpId, OwnershipOnEvict, RequestId, State,
-    Timer, WebSocketId,
+    on_event, pressure, Config, Effect, Epoch, Event, LeaseCasOutcome, OpId, OwnershipOnEvict,
+    RequestId, State, Timer, WebSocketId,
 };
 
 use self::judges::Watch;
@@ -311,6 +311,8 @@ struct Process {
     paused_until: Option<Time>,
     /// When a VM suspend began: the monotonic clock stops with it.
     suspended_at: Option<Time>,
+    /// When it woke from a pause, until a renewal after that has landed.
+    woke_at: Option<Time>,
     state: State,
     /// Where this process's monotonic clock starts. Processes start at
     /// different moments, so their monotonic clocks disagree.
@@ -372,6 +374,7 @@ impl Process {
             halting: false,
             paused_until: None,
             suspended_at: None,
+            woke_at: None,
             mono_base,
             timers: BTreeMap::new(),
             next_ordinal: 0,
@@ -583,6 +586,8 @@ pub struct World {
     trace: Vec<String>,
     halts: Vec<String>,
     goals: Vec<Goal>,
+    /// When the probe began.
+    probe_from: Time,
     /// When the last fault, and the last restart one caused, is over.
     quiet_from: Time,
     /// Every log session that opened, by its lease generation.
@@ -678,6 +683,7 @@ impl World {
             trace: Vec::new(),
             halts: Vec::new(),
             goals: Vec::new(),
+            probe_from: 0,
             quiet_from: 0,
             sessions: BTreeMap::new(),
             recoveries: BTreeMap::new(),
@@ -922,6 +928,15 @@ impl World {
                 let owner = shutdown::process_of(&lease.generation);
                 let who = self.who(node);
                 self.checker.lease_found(&who, *op, &owner, lease);
+            }
+            if let Event::NodeLeaseCasCompleted {
+                result: Ok(LeaseCasOutcome::Applied { .. }),
+                ..
+            } = &event
+            {
+                // What waited through the pause comes at once, and says nothing of now.
+                let woke = &mut self.machines[node].proc_mut().woke_at;
+                *woke = woke.filter(|at| *at == self.t);
             }
             self.alarm_event_taken(node, &event);
             self.stats.events += 1;

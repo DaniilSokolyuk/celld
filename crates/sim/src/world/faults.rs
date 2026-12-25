@@ -280,6 +280,7 @@ impl World {
             return;
         };
         p.paused_until = None;
+        p.woke_at = Some(t);
         if let Some(at) = p.suspended_at.take() {
             // The monotonic clock did not count the time it was suspended.
             p.mono_base -= mono_ms(mutation, t) - mono_ms(mutation, at);
@@ -330,7 +331,10 @@ impl World {
     /// lifetimes. Waiting at least one means the dead process's lease has
     /// expired by the time the new one starts, as with a real restart that
     /// takes a while. A preserved process's replacement starts at once.
-    pub(super) fn schedule_restart(&mut self, node: usize) {
+    ///
+    /// `by_fault`: a fault of the run ended the process, also when it ends only after
+    /// the chaos.
+    pub(super) fn schedule_restart(&mut self, node: usize, by_fault: bool) {
         let ttl = self.config.ttl_ms;
         let delay = if self.machines[node].reload.is_some() {
             // A planned replacement is already waiting to start.
@@ -338,7 +342,7 @@ impl World {
         } else {
             self.fault_rng.range(ttl, 3 * ttl)
         };
-        if self.t < self.config.chaos_ms {
+        if self.t < self.config.chaos_ms || by_fault {
             // A restart after the chaos is the system's own business, but
             // one a fault caused is part of the fault.
             self.disturbed_until(self.t + delay);
