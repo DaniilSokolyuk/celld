@@ -70,7 +70,16 @@ export class Room {
       return new Response();
     }
     if (pathname === "/dial-object") return dial(request);
+    if (pathname === "/hibernates") {
+      const [client, server] = Object.values(new WebSocketPair());
+      this.state.acceptWebSocket(server);
+      return new Response(null, { status: 101, webSocket: client });
+    }
     return serve(request, (said) => said.then((said) => this.state.storage.put("said", said)));
+  }
+  webSocketClose(ws) {
+    ws.send("after");
+    ws.close(4010, "mine");
   }
 }
 const dial = async (request) => {
@@ -260,6 +269,9 @@ async fn each_way(date: &str, by_date: fn(u16) -> (Vec<&'static str>, String)) {
             let got = timeout(LIMIT, heard.recv()).await.unwrap().unwrap();
             assert_eq!(got, frames, "{date} {path}");
         }
+        // `webSocketClose()` answers on each date, with its own code.
+        let got = closes(&dev, "hibernates", Frame::close(4001, b"bye")).await;
+        assert_eq!(got, ["after", "4010 mine"], "{date}");
         // The same between a Worker and an object on this node.
         let (frames, state) = expected(4001);
         let path = format!("/kept?{half}");
