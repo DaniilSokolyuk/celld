@@ -296,6 +296,7 @@ fn start_with(
             min_txids: u64::MAX,
             min_bytes: u64::MAX,
             concurrency: 1,
+            span_ms: None,
         }),
         // Under a shipper the sync loop leaves a cell alone this long.
         3_600_000,
@@ -329,7 +330,26 @@ impl Node {
     async fn start(cell: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::default());
-        let ltx = Arc::new(start(&directory.path().join("node"), store.clone()));
+        let ltx = start(&directory.path().join("node"), store.clone());
+        Self::start_on(directory, store, ltx, cell).await
+    }
+
+    /// A node whose folds join the transactions of `span_ms` at most.
+    async fn start_with_span(cell: &str, span_ms: u64) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let mut ltx = start(&directory.path().join("node"), store.clone());
+        ltx.compaction_span_ms = Some(span_ms);
+        Self::start_on(directory, store, ltx, cell).await
+    }
+
+    async fn start_on(
+        directory: tempfile::TempDir,
+        store: Arc<Store>,
+        ltx: LtxRepl,
+        cell: &str,
+    ) -> Self {
+        let ltx = Arc::new(ltx);
         activate(&ltx, cell, 1, true, false).await;
         let node = Self {
             directory,
@@ -482,6 +502,69 @@ fn a_steady_writer_ships_its_rows_and_not_its_database() {
             .map(|file| file.unwrap().metadata().unwrap().len())
             .sum();
         assert!(shipped < 3 * 800 * 4000, "{shipped} bytes for 3200000");
+    });
+}
+
+/// Three groups of transactions with a pause between them. Each is an object, so the end
+/// of each stays a point, and a cell that leaves folds the last one before its snapshot.
+#[test]
+fn a_fold_joins_no_more_than_its_time() {
+    const SPAN_MS: u64 = 2_000;
+    run(async {
+        let node = Node::start_with_span(CELL, SPAN_MS).await;
+        let mut ends = Vec::new();
+        for group in 0..3 {
+            let first = 1 + 3 * group;
+            ends.push(node.write(first..=first + 2));
+            asyncrt::sleep(Duration::from_millis(SPAN_MS + 200)).await;
+        }
+        let top = ends[2];
+        node.tiered(1..=top).await;
+        node.credit(top);
+        assert_eq!(node.fold().await, CompactionOutcome::Advanced);
+        assert_eq!(node.objects(1).await, [(1, ends[0])]);
+        assert_eq!(node.fold().await, CompactionOutcome::Advanced);
+        let artifact = node.ltx.evict(CELL, 1, false, None).await.unwrap();
+        assert_eq!(artifact, EvictionRestoreArtifact::Snapshot);
+        let folds = [(1, ends[0]), (ends[0] + 1, ends[1]), (ends[1] + 1, top)];
+        assert_eq!(node.objects(1).await, folds);
+    });
+}
+
+/// There is no timer: the next write sees that the first one has waited long enough.
+/// Without the setting only the number and the bytes count.
+#[test]
+fn a_write_starts_the_fold_of_an_older_one() {
+    run(async {
+        let with = Node::start_with_span(CELL, 500).await;
+        let without = Node::start(CELL).await;
+        for node in [&with, &without] {
+            let first = node.write(1..=1);
+            node.tiered(1..=first).await;
+            node.credit(first);
+            maybe_queue_compaction(&node.handle(), first);
+        }
+        asyncrt::sleep(Duration::from_millis(1_000)).await;
+        for node in [&with, &without] {
+            assert_eq!(node.objects(1).await, []);
+            let second = node.write(2..=2);
+            node.tiered(second..=second).await;
+            node.credit(second);
+            maybe_queue_compaction(&node.handle(), second);
+        }
+        for _ in 0..200 {
+            if !with.objects(1).await.is_empty() {
+                break;
+            }
+            asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+        // The second one is young, so it waits for its own turn and is no upload yet.
+        asyncrt::sleep(Duration::from_millis(200)).await;
+        assert_eq!(with.objects(1).await.len(), 1);
+        let covered = with.objects(1).await[0].1;
+        let last = with.handle().durable_txid.load(Ordering::SeqCst);
+        assert!(covered < last, "{covered} {last}");
+        assert_eq!(without.objects(1).await, []);
     });
 }
 

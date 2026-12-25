@@ -284,6 +284,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_LTX_TRUNCATE_PAGES",
         "CELLD_LTX_RETENTION_SECS",
         "CELLD_LTX_PAGED_MEMORY_MB",
+        "CELLD_LTX_POINT_SECS",
         "CELLD_PENDING_IO_HOLD_S",
         "CELLD_REQUEST_BODY_BUDGET_MB",
         "CELLD_LOG_EARLY_FLUSH_MAX_KB",

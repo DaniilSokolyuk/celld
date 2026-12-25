@@ -747,6 +747,38 @@ activation has a write and, if paged, after its local file is complete.
 With `CELLD_LTX_COMPACTION=0`, a cell on a fleet node waits for a handoff
 snapshot. One pass deletes at most 64 epochs of a cell.
 
+#### What points cost
+
+Three settings decide which points a cell on a pair has, and for how long:
+
+| Setting | What it does |
+|---|---|
+| `CELLD_LTX_COMPACTION_MIN_TXIDS` | So many transactions become one object. The end of the object is a point, and the ones inside it are not any more |
+| `CELLD_LTX_POINT_SECS` | An object ends earlier, when its transactions are so many seconds apart. What waits becomes an object also before a cell leaves its node |
+| `CELLD_LTX_RETENTION_SECS` | How long the objects of older epochs stay, and their points with them |
+
+The first two work side by side, and the one that is reached first ends the object.
+Transactions that are not in such an object yet are each a point, in their bundle. Those
+are lost when the cell leaves its node without `CELLD_LTX_POINT_SECS`: then only the end is
+left.
+
+These are the uploads of one cell, counted and not measured. The bundles of the node come on
+top, and they are the same in each case:
+
+| Writes | `MIN_TXIDS=256`, `POINT_SECS=60` | `MIN_TXIDS=16`, `POINT_SECS=0` |
+|---|---|---|
+| One each second | 60 in an hour, a point each minute | 225 in an hour, a point each 16 seconds |
+| In a month | 43,800, 0.22 USD | 164,250, 0.82 USD |
+| Objects after a day | 1,440 | 5,400 |
+| Two in a day | 2 in a day at most: each write is an object of its own, and stays a point | 1 in eight days while the cell stays open. A cell that leaves keeps only its last state as a point |
+| In a month | 61, less than 0.001 USD | 4, less than 0.001 USD |
+
+A cell that leaves its node uploads a snapshot in both cases. The price is 0.005 USD for
+1000 uploads; see [the prices of S3](https://aws.amazon.com/s3/pricing/) for your region.
+
+The objects also count when another node opens the cell, because it reads all of them since
+the last snapshot.
+
 `celld cell restore` puts the database of one cell back to an earlier
 transaction. A point is an epoch and a transaction, as they stand in the names
 of the objects under `cells/SCOPE/ltx/`: `e2/0000/…-0000000000000007.ltx` ends
@@ -868,6 +900,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_LTX_BACKGROUND_SYNC_MS` | How long a write that no answer waits for, for example from `waitUntil()` or a timer, may be on the disk of its node alone (default: 1000). It then goes to the other nodes or to the bucket by itself, together with all that the object wrote meanwhile. An object without other nodes that writes all the time costs one upload for each such time |
 | `CELLD_LTX_COMPACTION` | `1` (default) creates additive L1 objects, so a takeover reads tens of objects instead of thousands. Set `0` on every node of a mixed fleet until all nodes read v0.5.2 block objects |
 | `CELLD_LTX_COMPACTION_MIN_TXIDS` | The TXID distance that queues an L1 compaction (default: 256) |
+| `CELLD_LTX_POINT_SECS` | `0` (default): off. The most seconds of transactions that one L1 object joins, at least 10. A cell can go back to the end of an object and not into it, so with `60` the [points of its history](#list-durable-objects) are about a minute apart while it is written to. A write that finds an older one waiting starts the merge, so a cell without writes costs nothing. See [how the settings work together](#what-points-cost) |
 | `CELLD_LTX_COMPACTION_MIN_MB` | The L0 MiB that queue an L1 compaction (default: 32, at most 64) |
 | `CELLD_LTX_COMPACTIONS` | Concurrent L1 compactions per node (default: 2) |
 | `CELLD_LTX_PAGED` | `1` (default): a takeover of a chain of at least `CELLD_LTX_PAGED_MIN_MB` reads pages from the bucket on first use instead of a full download. Until the background fill completes, a page fault blocks the cell's isolate, so a large query can take minutes. Set `0` to download every chain. |

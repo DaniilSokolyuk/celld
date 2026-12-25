@@ -641,6 +641,8 @@ pub struct CompactionConfig {
     /// distance, so large rows do not accumulate a long uncompacted tail.
     pub min_bytes: u64,
     pub concurrency: usize,
+    /// The most time between the transactions of one fold. None joins them all.
+    pub span_ms: Option<u64>,
 }
 
 /// The node settings that [`LtxRepl`] fixes at construction from the
@@ -767,6 +769,11 @@ struct CellCompaction {
     base_txid: u64,
     min_txids: u64,
     min_bytes: u64,
+    /// See [`CompactionConfig::span_ms`].
+    span_ms: Option<u64>,
+    /// Since when a transaction waits for its fold, or 0. The next write of the cell looks
+    /// at it, so there is no timer, and a cell without writes costs nothing.
+    waiting_since_ms: AtomicU64,
     /// L0 bytes uploaded since the last fold, the size trigger's measure.
     pending_bytes: AtomicU64,
     compacted_txid: AtomicU64,
@@ -1839,6 +1846,7 @@ pub struct LtxRepl {
     restore_slots: Arc<Semaphore>,
     compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
     compaction_min_txids: u64,
+    compaction_span_ms: Option<u64>,
     compaction_min_bytes: u64,
     /// Restore a taken-over cell by paging its pages in on demand (a fault-in
     /// SQLite VFS) instead of downloading the whole chain, and continue its
@@ -2034,6 +2042,7 @@ impl LtxRepl {
             None,
             Some(CompactionConfig {
                 min_txids,
+                span_ms: None,
                 min_bytes: COMPACTION_MAX_INPUT_BYTES / 2,
                 concurrency,
             }),
@@ -2214,6 +2223,7 @@ impl LtxRepl {
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
             compaction_queue,
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
+            compaction_span_ms: compaction.and_then(|config| config.span_ms),
             compaction_min_bytes: compaction.map_or(u64::MAX, |config| config.min_bytes),
             paged_restore: AtomicBool::new(config.paged_restore),
             paged_min_bytes: AtomicU64::new(config.paged_min_bytes),
@@ -3667,6 +3677,8 @@ impl LtxRepl {
                     queue: queue.clone(),
                     base_txid: continuation.map_or(1, |(txid, _, _)| txid.0),
                     min_txids: self.compaction_min_txids,
+                    span_ms: self.compaction_span_ms,
+                    waiting_since_ms: AtomicU64::new(0),
                     min_bytes: self.compaction_min_bytes,
                     pending_bytes: AtomicU64::new(0),
                     compacted_txid: AtomicU64::new(0),
@@ -5094,6 +5106,29 @@ impl LtxRepl {
         }
     }
 
+    /// The snapshot of a cell that leaves joins everything. What waits for its fold is
+    /// folded before that, so that its points stay. A cell has little of it: the time of
+    /// one fold, and what an outage of the bucket has left.
+    async fn fold_before_leaving(&self, handle: &CellHandle) {
+        const LONGEST_MS: u64 = 2_000;
+        let Some(compaction) = &handle.compaction else {
+            return;
+        };
+        if compaction.span_ms.is_none() {
+            return;
+        }
+        let until = asyncrt::mono_ms().saturating_add(LONGEST_MS);
+        while asyncrt::mono_ms() < until
+            && waiting_txids(compaction, handle.durable_txid.load(Ordering::SeqCst)) > 0
+        {
+            let now = asyncrt::mono_ms();
+            let round = compact_cell(handle.clone(), now, "leaving", true, None).await;
+            if round != CompactionOutcome::Advanced {
+                return;
+            }
+        }
+    }
+
     /// Capture one full snapshot after the runtime closes.
     ///
     /// A retry reuses these bytes. Recreating the image for each failed PUT
@@ -5121,6 +5156,7 @@ impl LtxRepl {
         if handle.paged_vfs.is_some() {
             return Ok((None, None));
         }
+        self.fold_before_leaving(handle).await;
         let pause = HandoffCompactionPause::new(handle);
         let _compaction_run = match &handle.compaction {
             Some(compaction) => Some(compaction.run.lock().await),
@@ -5941,9 +5977,20 @@ fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
     let Some(compaction) = &handle.compaction else {
         return;
     };
-    let due_by_txids = waiting_txids(compaction, durable_txid) >= compaction.min_txids;
+    let waiting = waiting_txids(compaction, durable_txid);
+    let due_by_txids = waiting >= compaction.min_txids;
+    let due_by_time = compaction.span_ms.is_some_and(|span| {
+        let now = asyncrt::mono_ms().max(1);
+        if waiting == 0 {
+            compaction.waiting_since_ms.store(0, Ordering::SeqCst);
+            return false;
+        }
+        let since = &compaction.waiting_since_ms;
+        let since = since.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
+        since.is_err_and(|since| now.saturating_sub(since) >= span)
+    });
     let due_by_bytes = compaction.pending_bytes.load(Ordering::SeqCst) >= compaction.min_bytes;
-    if due_by_txids || due_by_bytes {
+    if due_by_txids || due_by_bytes || due_by_time {
         enqueue_compaction(handle, "threshold");
     }
 }
@@ -6078,7 +6125,8 @@ async fn compact_cell(
         .with_local_path(&compaction.local_path)
         .with_limits(COMPACTION_MAX_FILES, COMPACTION_MAX_INPUT_BYTES)
         .with_base(TXID(compaction.base_txid))
-        .with_destination_tail(destination_tail);
+        .with_destination_tail(destination_tail)
+        .with_max_span(compaction.span_ms.map(|span| span as i64));
     let result = {
         let worker = compactor.compact_with_progress(1);
         tokio::pin!(worker);
@@ -6112,8 +6160,15 @@ async fn compact_cell(
     let outcome = match result {
         Some(Ok(CompactionResult {
             output: Some(output),
+            left_from_ms,
             ..
         })) => {
+            // What is left waits since it was written, and not since now.
+            let since = left_from_ms.map_or(0, |left| {
+                let age = asyncrt::wall_ms().saturating_sub(left).max(0) as u64;
+                asyncrt::mono_ms().saturating_sub(age).max(1)
+            });
+            compaction.waiting_since_ms.store(since, Ordering::SeqCst);
             let info = output.info;
             count_uploads(&handle, 1, info.size.max(0) as u64);
             compaction
@@ -6279,6 +6334,7 @@ fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
     }
 
     let min_txids = crate::env_vars::with_default("CELLD_LTX_COMPACTION_MIN_TXIDS", 256)?;
+    let span_secs: u64 = crate::env_vars::with_default("CELLD_LTX_POINT_SECS", 0)?;
     let min_mb: u64 = crate::env_vars::with_default("CELLD_LTX_COMPACTION_MIN_MB", 32)?;
     let concurrency = crate::env_vars::with_default("CELLD_LTX_COMPACTIONS", 2)?;
     anyhow::ensure!(
@@ -6287,12 +6343,17 @@ fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
         COMPACTION_MAX_INPUT_BYTES >> 20
     );
     anyhow::ensure!(
+        span_secs == 0 || span_secs >= 10,
+        "CELLD_LTX_POINT_SECS must be 0 (off) or at least 10"
+    );
+    anyhow::ensure!(
         min_txids >= 2,
         "CELLD_LTX_COMPACTION_MIN_TXIDS must be at least 2"
     );
     anyhow::ensure!(concurrency > 0, "CELLD_LTX_COMPACTIONS must be positive");
     Ok(Some(CompactionConfig {
         min_txids: min_txids as u64,
+        span_ms: (span_secs > 0).then(|| span_secs.saturating_mul(1_000)),
         min_bytes: min_mb << 20,
         concurrency,
     }))
