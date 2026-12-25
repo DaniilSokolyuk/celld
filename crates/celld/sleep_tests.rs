@@ -1039,8 +1039,11 @@ fn a_fold_that_another_one_made_needless_is_not_made() {
             node.folded().await;
             let folds = node.folds().await;
             node.write(value..=value);
+            // Or it has looked, and is gone again, before the test does.
+            let turn = node.ltx.fold_turn.clone().acquire_owned().await.unwrap();
             node.sleep().await;
             assert!(!node.ltx.chain_folds.lock().unwrap().is_empty(), "it looks");
+            drop(turn);
             node.folded().await;
             assert_eq!((folds, node.folds().await), (1, 1), "whole {whole}");
             assert!(node.wake().await);
