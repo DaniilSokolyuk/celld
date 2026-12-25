@@ -673,9 +673,16 @@ impl Slot {
         self.retiring.store(true, Ordering::Relaxed);
         if !self.condemned.swap(true, Ordering::Relaxed) {
             tracing::warn!(isolate = %self.heap_id, slot = self.id, reason, "isolate condemned");
+            NEWLY_CONDEMNED.store(true, Ordering::Relaxed);
         }
         reclaim.notify_one();
         true
+    }
+
+    fn left(&self) {
+        if self.condemned.load(Ordering::Relaxed) {
+            LEFT_CONDEMNED.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The node-wide identity of this slot's currently installed V8 heap.
@@ -701,9 +708,19 @@ impl Affiliation {
     }
 }
 
+/// An isolate was condemned, and the Actor has not moved its cells yet.
+pub(crate) static NEWLY_CONDEMNED: AtomicBool = AtomicBool::new(false);
+static LEFT_CONDEMNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether an event or a cell has left a condemned isolate since the last question.
+pub fn left_a_condemned_isolate() -> bool {
+    LEFT_CONDEMNED.swap(false, Ordering::Relaxed)
+}
+
 impl Drop for Affiliation {
     fn drop(&mut self) {
         self.0.requests.fetch_sub(1, Ordering::Relaxed);
+        self.0.left();
         // Exactly one admission waiter per freed slot: `notify_one` hands
         // the capacity to a single parked request, where waking them all
         // would stampede `admit` on every release.
@@ -770,6 +787,7 @@ impl Drop for Residency {
             self.slot.adopted_cells.fetch_sub(1, Ordering::Relaxed);
         }
         self.slot.cells.fetch_sub(1, Ordering::Relaxed);
+        self.slot.left();
     }
 }
 
@@ -1334,6 +1352,44 @@ mod reap_tests {
                 assert!(!slot.observe().heap_crowded, "placement goes on as before");
             }
         });
+    }
+
+    /// V8 gets a GiB of room for one allocation, and has to give it back.
+    #[test]
+    fn an_isolate_in_its_reserve_keeps_no_more_room() {
+        let runtime = crate::asyncrt::unit_test_runtime();
+        crate::runtime::init_engine();
+        runtime.block_on(async {
+            for held in [
+                "new Array(20e6).fill(0)",
+                "Array.from({ length: 3.5e6 }, (_, n) => ({ n }))",
+                "JSON.parse('[' + '[1,2],'.repeat(2e6) + '1]')",
+            ] {
+                let worker =
+                    worker_that_holds(held).unwrap_or_else(|error| panic!("{held}: {error}"));
+                let slot = Slot::loaded_worker(worker);
+                slot.turn(|_| ()).await;
+                let (limit, now) = slot.turn(|worker| worker.heap_limits()).await;
+                assert!(now > limit, "{held} fits below the limit: {now}");
+                assert!(now < 3 * limit, "{held}: {now} of {limit}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_worker_that_fills_the_heap_at_its_start_does_not_load() {
+        crate::runtime::init_engine();
+        for held in [
+            "(() => { for (const kept = []; ;) kept.push({ n: kept.length }); })()",
+            "new Array(60e6).fill(1.5)",
+        ] {
+            let error = worker_that_holds(held).err().expect("it does not load");
+            assert_eq!(
+                error.to_string(),
+                "Script startup exceeded memory limits.",
+                "{held}"
+            );
+        }
     }
 
     #[test]

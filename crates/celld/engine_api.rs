@@ -263,30 +263,78 @@ impl std::fmt::Display for CutByStop {
 
 impl std::error::Error for CutByStop {}
 
+/// The event ran in an isolate whose heap was full. The words are those of Cloudflare: of
+/// workerd for a Worker, and of the errors of D1 for an object and a database.
 #[doc(hidden)]
-pub fn cut_by_stop(error: &anyhow::Error) -> bool {
+#[derive(Debug)]
+pub struct HeapFull(pub String);
+
+impl std::fmt::Display for HeapFull {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HeapFull {}
+
+pub(crate) const WORKER_HEAP_FULL: &str = "Worker has exceeded memory limit.";
+
+impl HeapFull {
+    /// The error of an event of the object `scope`, or of a Worker.
+    pub(crate) fn of(scope: Option<&str>) -> anyhow::Error {
+        let whose = match scope.map(|scope| scope.split(':').next()) {
+            None => return Self(WORKER_HEAP_FULL.into()).into(),
+            Some(Some(crate::deploy::D1_CLASS)) => "D1 DB",
+            Some(_) => "Durable Object",
+        };
+        Self(format!(
+            "{whose}'s isolate exceeded its memory limit and was reset."
+        ))
+        .into()
+    }
+}
+
+fn is_or_failed_with<T: std::error::Error + 'static>(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause.is::<CutByStop>()
+        cause.is::<T>()
             || (cause.downcast_ref::<FailedInTurn>())
-                .is_some_and(|failed| cut_by_stop(&failed.source))
+                .is_some_and(|failed| is_or_failed_with::<T>(&failed.source))
     })
 }
 
+#[doc(hidden)]
+pub fn cut_by_stop(error: &anyhow::Error) -> bool {
+    is_or_failed_with::<CutByStop>(error)
+}
+
+#[doc(hidden)]
+pub fn heap_full(error: &anyhow::Error) -> bool {
+    is_or_failed_with::<HeapFull>(error)
+}
+
 const CUT_BY_STOP_MARK: &str = "\0celld-cut-by-stop\0";
+const HEAP_FULL_MARK: &str = "\0celld-heap-full\0";
 
 /// The text of a failed call on its way into JavaScript.
 pub(crate) fn call_error(error: &anyhow::Error) -> String {
     let text = error.to_string();
-    match cut_by_stop(error) {
-        true => format!("{CUT_BY_STOP_MARK}{text}"),
-        // Nobody else sets the mark.
-        false => text.trim_start_matches(CUT_BY_STOP_MARK).to_string(),
+    match (cut_by_stop(error), heap_full(error)) {
+        (true, _) => format!("{CUT_BY_STOP_MARK}{text}"),
+        (_, true) => format!("{HEAP_FULL_MARK}{text}"),
+        // Nobody else sets a mark.
+        _ if text.starts_with("\0celld-") => text.trim_start_matches('\0').to_string(),
+        _ => text,
     }
 }
 
 /// The text of [`call_error`] without its mark, if it has one.
 pub(crate) fn text_of_a_cut(error: &str) -> Option<&str> {
     error.strip_prefix(CUT_BY_STOP_MARK)
+}
+
+/// As [`text_of_a_cut`], for [`HeapFull`].
+pub(crate) fn text_of_a_full_heap(error: &str) -> Option<&str> {
+    error.strip_prefix(HEAP_FULL_MARK)
 }
 
 /// Per-worker compatibility switches, derived from the manifest's

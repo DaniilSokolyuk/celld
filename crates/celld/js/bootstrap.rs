@@ -1018,16 +1018,22 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     // persists the id name before writing it here, so the take-in below reads
     // it back.
     const LEFT: &str = "the Durable Object left memory while this ran";
-    let source = format!("__celld.__cell.release({cell:?});");
-    run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
+    // No JavaScript runs in an isolate whose heap is full, and it goes with all it holds.
+    let runs = !heap_is_full(tc);
+    if runs {
+        let source = format!("__celld.__cell.release({cell:?});");
+        run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
+    }
     // The events of the instance end before its database closes.
     instances::end(tc, cell, None, None, LEFT);
     if !owned {
         // A facet of the root's own class lives in this isolate, and nothing
         // else releases it: its realm and connection would outlive the root.
         for facet in storage::embedded_facets(cell) {
-            let source = format!("__celld.__cell.release({facet:?});");
-            run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("release failed"))?;
+            if runs {
+                let source = format!("__celld.__cell.release({facet:?});");
+                run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("release failed"))?;
+            }
             instances::end(tc, &facet, None, None, LEFT);
             storage::close(&facet);
             crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
@@ -1087,6 +1093,9 @@ pub(super) fn begin_event_context<'s>(
 pub(super) fn end_event_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Result<Option<v8::Local<'s, v8::Promise>>> {
+    if heap_is_full(scope) {
+        return Ok(None);
+    }
     let function = event_hook(scope, |hooks| &hooks.end_event)?;
     let recv = v8::undefined(scope).into();
     let value = function

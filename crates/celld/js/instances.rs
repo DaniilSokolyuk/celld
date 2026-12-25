@@ -131,6 +131,26 @@ pub(super) fn end(
     }
 }
 
+/// End every event of an isolate whose heap is full, those of a Worker too.
+pub(super) fn end_all(scope: &mut v8::PinScope) {
+    let state = actor_runtime_state(scope);
+    let cells: Vec<String> = {
+        let instances = state.instances.lock().unwrap();
+        instances.of_scope.keys().cloned().collect()
+    };
+    for cell in cells {
+        crate::ws_registry::ws_drop_regular(&cell);
+    }
+    let contexts: Vec<_> = {
+        let contexts = state.io_contexts.lock().unwrap();
+        contexts.values().cloned().collect()
+    };
+    for context in contexts.iter().filter_map(std::sync::Weak::upgrade) {
+        context.end_instance(crate::engine_api::WORKER_HEAP_FULL, false);
+        super::finish_retired_input_gate_context(scope, &context);
+    }
+}
+
 /// Whether an op acts on what the next instance has as well: the storage, the alarm and
 /// the sockets. An op that only starts an operation is refused when a driver takes it.
 ///
