@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
-use celld::data_api::{self as data, export, import, Snapshot};
+use celld::data_api::{self as data, export, import, sql, Snapshot};
 use celld::js::RequestBody;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use subtle::ConstantTimeEq as _;
@@ -159,13 +159,16 @@ static CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// A call that works on the data of a cell, for [`idle`]. The node that is asked counts it
 /// until its answer has gone out, and the owner until the work has ended. A look at what is
-/// there is none.
-struct Call;
+/// there is none. A clone is the same call.
+#[derive(Clone)]
+struct Call(#[allow(dead_code)] Arc<Counted>);
+
+struct Counted;
 
 impl Call {
     fn begin() -> Self {
         CALLS.fetch_add(1, Ordering::Relaxed);
-        Self
+        Self(Arc::new(Counted))
     }
 
     fn all() -> usize {
@@ -173,7 +176,7 @@ impl Call {
     }
 }
 
-impl Drop for Call {
+impl Drop for Counted {
     fn drop(&mut self) {
         CALLS.fetch_sub(1, Ordering::Relaxed);
     }
@@ -227,11 +230,15 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, "malformed cell");
     }
-    if !["", "export", "import"].contains(&action) {
+    if !["", "export", "import", "sql"].contains(&action) {
         return refuse(StatusCode::NOT_FOUND, State::NotRun, "no such action");
     }
     let loads = action == "import" && method == hyper::Method::POST;
-    if method != hyper::Method::GET && !loads {
+    if action == "sql" && method != hyper::Method::POST {
+        let error = "SQL comes in the body of a POST";
+        return refuse(StatusCode::METHOD_NOT_ALLOWED, State::NotRun, error);
+    }
+    if method != hyper::Method::GET && !loads && action != "sql" {
         let error = "method not allowed";
         return refuse(StatusCode::METHOD_NOT_ALLOWED, State::NotRun, error);
     }
@@ -240,7 +247,7 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
         let error = "only a D1 database takes an import";
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, error);
     }
-    let call = (loads || action == "export").then(Call::begin);
+    let call = (loads || ["export", "sql"].contains(&action)).then(Call::begin);
     // A new database can begin with an import, so there its caller can ask for the cell.
     let creates = loads && matches!(import_options(&uri), Ok((_, true)));
     let exists = match creates {
@@ -393,6 +400,7 @@ impl Drop for Caller {
 
 /// Carry the request out where the cell is.
 async fn dispatch(app: &AppHandle, cell: &str, uri: &hyper::Uri, upload: &Upload) -> HttpReply {
+    let _asked = data::Asked::for_cell(cell);
     let mut routes = RemoteRouteRetry::new(app.operation_deadline_ms, 0);
     loop {
         let (node, addr, epoch, protocol) = match app.request(cell.to_owned()).await {
@@ -487,6 +495,7 @@ pub(crate) async fn from_peer(
         Ok(upload) => upload,
         Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
     };
+    let _asked = data::Asked::for_cell(cell);
     let routed = match capacity_handoff {
         true => app.capacity_request(cell.to_owned()).await,
         false => app.request(cell.to_owned()).await,
@@ -522,6 +531,11 @@ async fn carry_out(
                 run_import(app, (activity, Call::begin()), cell, id, stream).await
             }
         };
+    }
+    if let (true, Some(stream)) = (uri.path().ends_with("/sql"), upload.0) {
+        let call = Call::begin();
+        let reply = run_sql(app, (activity, call.clone()), cell, uri, stream).await;
+        return held_by_body(reply, call);
     }
     let failed = |status, error: String| refuse(status, State::Failed, error);
     let is_export = uri.path().ends_with("/export");
@@ -788,6 +802,140 @@ async fn run_import(
         }
     });
     let mut reply = Response::new(StreamBody::new(lines).boxed_unsync());
+    let kind = hyper::header::HeaderValue::from_static("application/x-ndjson");
+    reply.headers_mut().insert(CONTENT_TYPE, kind);
+    reply
+}
+
+/// The pieces of a body. One that stands still ends with an error.
+fn pieces(stream: u64) -> Result<tokio::sync::mpsc::Receiver<data::Piece>, String> {
+    let mut chunks = celld::js::take_body_stream(stream)?;
+    let (pieces, taken) = tokio::sync::mpsc::channel::<data::Piece>(PIECES);
+    tokio::spawn(async move {
+        let idle = import_idle();
+        loop {
+            let piece = tokio::time::timeout(idle, chunks.next()).await;
+            let piece = piece.unwrap_or_else(|_| {
+                Some(Err("nothing came for CELLD_DATA_IMPORT_IDLE_S".to_owned()))
+            });
+            let last = !matches!(piece, Some(Ok(_)));
+            if pieces.send(piece).await.is_err() || last {
+                return;
+            }
+        }
+    });
+    Ok(taken)
+}
+
+fn sql_options(query: &str) -> Result<sql::Options, String> {
+    let mut options = sql::Options::default();
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match (&*name, &*value) {
+            ("write", "0" | "1") => options.write = value == "1",
+            ("summary", "0" | "1") => options.summary = value == "1",
+            ("timeout_ms", value) => match value.parse() {
+                Ok(ms) if ms > 0 => options.timeout_ms = Some(ms),
+                _ => return Err(format!("invalid parameter: {name}={value}")),
+            },
+            _ => return Err(format!("invalid parameter: {name}={value}")),
+        }
+    }
+    Ok(options)
+}
+
+/// `POST /data/<cell>/sql`: a statement on each line of the body.
+async fn run_sql(
+    app: &AppHandle,
+    held: (celld::actor::ActivityGuard, Call),
+    cell: &str,
+    uri: &hyper::Uri,
+    stream: u64,
+) -> HttpReply {
+    let options = match sql_options(uri.query().unwrap_or_default()) {
+        Ok(options) => options,
+        Err(error) => return refuse(StatusCode::BAD_REQUEST, State::NotRun, error),
+    };
+    let class = cell.split(':').next().unwrap_or_default();
+    let reserved = celld::deploy::is_reserved_class(class) && class != "__D1Database";
+    if options.write && reserved {
+        let error = "the objects of celld itself can only be read";
+        return refuse(StatusCode::BAD_REQUEST, State::NotRun, error);
+    }
+    if let Some(closed) = import::closed_to_application(cell) {
+        return refuse(StatusCode::CONFLICT, State::NotRun, closed);
+    }
+    let Some(place) = data::place() else {
+        let error = "this node already answers as many requests for data as it can";
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error);
+    };
+    let not_run = |error: anyhow::Error| {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        refuse(status, State::NotRun, format!("{error:#}"))
+    };
+    let runtime = app.runtime.as_ref();
+    let epoch = runtime.and_then(|runtime| runtime.published_epoch(cell));
+    let Some((runtime, epoch)) = runtime.zip(epoch) else {
+        return not_run(anyhow::anyhow!("the cell has gone"));
+    };
+    let statements = match pieces(stream) {
+        Ok(statements) => statements,
+        Err(error) => return not_run(anyhow::anyhow!(error)),
+    };
+    let text = match options.write {
+        false => match Snapshot::take_for_sql(runtime, cell, epoch).await {
+            Ok(snapshot) => snapshot.sql(cell, options, statements, (held, place)),
+            Err(error) => return not_run(error),
+        },
+        true => {
+            let kept = match data::keep(runtime, cell, epoch, statements, options.timeout_ms).await
+            {
+                Ok(kept) => kept,
+                Err(error) => return not_run(error),
+            };
+            let (runtime, scope) = (runtime.clone(), cell.to_owned());
+            // A caller that goes away does not end it half way through its proof.
+            let written = tokio::spawn(async move {
+                let _held = (held, place);
+                data::write_sql(&runtime, &scope, epoch, options, kept).await
+            });
+            let (file, line) = match written.await {
+                Ok(Ok(data::Written::Done(total, file))) => {
+                    let line = serde_json::json!({
+                        "done": true, "rows": total.rows, "statements": total.statements,
+                    });
+                    (Some(file), line)
+                }
+                Ok(Ok(data::Written::Failed(error))) => (None, error.line("failed")),
+                Ok(Ok(data::Written::Unknown(error)) | Err(error)) => {
+                    let error = format!("{error:#}");
+                    (
+                        None,
+                        serde_json::json!({"error": error, "state": "unknown"}),
+                    )
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    (
+                        None,
+                        serde_json::json!({"error": error, "state": "unknown"}),
+                    )
+                }
+            };
+            return ndjson(match file {
+                Some(file) => data::file_and_line(file, line),
+                None => {
+                    let line = Bytes::from(format!("{line}\n"));
+                    futures_util::stream::once(async move { line }).boxed()
+                }
+            });
+        }
+    };
+    ndjson(text)
+}
+
+fn ndjson(text: data::Text) -> HttpReply {
+    let text = text.map(|chunk| Ok(Frame::data(chunk)));
+    let mut reply = Response::new(StreamBody::new(text).boxed_unsync());
     let kind = hyper::header::HeaderValue::from_static("application/x-ndjson");
     reply.headers_mut().insert(CONTENT_TYPE, kind);
     reply

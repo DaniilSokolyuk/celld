@@ -17,6 +17,8 @@ mod import;
 #[allow(dead_code)]
 #[path = "support/s3_of_database.rs"]
 mod s3;
+#[path = "data_api/sql.rs"]
+mod sql;
 
 #[path = "data_api/idle.rs"]
 mod idle;
@@ -64,6 +66,7 @@ export default {
 };
 export class Room {
   constructor(state) {
+    this.state = state;
     this.id = state.id.toString();
     this.storage = state.storage;
     this.sql = state.storage.sql;
@@ -80,6 +83,44 @@ export class Room {
       this.sql.exec(`INSERT INTO big (body)
         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
         SELECT hex(randomblob(500)) FROM n`, Number(url.searchParams.get("rows")));
+    }
+    if (url.pathname === "/keep") {
+      const twice = { a: 1 };
+      const me = { me: null, name: "me" };
+      me.me = me;
+      const values = {
+        text: "Zoë 日本", half: "\ud800", list: [1, , 1.5, -0, NaN, Infinity], big: -(2n ** 70n),
+        date: new Date(5), map: new Map([["a", new Set([1, "x"])]]), nothing: undefined,
+        pattern: /a+/gi, bytes: new Uint8Array([0, 255]), words: new Uint16Array([1, 2]),
+        failed: new TypeError("no"), twice: [twice, twice], me, dollar: { $: 1 }, 7: "seven",
+      };
+      for (const [key, value] of Object.entries(values)) this.storage.kv.put(key, value);
+    }
+    if (url.pathname === "/kept") {
+      const show = (value, seen = []) => {
+        if (typeof value === "bigint") return `${value}n`;
+        if (Object.is(value, -0)) return "-0";
+        if (typeof value === "string") return JSON.stringify(value);
+        if (typeof value !== "object" || value === null) return String(value) + typeof value;
+        if (seen.includes(value)) return `again ${seen.indexOf(value)}`;
+        seen.push(value);
+        const kind = value.constructor.name;
+        if (value instanceof Date) return `${kind} ${value.getTime()}`;
+        if (value instanceof RegExp) return String(value);
+        if (value instanceof Error) return `${kind} ${value.name} ${value.message}`;
+        const inner = value instanceof Map || value instanceof Set ? [...value] : Object.entries(value);
+        return `${kind}(${inner.map((x) => (Array.isArray(x) ? x.map((y) => show(y, seen)) : show(x, seen))).join()})`;
+      };
+      const kept = [...this.storage.kv.list()].map(([key, value]) => `${key}=${show(value)}`);
+      return Response.json(kept);
+    }
+    if (url.pathname === "/block") {
+      const count = () => this.sql.exec("SELECT count(*) AS n FROM built").one().n;
+      return this.state.blockConcurrencyWhile(async () => {
+        const before = count();
+        await new Promise((done) => setTimeout(done, Number(url.searchParams.get("ms"))));
+        return new Response(`${before} ${count()}`);
+      });
     }
     if (url.pathname === "/later") await this.storage.setAlarm(Date.now() + 5000);
     if (url.pathname === "/heard") this.heard(url.searchParams.get("of"));
@@ -679,7 +720,21 @@ async fn a_node_without_its_application_serves_data_only() {
         (503, r#"{"ok":false,"reason":"data_only"}"#.to_owned())
     );
     let path = format!("/data/{scope}");
-    assert_eq!(fleet.get(&node, &path, Some("first")).await.0, 200);
+    let begun = tokio::time::Instant::now();
+    loop {
+        let (status, answer) = fleet.get(&node, &path, Some("first")).await;
+        if status == 200 {
+            break;
+        }
+        // A node that has just started may not have its lease yet, and says so.
+        assert_eq!(
+            (status, &answer["state"]),
+            (503, &"not_run".into()),
+            "{answer}"
+        );
+        assert!(begun.elapsed().as_secs() < 5, "{answer}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let queues = fleet.s3.keys("cells/__Queue:");
     let queue = queues[0].split('/').nth(1).unwrap();
     let path = format!("/data/{queue}");

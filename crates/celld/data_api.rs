@@ -9,23 +9,58 @@
 // The reads run on threads of their own, outside the execution domain.
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::BTreeMap;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::hooks::{AuthContext, Authorization};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tokio::sync::mpsc;
 
 use crate::runtime::RuntimeManager;
 
 pub mod export;
 pub mod import;
+pub mod sql;
 pub mod statements;
+pub mod v8value;
+
+/// The cells that a control plane asks for now, each with the number of its requests.
+static ASKED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// A request of a control plane for a cell. While it lives, the cell opens also when the
+/// application has no class for it any more.
+pub struct Asked(String);
+
+impl Asked {
+    pub fn for_cell(cell: &str) -> Self {
+        *ASKED.lock().unwrap().entry(cell.to_owned()).or_default() += 1;
+        Self(cell.to_owned())
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        let mut asked = ASKED.lock().unwrap();
+        if let Some(requests) = asked.get_mut(&self.0) {
+            *requests -= 1;
+            if *requests == 0 {
+                asked.remove(&self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn is_asked(cell: &str) -> bool {
+    ASKED.lock().unwrap().contains_key(cell)
+}
 
 pub mod items;
 pub mod r2;
@@ -41,6 +76,26 @@ impl Snapshot {
     /// proven, as before an answer of the application. The caller holds the activity of
     /// the cell for as long as the snapshot lives, so the cell stays.
     pub async fn take(runtime: &RuntimeManager, cell: &str, epoch: u64) -> anyhow::Result<Self> {
+        let prepare = crate::storage::register_vec0_extension;
+        Self::take_prepared(runtime, cell, epoch, prepare).await
+    }
+
+    /// [`Self::take`] for the SQL of a caller, which gets what that of an application has.
+    pub async fn take_for_sql(
+        runtime: &RuntimeManager,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<Self> {
+        let prepare = |connection: &Connection| crate::storage::guard_engine(connection, true);
+        Self::take_prepared(runtime, cell, epoch, prepare).await
+    }
+
+    async fn take_prepared(
+        runtime: &RuntimeManager,
+        cell: &str,
+        epoch: u64,
+        prepare: impl FnOnce(&Connection) -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<Self> {
         let path = runtime.db_path(cell, epoch);
         let vfs = match runtime.replication() {
             Some(replication) => replication.ltx().activation_vfs(cell, epoch)?,
@@ -49,7 +104,7 @@ impl Snapshot {
         let snapshot = crate::asyncrt::blocking(move || {
             let connection = connect(&path, vfs.as_deref())?;
             let limit = Limit::start(&path)?;
-            crate::storage::register_vec0_extension(&connection)?;
+            prepare(&connection)?;
             // The first read takes the snapshot, and BEGIN alone does not.
             connection.execute_batch("PRAGMA query_only = ON; BEGIN")?;
             connection.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
@@ -129,21 +184,35 @@ pub async fn import(
         Err(error) => return Ok(Import::Failed(error)),
     };
     closed.running.committed.store(true, Ordering::SeqCst);
+    let over = || closed.running.is_over() || began.elapsed() >= longest;
+    let proof = prove(runtime, cell, epoch, over).await;
+    Ok(match proof {
+        Ok(_) => Import::Done(loaded),
+        Err(error) => Import::Unknown(error),
+    })
+}
+
+/// Prove a transaction that is committed. The bucket can be slow at the end of a large
+/// upload, so this asks again until it is `over`.
+async fn prove(
+    runtime: &RuntimeManager,
+    cell: &str,
+    epoch: u64,
+    over: impl Fn() -> bool,
+) -> anyhow::Result<()> {
     let begun = crate::asyncrt::mono_ms();
     if let Some(replication) = runtime.replication() {
         // If this fails, the proof packs it again and says why it cannot.
         if let Err(error) = replication.ltx().pack(cell, epoch).await {
-            tracing::warn!(%error, "an import could not be packed before its proof");
+            tracing::warn!(%error, "a transaction could not be packed before its proof");
         }
     }
     let packed = crate::asyncrt::mono_ms();
-    // The bucket can be slow at the end of a large upload. The database stays closed as
-    // long as an import may take, and the caller hears "unknown" only after that.
     let proof = loop {
         // Position 0 stands for all that is committed by now.
         let proof = runtime.await_durable(cell, epoch, 0).await;
         let gone = runtime.published_epoch(cell) != Some(epoch);
-        if proof.is_ok() || gone || closed.running.is_over() || began.elapsed() >= longest {
+        if proof.is_ok() || gone || over() {
             break proof;
         }
         crate::asyncrt::sleep(Duration::from_secs(1)).await;
@@ -153,12 +222,159 @@ pub async fn import(
         pack_ms = packed - begun,
         proof_ms = crate::asyncrt::mono_ms() - packed,
         proven = proof.is_ok(),
-        "the proof of an import has ended"
+        "the proof of a transaction from outside has ended"
     );
+    proof.map(|_| ())
+}
+
+/// What became of SQL that writes.
+pub enum Written {
+    /// It is there and proven. The file has the lines of its answer.
+    Done(sql::Total, std::fs::File),
+    /// Nothing of it is there.
+    Failed(sql::Error),
+    /// It is in the database, and nobody has proven that it stays.
+    Unknown(anyhow::Error),
+}
+
+/// How long the events of an object wait for SQL that writes, if its caller says nothing.
+/// `blockConcurrencyWhile` may take as long at Cloudflare.
+const WRITE_MS: u64 = 30_000;
+
+/// Run statements that write, between two events of the object. The caller holds the
+/// activity of the cell until this returns.
+///
+/// The statements come from a file and the answer goes to one, so that no slow caller
+/// keeps the object waiting. Its events wait until the transaction is proven, because an
+/// answer of the application could show its rows.
+pub async fn write_sql(
+    runtime: &RuntimeManager,
+    cell: &str,
+    epoch: u64,
+    options: sql::Options,
+    statements: std::fs::File,
+) -> anyhow::Result<Written> {
+    let path = runtime.db_path(cell, epoch);
+    let vfs = match runtime.replication() {
+        Some(replication) => replication.ltx().activation_vfs(cell, epoch)?,
+        None => None,
+    };
+    let longest = Duration::from_millis(options.timeout_ms.unwrap_or(WRITE_MS));
+    let limits = import::Limits::start(&path, Arc::default())?.within(longest);
+    let limits = Arc::new(limits);
+    let begun = Instant::now();
+    let directory = path.parent().context("a database has a directory")?;
+    let answer = tempfile::tempfile_in(directory)?;
+    let (gate, db) = loop {
+        let free = async {
+            let gate = crate::js::hold_cell_gate(cell).await;
+            runtime.turns_over(cell, epoch).await;
+            gate
+        };
+        let left = longest.saturating_sub(begun.elapsed());
+        let Ok(gate) = crate::asyncrt::timeout(left, free).await else {
+            let error = "the object was at work for longer than timeout_ms allows";
+            return Ok(Written::Failed(sql::Error::Request(error.into())));
+        };
+        let (path, vfs) = (path.clone(), vfs.clone());
+        let opened = crate::asyncrt::blocking(move || {
+            let db = connect(&path, vfs.as_deref())?;
+            db.busy_timeout(Duration::ZERO)?;
+            crate::storage::guard_engine(&db, true)?;
+            db.pragma_update(None, "foreign_keys", true)?;
+            match db.execute_batch("BEGIN IMMEDIATE") {
+                Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                    Ok(None)
+                }
+                begun => anyhow::Ok(begun.map(|()| Some(db))?),
+            }
+        });
+        if let Some(db) = opened.await.context("the write was given up")?? {
+            break (gate, db);
+        }
+        // A transaction of the application goes over several of its events, or a
+        // checkpoint runs. The first needs the gate open to come to its end.
+        drop(gate);
+        if let Some(why) = limits.over() {
+            return Ok(Written::Failed(sql::Error::Request(format!(
+                "the object was in a transaction of its own: {why}"
+            ))));
+        }
+        crate::asyncrt::sleep(Duration::from_millis(20)).await;
+    };
+    let (asked, scope) = (limits.clone(), cell.to_owned());
+    let ran = crate::asyncrt::blocking(move || {
+        let mut db = db;
+        // A transaction that is still open ends with its connection.
+        run_write(&mut db, &scope, options, statements, answer, &asked)
+    });
+    let (total, answer) = match ran.await.context("the write was given up")? {
+        Ok(ran) => ran,
+        Err(error) => {
+            let why = limits.over().map(sql::Error::Request);
+            return Ok(Written::Failed(why.unwrap_or(error)));
+        }
+    };
+    let proof = prove(runtime, cell, epoch, || limits.over().is_some()).await;
+    drop(gate);
     Ok(match proof {
-        Ok(_) => Import::Done(loaded),
-        Err(error) => Import::Unknown(error),
+        Ok(()) => Written::Done(total, answer),
+        Err(error) => Written::Unknown(error),
     })
+}
+
+fn run_write(
+    db: &mut Connection,
+    scope: &str,
+    options: sql::Options,
+    mut statements: std::fs::File,
+    answer: std::fs::File,
+    limits: &Arc<import::Limits>,
+) -> Result<(sql::Total, std::fs::File), sql::Error> {
+    let file = |error: std::io::Error| sql::Error::Request(error.to_string());
+    let asked = limits.clone();
+    db.progress_handler(10_000, Some(move || asked.over().is_some()))
+        .map_err(sql::Error::Database)?;
+    let guard = crate::storage::guard_sql(db);
+    guard.map_err(|error| sql::Error::Request(format!("{error:#}")))?;
+    statements.rewind().map_err(file)?;
+    let pieces = std::iter::from_fn(move || {
+        let mut piece = vec![0; CHUNK_BYTES];
+        match statements.read(&mut piece) {
+            Ok(0) => None,
+            Ok(bytes) => {
+                piece.truncate(bytes);
+                Some(Ok(piece))
+            }
+            Err(error) => Some(Err(error.to_string())),
+        }
+    });
+    let mut answer = File(std::io::BufWriter::new(answer));
+    let mut lines = sql::Lines::new(pieces);
+    let total = sql::run(db, scope, &mut lines, options.summary, &mut answer)?;
+    let mut answer = answer
+        .0
+        .into_inner()
+        .map_err(|error| file(error.into_error()))?;
+    answer.rewind().map_err(file)?;
+    if let Some(why) = limits.over() {
+        return Err(sql::Error::Request(why));
+    }
+    // COMMIT is of celld.
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .map_err(sql::Error::Database)?;
+    db.execute_batch("COMMIT").map_err(sql::Error::Database)?;
+    Ok((total, answer))
+}
+
+/// An answer that is kept until its transaction is proven.
+struct File(std::io::BufWriter<std::fs::File>);
+
+impl export::Sink for File {
+    fn push(&mut self, text: &str) -> Result<(), export::Error> {
+        let written = self.0.write_all(text.as_bytes());
+        written.map_err(|error| export::Error::Refused(format!("keep the answer: {error}")))
+    }
 }
 
 /// How many exports a node runs at once. Each has a thread, a snapshot that keeps its
@@ -228,6 +444,139 @@ impl Snapshot {
     }
 }
 
+impl Snapshot {
+    /// Run statements that only read, and answer with their rows as they are taken. The
+    /// last line says whether the answer is complete.
+    pub fn sql(
+        mut self,
+        cell: &str,
+        options: sql::Options,
+        mut statements: mpsc::Receiver<Piece>,
+        held: impl Send + 'static,
+    ) -> Text {
+        self.limit.allow(options.timeout_ms);
+        let scope = cell.to_owned();
+        let limit = self.limit.clone();
+        let (chunks, mut taken) = mpsc::channel(CHUNKS);
+        let ran = crate::asyncrt::blocking(move || {
+            // As in an export.
+            let _held = held;
+            let mut snapshot = self;
+            let mut chunks = Chunks {
+                text: String::new(),
+                to: chunks,
+                limit: snapshot.limit.clone(),
+            };
+            let (to, limit) = (chunks.to.clone(), chunks.limit.clone());
+            let over = move || match to.is_closed() {
+                true => Some("nobody reads the answer".to_owned()),
+                false => limit.reached(),
+            };
+            let waits = over.clone();
+            let over = move || over().is_some();
+            let guard = crate::storage::guard_reads(&mut snapshot.connection);
+            guard.map_err(|error| sql::Error::Request(format!("{error:#}")))?;
+            let handler = snapshot.connection.progress_handler(10_000, Some(over));
+            handler.map_err(sql::Error::Database)?;
+            let db = &snapshot.connection;
+            let pieces = std::iter::from_fn(move || next_piece(&mut statements, &waits));
+            let mut lines = sql::Lines::new(pieces);
+            let total = sql::run(db, &scope, &mut lines, options.summary, &mut chunks)?;
+            chunks.send()?;
+            Ok::<_, sql::Error>(total)
+        });
+        let end = async move {
+            let line = match ran.await {
+                Ok(Ok(total)) => serde_json::json!({
+                    "done": true, "rows": total.rows, "statements": total.statements,
+                }),
+                Ok(Err(error)) => {
+                    let mut line = error.line("failed");
+                    // SQLite says no more than that it was interrupted.
+                    if let Some(reached) = limit.reached() {
+                        line["error"] = reached.into();
+                    }
+                    line
+                }
+                Err(_) => sql::Error::Closed.line("failed"),
+            };
+            Bytes::from(format!("{line}\n"))
+        };
+        let chunks = futures_util::stream::poll_fn(move |context| taken.poll_recv(context));
+        chunks.chain(futures_util::stream::once(end)).boxed()
+    }
+}
+
+/// Wait for a piece of a request, and not longer than the request may take: a caller can
+/// send a byte now and then for ever.
+fn next_piece(pieces: &mut mpsc::Receiver<Piece>, over: &impl Fn() -> Option<String>) -> Piece {
+    loop {
+        if let Some(why) = over() {
+            return Some(Err(why));
+        }
+        match pieces.try_recv() {
+            Ok(piece) => return piece,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                return Some(Err("the request did not arrive to its end".to_owned()));
+            }
+            Err(mpsc::error::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
+/// Keep a request on the disk until it is here as a whole. It has the time of a read for
+/// that, or what the caller allows.
+pub async fn keep(
+    runtime: &RuntimeManager,
+    cell: &str,
+    epoch: u64,
+    mut pieces: mpsc::Receiver<Piece>,
+    timeout_ms: Option<u64>,
+) -> anyhow::Result<std::fs::File> {
+    let path = runtime.db_path(cell, epoch);
+    let mut limit = Limit::start(&path)?;
+    limit.allow(timeout_ms);
+    let directory = path.parent().context("a database has a directory")?;
+    let directory = directory.to_owned();
+    let kept = crate::asyncrt::blocking(move || {
+        let mut file = tempfile::tempfile_in(&directory)?;
+        loop {
+            // It has no snapshot, so the size of the WAL does not matter.
+            let Some(piece) = next_piece(&mut pieces, &|| limit.late()) else {
+                return anyhow::Ok(file);
+            };
+            let piece = piece.map_err(|error| anyhow::anyhow!(error))?;
+            let disk = crate::node_log::scratch::space(&directory)?;
+            anyhow::ensure!(
+                disk.free > crate::node_log::scratch::FREE_BYTES + piece.len() as u64,
+                "the disk of the node has no room for this request"
+            );
+            file.write_all(&piece)?;
+        }
+    });
+    kept.await.context("the request was given up")?
+}
+
+/// The lines of a file, and then the last one.
+pub fn file_and_line(file: std::fs::File, last: serde_json::Value) -> Text {
+    let pieces = futures_util::stream::unfold(Some(file), |file| async move {
+        let mut file = file?;
+        let read = crate::asyncrt::blocking(move || {
+            let mut piece = vec![0; CHUNK_BYTES];
+            let bytes = file.read(&mut piece).ok()?;
+            piece.truncate(bytes);
+            Some((file, piece))
+        });
+        // The transaction is done all the same, and the last line says so.
+        let (file, piece) = read.await.ok().flatten()?;
+        (!piece.is_empty()).then(|| (Bytes::from(piece), Some(file)))
+    });
+    let last = Bytes::from(format!("{last}\n"));
+    pieces
+        .chain(futures_util::stream::once(async move { last }))
+        .boxed()
+}
+
 /// How many pieces of an answer wait for its reader.
 const CHUNKS: usize = 4;
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -295,13 +644,24 @@ impl Limit {
         std::fs::metadata(&*self.wal).map_or(0, |file| file.len())
     }
 
-    fn reached(&self) -> Option<String> {
+    /// The time that the caller allows, if that is shorter.
+    fn allow(&mut self, timeout_ms: Option<u64>) {
+        let until = timeout_ms.map(|longest| crate::asyncrt::mono_ms().saturating_add(longest));
+        self.until_ms = until.map_or(self.until_ms, |until| until.min(self.until_ms));
+    }
+
+    fn late(&self) -> Option<String> {
         // Its cell cannot go to another node before the read ends.
         if crate::statement_limit::stops() {
             return Some("the node stops".to_owned());
         }
-        if crate::asyncrt::mono_ms() >= self.until_ms {
-            return Some("it took longer than CELLD_DATA_READ_TIMEOUT_S".to_owned());
+        let error = "it took longer than CELLD_DATA_READ_TIMEOUT_S, or than the caller allows";
+        (crate::asyncrt::mono_ms() >= self.until_ms).then(|| error.to_owned())
+    }
+
+    fn reached(&self) -> Option<String> {
+        if let Some(late) = self.late() {
+            return Some(late);
         }
         (self.wal_now() >= self.wal_bytes)
             .then(|| "the application wrote more than CELLD_DATA_READ_WAL_MB meanwhile".to_owned())

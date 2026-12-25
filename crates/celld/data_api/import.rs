@@ -125,6 +125,8 @@ pub struct Limits {
     wal_before: u64,
     began: Instant,
     longest: Duration,
+    /// What it says when that is over.
+    late: &'static str,
     /// Free bytes that stay for the other cells.
     spare: u64,
     disk_seen_ms: AtomicU64,
@@ -142,6 +144,7 @@ impl Limits {
             wal,
             began: Instant::now(),
             longest: longest()?,
+            late: "it took longer than CELLD_DATA_IMPORT_TIMEOUT_S",
             spare: crate::node_log::scratch::FREE_BYTES,
             disk_seen_ms: AtomicU64::new(0),
         })
@@ -153,7 +156,7 @@ impl Limits {
             return Some("the node gave the import up, because it stops or the cell leaves".into());
         }
         if took >= self.longest {
-            return Some("it took longer than CELLD_DATA_IMPORT_TIMEOUT_S".into());
+            return Some(self.late.into());
         }
         let now = took.as_millis() as u64 + 100;
         if now - self.disk_seen_ms.load(Ordering::Relaxed) < 100 {
@@ -171,6 +174,18 @@ impl Limits {
         let more = wal.saturating_sub(self.wal_before).saturating_mul(2);
         crate::node_log::scratch::space(&self.directory)
             .is_ok_and(|disk| disk.free < self.spare.saturating_add(more))
+    }
+
+    /// These limits for SQL that writes, with a time of its own.
+    pub fn within(mut self, longest: Duration) -> Self {
+        self.longest = longest;
+        self.late = "it took longer than timeout_ms, which is 30000 if it is not given";
+        self
+    }
+
+    /// Why the work has to end now, if it has to.
+    pub fn over(&self) -> Option<String> {
+        self.reached()
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -600,7 +615,8 @@ pub fn closed_to_application(cell: &str) -> Option<&'static str> {
     if CLOSED_NOW.load(Ordering::SeqCst) == 0 {
         return None;
     }
-    running(cell).map(|_| "an import into this database is running, try again later")
+    // Cloudflare documents no text. This is what people report of its D1.
+    running(cell).map(|_| "Currently processing a long-running import.")
 }
 
 /// Why the last imports failed, by cell and id. The database itself says which are done.

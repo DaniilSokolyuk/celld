@@ -296,10 +296,37 @@ Differences from Cloudflare:
   table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
   too many statements inside each other and was undone`. The error is celld's own. In a
   transaction of a Durable Object the object then starts again. The same holds in D1.
-- An SQL file that is [imported into D1](data-api.md#import-an-sql-file-into-d1) can begin
-  with `PRAGMA foreign_keys=OFF`, as the dumps of `sqlite3` do. celld then enforces no key
-  while the file runs, and checks the database at its end. Cloudflare enforces them all the
-  same, because each query runs in a transaction, where SQLite does not take this pragma.
+
+### [D1 import and export](https://developers.cloudflare.com/d1/best-practices/import-export-data/)
+
+An operator [loads and saves a database](data-api.md) as SQL text, as `wrangler d1 execute
+--file` and `wrangler d1 export` do. The requests are celld's own: wrangler's go through a
+bucket of Cloudflare's. As there, a query fails while an import runs, a statement has at most
+100,000 bytes, `BEGIN` and `COMMIT` are errors, and `PRAGMA defer_foreign_keys` puts the
+check of the keys off. Differences from Cloudflare:
+
+- An export holds nothing up. Cloudflare blocks the database while it runs.
+- An export has the virtual tables too. Cloudflare refuses a database with an `fts5` table.
+- An export has rows of any size. One that needs a longer statement comes in parts.
+- An SQL file can begin with `PRAGMA foreign_keys=OFF`, as the dumps of `sqlite3` do. celld
+  then enforces no key while the file runs, and checks the database at its end. Cloudflare
+  enforces them all the same, because each query runs in a transaction, where SQLite does
+  not take this pragma. So such a dump fails there until somebody sorts its tables.
+- A file is limited by its time and by the disk of the node, and not to 5 GiB.
+
+### [Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/)
+
+An operator reads and changes the data of a Durable Object or of D1 with
+[requests to a node](data-api.md#run-sql-in-a-cell). Cloudflare has the Data Studio for that,
+and `/query` and `/raw` for D1. The statements and pragmas that are allowed, and their limits,
+are those of the application. Differences from Cloudflare:
+
+- The code of the application does not run, so the data of an object with broken code can be
+  read. Cloudflare sends a request to the deployed object.
+- All statements of a request are one transaction. The Data Studio sends each on its own.
+- A request that did not ask to write cannot.
+- The KV of an object can be read and written too. The Data Studio has only its SQL.
+- An integer comes with all its digits. In JavaScript one above 2^53 loses some.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 

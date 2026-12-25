@@ -1427,6 +1427,43 @@ fn acquire_cell_gate(
     }
 }
 
+/// The input gate of a cell, held by something that is no event of its JavaScript. It
+/// opens when this is dropped.
+pub(crate) struct HeldGate {
+    cell: String,
+    event: celld_logic::gate::EventId,
+}
+
+impl Drop for HeldGate {
+    fn drop(&mut self) {
+        release_cell_gate(&self.cell, self.event, Ok(()));
+    }
+}
+
+/// Take the input gate of `cell`, after the block that holds it now. Every event of the
+/// cell waits meanwhile, as beside a `blockConcurrencyWhile`.
+pub(crate) async fn hold_cell_gate(cell: &str) -> HeldGate {
+    let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
+    loop {
+        let waits = {
+            let mut gates = cell_gates().lock().unwrap();
+            let gate = gates.entry(cell.to_string()).or_default();
+            if gate.take(event, None, &mut None) {
+                return HeldGate {
+                    cell: cell.to_string(),
+                    event,
+                };
+            }
+            let (wake, waiter) = tokio::sync::oneshot::channel();
+            let mut waiters = gate_waiters().lock().unwrap();
+            waiters.entry(cell.to_string()).or_default().push(wake);
+            waiter
+        };
+        // A block that failed has reset the object, and that does not matter here.
+        let _ = waits.await;
+    }
+}
+
 /// Wake everything waiting on `cell`'s gate. Each re-checks and re-queues if
 /// another block took the gate first, so waking all of them is correct and
 /// the order they resume in is theirs to lose, not this function's to keep.
@@ -11733,6 +11770,20 @@ fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
     scope.throw_exception(exception);
 }
 
+/// The key of a class that this isolate has, or None.
+fn namespace_key_here(scope: &mut v8::PinScope, class_name: &str) -> Result<Option<String>> {
+    let cell = cell_state(scope)?;
+    let namespace_keys_key = v8::String::new(scope, "namespaceKeys").unwrap();
+    let namespace_keys = cell
+        .get(scope, namespace_keys_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
+    let class_name_key = v8::String::new(scope, class_name).unwrap();
+    let key = namespace_keys.get(scope, class_name_key.into());
+    let key = key.filter(|value| value.is_string());
+    Ok(key.map(|value| value.to_rust_string_lossy(scope)))
+}
+
 fn register_actor_name(
     scope: &mut v8::PinScope,
     actor_scope: &str,
@@ -11760,17 +11811,8 @@ fn register_actor_name(
     let (class_name, id) = actor_scope
         .split_once(':')
         .ok_or_else(|| anyhow!("named Durable Object scope has no class separator"))?;
-    let namespace_keys_key = v8::String::new(scope, "namespaceKeys").unwrap();
-    let namespace_keys = cell
-        .get(scope, namespace_keys_key.into())
-        .and_then(|value| value.to_object(scope))
-        .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
-    let class_name_key = v8::String::new(scope, class_name).unwrap();
-    let namespace_key = namespace_keys
-        .get(scope, class_name_key.into())
-        .filter(|value| value.is_string())
-        .ok_or_else(|| anyhow!("missing namespace key for Durable Object class {class_name}"))?
-        .to_rust_string_lossy(scope);
+    let namespace_key = namespace_key_here(scope, class_name)?
+        .ok_or_else(|| anyhow!("missing namespace key for Durable Object class {class_name}"))?;
     let expected = durable_object_id_hex(&durable_object_id_for_name(&namespace_key, name));
     if id != expected {
         anyhow::bail!("actor name does not match Durable Object ID for {actor_scope}");

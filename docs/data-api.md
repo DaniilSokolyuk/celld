@@ -142,6 +142,109 @@ The cell stays open meanwhile, so it is not evicted for being idle. A new deploy
 it after `CELLD_DEPLOY_MAX_AGE_S`, as it does with a cell that has a long request. A node
 that stops ends the export with its other requests.
 
+## Run SQL in a cell
+
+`POST /data/<cell>/sql` runs SQL in a D1 database or in the database of a Durable Object.
+The code of the application takes no part, so this works also when that code is broken.
+Each line of the body is one statement as JSON, and all of them are one transaction. Both
+are true for the [KV of an object](#kv-of-an-object) as well:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" --data-binary @- \
+  "http://10.0.0.12:8081/data/Room:9f.../sql" <<'END'
+{"sql": "SELECT id, v FROM t WHERE id > ?", "args": [1]}
+END
+```
+
+| Parameter | Meaning |
+|---|---|
+| `write=1` | The statements can write. Without it SQLite refuses each one that would change the database or the connection |
+| `summary=1` | Only the numbers of each statement, without its columns and rows |
+| `timeout_ms=<n>` | How long it may take. A write takes 30 seconds at most if this is not given, with its wait for the object. The request of a write has that time to arrive too, or `CELLD_DATA_READ_TIMEOUT_S` if this is not given |
+
+The answer has JSON on each line. For each statement come its columns, its rows, and its
+numbers:
+
+```json
+{"columns":["id","v"]}
+[2,"a"]
+[3,{"base64":"AP8="}]
+{"changes":0,"rowsRead":2,"rowsWritten":0}
+{"done":true,"rows":2,"statements":1}
+```
+
+**Only `done` says that the answer is complete**, and for a write that it is there and
+proven. Otherwise the last line has `error` and [`state`](#errors), and `errorIndex` with
+the number of the statement, from 0. An answer without such a line was cut off, and a write
+is then `unknown`.
+
+The numbers of a statement that changed something also have `lastRowId`, the row id of the
+last `INSERT` of this request, or 0.
+
+Values, in `args` and in rows:
+
+| JSON | SQLite |
+|---|---|
+| `9007199254740993` | An integer, with all its digits |
+| `1.0`, `1e300` | A real number. It always has a point or an exponent |
+| `{"real": "Infinity"}`, `{"real": "-Infinity"}` | An infinite real number |
+| `"text"` | Text. A zero byte is `\u0000` |
+| `{"text_base64": "/w=="}` | Text that is not UTF-8 |
+| `{"base64": "AP8="}` | A BLOB |
+| `null` | NULL |
+
+- A read has a snapshot and does not hold the object. Its limits are those of an
+  [export](#limits-of-an-export), and it counts as one of the four that a node runs.
+- A write runs between two events of the object. It waits for `blockConcurrencyWhile` and
+  for a transaction of the application, and the events of the object wait until the write is
+  proven. The request and the answer are kept on the disk meanwhile, so a slow caller
+  holds nothing up.
+- The limits of a statement are those that the application has. `ATTACH`, `VACUUM`,
+  `BEGIN` and extensions are refused, and so are the tables of celld (`_cf_*`). Their
+  names can be seen in `sqlite_schema`.
+- A line has at most 8 MiB.
+- An object of a reserved class of celld can only be read.
+
+### KV of an object
+
+A line can also read or change the KV storage of a Durable Object (`ctx.storage.kv`, and
+`get`, `put` and `list` of `ctx.storage`). It is part of the same transaction as the SQL:
+
+| Line | Meaning |
+|---|---|
+| `{"kv": "list", "prefix": "a", "after": "a7", "limit": 100}` | The keys in the order of `storage.list()`, each on a line of its own with `key` and `value`. All three are optional. `cursor` in the numbers is the `after` of the next page, or `null` after the last one |
+| `{"kv": "put", "key": "a", "value": 1}` | Write a key. This takes `write=1`, as the next two do |
+| `{"kv": "delete", "key": "a"}` | Delete a key |
+| `{"kv": "clear"}` | Delete every key. Tables stay |
+
+`value` is JSON. What JSON has no form for is an object with the key `$`, which names its
+kind:
+
+| JSON | Value |
+|---|---|
+| `{"$": "undefined"}` | `undefined` |
+| `{"$": "number", "v": "NaN"}` | `NaN`, `Infinity`, `-Infinity`, `-0` |
+| `{"$": "bigint", "v": "12"}` | A bigint |
+| `{"$": "date", "v": 1767258000000}` | A `Date`, in milliseconds |
+| `{"$": "map", "v": [["a", 1]]}`, `{"$": "set", "v": [1]}` | A `Map`, a `Set` |
+| `{"$": "regexp", "source": "a", "flags": "g"}` | A regular expression |
+| `{"$": "error", "name": "TypeError", "message": "no"}` | An error, without its stack |
+| `{"$": "Uint8Array", "v": "AP8="}` | A typed array, a `DataView`, or an `arraybuffer`, in BASE64 |
+| `{"$": "utf16", "v": "ANg="}` | Text with half of a surrogate pair, in BASE64 |
+| `{"$": "object", "id": 0, "v": {}}`, `{"$": "array", …}`, `{"$": "ref", "id": 0}` | An object that is met twice, and the second time |
+
+The keys of an object come sorted, so a `put` of this form can change their order. An object that has a key `$` itself comes as `{"$": "object", "v": {…}}`. A hole in an array
+comes as `null`. A value that has no JSON, for example one with a stub, comes with `error`
+and `base64`.
+
+**To keep a copy**, list with `"raw": true`. Then each key has `base64`, the bytes as they
+are stored, and a `put` takes the same `base64`. To put a copy back, send `clear`, the
+statements for the tables, and a `put` for each key in one request.
+
+The alarm of the object is not part of its KV, and nothing here changes it.
+
+For a large file into D1 take an [import](#import-an-sql-file-into-d1).
+
 ## Import an SQL file into D1
 
 `POST /data/<cell>/import?id=<id>` runs the SQL text of its body in a D1 database. All of
@@ -193,8 +296,8 @@ arrives.
 ### What the application sees
 
 The database is closed from the beginning until the rows are durable. Each query of the
-application, to read or to write, fails at once with `an import into this database is
-running, try again later`. An export gets the same error, with 409 and `not_run`. Other
+application, to read or to write, fails at once with `Currently processing a long-running
+import.` An export gets the same error, with 409 and `not_run`. Other
 databases and objects go on.
 
 An export that runs already goes on, and has nothing of the import. The import does not
