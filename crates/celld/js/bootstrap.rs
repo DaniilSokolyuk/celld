@@ -935,6 +935,9 @@ pub(super) fn adopt_cell(
             compat.sqlite_vec,
         )
         .context("cell storage open failed")?;
+        if cell_storage.unproven {
+            storage::reopened_unproven(cell);
+        }
     }
     finish_cell_adoption(tc, cell, owned)
 }
