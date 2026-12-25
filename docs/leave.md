@@ -89,6 +89,7 @@ must not: it would restart the pod in the middle.
 ## Requests to the bucket
 
 `GET /leave` costs nothing. A leave costs what a stop costs: the last rows and one
-release for each cell, the drain token with `nodes=one`, and two writes of the node's
+release for each cell, the drain token with `nodes=one`, and some writes of the node's
 lease. While it waits for another node, it reads the lease of that node up to once a
-second. After `left` only the renewal of the lease goes on.
+second. After `left` nothing is asked for the sake of the leave: what goes on is what
+every node asks by itself, such as the renewal of its lease.
