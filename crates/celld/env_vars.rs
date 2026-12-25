@@ -170,13 +170,6 @@ const REMOVED: &[Removed] = &[
         empty_was_inert: false,
     },
     Removed {
-        name: "CELLD_MAX_LOADED_WORKERS",
-        replacement: "remove this setting; celld manages Dynamic Worker admission",
-        // Even an empty value failed in the old typed reader. Refuse it rather
-        // than silently changing the operator's configured admission policy.
-        empty_was_inert: false,
-    },
-    Removed {
         name: "CELLD_WORKER_LOADER",
         replacement: "declare `worker_loaders` in the project config",
         // The reader this replaced was
@@ -309,6 +302,7 @@ pub fn validate() -> anyhow::Result<()> {
     shutdown_timing()?;
 
     positive::<usize>("CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES")?;
+    positive::<usize>("CELLD_MAX_LOADED_WORKERS")?;
 
     if let Some(value) = optional::<u64>("CELLD_PRESENCE_HEARTBEAT_MS")? {
         if !(50..=30_000).contains(&value) {

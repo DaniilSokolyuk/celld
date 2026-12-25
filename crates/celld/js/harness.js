@@ -2582,7 +2582,13 @@ class DurableObjectFacets {
       });
     const invoke = async (operation) => {
       if (record.aborted) throw record.error;
-      const loaded = await start();
+      let loaded = await start();
+      // The host has forgotten the code of the Worker that was unloaded with the facet. The
+      // facet starts again from its callback, which asks the loader for it.
+      if (loaded[0] !== 0 && !__loader_has(loaded[0])) {
+        if (record.loaded === loaded) record.started = record.loaded = null;
+        loaded = await start();
+      }
       // The operation opens the database. A run that was aborted while its
       // startup callback ran has none yet, and must not get one.
       if (record.aborted) throw record.error;
@@ -3806,7 +3812,13 @@ __celld.__makeLoader = () => {
     // Register before settlement, so failed loads also release their names.
     const held = { id: undefined, name, ref };
     finalizer.register(loadPromise, held, loadPromise);
-    loadPromise.then(({ id }) => { held.id = id; }, () => {});
+    loadPromise.then(({ id }) => {
+      held.id = id;
+      if (ref !== undefined) ref.id = id;
+    }, () => {
+      // The next `get()` tries again: the places can be free by then.
+      if (ref !== undefined && byName.get(name) === ref) byName.delete(name);
+    });
     return loadPromise;
   };
   const makeStub = (loadPromise, name, ref) => {
@@ -3994,7 +4006,10 @@ __celld.__makeLoader = () => {
     load(code) { return makeStub(track(loadFrom(() => code))); },
     get(name, getCode) {
       let ref = byName.get(name);
-      let loadPromise = ref?.deref();
+      // The host unloads a Worker without work when it needs the place, and keeps the
+      // code of some of them only. It asks for the code again, as Cloudflare does.
+      let loadPromise = ref?.id === undefined || __loader_has(ref.id)
+        ? ref?.deref() : undefined;
       if (loadPromise === undefined) {
         loadPromise = loadFrom(getCode);
         ref = new WeakRef(loadPromise);

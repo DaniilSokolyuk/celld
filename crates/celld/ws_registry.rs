@@ -897,6 +897,14 @@ pub fn ws_is_registered(id: u64) -> bool {
     ws_registry().lock().unwrap().metadata.contains_key(&id)
 }
 
+/// Whether an object among `scopes` has a socket.
+pub(crate) fn ws_any_of(scopes: &std::collections::HashSet<String>) -> bool {
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    let mut sockets = registry.metadata.values();
+    sockets.any(|meta| scopes.contains(&meta.scope))
+}
+
 /// End the sockets of the instance of `scope`, but those that hibernate: it is over, and no
 /// later one knows them. Without a sender the task of a socket drops the connection. As in
 /// workerd, whose sockets go with their context, no Close frame says so, and the other end

@@ -7747,6 +7747,7 @@ ops! { OP_NAMES, install_op_functions,
         "__loader_fetch" => op_loader_fetch,
         "__loader_rpc" => op_loader_rpc,
         "__loader_drop" => op_loader_drop,
+        "__loader_has" => op_loader_has,
         "__facet_fetch" => op_facet_fetch,
         "__facet_rpc" => op_facet_rpc,
         "__facet_abort" => op_facet_abort,
@@ -8235,7 +8236,8 @@ fn loader_props_bytes(value: v8::Local<v8::Value>) -> Result<Vec<u8>, String> {
 
 #[derive(Clone)]
 enum LoaderState {
-    /// The heap of its isolate was full. The next call loads it again.
+    /// Its isolate went: the heap was full, or another Worker needed the place. The next
+    /// call loads it again.
     Unloaded,
     Loading,
     Ready(Arc<crate::pool::Slot>),
@@ -8270,6 +8272,9 @@ impl LoaderOwner {
 pub struct LoaderEntry {
     owner: LoaderOwner,
     loaded: Arc<LoadedWorker>,
+    /// Whether it has one of the places, which is so while it loads and while it has an
+    /// isolate.
+    placed: bool,
 }
 
 type LoaderRegistry = HashMap<u64, LoaderEntry>;
@@ -8296,41 +8301,199 @@ fn take_loader_owner(owner: &LoaderOwner) -> Vec<Arc<LoadedWorker>> {
         .collect()
 }
 
-// Bound live Dynamic Workers so a runaway loader cannot exhaust isolates.
-// Keep admission policy inside the registry: a caller-selected bound would let
-// different entry points disagree about how much process capacity remains.
-const MAX_LOADED_WORKERS: usize = 256;
-// Reserve only the final process slot. A fixed fraction needlessly reduces
-// single-script capacity without giving every competing principal a share.
-const MAX_LOADED_WORKERS_PER_PRINCIPAL: usize = MAX_LOADED_WORKERS - 1;
+/// How many Workers can be loaded at once on the node, so that a runaway loader cannot
+/// exhaust isolates.
+fn loaded_worker_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::env_vars::positive_or("CELLD_MAX_LOADED_WORKERS", 256)
+            .expect("validated CELLD_MAX_LOADED_WORKERS")
+    })
+}
 
-/// Check both limits and install the live state under one registry lock. A
-/// separate check and insert lets concurrent isolates exceed either limit.
+/// What the code of all unloaded Workers may hold together. A Worker that nothing refers to
+/// stays registered until the garbage collector of its loader looks, and that can be never.
+/// So the oldest of them are forgotten above a share of the memory of the node.
+fn unloaded_code_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let share = crate::machine::total_memory_bytes().unwrap_or(4 << 30) / 16;
+        share.clamp(1 << 20, 128 << 20) as usize
+    })
+}
+
+/// What an unloaded Worker holds beside its code, roughly.
+const UNLOADED_WORKER_BYTES: usize = 4 * 1024;
+
+/// The Workers that have a place, and how many can.
+pub(crate) fn loaded_workers() -> (usize, usize) {
+    let registry = loader_registry().lock().unwrap();
+    let placed = registry.values().filter(|entry| entry.placed).count();
+    (placed, loaded_worker_limit())
+}
+
+/// A Worker that gave its place away, and the isolate that it still has to leave.
+type Leaving = (Arc<LoadedWorker>, Arc<crate::pool::Slot>);
+
+/// Give the Worker `id` a place. When there is none, the Worker without work that was not
+/// called for the longest time leaves; the caller ends its isolate before it starts another
+/// one, so that the node never holds more of them than the limit.
+///
+/// All of it happens under one lock: a separate check lets concurrent isolates exceed a limit.
+fn place_loaded_worker(registry: &mut LoaderRegistry, id: u64) -> Result<Option<Leaving>, String> {
+    let limit = loaded_worker_limit();
+    // Reserve only the final process slot. A fixed fraction needlessly reduces
+    // single-script capacity without giving every competing principal a share.
+    let principal_limit = (limit - 1).max(1);
+    let principal = match registry.get(&id) {
+        None => return Err(WORKER_IS_GONE.to_string()),
+        Some(entry) if entry.placed => return Ok(None),
+        Some(entry) => entry.owner.principal.clone(),
+    };
+    let of_principal = |entry: &LoaderEntry| entry.owner.principal == principal;
+    let placed = || registry.iter().filter(|(_, entry)| entry.placed);
+    let principal_full =
+        placed().filter(|(_, entry)| of_principal(entry)).count() >= principal_limit;
+    let mut leaving = None;
+    // Over the limit of memory a new one takes the place of an old one too, if one is idle.
+    let full = principal_full || placed().count() >= limit;
+    if full || crate::ownership_store::node_is_shedding() {
+        let mut oldest: Vec<(u64, u64)> = placed()
+            .filter(|(_, entry)| !principal_full || of_principal(entry))
+            .map(|(id, entry)| (entry.loaded.last_call.load(Ordering::Relaxed), *id))
+            .collect();
+        oldest.sort_unstable();
+        let left = oldest.into_iter().find_map(|(_, id)| {
+            let loaded = &registry[&id].loaded;
+            Some((id, loaded.clone(), loaded.leave_if_idle()?))
+        });
+        match left {
+            Some((idle, loaded, slot)) => {
+                registry.get_mut(&idle).unwrap().placed = false;
+                leaving = Some((loaded, slot));
+            }
+            None if !full => {}
+            None => {
+                return Err(if principal_full {
+                    format!(
+                    "worker loader: too many loaded workers for script \"{}\" in generation {} (limit {principal_limit})",
+                    principal.script, principal.generation
+                )
+                } else {
+                    format!("worker loader: too many loaded workers (limit {limit})")
+                })
+            }
+        }
+    }
+    registry.get_mut(&id).unwrap().placed = true;
+    forget_unloaded_workers(registry);
+    Ok(leaving)
+}
+
+/// Forget the unloaded Workers that were not called for the longest time, until the code of
+/// the others fits. `get()` asks for the code of such a Worker again.
+///
+/// Two stay in any case: one that a call still holds, and the one that was called last, so
+/// that a `get()` and the call that follows it find the same Worker.
+fn forget_unloaded_workers(registry: &mut LoaderRegistry) {
+    let last = registry
+        .values()
+        .map(|entry| entry.loaded.last_call.load(Ordering::Relaxed))
+        .max();
+    let mut held = 0;
+    let mut unloaded = Vec::new();
+    for (id, entry) in registry.iter().filter(|(_, entry)| !entry.placed) {
+        held += entry.loaded.held_bytes;
+        let last_call = entry.loaded.last_call.load(Ordering::Relaxed);
+        if Some(last_call) != last && Arc::strong_count(&entry.loaded) == 1 {
+            // A facet names its Worker by id. Its next call starts it again from its
+            // callback, which can cost more than a `get()`, so it goes after the others.
+            let had_facet = entry.loaded.had_facet.load(Ordering::Relaxed);
+            unloaded.push((had_facet, last_call, *id, entry.loaded.held_bytes));
+        }
+    }
+    unloaded.sort_unstable();
+    for (_, _, id, bytes) in unloaded {
+        if held <= unloaded_code_limit() {
+            return;
+        }
+        held -= bytes;
+        // No isolate goes with it, so this is safe while another one is entered.
+        registry.remove(&id);
+    }
+}
+
+/// How many Workers without work leave with one look at the memory, and at most a tenth of
+/// those that are loaded: the next look sees what that gave back.
+const LEAVE_UNDER_PRESSURE: usize = 8;
+
+/// The node is over its limit of memory. Loaded Workers without work leave before objects
+/// do, because the next call brings one back with nothing but its code.
+pub(crate) fn unload_idle_workers() {
+    let mut leaving = Vec::new();
+    {
+        let mut registry = loader_registry().lock().unwrap();
+        let mut oldest: Vec<(u64, u64)> = registry
+            .iter()
+            .filter(|(_, entry)| entry.placed)
+            .map(|(id, entry)| (entry.loaded.last_call.load(Ordering::Relaxed), *id))
+            .collect();
+        oldest.sort_unstable();
+        let most = LEAVE_UNDER_PRESSURE.max(oldest.len() / 10);
+        for (_, id) in oldest {
+            if leaving.len() == most {
+                break;
+            }
+            let entry = registry.get_mut(&id).expect("listed above");
+            if let Some(slot) = entry.loaded.leave_if_idle() {
+                entry.placed = false;
+                leaving.push((entry.loaded.clone(), slot));
+            }
+        }
+    }
+    if leaving.is_empty() {
+        return;
+    }
+    tracing::info!(
+        event = "loaded_workers_unloaded",
+        count = leaving.len(),
+        "loaded Workers without work left, because the node is over its memory limit"
+    );
+    asyncrt::op_handle().spawn(async move {
+        for (loaded, slot) in leaving {
+            loaded
+                .left(
+                    slot,
+                    "the loaded Worker was unloaded, because the node needs memory",
+                )
+                .await;
+        }
+        forget_unloaded_workers(&mut loader_registry().lock().unwrap());
+    });
+}
+
+const WORKER_IS_GONE: &str = "worker loader: this Worker is gone: it was disposed, or it was \
+     unloaded without work and the node did not keep its code. Call get() of the loader with an \
+     id before each use, which loads it again";
+
+/// Register the Worker with a place, or refuse it.
 fn admit_loaded_worker(
     owner: LoaderOwner,
-    id: u64,
     loaded: Arc<LoadedWorker>,
-) -> Result<(), String> {
+) -> Result<Option<Leaving>, String> {
     let mut registry = loader_registry().lock().unwrap();
-    let principal_limit = MAX_LOADED_WORKERS_PER_PRINCIPAL;
-    let principal_count = registry
-        .values()
-        .filter(|entry| entry.owner.principal == owner.principal)
-        .count();
-    if principal_count >= principal_limit {
-        return Err(format!(
-            "worker loader: too many loaded workers for script \"{}\" in generation {} (limit {principal_limit})",
-            owner.principal.script, owner.principal.generation
-        ));
+    let id = loaded.id;
+    let entry = LoaderEntry {
+        owner,
+        loaded,
+        placed: false,
+    };
+    registry.insert(id, entry);
+    let placed = place_loaded_worker(&mut registry, id);
+    if placed.is_err() {
+        registry.remove(&id);
     }
-    if registry.len() >= MAX_LOADED_WORKERS {
-        return Err(format!(
-            "worker loader: too many loaded workers (limit {MAX_LOADED_WORKERS})"
-        ));
-    }
-
-    registry.insert(id, LoaderEntry { owner, loaded });
-    Ok(())
+    placed
 }
 
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
@@ -8350,15 +8513,36 @@ fn loader_invocation_limits(
 
 /// A Worker that a loader started, and what it takes to start it again.
 struct LoadedWorker {
+    id: u64,
     state: tokio::sync::watch::Sender<LoaderState>,
     config: Arc<WorkerConfig>,
+    /// What it holds without an isolate.
+    held_bytes: usize,
+    /// The number of its last call among those of all loaded Workers.
+    last_call: AtomicU64,
+    /// Whether a facet of a class of it was ever called.
+    had_facet: AtomicBool,
+}
+
+fn next_loaded_worker_call() -> u64 {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    CALLS.fetch_add(1, Ordering::Relaxed)
 }
 
 impl LoadedWorker {
-    /// Compile the Worker on Tokio's blocking pool. A load that fails would fail again, also
-    /// one that fills its heap at the start, so the Worker stays as it is then.
-    fn load(self: Arc<Self>, handle: &tokio::runtime::Handle) {
+    /// Compile the Worker on Tokio's blocking pool, after `leaving` has ended its isolate. A
+    /// load that fails would fail again, also one that fills its heap at the start, so the
+    /// Worker stays as it is then.
+    fn load(self: Arc<Self>, leaving: Option<Leaving>, handle: &tokio::runtime::Handle) {
         handle.spawn(async move {
+            if let Some((other, slot)) = leaving {
+                tracing::debug!(
+                    event = "loaded_worker_gave_way",
+                    script = %other.config.script_name,
+                    "a loaded Worker without work left its place to another one"
+                );
+                other.left(slot, "the loaded Worker was unloaded").await;
+            }
             let config = self.config.clone();
             let worker = tokio::task::spawn_blocking(move || Worker::load_config(config)).await;
             let state = match worker {
@@ -8377,8 +8561,17 @@ impl LoadedWorker {
                     "worker loader: load task failed: {error}"
                 ))),
             };
+            if matches!(state, LoaderState::Failed(_)) {
+                self.give_place_back();
+            }
             self.state.send_replace(state);
         });
+    }
+
+    fn give_place_back(&self) {
+        if let Some(entry) = loader_registry().lock().unwrap().get_mut(&self.id) {
+            entry.placed = false;
+        }
     }
 
     /// Drop the isolate `full`, if the Worker still has it, and close the facets there. It is
@@ -8392,45 +8585,89 @@ impl LoadedWorker {
             has
         });
         if left {
-            release_facets_in(&full).await;
-            self.state.send_replace(LoaderState::Unloaded);
+            self.left(full, "the heap of the isolate was full").await;
         }
     }
 
-    async fn slot(self: &Arc<Self>) -> Result<Arc<crate::pool::Slot>, String> {
+    /// Close the facets in the isolate that the Worker leaves. The next call can load it
+    /// again after that.
+    async fn left(&self, slot: Arc<crate::pool::Slot>, reason: &str) {
+        release_facets_in(&slot, reason).await;
+        drop(slot);
+        // Before the state says so: the call that loads it again takes a new place.
+        self.give_place_back();
+        self.state.send_replace(LoaderState::Unloaded);
+    }
+
+    /// Take the isolate from the Worker if nothing in it works. `slot` claims the isolate
+    /// under the same lock, so no call can come between.
+    fn leave_if_idle(&self) -> Option<Arc<crate::pool::Slot>> {
+        let mut idle = None;
+        self.state.send_if_modified(|state| {
+            if let LoaderState::Ready(slot) = state {
+                if slot.is_idle() && !facets_work_in(slot) {
+                    idle = Some(slot.clone());
+                    *state = LoaderState::Loading;
+                }
+            }
+            idle.is_some()
+        });
+        idle
+    }
+
+    /// The isolate of the Worker, which stays while the caller holds the claim. Loads it if it
+    /// has none.
+    async fn slot(self: &Arc<Self>) -> Result<crate::pool::Affiliation, String> {
+        self.last_call
+            .store(next_loaded_worker_call(), Ordering::Relaxed);
         let mut state = self.state.subscribe();
         loop {
-            let now = state.borrow_and_update().clone();
-            match now {
-                LoaderState::Ready(slot) if slot.heap_full() => {
-                    asyncrt::op_handle().spawn(self.clone().let_go(slot));
-                }
-                LoaderState::Ready(slot) => return Ok(slot),
+            let full = match &*state.borrow_and_update() {
+                LoaderState::Ready(slot) if slot.heap_full() => Some(slot.clone()),
+                LoaderState::Ready(slot) => return Ok(slot.affiliate()),
                 LoaderState::Failed(error) => return Err(error.to_string()),
-                LoaderState::Loading => {}
-                // Of the calls that wait here, one loads the Worker for all.
-                LoaderState::Unloaded => {
-                    let mine = self.state.send_if_modified(|state| {
-                        let unloaded = matches!(state, LoaderState::Unloaded);
-                        if unloaded {
-                            *state = LoaderState::Loading;
-                        }
-                        unloaded
-                    });
-                    if mine {
-                        tracing::info!(
-                            event = "loaded_worker_loads_again",
-                            script = %self.config.script_name,
-                            "a call loads a Worker again whose heap was full"
-                        );
-                        self.clone().load(&asyncrt::op_handle());
-                    }
+                LoaderState::Loading | LoaderState::Unloaded => None,
+            };
+            if let Some(full) = full {
+                asyncrt::op_handle().spawn(self.clone().let_go(full));
+            }
+            // Of the calls that wait here, one loads the Worker for all.
+            let mine = self.state.send_if_modified(|state| {
+                let unloaded = matches!(state, LoaderState::Unloaded);
+                if unloaded {
+                    *state = LoaderState::Loading;
                 }
+                unloaded
+            });
+            if mine {
+                let placed = place_loaded_worker(&mut loader_registry().lock().unwrap(), self.id);
+                let leaving = placed.inspect_err(|_| {
+                    self.state.send_replace(LoaderState::Unloaded);
+                })?;
+                tracing::info!(
+                    event = "loaded_worker_loads_again",
+                    script = %self.config.script_name,
+                    "a call loads a Worker again that was unloaded"
+                );
+                self.clone().load(leaving, &asyncrt::op_handle());
             }
             state
                 .changed()
                 .await
                 .map_err(|_| "worker loader: load task dropped".to_string())?;
+        }
+    }
+
+    /// Its isolate if it has one, or is about to. Loads nothing.
+    async fn slot_if_loaded(&self) -> Option<crate::pool::Affiliation> {
+        let mut state = self.state.subscribe();
+        loop {
+            match &*state.borrow_and_update() {
+                LoaderState::Ready(slot) => return Some(slot.affiliate()),
+                LoaderState::Failed(_) | LoaderState::Unloaded => return None,
+                LoaderState::Loading => {}
+            }
+            state.changed().await.ok()?;
         }
     }
 }
@@ -8683,6 +8920,14 @@ fn op_loader_load(
         Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
     };
     let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let env_size = loader_env.as_ref().map_or(0, |env| {
+        env.bytes.len()
+            + env
+                .routes
+                .iter()
+                .map(|route| route.props.len())
+                .sum::<usize>()
+    });
     let config = Arc::new(
         WorkerConfig::new(WorkerConfigOptions {
             src,
@@ -8711,13 +8956,18 @@ fn op_loader_load(
         .with_loader_env(loader_env),
     );
     let loaded = Arc::new(LoadedWorker {
+        id,
         state: tokio::sync::watch::Sender::new(LoaderState::Loading),
         config,
+        held_bytes: code_size + env_size + UNLOADED_WORKER_BYTES,
+        last_call: AtomicU64::new(next_loaded_worker_call()),
+        had_facet: AtomicBool::new(false),
     });
-    if let Err(error) = admit_loaded_worker(owner, id, loaded.clone()) {
-        return loader_throw(scope, &error);
-    }
-    loaded.load(&handle);
+    let leaving = match admit_loaded_worker(owner, loaded.clone()) {
+        Ok(leaving) => leaving,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    loaded.load(leaving, &handle);
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -8814,6 +9064,7 @@ fn op_loader_fetch(
         },
         None => RequestBodyGuard::of(&body),
     };
+    // Held from here on, so that its code stays while the call waits for the output gate.
     let loaded = loader_registry()
         .lock()
         .unwrap()
@@ -8829,8 +9080,9 @@ fn op_loader_fetch(
         // caller's writes are proven makes every effect of the loaded worker
         // trail that proof, as a service-binding call already does.
         await_egress_gate(gate).await?;
-        let loaded = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
-        let slot = loaded.slot().await?;
+        let loaded = loaded.ok_or_else(|| WORKER_IS_GONE.to_string())?;
+        let claim = loaded.slot().await?;
+        let slot = claim.slot().clone();
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Fetch {
             queued_at: Instant::now(),
@@ -8918,6 +9170,7 @@ fn op_loader_rpc(
     // value is an unbounded per-call allocation in the host. The harness checks
     // nothing here: it runs in the calling worker's isolate beside the
     // application's code, so only this op can bound the value.
+    // Held from here on, so that its code stays while the call waits for the output gate.
     let loaded = loader_registry()
         .lock()
         .unwrap()
@@ -8927,8 +9180,9 @@ fn op_loader_rpc(
     let async_id = asyncrt::enqueue(async move {
         // The same rule as `op_loader_fetch`: the call carries cell state.
         await_egress_gate(gate).await?;
-        let loaded = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
-        let slot = loaded.slot().await?;
+        let loaded = loaded.ok_or_else(|| WORKER_IS_GONE.to_string())?;
+        let claim = loaded.slot().await?;
+        let slot = claim.slot().clone();
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Rpc {
             entrypoint,
@@ -9019,9 +9273,8 @@ struct FacetStart {
 
 /// A facet ready for one call, with what its reply must wait for.
 struct LoadedFacet {
-    slot: Arc<crate::pool::Slot>,
-    /// Keeps the isolate of `slot` until the call has its own affiliation.
-    _host: FacetHost,
+    /// Its claim keeps the isolate until the call has one of its own.
+    claim: crate::pool::Affiliation,
     scope: String,
     /// The cell whose database holds the facet's, which owns the facet.
     root: String,
@@ -9109,14 +9362,26 @@ impl FacetHost {
             .unwrap()
             .get(&loader)
             .map(|entry| Self::Loaded(entry.loaded.clone()))
-            .ok_or_else(|| "worker loader: unknown worker".to_string())
+            .ok_or_else(|| WORKER_IS_GONE.to_string())
     }
 
-    /// The slot is good for a turn only while `self` lives.
-    async fn slot(&self) -> Result<Arc<crate::pool::Slot>, String> {
+    /// The slot is good for a turn only while the claim lives.
+    async fn slot(&self) -> Result<crate::pool::Affiliation, String> {
         match self {
-            Self::Loaded(loaded) => loaded.slot().await,
-            Self::Own(affiliation) => Ok(affiliation.slot().clone()),
+            Self::Loaded(loaded) => {
+                loaded.had_facet.store(true, Ordering::Relaxed);
+                loaded.slot().await
+            }
+            Self::Own(affiliation) => Ok(affiliation.slot().affiliate()),
+        }
+    }
+
+    /// The slot for a close. A Worker that was unloaded has closed its facets, and needs no
+    /// isolate for that.
+    async fn slot_to_close(&self) -> Option<crate::pool::Affiliation> {
+        match self {
+            Self::Loaded(loaded) => loaded.slot_if_loaded().await,
+            Self::Own(affiliation) => Some(affiliation.slot().affiliate()),
         }
     }
 
@@ -9286,14 +9551,35 @@ pub(crate) async fn release_root_facets(root: &str, epoch: u64, release: RootRel
     }
 }
 
-/// Close the facets that roots run in the isolate `full`. The root of each goes on, and its
+/// Whether a facet that is open in the isolate `slot`, without a call in progress, still has
+/// something that a close would end: a socket, or a facet of its own in another isolate.
+fn facets_work_in(slot: &Arc<crate::pool::Slot>) -> bool {
+    let mut open = std::collections::HashSet::new();
+    for entry in root_facets().values() {
+        for facet in &entry.open {
+            if !Arc::ptr_eq(&facet.slot, slot) {
+                continue;
+            }
+            let below = |other: &RecordedFacet| {
+                !Arc::ptr_eq(&other.slot, slot) && other.path.starts_with(&facet.path)
+            };
+            if entry.open.iter().any(below) {
+                return true;
+            }
+            open.insert(facet.scope.clone());
+        }
+    }
+    !open.is_empty() && ws_any_of(&open)
+}
+
+/// Close the facets that roots run in the isolate `left`. The root of each goes on, and its
 /// next call opens the facet in the next isolate.
-async fn release_facets_in(full: &Arc<crate::pool::Slot>) {
+async fn release_facets_in(left: &Arc<crate::pool::Slot>, reason: &str) {
     let mut gone = Vec::new();
     root_facets().retain(|_, entry| {
         let (there, kept) = std::mem::take(&mut entry.open)
             .into_iter()
-            .partition::<Vec<_>, _>(|open| Arc::ptr_eq(&open.slot, full));
+            .partition::<Vec<_>, _>(|open| Arc::ptr_eq(&open.slot, left));
         gone.extend(there);
         entry.open = kept;
         entry.pending > 0 || entry.stopped || !entry.open.is_empty()
@@ -9301,9 +9587,9 @@ async fn release_facets_in(full: &Arc<crate::pool::Slot>) {
     // A nested facet records after its parent, so it closes first.
     for RecordedFacet { slot, scope, .. } in gone.into_iter().rev() {
         if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
-            tracing::warn!(facet = %scope, %error, "a facet did not close with its full isolate");
+            tracing::warn!(facet = %scope, %error, "a facet did not close with its isolate");
         }
-        ws_close_facet(&scope, "the heap of the isolate was full");
+        ws_close_facet(&scope, reason);
     }
 }
 
@@ -9377,7 +9663,8 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
     } else {
         None
     };
-    let slot = host.slot().await?;
+    let claim = host.slot().await?;
+    let slot = claim.slot().clone();
     let file = open_facet_file(&start.parent, &start.name).await?;
     let stream = crate::engine_api::facet_cell(&start.parent.root_scope, &names);
     let epoch = start.parent.epoch;
@@ -9418,8 +9705,7 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
             },
         )?;
     Ok(LoadedFacet {
-        slot,
-        _host: host,
+        claim,
         scope,
         root: start.parent.root_scope,
         stream,
@@ -9485,7 +9771,7 @@ fn op_facet_rpc(
             reply,
         };
         let driving = tokio::spawn(crate::runtime::drive_cell(
-            facet.slot.affiliate(),
+            facet.claim.slot().affiliate(),
             job,
             None,
             trace,
@@ -9595,7 +9881,7 @@ fn op_facet_fetch(
             order: None,
         };
         let driving = tokio::spawn(crate::runtime::drive_cell(
-            facet.slot.affiliate(),
+            facet.claim.slot().affiliate(),
             job,
             None,
             trace,
@@ -9780,9 +10066,20 @@ fn op_facet_abort(
     }
     let close = async move {
         // Kept until the last turn below.
-        let host = host?;
+        let host = match host {
+            Ok(host) => host,
+            // Its Worker was unloaded and forgotten, and the facet closed before that.
+            Err(_)
+                if root.as_ref().is_some_and(|(root, epoch, _)| {
+                    recorded_facet_slot(root, *epoch, &facet_scope).is_none()
+                }) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let recorded = host.is_loaded_worker();
-        let slot = host.slot().await?;
+        let claim = host.slot_to_close().await;
         // A facet below this one can run in another loaded Worker, which
         // only its root's record names.
         let below = match &root {
@@ -9795,6 +10092,10 @@ fn op_facet_abort(
             }
             ws_close_facet(&scope, FACET_ABORTED);
         }
+        let Some(claim) = claim else {
+            return Ok(());
+        };
+        let slot = claim.slot();
         let (closed, outcome) = match &root {
             Some((root, _, path)) => {
                 slot.turn(|worker| worker.close_facet_tree(&facet_scope, root, path))
@@ -9814,7 +10115,7 @@ fn op_facet_abort(
             ws_close_facet(scope, FACET_ABORTED);
         }
         if let (true, Some((root, epoch, _))) = (recorded, &root) {
-            forget_root_facet(root, *epoch, &slot, &facet_scope);
+            forget_root_facet(root, *epoch, slot, &facet_scope);
         }
         outcome.map_err(|error| format!("abort facet: {error}"))
     };
@@ -9911,6 +10212,22 @@ fn op_loader_drop(
         // reference to the host scheduler so destruction happens after this
         // turn has left V8.
         asyncrt::op_handle().spawn(async move { drop(entry.loaded) });
+    }
+}
+
+/// `__loader_has(id)`: whether the code of the Worker is still there.
+fn op_loader_has(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let registry = loader_registry().lock().unwrap();
+    if let Some(entry) = registry.get(&id) {
+        // Its caller is about to call it, so it is not the next one to be forgotten.
+        let call = next_loaded_worker_call();
+        entry.loaded.last_call.store(call, Ordering::Relaxed);
+        rv.set_bool(true);
     }
 }
 

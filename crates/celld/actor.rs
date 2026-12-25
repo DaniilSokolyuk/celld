@@ -1875,6 +1875,8 @@ impl AppHandle {
             state["drainPins"] =
                 serde_json::to_value(pins).unwrap_or_else(|_| serde_json::json!([]));
         }
+        let (loaded, limit) = crate::js::loaded_workers();
+        state["loaded_workers"] = serde_json::json!({ "loaded": loaded, "limit": limit });
         // Which deployment this node serves, and which ones it is still
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.
@@ -2914,6 +2916,9 @@ impl Actor {
         let now_mono_ms = crate::asyncrt::mono_ms();
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
         self.leave_condemned_heaps(out);
+        if self.state.shedding() {
+            crate::js::unload_idle_workers();
+        }
         // Report a change of shed reason once. `rss-hard` retains its
         // established name, but in a Linux cgroup it says
         // `memory.current` crossed the absolute cap.

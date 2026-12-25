@@ -500,6 +500,7 @@ cache, active or not, so a node can have headroom while `pressured` is true.
 | `owned_cells`, `occupied`, `shedding` | Ownership, residency, and pressure shedding |
 | `handed_off`, `rebalanced`, `rebalance_failed` | Cells given to peers, the part balancing moved, and the balancing moves no peer took |
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
+| `loaded_workers` | `loaded`: the [Dynamic Workers](services/dynamic-workers.md#the-places-of-a-node) that have an isolate or start one. `limit`: how many can |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes`, `over_memory` |
@@ -898,6 +899,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_UPLOAD_GRACE_MS` | How long the node goes on reading, and throws away, what a client still sends after the last answer on its connection (default: 1000, as workerd; 0 closes at once). A client whose upload nobody reads gets its answer that way, and not a connection reset |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES` | The most bytes that all modules of one [Dynamic Worker](services/dynamic-workers.md) may have together (default: 67108864, 64 MiB) |
+| `CELLD_MAX_LOADED_WORKERS` | How many [Dynamic Workers](services/dynamic-workers.md#the-places-of-a-node) can be loaded on the node at once (default: 256). One version of a script can have all of them but one. A load above that unloads the Worker without work that was not called for the longest time. Each one is a V8 isolate, so a small node needs a smaller value |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_FETCH_WRITE_TIMEOUT_S` | On Linux, how long the server of a `fetch()` may take no data of the request before the kernel ends the connection, in seconds (default: 30; 0 for no limit). The `fetch()` then fails with `Connection timed out`. This also ends the upload to a server that is alive and only reads nothing for so long. A larger value lets such an upload go on, and a server that vanished is then noticed later by as much, also while the Worker only waits for the answer. With 0, keepalive notices that one after about 60 seconds, and an upload that does not move ends with `CELLD_FETCH_TIMEOUT_S` (120). Cloudflare documents [30 seconds for a write to an origin](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for the traffic that it proxies, and does not say whether it holds for the `fetch()` of a Worker |
 | `CELLD_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
@@ -962,6 +964,5 @@ empty value or the former default, unless the table says otherwise:
 | `CELLD_QUEUE_PRODUCER_GROUP_MS` | A Queue owner groups producer calls with a 4 ms timer |
 | `CELLD_LOG_GROUP_COMMIT_MS` | A node waits 1 ms before a fleet log capture when Queue writes are pending |
 | `CELLD_PACED_HANDOFF` | A node always attempts the handoff within `CELLD_SHUTDOWN_TOTAL_MS` |
-| `CELLD_MAX_LOADED_WORKERS` | celld manages the admission of Dynamic Workers |
 | `CELLD_WORKER_LOADER` | Declare [`worker_loaders`](services/dynamic-workers.md) in the Wrangler configuration. An empty value is permitted |
 | `CELLD_VARS_FILE`, `CELLD_VAR_<NAME>` | Set `vars` in the Wrangler configuration, or use `.dev.vars` for `celld dev` |
