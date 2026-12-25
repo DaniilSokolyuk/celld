@@ -762,7 +762,8 @@ celld cell history "$SCOPE" --at 2026-01-31T12:00:00Z --json --bucket "$CELLD_BU
 - `bookmark` names the point. Of two bookmarks of a cell, the smaller text is the
   earlier point.
 - `at` is when its last transaction was made, by the clock of the node that made
-  it.
+  it. If a clock was set back, `--at` can find a point that is wrong by about that
+  much, and `at` shows it.
 - `point` is `null` if the history begins after the time. `earliest` is the first
   point that is left.
 - `bytes` is the size of the database at the point, and `history_bytes` that of all

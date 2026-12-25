@@ -99,11 +99,12 @@ impl<'a> History<'a> {
             return Vec::new();
         };
         // What an owner wrote after the next one went on from its cut was never
-        // acknowledged.
+        // acknowledged. An epoch that began with the whole database counts from one again
+        // and names no cut: there such a transaction can be a point. Its caller was told
+        // that the outcome is unknown.
         let next = self.epochs.range(epoch + 1..).next();
-        let next =
-            next.and_then(|(_, levels)| levels.iter().flatten().map(|file| file.min_txid.0).min());
-        let cut = next.filter(|first| *first > 1).unwrap_or(u64::MAX);
+        let cut = next.and_then(|(_, levels)| went_on_at(levels));
+        let cut = cut.unwrap_or(u64::MAX);
         let files = levels.iter().flatten().filter(|file| file.max_txid.0 < cut);
         let mut ends = BTreeMap::new();
         for file in files {
@@ -170,8 +171,19 @@ impl<'a> History<'a> {
 
     /// The first point that a cell can go back to.
     async fn earliest(&self) -> anyhow::Result<Option<Found>> {
-        for epoch in self.epochs.keys() {
-            for end in self.ends(*epoch) {
+        // Each plan begins with an object that begins with transaction 1. Epoch GC that has
+        // not ended leaves objects before the first one, and to try each costs requests.
+        let begins = self.epochs.iter().find_map(|(epoch, levels)| {
+            let whole = levels.iter().flatten();
+            let whole = whole.filter(|file| file.min_txid == TXID(1));
+            Some((*epoch, whole.map(|file| file.max_txid).min()?))
+        });
+        let Some((first, begins)) = begins else {
+            return Ok(None);
+        };
+        for epoch in self.epochs.range(first..).map(|(epoch, _)| epoch) {
+            let ends = self.ends(*epoch).into_iter();
+            for end in ends.filter(|end| *epoch > first || end.max_txid >= begins) {
                 if let Some(found) = self.found(*epoch, end).await? {
                     return Ok(Some(found));
                 }
@@ -223,6 +235,17 @@ impl<'a> History<'a> {
             .map(|file| u64::try_from(file.size).unwrap_or(0))
             .sum()
     }
+}
+
+/// The first transaction of an epoch that goes on with the one before it.
+///
+/// The objects of several epochs begin further down, and do not count: a snapshot, and
+/// the fold of a long chain.
+fn went_on_at(levels: &Levels) -> Option<u64> {
+    let own = levels.iter().flatten();
+    let own = own.filter(|file| file.level < crate::chain_end::FOLD_LEVEL);
+    let first = own.map(|file| file.min_txid.0).min();
+    first.filter(|first| *first > 1)
 }
 
 pub(crate) fn client(store: &Bucket, scope: &str, epoch: u64) -> ObjectStoreClient {
@@ -404,4 +427,37 @@ OPTIONS:
     });
     out.row(&answer)?;
     out.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_own_objects_of_an_epoch_say_where_it_went_on() {
+        let levels = |files: &[(i32, u64, u64)]| -> Levels {
+            let mut levels = vec![Vec::new(); replica::SNAPSHOT_LEVEL as usize + 1];
+            for (level, min, max) in files {
+                levels[*level as usize].push(FileInfo {
+                    level: *level,
+                    min_txid: TXID(*min),
+                    max_txid: TXID(*max),
+                    pre_apply_checksum: Default::default(),
+                    post_apply_checksum: Default::default(),
+                    size: 1,
+                    created_at: None,
+                });
+            }
+            levels
+        };
+        let (snapshot, fold) = (replica::SNAPSHOT_LEVEL, crate::chain_end::FOLD_LEVEL);
+        assert_eq!(went_on_at(&levels(&[(0, 8, 8), (1, 8, 20)])), Some(8));
+        assert_eq!(
+            went_on_at(&levels(&[(0, 8, 8), (snapshot, 1, 20)])),
+            Some(8)
+        );
+        assert_eq!(went_on_at(&levels(&[(0, 8, 8), (fold, 3, 20)])), Some(8));
+        assert_eq!(went_on_at(&levels(&[(0, 1, 1), (0, 2, 2)])), None);
+        assert_eq!(went_on_at(&levels(&[(snapshot, 1, 20)])), None);
+    }
 }

@@ -95,6 +95,15 @@ impl Fleet {
         .collect()
     }
 
+    /// When the first object of an epoch came to the bucket.
+    fn first_object_from(&self, epoch: u64) -> i64 {
+        let sql = "SELECT min(modified_ms) FROM objects WHERE key LIKE ?1";
+        let keys = format!("cells/{CELL}/ltx/e{epoch}/%");
+        self.objects()
+            .query_row(sql, [keys], |row| row.get(0))
+            .unwrap()
+    }
+
     /// Everything in the bucket is `ms` older than it was.
     fn age(&self, ms: u64) {
         self.objects()
@@ -316,8 +325,17 @@ fn a_point_inside_epochs_that_became_one_object() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(joined(), "{:?}", fleet.names(8));
-        // The first row of the last visit, before the second one.
+        // The object of many epochs hides no point of the epoch before it.
         let (marker, _) = *fleet.names(8).iter().find(|(min, _)| *min > 1).unwrap();
+        let there = fleet.first_object_from(8);
+        let first = history(&fleet.bucket, CELL, Some(there)).await.unwrap();
+        let first = first.point.unwrap();
+        assert_eq!((first.point.epoch, first.point.txid), (8, marker));
+        // The transaction is older than its object, so its own time counts.
+        let found = history(&fleet.bucket, CELL, Some(first.at_ms - 1)).await;
+        let found = found.unwrap().point.unwrap().point;
+        assert_eq!((found.epoch, found.txid), (7, marker - 1));
+        // The first row of the last visit, before the second one.
         fleet.free(8).await;
         let to = Point {
             epoch: 8,
@@ -368,6 +386,34 @@ fn epoch_gc_keeps_the_point_before_a_restore_for_the_grace() {
             active.evict(&node).await;
             assert_eq!(fleet.rows(&node).await, "a b d");
         }
+    });
+}
+
+/// Epoch GC deletes from the oldest on, and can stop between two epochs. What goes on with
+/// a deleted one is no point to go back to.
+#[test]
+fn the_history_begins_with_a_whole_database() {
+    RUNTIME.block_on(async {
+        let fleet = Fleet::new();
+        let node = fleet.node("node", true);
+        visit(&node, 1, &["a"]).await;
+        visit(&node, 2, &["b", "c"]).await;
+        fleet.free(2).await;
+        let first = Point {
+            epoch: 1,
+            txid: fleet.names(1)[0].1,
+        };
+        let earliest = || async {
+            let found = history(&fleet.bucket, CELL, None).await.unwrap();
+            (found.earliest.point, found.point.unwrap().point)
+        };
+        let back = restore(&fleet.bucket, CELL, first).await.unwrap();
+        assert_eq!(earliest().await, (first, back.now));
+        let gone = format!("cells/{CELL}/ltx/e1/%");
+        let deleted = fleet.objects();
+        let deleted = deleted.execute("DELETE FROM objects WHERE key LIKE ?1", [gone]);
+        assert!(deleted.unwrap() > 0 && !fleet.names(2).is_empty());
+        assert_eq!(earliest().await, (back.now, back.now));
     });
 }
 

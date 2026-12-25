@@ -40,7 +40,7 @@ const MAX_BYTES_RATIO: u64 = 2;
 const KEEP_EPOCHS: usize = 4;
 /// The level of a fold of several epochs. Nothing else writes it, and a restore takes
 /// from every level the file that reaches the furthest.
-const FOLD_LEVEL: i32 = replica::SNAPSHOT_LEVEL - 1;
+pub(crate) const FOLD_LEVEL: i32 = replica::SNAPSHOT_LEVEL - 1;
 
 /// What a restore of a cell has to read, counted high: an object that a fold has
 /// replaced still counts.
