@@ -121,6 +121,10 @@ than 2000 cells in the next ones. To close a loss that you have dealt with, dele
 `losses/<id>.json`, where `<id>` is without its last part: `losses/5f0c61d2a7b3e894-0000.json`.
 An object that is damaged is skipped, with a line in the log.
 
+The store has no delete with a condition here. If a case begins again in the moment
+between the read of its old object and the delete that follows, it goes with it. A cell
+that does not open gets its case again with the next failure.
+
 ## Requests to the bucket
 
 Without a loss, each node lists the cases at its start and once per hour, with one

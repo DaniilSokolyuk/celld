@@ -679,11 +679,17 @@ impl Event {
     /// writes alone. The record beside the log says of the loss as well.
     async fn now_or_later(&self, ownership: &BucketOwnership, work: Work) {
         let wait = Duration::from_millis(setting("CELLD_LOSS_NAMES_MS", 5_000));
-        let now = self.carry_out(ownership.bucket_ref(), &work, u64::MAX);
-        let why = match crate::asyncrt::timeout(wait, now).await {
-            Ok(Ok(_)) => return,
-            Ok(Err(error)) => format!("{error:#}"),
-            Err(_) => "it took too long".to_string(),
+        // A recovery can come here for each of its cells, and waits only once. What it
+        // writes later stays in its order too.
+        let why = if ownership.watch().is_late() {
+            "others wait already".to_string()
+        } else {
+            let now = self.carry_out(ownership.bucket_ref(), &work, u64::MAX);
+            match crate::asyncrt::timeout(wait, now).await {
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => format!("{error:#}"),
+                Err(_) => "it took too long".to_string(),
+            }
         };
         error!(
             event = "loss_case_late",

@@ -537,6 +537,40 @@ fn a_store_that_refuses_the_cases_keeps_no_cell_closed() {
     });
 }
 
+/// A recovery writes a case for each cell with a gap, one after the other. A store that
+/// does not answer costs it one wait and not one for each of them.
+#[test]
+fn a_recovery_waits_once_for_a_store_that_does_not_answer() {
+    run(async {
+        let s3 = S3::serve().await;
+        let bucket = s3.open();
+        let ownership = BucketOwnership::new(bucket.clone(), bucket, "n1".into(), String::new());
+        s3.misbehave(|call| match call.key.starts_with(PREFIX) {
+            true => Fault::Hold,
+            false => Fault::None,
+        });
+        let event = Event::loss(Reason::RowsBehindAGap, "n0/g1.e2".into(), "n1");
+        let began = crate::asyncrt::mono_ms();
+        for cell in 0..20 {
+            let cell = format!("Room:{cell:02}");
+            let row = event.lacking((&cell, 1), (2, 5), Certainty::Proven, None);
+            event.lacks(&ownership, vec![row]).await;
+        }
+        event.end(&ownership).await;
+        let took = crate::asyncrt::mono_ms() - began;
+        assert!((4_000..9_000).contains(&took), "{took} ms");
+        let last = ownership.watch().late.lock().unwrap().last().cloned();
+        assert!(matches!(last, Some((_, Work::End, _))), "{last:?}");
+
+        s3.behave();
+        assert!(write_the_late(&ownership).await);
+        let bucket = ownership.bucket_ref();
+        let cases = page(bucket, None, 100, false).await.unwrap().losses;
+        assert_eq!(cases.len(), 20);
+        assert!(!ownership.watch().is_late());
+    });
+}
+
 /// For a node with very many cells, the pass must not read the objects before again.
 #[test]
 fn naming_costs_one_get_and_one_put_for_a_thousand_cells() {

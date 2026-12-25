@@ -36,6 +36,7 @@ const SWEEP_MS: u64 = 3_600_000;
 pub struct Watch {
     cells: Mutex<BTreeMap<String, Trouble>>,
     /// What was not written about a loss in time, and when the cells could open.
+    /// It stays here until it is written.
     pub(super) late: Mutex<Vec<(Event, Work, u64)>>,
     news: tokio::sync::Notify,
     /// How far a test has moved the clock.
@@ -88,6 +89,10 @@ impl Watch {
         } else {
             cells.remove(cell);
         }
+    }
+
+    pub(super) fn is_late(&self) -> bool {
+        !self.late.lock().unwrap().is_empty()
     }
 
     pub(super) fn later(&self, event: Event, work: Work, opened_ms: u64) {
@@ -345,31 +350,37 @@ fn open_row(mut stored: Stored) -> Option<(Stored, Row)> {
 /// Go on with what was not written in time. False: some of it has to be tried again.
 pub(super) async fn write_the_late(ownership: &BucketOwnership) -> bool {
     let watch = ownership.watch();
-    let late = std::mem::take(&mut *watch.late.lock().unwrap());
-    let mut done = true;
-    for (event, work, opened_ms) in late {
+    let mut kept = 0;
+    // Only this loop takes something away, so what comes meanwhile is behind it.
+    loop {
+        let next = watch.late.lock().unwrap().get(kept).cloned();
+        let Some((event, work, opened_ms)) = next else {
+            return kept == 0;
+        };
         match event
             .carry_out(ownership.bucket_ref(), &work, opened_ms)
             .await
         {
-            Ok(true) => {}
-            Ok(false) => error!(
-                source = event.source,
-                "cells have opened before it was known that they can have lost rows; their \
-                 loss stays open without a cell"
-            ),
+            Ok(all) => {
+                watch.late.lock().unwrap().remove(kept);
+                if !all {
+                    error!(
+                        source = event.source,
+                        "cells have opened before it was known that they can have lost rows; \
+                         their loss stays open without a cell"
+                    );
+                }
+            }
             Err(error) => {
                 let error = format!("{error:#}");
                 error!(
                     source = event.source,
                     error, "the cases of a loss are still not written"
                 );
-                watch.late.lock().unwrap().push((event, work, opened_ms));
-                done = false;
+                kept += 1;
             }
         }
     }
-    done
 }
 
 /// Delete the old cases that are resolved, and take over the open ones that can end by
