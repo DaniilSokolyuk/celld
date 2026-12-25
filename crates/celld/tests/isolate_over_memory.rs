@@ -8,6 +8,8 @@
 
 mod support;
 
+use std::time::{Duration, Instant};
+
 use support::Dev;
 
 const CONFIG: &str = r#"{
@@ -57,15 +59,30 @@ fn field(line: &str, name: &str) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_isolate_over_its_memory_is_reported_once_and_goes_on() {
     let dev = Dev::start(CONFIG, WORKER, &[("CELLD_V8_HEAP_LIMIT_MB", "64")]).await;
-    // Under the limit, also with what is dead at the end of the turn.
+    // Under the limit without what is dead at the end of the turn. How much of that is left
+    // depends on when V8 itself collected: with 220 it is over the limit on macOS and Linux.
     assert_eq!(dev.get("/a?hold=20").await, (200, "20 of call 1".into()));
-    assert_eq!(dev.get("/a?drop=200").await, (200, "20 of call 2".into()));
+    assert_eq!(dev.get("/a?drop=220").await, (200, "20 of call 2".into()));
     assert_eq!(lines(&dev), Vec::<String>::new());
     assert_eq!(dev.get("/a?hold=100").await, (200, "100 of call 3".into()));
-    // The object keeps its memory and its instance.
-    for call in 4..8 {
+    // The dead buffers of the second call may have cost a collection, and the next one comes
+    // a second later at the earliest. The object keeps its memory and its instance.
+    let mut call = 3;
+    let start = Instant::now();
+    while lines(&dev).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no line");
+        call += 1;
         let answer = format!("100 of call {call}");
         assert_eq!(dev.get("/a").await, (200, answer));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The line comes once, also when the time between two collections is over.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        call += 1;
+        let answer = format!("100 of call {call}");
+        assert_eq!(dev.get("/a").await, (200, answer));
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let lines = lines(&dev);
     assert_eq!(lines.len(), 1, "{lines:?}");
