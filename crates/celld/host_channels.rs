@@ -399,7 +399,8 @@ impl std::fmt::Display for GateRefusal {
             GateRefusal::Unproven(error @ celld_logic::RequestError::DurabilityUnproven) => {
                 write!(
                     f,
-                    "the write this request follows is not durable ({error:?})"
+                    "the write this request follows is not proven durable ({error:?}), and \
+                     whether it is kept is not known"
                 )
             }
             GateRefusal::Unproven(error) => {
