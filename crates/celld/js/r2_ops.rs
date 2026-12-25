@@ -800,13 +800,17 @@ pub(super) fn op_r2_mp_abort(
     rv.set(promise_for(scope, id));
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(celld_internal_tests)))]
 mod held_upload_tests {
     use super::*;
 
     /// The way of a store without upload ids.
-    #[tokio::test]
-    async fn an_upload_of_a_node_takes_parts_only_for_its_own_key() {
+    #[test]
+    fn an_upload_of_a_node_takes_parts_only_for_its_own_key() {
+        asyncrt::unit_test_runtime().block_on(takes_parts_only_for_its_own_key());
+    }
+
+    async fn takes_parts_only_for_its_own_key() {
         let root = tempfile::tempdir().unwrap();
         let bucket = crate::bucket::Bucket::open_dev(&root.path().join("store")).unwrap();
         let envelope = Envelope::default();

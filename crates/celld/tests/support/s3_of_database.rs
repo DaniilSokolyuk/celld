@@ -244,6 +244,10 @@ impl Inner {
         let key = &request.call.key;
         // An upload is only there under its own key.
         let upload = request.query.get("uploadId").cloned().unwrap_or_default();
+        // RustFS and MinIO cannot have a longer one.
+        if upload.len() > 255 {
+            return refuse(StatusCode::BAD_REQUEST, "InvalidArgument");
+        }
         let is_open = self.uploads.get(&upload).is_some_and(|u| u.key == *key);
         if matches!(request.call.op, "PART" | "COMPLETE" | "ABORT") && !is_open {
             return refuse(StatusCode::NOT_FOUND, "NoSuchUpload");
@@ -292,11 +296,16 @@ impl Inner {
                     rest.split_once('<').unwrap().0.to_owned()
                 };
                 let mut body = Vec::new();
+                let mut last_was_small = false;
                 for part in list.split("<Part>").skip(1) {
+                    if last_was_small {
+                        return refuse(StatusCode::BAD_REQUEST, "EntityTooSmall");
+                    }
                     let number: u32 = named(part, "PartNumber").parse().unwrap();
                     match self.uploads[&upload].parts.get(&number) {
                         Some((etag, bytes)) if *etag == named(part, "ETag") => {
                             body.extend_from_slice(bytes);
+                            last_was_small = bytes.len() < 5 << 20;
                         }
                         _ => return refuse(StatusCode::BAD_REQUEST, "InvalidPart"),
                     }
