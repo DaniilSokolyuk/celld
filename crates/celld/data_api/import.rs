@@ -39,6 +39,9 @@ pub struct Loaded {
     pub duration_ms: u64,
     /// The size of the database after it, in bytes.
     pub size: u64,
+    /// Tables of the file with a foreign key that SQLite cannot check, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
 }
 
 /// Why nothing of the file is in the database.
@@ -250,11 +253,10 @@ fn transact(
     db.authorizer(None::<NoGuard>)?;
     let changes = db.total_changes() - before;
     let file_ms = took();
-    if is_dump {
-        if let Some(broken) = new_broken_reference(db)? {
-            return Err(Error::ForeignKey(broken));
-        }
-    }
+    let unchecked = match is_dump {
+        true => new_unchecked_tables(db)?,
+        false => Vec::new(),
+    };
     let check_ms = took();
     db.execute_batch(OUTCOMES)?;
     let size = "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size";
@@ -265,10 +267,11 @@ fn transact(
         rows_read,
         duration_ms: begun.elapsed().as_millis() as u64,
         size,
+        unchecked,
     };
     db.execute(
-        "INSERT INTO _cf_IMPORT (id, statements, changes, rows_read, duration_ms, size)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO _cf_IMPORT (id, statements, changes, rows_read, duration_ms, size, unchecked)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
             &limits.running.id,
             statements,
@@ -276,6 +279,7 @@ fn transact(
             rows_read,
             loaded.duration_ms,
             size,
+            serde_json::json!(loaded.unchecked).to_string(),
         ),
     )?;
     db.execute(
@@ -304,7 +308,7 @@ const KEPT: usize = 16;
 
 const OUTCOMES: &str = "CREATE TABLE IF NOT EXISTS _cf_IMPORT (
     at INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, statements INTEGER,
-    changes INTEGER, rows_read INTEGER, duration_ms INTEGER, size INTEGER)";
+    changes INTEGER, rows_read INTEGER, duration_ms INTEGER, size INTEGER, unchecked TEXT)";
 
 /// The import of this id, if it is in the database.
 pub fn done(db: &Connection, id: &str) -> rusqlite::Result<Option<Loaded>> {
@@ -312,7 +316,7 @@ pub fn done(db: &Connection, id: &str) -> rusqlite::Result<Option<Loaded>> {
     if db.query_row(exists, [], |_| Ok(())).optional()?.is_none() {
         return Ok(None);
     }
-    let sql = "SELECT statements, changes, rows_read, duration_ms, size \
+    let sql = "SELECT statements, changes, rows_read, duration_ms, size, unchecked \
                FROM _cf_IMPORT WHERE id = ?";
     db.query_row(sql, [id], |row| {
         Ok(Loaded {
@@ -321,6 +325,7 @@ pub fn done(db: &Connection, id: &str) -> rusqlite::Result<Option<Loaded>> {
             rows_read: row.get(2)?,
             duration_ms: row.get(3)?,
             size: row.get(4)?,
+            unchecked: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
         })
     })
     .optional()
@@ -496,9 +501,16 @@ fn unless_interrupted(error: &rusqlite::Error) -> rusqlite::Result<()> {
     }
 }
 
-/// The first row that refers to nothing since [`note_broken_references`]. A table without
-/// rowids has no name for a row, so there the number of them counts.
-fn new_broken_reference(db: &Connection) -> Result<Option<String>, Error> {
+/// How many tables an answer names that could not be checked.
+const UNCHECKED: usize = 100;
+
+/// An error for the first row that refers to nothing since [`note_broken_references`]. A
+/// table without rowids has no name for a row, so there the number of them counts.
+///
+/// SQLite cannot check a key whose parent has no unique index for it. It lets such a table
+/// be, and fails only when a statement uses the key, so the file is in and these are named.
+fn new_unchecked_tables(db: &Connection) -> Result<Vec<String>, Error> {
+    let mut unchecked = Vec::new();
     for child in children(db)? {
         let found = db
             .query_row(
@@ -516,20 +528,20 @@ fn new_broken_reference(db: &Connection) -> Result<Option<String>, Error> {
             Ok(Some((row, parent))) => {
                 let row = row.map_or(String::new(), |row| format!(" {row}"));
                 let why = format!("row{row} of {child} refers to nothing in {parent}");
-                return Ok(Some(why));
+                return Err(Error::ForeignKey(why));
             }
             Err(error) => {
                 unless_interrupted(&error)?;
                 let known = "SELECT 1 FROM temp._cf_unchecked WHERE child = ? AND why = ?";
                 let why = error.to_string();
                 let known = db.query_row(known, (&child, &why), |_| Ok(())).optional()?;
-                if known.is_none() {
-                    return Ok(Some(format!("{child}: {why}")));
+                if known.is_none() && unchecked.len() < UNCHECKED {
+                    unchecked.push(format!("{child}: {why}"));
                 }
             }
         }
     }
-    Ok(None)
+    Ok(unchecked)
 }
 
 /// The databases that an import has closed on this node.
@@ -801,9 +813,10 @@ mod tests {
                 Some("row of w refers to nothing in p"),
             ),
             ("DELETE FROM w; INSERT INTO w VALUES (3, 9)", None),
+            // A table that cannot be checked hides no row of another one.
             (
-                "CREATE TABLE more (x REFERENCES odd(x)); INSERT INTO more VALUES (1)",
-                Some("more: foreign key mismatch"),
+                "CREATE TABLE a (x REFERENCES odd(x)); INSERT INTO a VALUES (1); INSERT INTO c VALUES (7)",
+                Some("row 3 of c refers to nothing in p"),
             ),
         ] {
             let (_directory, mut db) = empty();
@@ -818,6 +831,28 @@ mod tests {
                 None => assert_eq!(error, None, "{sql}"),
             }
         }
+    }
+
+    /// SQLite lets such a table be, and so does the import. The answer names those of the
+    /// file, now and when it is asked for later.
+    #[test]
+    fn a_key_that_cannot_be_checked_is_named() {
+        let (_directory, mut db) = empty();
+        db.execute_batch(
+            "CREATE TABLE odd (x); CREATE TABLE old (x REFERENCES odd(x));
+             PRAGMA foreign_keys = OFF; INSERT INTO old VALUES (1)",
+        )
+        .unwrap();
+        let file = "PRAGMA foreign_keys=OFF; CREATE TABLE more (x REFERENCES odd(x));
+            INSERT INTO more VALUES (1)";
+        let loaded = import(&mut db, pieces(file, 100)).unwrap();
+        assert_eq!(loaded.unchecked.len(), 1, "{loaded:?}");
+        assert!(
+            loaded.unchecked[0].starts_with("more: foreign key mismatch"),
+            "{loaded:?}"
+        );
+        assert_eq!(tables(&db), ["before", "more", "odd", "old"]);
+        assert_eq!(done(&db, "one").unwrap(), Some(loaded));
     }
 
     /// The outcome is there when the rows are, and only then.
