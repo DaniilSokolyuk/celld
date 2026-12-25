@@ -98,6 +98,13 @@ function __chunkBytes(chunk) {
     "Iterable bodies must produce ArrayBuffer or " +
     "ArrayBufferView chunks");
 }
+// The bytes of a chunk that the stream of a body gave. Workerd ends such a read with
+// this error for anything else.
+function __streamChunkBytes(chunk) {
+  if (!(chunk instanceof ArrayBuffer) && !ArrayBuffer.isView(chunk))
+    throw new TypeError("This ReadableStream did not return bytes.");
+  return __chunkBytes(chunk);
+}
 // Workerd's "gen" bodies: async iterables become a body stream;
 // sync iterables of buffers/views concatenate eagerly. Called only
 // for object bodies that are not streams or Blobs -- an object with
@@ -659,9 +666,7 @@ const __uploadBody = (body, length, head) => {
       try {
         const { done, value } = await (head?.reads.shift() ?? reader.read());
         if (ended) return;
-        if (!done && !(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value))
-          throw new TypeError("This ReadableStream did not return bytes.");
-        if (!done) bytes = __chunkBytes(value);
+        if (!done) bytes = __streamChunkBytes(value);
         sent += done ? 0 : bytes.byteLength;
         if (length !== undefined && (done ? sent < length : sent > length))
           throw new TypeError(
@@ -1287,15 +1292,11 @@ const __r2PutStream = async (bucketName, key, stream, options) => {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!value || value.length === 0) continue;
-      await __r2_put_chunk(
-        id,
-        value instanceof Uint8Array
-          ? value
-          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
-      );
+      const chunk = __streamChunkBytes(value);
+      if (chunk.length > 0) await __r2_put_chunk(id, chunk);
     }
   } catch (error) {
+    reader.cancel(error).catch(() => {});
     await __r2_put_end(id, true);
     throw error;
   }
@@ -1310,14 +1311,12 @@ const __r2PartBody = async (stream) => {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return id;
-      const chunk = value instanceof Uint8Array
-        ? value
-        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      if (__r2_mp_chunk(id, chunk) !== id) {
+      if (__r2_mp_chunk(id, __streamChunkBytes(value)) !== id) {
         throw new Error("R2 uploadPart: the event of this part has ended");
       }
     }
   } catch (error) {
+    reader.cancel(error).catch(() => {});
     __r2_mp_chunk(id);
     throw error;
   }

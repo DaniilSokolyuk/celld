@@ -55,12 +55,48 @@ export default {
         const upload = env.FILES.resumeMultipartUpload(key, id);
         return Response.json(await upload.uploadPart(Number(url.searchParams.get("n")), stream));
       }
+      if (step === "chunks") {
+        const under = new Uint8Array([9, 1, 2, 3, 4, 9]).buffer;
+        const chunk = {
+          buffer: () => new Uint8Array([1, 2, 3, 4]).buffer,
+          view: () => new DataView(under, 1, 4),
+          words: () => new Uint16Array([0x0201, 0x0403]),
+          bytes: () => new Uint8Array(under, 1, 4),
+          text: () => "text",
+          number: () => 7,
+          nothing: () => null,
+          object: () => ({ byteLength: 4 }),
+        }[url.searchParams.get("kind")];
+        let cancelled = "no cancel";
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0]));
+            const given = chunk();
+            controller.enqueue(given);
+            controller.enqueue(new Uint8Array(0));
+            if (url.searchParams.has("end")) controller.close();
+          },
+          cancel(reason) { cancelled = String(reason); },
+        }, { highWaterMark: 9 });
+        try {
+          if (id) await env.FILES.resumeMultipartUpload(key, id).uploadPart(1, stream);
+          else await env.FILES.put(key, stream);
+          return new Response("stored");
+        } catch (error) {
+          return new Response(`${error.name}: ${error.message}, ${cancelled}`, { status: 409 });
+        }
+      }
       if (step === "complete") {
         const upload = env.FILES.resumeMultipartUpload(key, id);
         return Response.json((await upload.complete(await request.json())).size);
       }
+      if (step === "delete") return new Response(await env.FILES.delete(key));
       if (step === "put") return Response.json((await env.FILES.put(key, request.body)).size);
       if (step === "whole") return Response.json((await env.FILES.put(key, await request.arrayBuffer())).size);
+      if (step === "bytes") {
+        const object = await env.FILES.get(key);
+        return Response.json(object && Array.from(await object.bytes()));
+      }
       return new Response((await env.FILES.get(key))?.body);
     } catch (error) {
       return new Response(String(error.message), { status: 409 });
@@ -342,5 +378,58 @@ fn a_part_whose_event_ends_does_not_stay_in_memory() {
             tokio::time::sleep(Duration::from_millis(100)).await;
             left = node.allocated().await;
         }
+    });
+}
+
+/// A chunk of a body is an `ArrayBuffer` or any view, and exactly its own bytes count.
+/// Anything else ends the write with the error of workerd, and nothing is stored.
+#[test]
+fn every_chunk_is_stored_or_the_write_fails() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let s3 = deploy(root.path()).await;
+        let node = Node::start(root.path(), &s3, "a", &[]).await;
+        let mut wrong = Vec::new();
+        for kind in ["buffer", "view", "words", "bytes"] {
+            let put = node.get(&format!("/chunks/put?kind={kind}&end=1")).await;
+            let (_, id) = node.get("/begin/one").await;
+            let part = node
+                .get(&format!("/chunks/one?id={id}&kind={kind}&end=1"))
+                .await;
+            let list = r#"[{"partNumber":1,"etag":""}]"#;
+            node.post(&format!("/complete/one?id={id}"), list.into())
+                .await;
+            for (way, answer, key) in [("put", put, "put"), ("part", part, "one")] {
+                let stored = node.get(&format!("/bytes/{key}")).await.1;
+                if answer != (200, "stored".into()) || stored != "[0,1,2,3,4]" {
+                    wrong.push(format!("{way} of {kind}: {answer:?} {stored}"));
+                }
+            }
+            node.get("/delete/put").await;
+            node.get("/delete/one").await;
+        }
+        s3.take_calls();
+        let error = "TypeError: This ReadableStream did not return bytes.";
+        for kind in ["text", "number", "nothing", "object"] {
+            let (_, id) = node.get("/begin/one").await;
+            for (way, path) in [
+                ("put", format!("/chunks/put?kind={kind}")),
+                ("part", format!("/chunks/one?id={id}&kind={kind}")),
+            ] {
+                // The stream stays open, so a write that goes on would hang.
+                let answer = tokio::time::timeout(Duration::from_secs(20), node.get(&path)).await;
+                let refused = (409, format!("{error}, {error}"));
+                if answer.as_ref().ok() != Some(&refused) {
+                    wrong.push(format!("{way} of {kind}: {answer:?}"));
+                }
+            }
+        }
+        let calls = s3.take_calls();
+        let stored = |op: &str| matches!(op, "PUT" | "PART" | "COMPLETE");
+        let stored = calls
+            .iter()
+            .filter(|call| stored(call.op) && call.key.starts_with("r2/"));
+        assert_eq!(stored.count(), 0, "{calls:?}");
+        assert!(wrong.is_empty(), "{wrong:#?}");
     });
 }
