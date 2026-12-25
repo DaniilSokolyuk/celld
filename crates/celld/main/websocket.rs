@@ -1023,6 +1023,7 @@ where
                             |frame| async move { writer.lock().await.write_frame(frame).await };
                         match reader.read(reply).await {
                             Ok(WsRead::Message(data)) => {
+                                account.hand_over();
                                 if inbound(data).await.is_err() {
                                     return None;
                                 }

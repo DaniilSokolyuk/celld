@@ -410,6 +410,15 @@ impl WsAccount {
         self.limit().is_none()
     }
 
+    /// The message that was read goes to the instance. When that only passes it on, it
+    /// comes back at once for the other side and counts there, and not twice.
+    pub fn hand_over(&self) {
+        if self.side.get().is_some() {
+            let bytes = std::mem::take(&mut self.held.lock().unwrap().reading);
+            self.ledger.held.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
     fn push(&self, out: WsOut) {
         let close = matches!(out, WsOut::Close(..));
         let bytes = cost(&out);

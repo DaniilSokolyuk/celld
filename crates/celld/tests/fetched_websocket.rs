@@ -31,7 +31,8 @@ use tokio::time::{sleep, timeout};
 mod s3;
 
 const MIB: usize = 1 << 20;
-const MESSAGES: usize = 3000;
+/// A debug build checks the whole core after each event, and takes a minute for 3000.
+const MESSAGES: usize = if cfg!(debug_assertions) { 300 } else { 3000 };
 /// MiB that a side can send before the other one reads: about 1 MiB waits in each node,
 /// and the rest is in the buffers of the connections.
 const HELD_BACK: usize = 48;
