@@ -173,7 +173,8 @@ impl Fleet {
     }
 
     fn command(&self, name: &str, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
+        let mut command =
+            Command::new(std::env::var("MEASURED").unwrap_or(env!("CARGO_BIN_EXE_celld").into()));
         command
             .current_dir(self.root.path())
             .args(args)
@@ -1184,36 +1185,58 @@ async fn the_binding_creates_as_on_cloudflare() {
     }
 }
 
-/// What the list costs. Run it by hand, also on the version before.
+/// What the list costs. Run it by hand, also on the version before, which has no list. `RUNS`
+/// says how many, and `PAIR` that there is a second node. The time is that of the last write
+/// for a run, whose key is in the bucket under `cells/` or in the log of the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement"]
-async fn a_thousand_runs_together() {
+async fn many_runs_together() {
+    let runs = std::env::var("RUNS").map_or(1000, |runs| runs.parse().unwrap());
     let fleet = Fleet::deployed().await;
-    let node = fleet.node("node").await;
+    let node = fleet.node("a").await;
+    let _second = match std::env::var("PAIR") {
+        Ok(_) => Some(fleet.node("b").await),
+        Err(_) => None,
+    };
+    fleet.public(&node, "/make/warm").await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
     fleet.s3.take_calls();
     let began = Instant::now();
-    let (_, created) = fleet.public(&node, "/many/1000").await;
-    loop {
-        let calls = fleet.s3.take_calls();
-        let (list, _) = celld::engine_api::workflow_cell("flows", "jobs", None);
-        let of_list = calls.iter().filter(|call| call.key.contains(&list));
-        eprintln!(
-            "{:?}: {} calls that write, {} of the list",
-            began.elapsed(),
-            calls.iter().filter(|call| call.is_class_a()).count(),
-            of_list.filter(|call| call.is_class_a()).count(),
-        );
-        if fleet.all(&node, "&status=complete").await.len() == 1000 {
-            break;
-        }
-        assert!(began.elapsed() < Duration::from_secs(300));
+    let (_, created) = fleet.public(&node, &format!("/many/{runs}")).await;
+    let answered = began.elapsed();
+    // The writes of each second, by the first part of their key.
+    let mut seconds: Vec<std::collections::BTreeMap<String, (u32, u64)>> = Vec::new();
+    let mut quiet = 0;
+    while quiet < 5 && began.elapsed() < Duration::from_secs(90) {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut second = std::collections::BTreeMap::new();
+        for call in fleet
+            .s3
+            .take_calls()
+            .iter()
+            .filter(|call| call.is_class_a())
+        {
+            let kind = call.key.split('/').next().unwrap_or_default().to_owned();
+            let sum = second.entry(kind).or_insert((0, 0));
+            *sum = (sum.0 + 1, sum.1 + call.bytes);
+        }
+        let of_runs: u32 = ["cells", "log"]
+            .iter()
+            .filter_map(|kind| second.get(*kind))
+            .map(|sum| sum.0)
+            .sum();
+        // What a node writes at rest is a few calls each second.
+        quiet = if of_runs < 5 { quiet + 1 } else { 0 };
+        eprintln!("{:>5.1} s {second:?}", began.elapsed().as_secs_f32());
+        seconds.push(second);
+    }
+    let mut total = std::collections::BTreeMap::new();
+    for (kind, (calls, bytes)) in seconds.iter().flatten() {
+        let sum = total.entry(kind).or_insert((0, 0));
+        *sum = (sum.0 + calls, sum.1 + bytes);
     }
     eprintln!(
-        "created in {created} ms, all done and listed in {:?}",
-        began.elapsed()
+        "{runs} runs: created in {created} ms, answered in {answered:?}, at rest after {:?}, {total:?}",
+        began.elapsed().saturating_sub(Duration::from_secs(quiet)),
     );
-    let began = Instant::now();
-    fleet.get(&node, &format!("{JOBS}?per_page=100")).await;
-    eprintln!("a page of 100 in {:?}", began.elapsed());
 }
