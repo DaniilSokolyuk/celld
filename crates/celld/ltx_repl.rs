@@ -1249,7 +1249,8 @@ const DEFAULT_TRUNCATE_PAGES: u32 = 128;
 /// 500 MB take 4 to 6, and 2 GB take 44.
 const DEFAULT_PAGED_MIN_MB: u64 = 512;
 
-/// What a clone leaves free on the disk, for the writes of the live cells.
+/// What a clone and the fill of a paged cell leave free on the disk, for the writes of the
+/// live cells.
 const CLONE_LEAVES_FREE: u64 = 64 << 20;
 
 /// The default background hydration rate of a paged cell, in MiB/s. A 2 GB
@@ -1261,8 +1262,8 @@ const DEFAULT_HYDRATE_MBPS: u64 = 16;
 /// another cell.
 const HYDRATE_STEP_PAGES: u32 = 1024;
 
-/// How long a fill waits after a step that failed. It goes on for as long as the cell
-/// is open: without it each page that is missing costs a request its own read.
+/// How long a fill waits after a step that failed or had no room. It goes on for as long
+/// as the cell is open: without it each page that is missing costs a request its own read.
 const HYDRATE_RETRY_FIRST: Duration = Duration::from_secs(1);
 const HYDRATE_RETRY_MAX: Duration = Duration::from_secs(60);
 
@@ -3573,6 +3574,7 @@ impl LtxRepl {
         let permits = self.hydrations.clone();
         let host = self.ltx_host.clone();
         let bytes_per_s = self.hydrate_bytes_per_s;
+        let cache = self.preserved.clone();
         let ends = FillEnds(hydration.clone());
         self.tasks.spawn_owned("ltx-hydration", async move {
             let _ends = ends;
@@ -3593,6 +3595,7 @@ impl LtxRepl {
             };
             let mut steps = 0u64;
             let mut retry = HYDRATE_RETRY_FIRST;
+            let mut waits_for_room = false;
             loop {
                 // The turn lasts as long as its bytes take at the rate.
                 let turn = asyncrt::select! {
@@ -3606,20 +3609,32 @@ impl LtxRepl {
                 if hydration.cancelled.load(Ordering::SeqCst) {
                     return;
                 }
+                let cache = cache.clone();
                 let step = asyncrt::blocking(move || {
-                    let progress = hydrator.step(HYDRATE_STEP_PAGES);
-                    (hydrator, progress)
+                    let bytes = hydrator.step_bytes(HYDRATE_STEP_PAGES);
+                    let room = crate::replication::PreservedCache::claim_free(
+                        &cache,
+                        bytes,
+                        CLONE_LEAVES_FREE,
+                    );
+                    let progress = room.map(|_room| hydrator.step(HYDRATE_STEP_PAGES));
+                    (hydrator, progress.transpose())
                 })
                 .await;
-                let progress = match step {
-                    Ok((hydrator_, Ok(progress))) => {
-                        hydrator = hydrator_;
-                        progress
-                    }
-                    Ok((hydrator_, Err(error))) => {
-                        hydrator = hydrator_;
+                let Ok((hydrator_, progress)) = step else {
+                    return;
+                };
+                hydrator = hydrator_;
+                let progress = match progress {
+                    Ok(Some(progress)) => progress,
+                    // Meanwhile a request reads the pages that it needs from the bucket.
+                    without => {
                         drop(turn);
-                        warn!(cell, epoch, %error, "paged hydration failed; it goes on later");
+                        if let Err(error) = without {
+                            warn!(cell, epoch, %error, "paged hydration failed; it goes on later");
+                        } else if !std::mem::replace(&mut waits_for_room, true) {
+                            warn!(cell, epoch, "paged hydration waits for room on the disk");
+                        }
                         asyncrt::select! {
                             () = hydration.cancelled() => return,
                             () = asyncrt::sleep(retry) => {}
@@ -3627,8 +3642,8 @@ impl LtxRepl {
                         retry = (retry * 2).min(HYDRATE_RETRY_MAX);
                         continue;
                     }
-                    Err(_) => return,
                 };
+                waits_for_room = false;
                 steps += 1;
                 retry = HYDRATE_RETRY_FIRST;
                 if progress.complete() {

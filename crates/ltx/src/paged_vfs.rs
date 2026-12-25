@@ -34,7 +34,7 @@
 //!   nothing new through an unregistered VFS.
 
 use crate::ltx::lock_pgno;
-use crate::paged::PageSource;
+use crate::paged::{PageSource, FILL_PART_DECODED_BYTES};
 use rusqlite::ffi;
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr, CString};
@@ -817,6 +817,17 @@ impl Hydrator {
     /// The bytes that this fill has brought into the file so far.
     pub fn landed(&self) -> u64 {
         self.landed
+    }
+
+    /// The bytes that [`Self::step`] with so many `pages` brings into the file at most.
+    pub fn step_bytes(&self, pages: u32) -> u64 {
+        let app = self.registration.app();
+        let page = u64::from(app.reader.page_size());
+        let progress = app.hydration();
+        let missing = u64::from(progress.total.saturating_sub(progress.hydrated)) * page;
+        // The last round of a step begins when a page is still to come.
+        let round = FILL_PARTS as u64 * FILL_PART_DECODED_BYTES.max(page);
+        missing.min(u64::from(pages) * page + round)
     }
 
     /// Brings at least `pages` pages that the file lacks, or all that are left;

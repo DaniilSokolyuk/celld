@@ -258,7 +258,7 @@ pub(crate) struct PreservedCache {
     since_resync: Option<u32>,
     /// The directory of the snapshots.
     watch: PathBuf,
-    /// What clones that run now still may write.
+    /// What the clones and the step of a fill that run now still may write.
     claimed: u64,
     /// How full the disk is. A test has a disk of its own.
     pub(crate) disk: DiskOf,
@@ -270,7 +270,7 @@ fn reserve(total: u64) -> u64 {
     (total / 8).max(64 << 20)
 }
 
-/// Room on the disk that a clone has until this is dropped.
+/// Room on the disk that a clone or a step of a fill has until this is dropped.
 pub(crate) struct Room {
     cache: Arc<Mutex<PreservedCache>>,
     bytes: u64,
@@ -394,6 +394,13 @@ impl PreservedCache {
         }
     }
 
+    /// Room for `bytes` that leaves `spare` free, if the disk has it as it is.
+    pub(crate) fn claim_free(cache: &Arc<Mutex<Self>>, bytes: u64, spare: u64) -> Option<Room> {
+        let mut held = cache.lock().expect("preserved cache poisoned");
+        let fits = held.has_room(bytes.saturating_add(spare)).is_ok();
+        fits.then(|| held.claim_room(cache, bytes))
+    }
+
     /// Room for a clone of `bytes` that leaves `spare` free, if the disk has it or the
     /// cache can give it. Cells that open at once do not count on the same bytes.
     pub(crate) async fn claim(
@@ -401,13 +408,10 @@ impl PreservedCache {
         bytes: u64,
         spare: u64,
     ) -> std::io::Result<Option<Room>> {
-        let need = bytes.saturating_add(spare);
-        {
-            let mut held = cache.lock().expect("preserved cache poisoned");
-            if held.has_room(need).is_ok() {
-                return Ok(Some(held.claim_room(cache, bytes)));
-            }
+        if let Some(room) = Self::claim_free(cache, bytes, spare) {
+            return Ok(Some(room));
         }
+        let need = bytes.saturating_add(spare);
         let cache = cache.clone();
         let make_room = move || {
             let mut held = cache.lock().expect("preserved cache poisoned");

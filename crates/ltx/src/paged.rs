@@ -45,7 +45,7 @@ pub const READAHEAD_BYTES: u64 = 1024 * 1024;
 /// What one read of the background fill covers of an object at most, as it is
 /// stored, and decoded.
 const FILL_PART_BYTES: u64 = 1024 * 1024;
-const FILL_PART_DECODED_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const FILL_PART_DECODED_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Pages of the past, or pages that the file has, lie between those that the fill
 /// wants. Up to this many bytes of them are read along: they cost less time than
