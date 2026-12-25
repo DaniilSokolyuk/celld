@@ -1538,7 +1538,8 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             let cut = crate::engine_api::text_of_a_cut(&e);
             let full = crate::engine_api::text_of_a_full_heap(&e);
             let unproven = crate::engine_api::text_of_unproven(&e);
-            let text = cut.or(full).or(unproven).unwrap_or(&e);
+            let remote = crate::engine_api::text_of_a_remote_error(&e);
+            let text = cut.or(full).or(unproven).or(remote).unwrap_or(&e);
             let s = v8::String::new(tc, text).unwrap();
             let ex = v8::Exception::error(tc, s);
             if cut.is_some() {
@@ -1549,6 +1550,11 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
                 Some(crate::engine_api::WORKER_HEAP_FULL) => set_true(tc, ex, &["overloaded"]),
                 Some(_) => set_true(tc, ex, &["overloaded", "durableObjectReset", "remote"]),
                 None => {}
+            }
+            if remote.is_some() {
+                // As workerd marks what another Worker or object threw
+                // (`exceptionToPropagate` in worker-entrypoint.c++).
+                set_true(tc, ex, &["remote"]);
             }
             if unproven.is_some() {
                 // Not `retryable`: the same write can be there twice then.
@@ -1959,6 +1965,17 @@ fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Resul
 }
 
 /// The rejection reason of a settled-rejected promise, with a little stack.
+/// Whether the error came from another Worker or object, whose event has said more of it.
+fn is_remote(tc: &mut v8::PinScope, thrown: v8::Local<v8::Value>) -> bool {
+    v8::Local::<v8::Object>::try_from(thrown)
+        .ok()
+        .and_then(|error| {
+            let key = v8::String::new(tc, "remote")?;
+            error.get(tc, key.into())
+        })
+        .is_some_and(|remote| remote.is_true())
+}
+
 /// What was thrown, with its stack, as the console writes an error.
 fn thrown_text(tc: &mut v8::PinScope, thrown: v8::Local<v8::Value>) -> String {
     let text = thrown.to_rust_string_lossy(tc);
@@ -3828,9 +3845,7 @@ impl InFlight {
             .as_deref()
             .and_then(storage::sql_critical_failure)
         {
-            if !matches!(reply, Answer::Rpc(_) | Answer::CellRpc(_)) {
-                self.context.log_uncaught(&self.runtime_state, &error);
-            }
+            self.context.log_uncaught(&self.runtime_state, &error);
             let _ = end_event_context(tc);
             self.context.seal_wait_until();
             if self.trace.is_some_and(|trace| trace.sampled) {
@@ -3998,10 +4013,14 @@ impl InFlight {
         self.answer_failure(error);
     }
 
-    /// Say in the console what the application did not catch, once for each event. Who
-    /// calls a method can catch what it throws, so that is no uncaught error here.
+    /// Say in the console what the application did not catch, once for each event.
+    ///
+    /// What an RPC method throws is an answer and does not fail its event, so it does not get
+    /// here. In workerd too it only goes to the caller: `EntrypointRpcSession::trackCall`
+    /// (worker-rpc.c++) marks it as delivered, and the event ends well. The event of an RPC
+    /// that is ended, by a limit for example, does fail, there and here.
     fn log_uncaught(&self, error: &anyhow::Error) {
-        if !matches!(self.reply, None | Some(Answer::Rpc(_) | Answer::CellRpc(_))) {
+        if self.reply.is_some() {
             self.context.log_uncaught(&self.runtime_state, error);
         }
     }
@@ -4953,7 +4972,7 @@ impl Worker {
                         if let (Some(thrown), Some(event)) =
                             (thrown, entry.context.console_event.get())
                         {
-                            event.threw(thrown_text(tc, thrown));
+                            event.threw(thrown_text(tc, thrown), is_remote(tc, thrown));
                         }
                         anyhow!("fetch threw: {}", exc!(tc))
                     });
@@ -5991,9 +6010,7 @@ fn start_cell_event<'s>(
                 true => HeapFull::of(Some(scope)),
                 false => error,
             };
-            if !matches!(answer, Answer::CellRpc(_)) {
-                context.log_uncaught(&runtime_state, &error);
-            }
+            context.log_uncaught(&runtime_state, &error);
             if over_a_limit(&error) {
                 let said = match heap_full(&error) {
                     true => HeapFull::of(None).to_string(),
@@ -6585,7 +6602,7 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 let error = promise.result(tc);
                 let cut = is_cut_by_stop(tc, error);
                 if let Some(event) = entry.context.console_event.get() {
-                    event.threw(thrown_text(tc, error));
+                    event.threw(thrown_text(tc, error), is_remote(tc, error));
                 }
                 let error = match cut {
                     true => anyhow::Error::new(crate::engine_api::CutByStop(reason)),
@@ -6784,8 +6801,8 @@ impl Worker {
             (&worker, crate::console::writes_json(), loaded_by_a_worker)
         {
             let event = crate::console::Event::new("startup", None, None);
-            let text = format!("Uncaught {error:#}");
-            crate::console::log(&runtime_state.script_name, "error", text, Some(&event));
+            let text = format!("{error:#}");
+            crate::console::uncaught(&runtime_state.script_name, &text, &event, false);
         }
         worker
     }
@@ -12812,12 +12829,11 @@ impl IoContext {
         if error.is::<crate::engine_api::CutByStop>() {
             return;
         }
-        let text = match thrown {
+        let (text, remote) = match thrown {
             Some(thrown) if !heap_full(error) => thrown,
-            _ => format!("Error: {error:#}"),
+            _ => (format!("Error: {error:#}"), false),
         };
-        let script = &runtime_state.script_name;
-        crate::console::log(script, "error", format!("Uncaught {text}"), Some(event));
+        crate::console::uncaught(&runtime_state.script_name, &text, event, remote);
     }
 
     fn tracked_as(

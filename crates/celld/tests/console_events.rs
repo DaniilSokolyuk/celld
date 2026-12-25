@@ -47,6 +47,7 @@ export class Cell extends DurableObject {
     }
     const text = await request.text();
     if (text === "fail") throw new Error("from object");
+    if (text === "fail through") throw new Error("through object");
     await wait(20);
     console.log("object " + text);
     this.ctx.waitUntil(wait(50).then(() => console.log("object later " + text)));
@@ -70,6 +71,8 @@ export default {
     if (path === "throw") throw new Error("from fetch");
     if (path === "later") { await wait(5); null.x; }
     if (path === "nothing") return "from no answer";
+    if (path === "through") return cell.fetch("http://cell", { method: "POST", body: "fail through" });
+    if (path === "method") return new Response(await cell.fail());
     if (path === "caught") {
       const errors = [];
       await cell.fail().catch((error) => errors.push(error.message));
@@ -293,8 +296,27 @@ async fn a_record_names_its_event_on_each_node() {
     let of_no_answer = |line: &&Value| line["request_id"] == "id-5" && line["severity"] == "ERROR";
     let all = lines.lock().unwrap().clone();
     assert_eq!(all.iter().filter(of_no_answer).count(), 1, "{all:?}");
-    // The caller caught it, and it is no handler.
+    // The caller of the method caught it.
     assert!(with(&lines, "from rpc").is_empty());
+
+    // The object throws through its Worker, and so does a method of it.
+    assert_eq!(get(&second, "through", "id-9").await.0, 500);
+    assert_eq!(get(&second, "method", "id-10").await.0, 500);
+    let method = only(&lines, "from rpc", soon).await;
+    assert_eq!(method["request_id"], "id-10");
+    assert_eq!(
+        method["worker_event"],
+        json!({"type": "fetch", "remote": true})
+    );
+    let mut through = with(&lines, "through object");
+    through.sort_by_key(|line| line["worker_event"]["remote"] == true);
+    let events: Vec<_> = through.iter().map(|line| &line["worker_event"]).collect();
+    let expected = [
+        json!({"type": "fetch", "class": "Cell"}),
+        json!({"type": "fetch", "remote": true}),
+    ];
+    assert_eq!(events, expected.iter().collect::<Vec<_>>());
+    assert!(through.iter().all(|line| line["request_id"] == "id-9"));
 }
 
 #[tokio::test]

@@ -95,8 +95,8 @@ pub(crate) struct Event {
     request_id: Option<RequestId>,
     /// The cron expression that runs now. The alarm of one internal object runs them all.
     cron: Mutex<Option<String>>,
-    /// What the handler threw, with its stack.
-    thrown: Mutex<Option<String>>,
+    /// What the handler threw, with its stack, and whether that came from another event.
+    thrown: Mutex<Option<(String, bool)>>,
 }
 
 impl Event {
@@ -130,11 +130,11 @@ impl Event {
         *self.cron.lock().unwrap() = Some(cron);
     }
 
-    pub(crate) fn threw(&self, text: String) {
-        *self.thrown.lock().unwrap() = Some(text);
+    pub(crate) fn threw(&self, text: String, remote: bool) {
+        *self.thrown.lock().unwrap() = Some((text, remote));
     }
 
-    pub(crate) fn take_thrown(&self) -> Option<String> {
+    pub(crate) fn take_thrown(&self) -> Option<(String, bool)> {
         self.thrown.lock().unwrap().take()
     }
 
@@ -155,30 +155,45 @@ struct EventFields {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     class: Option<String>,
+    /// The error came from another event, to which this one had made a call.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    remote: bool,
 }
 
 impl EventFields {
-    fn of(event: &Event) -> Self {
+    fn of(event: &Event, remote: bool) -> Self {
         let cut = |text: &str| text[..text.floor_char_boundary(NAME_PREVIEW_BYTES)].to_string();
         if let Some(cron) = event.cron.lock().unwrap().as_deref() {
             return Self {
                 kind: "scheduled",
                 name: Some(cut(cron)),
                 class: None,
+                remote,
             };
         }
         Self {
             kind: event.kind,
             name: event.name.as_deref().map(cut),
             class: event.class.as_deref().map(cut),
+            remote,
         }
     }
 }
 
 pub(crate) fn log(worker: &str, method: &str, body: String, event: Option<&Event>) {
+    write(worker, method, body, event, false);
+}
+
+/// An error that the application did not catch. `remote`: it came from another event.
+pub(crate) fn uncaught(worker: &str, error: &str, event: &Event, remote: bool) {
+    let body = format!("Uncaught {error}");
+    write(worker, "error", body, Some(event), remote);
+}
+
+fn write(worker: &str, method: &str, body: String, event: Option<&Event>, remote: bool) {
     if let Some(writer) = JSON_WRITER.get() {
         if tracing::enabled!(target: "cell_console", tracing::Level::INFO) {
-            let line = record(worker, method, &body, event, has_request_ids());
+            let line = record(worker, method, &body, event, remote, has_request_ids());
             // Enqueue the entire record in one write, including the newline.
             let _ = writer.clone().write_all(line.as_bytes());
         }
@@ -247,6 +262,7 @@ fn record(
     method: &str,
     body: &str,
     event: Option<&Event>,
+    remote: bool,
     request_ids: bool,
 ) -> String {
     let oversized = body.len() >= MAX_LINE_BYTES || worker.len() >= MAX_LINE_BYTES;
@@ -287,7 +303,7 @@ fn record(
             .unwrap_or_default()
             .to_rfc3339(),
         request_id: event.and_then(|event| event.request_id.as_deref()),
-        worker_event: event.map(EventFields::of),
+        worker_event: event.map(|event| EventFields::of(event, remote)),
         fields,
         worker_fields,
         message,
@@ -321,7 +337,7 @@ mod tests {
     #[test]
     fn oversized_messages_stay_bounded_after_json_escaping() {
         for body in ["🦀".repeat(20000), "\0".repeat(20000)] {
-            let line = record("api", "error", &body, None, false);
+            let line = record("api", "error", &body, None, false, false);
             assert!(line.len() <= MAX_LINE_BYTES);
             let row: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(row["truncated"], true);
@@ -335,6 +351,7 @@ mod tests {
             "warn",
             &"\0".repeat(MAX_LINE_BYTES),
             Some(&event),
+            false,
             true,
         );
         assert!(line.len() <= MAX_LINE_BYTES);
@@ -343,7 +360,7 @@ mod tests {
     #[test]
     fn pretty_json_retains_large_integers_and_escaped_newlines() {
         let body = "{\n \"data\": {\r\n \"id\": 1234567890123456789012345, \"text\":\"a\\nb\"}}";
-        let line = record("api", "log", body, None, false);
+        let line = record("api", "log", body, None, false, false);
         assert!(!line.strip_suffix('\n').unwrap().contains(['\n', '\r']));
         assert!(line.contains("1234567890123456789012345"));
         assert!(line.contains(r#"a\nb"#));
@@ -358,7 +375,7 @@ mod tests {
                 "httpRequest": {"status": 500}, "timestamp": {"seconds": 1}
             });
             let row: Value =
-                serde_json::from_str(&record("api", "log", &body.to_string(), None, false))
+                serde_json::from_str(&record("api", "log", &body.to_string(), None, false, false))
                     .unwrap();
             assert_eq!(row["severity"], severity);
             for key in [
@@ -376,7 +393,8 @@ mod tests {
     #[test]
     fn worker_fields_remain_queryable_but_cannot_replace_the_script_name() {
         let body = r#"{"worker":"other","level":"ERROR","request":{"id":"42"}}"#;
-        let row: Value = serde_json::from_str(&record("api", "log", body, None, false)).unwrap();
+        let row: Value =
+            serde_json::from_str(&record("api", "log", body, None, false, false)).unwrap();
         assert_eq!(row["worker"], "api");
         assert_eq!(row["severity"], "ERROR");
         assert_eq!(row["request"]["id"], "42");
@@ -386,7 +404,7 @@ mod tests {
     fn a_record_names_its_event_and_no_application_can() {
         let event = Event::new("fetch", None, request_id("abc-1")).of_object("Room:0123");
         let body = r#"{"request_id":"mine","worker_event":1,"a":2}"#;
-        let line = record("api", "log", body, Some(&event), true);
+        let line = record("api", "log", body, Some(&event), false, true);
         let named: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(named["request_id"], "abc-1");
         assert_eq!(
@@ -399,7 +417,7 @@ mod tests {
             json!({"request_id": "mine", "worker_event": 1})
         );
         // Without the setting the name belongs to the application, as before.
-        let line = record("api", "log", body, None, false);
+        let line = record("api", "log", body, None, false, false);
         let row: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(row["request_id"], "mine");
 
@@ -409,6 +427,7 @@ mod tests {
             "log",
             &"x".repeat(MAX_LINE_BYTES),
             Some(&event),
+            false,
             true,
         );
         let row: Value = serde_json::from_str(&line).unwrap();
@@ -430,7 +449,7 @@ mod tests {
 
     #[test]
     fn multiline_text_is_one_log_record() {
-        let line = record("router", "warn", "first\nsecond", None, false);
+        let line = record("router", "warn", "first\nsecond", None, false, false);
         assert_eq!(line.lines().count(), 1);
         let row: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(row["message"], "first\nsecond");

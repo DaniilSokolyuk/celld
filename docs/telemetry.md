@@ -50,9 +50,17 @@ the WebSocket handlers, and a module that does not load. An error of a cron begi
 and the retries do not change. A client that disconnects and the stop of a node are no
 errors.
 
-Each event that fails has its own line, as on Cloudflare: when a Durable Object throws in
-`fetch` and the Worker does not catch it, there are two with the same `request_id`. An error
-that an RPC method throws goes to its caller and has no line of its own.
+Each event that fails has its own line, as on Cloudflare. When a Durable Object throws in
+`fetch` and the Worker does not catch it, there are two with the same `request_id`. The one
+of the Worker has `"remote":true` in `worker_event`: the error came from another Worker or
+object that it had called.
+
+An error that an RPC method throws is an answer to its caller, as in
+[workerd](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/worker-rpc.c%2B%2B),
+and the event of the method does not fail. So the method has no line, and if the caller does
+not catch the error, its line with `"remote":true` is the only one. To show each error once,
+drop a line with `remote` only when another line has the same `request_id` and the same
+first line of `message`.
 
 As text (`CELLD_CONSOLE_JSON=0`) the errors are there too, without the id and the event.
 
