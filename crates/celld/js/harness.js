@@ -7658,7 +7658,45 @@ class __QueueCell {
       // is alarm work now, not a reason to put the message back in delivery.
       console.error("Queue DLQ transfer deferred:", error);
     }
+    if (this._meta("release_rounds") !== undefined) {
+      this._setMeta("release_rounds", null);
+      this._setMeta("release_at", null);
+    }
     await this._rearm();
+    return true;
+  }
+
+  // The node had no place for the consumer, so no line of its handler ran and the
+  // delivery is no attempt. The messages come again after a pause, which grows
+  // while each round is refused.
+  async _release(body) {
+    const rows = this._matchingLease(body);
+    if (rows === null) return false;
+    const now = Date.now();
+    // The other batches of a round are refused with it, and wait as long.
+    let releaseAt = Number(this._meta("release_at") ?? 0);
+    if (releaseAt <= now) {
+      const rounds = Number(this._meta("release_rounds") ?? 0);
+      releaseAt = __queuePolicy({ op: "release", now, rounds });
+      this._setMeta("release_rounds", rounds + 1);
+      this._setMeta("release_at", releaseAt);
+    }
+    const sql = this._open();
+    this.ctx.storage.transactionSync(() => {
+      // A purge has left them to the consumer that had them, and none had.
+      sql.exec(
+        `DELETE FROM ${__QUEUE_MESSAGES} WHERE lease_id = ? AND purge_on_settle = 1`,
+        body.leaseId,
+      );
+      sql.exec(
+        `UPDATE ${__QUEUE_MESSAGES}
+            SET lease_id = NULL, leased_until = NULL, visible_at = ?
+          WHERE lease_id = ?`,
+        releaseAt,
+        body.leaseId,
+      );
+    });
+    await this._rearm(now);
     return true;
   }
 
@@ -7840,6 +7878,11 @@ class __QueueCell {
         return await this._settle(body)
           ? new Response(null, { status: 204 })
           : new Response("stale Queue settlement", { status: 409 });
+      }
+      if (path === "/__qRelease") {
+        return await this._release(body)
+          ? new Response(null, { status: 204 })
+          : new Response("stale Queue lease", { status: 409 });
       }
       if (body.op === "info") {
         const metrics = this._metrics();

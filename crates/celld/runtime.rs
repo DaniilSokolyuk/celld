@@ -1108,7 +1108,10 @@ impl RuntimeManager {
         let generation = self.generation_by_id(generation);
         generation
             .service(script)
-            .ok_or_else(|| anyhow!("no Queue consumer Worker for script {script}"))?
+            .ok_or_else(|| {
+                let missing = anyhow!("no Queue consumer Worker for script {script}");
+                crate::engine_api::AdmitError::Build(missing)
+            })?
             .queue(batch)
             .await
     }
