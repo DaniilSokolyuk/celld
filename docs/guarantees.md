@@ -171,6 +171,23 @@ nodes, its followers (together, the ensemble), and every follower must fsync it.
 A takeover seals the prior node-log session before it restores, so a stale owner
 cannot complete another fleet proof.
 
+A transaction of 4 MiB and more (`CELLD_LOG_DIRECT_MB`) takes a bucket proof also with a
+follower: it goes to the bucket from the disk, part by part, and is proven when the
+bucket has the whole of it. The followers get no later write of that object before
+that, so they never hold one whose predecessor is missing. The price is that such a
+transaction fails while the bucket takes nothing. When the node knows that from an
+upload that failed, a transaction that fits into a sixteenth of its memory goes to the
+followers nevertheless. A node that wrote nothing since the outage began does not know
+it yet, so its first large transaction fails after ten seconds.
+
+A write fails when its proof does not come within ten seconds of its capture
+(`CELLD_LTX_DURABILITY_TIMEOUT_SECS`), and in any case after fifteen
+(`CELLD_OPERATION_DEADLINE_MS`), also when its turn has not come by then. Only a
+transaction of 4 MiB and more has longer, while it moves: while more of it is packed, or
+more of it is in the bucket than ever before. It fails when it stands still for the ten
+seconds. A part that the bucket has to take again is no progress, and neither is a later
+write.
+
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
 `storage.sync()`; celld rejects output while a write cursor is unfinished.
@@ -215,9 +232,11 @@ than a follower fsync.
 A follower that answers no probe and has no lease at its address any more is gone,
 also while the leader writes nothing. The leader then opens a new ensemble with
 another node, or with the same one at its new address, within about 40 seconds: the
-lease has to end, and the leader looks every 30 seconds. If there is no other node,
-it notes in its log record that no follower holds a row that the bucket lacks. So the
-recovery of a leader that goes later waits for no lost follower and records no loss.
+lease of the follower has to end, and the leader looks every 30 seconds. The change costs
+two writes of the leader's own lease. If there is no other node, it costs one: the leader
+notes in its log record that no follower holds a row that the bucket lacks, and then looks
+for another node every second. So the recovery of a leader that goes later waits for no
+lost follower and records no loss.
 This needs every row in the bucket. If the leader goes before, the recovery still
 waits for the follower, as described below.
 

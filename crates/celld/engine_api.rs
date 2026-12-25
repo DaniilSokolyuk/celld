@@ -294,6 +294,20 @@ impl HeapFull {
     }
 }
 
+/// The turn of the event ran for longer than the handler budget and was ended. A handler
+/// that only waits for as long has the same words, and no type.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TurnTooLong(pub String);
+
+impl std::fmt::Display for TurnTooLong {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TurnTooLong {}
+
 fn is_or_failed_with<T: std::error::Error + 'static>(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<T>()
@@ -312,8 +326,44 @@ pub fn heap_full(error: &anyhow::Error) -> bool {
     is_or_failed_with::<HeapFull>(error)
 }
 
+pub(crate) fn turn_too_long(error: &anyhow::Error) -> bool {
+    is_or_failed_with::<TurnTooLong>(error)
+}
+
+/// Whether the event used up what an isolate has.
+#[doc(hidden)]
+pub fn over_a_limit(error: &anyhow::Error) -> bool {
+    heap_full(error) || turn_too_long(error)
+}
+
+/// The call ran, and nobody knows whether its writes are kept: no proof of them came in
+/// time, and an upload that was on its way can still arrive. The object begins again from
+/// what is proven. The text is what the caller reads; it crosses JavaScript as
+/// [`CutByStop`] does.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Unproven(pub String);
+
+impl Unproven {
+    pub fn new(verdict: celld_logic::RequestError) -> Self {
+        Self(format!(
+            "durability unproven ({verdict:?}): the call ran, and whether its writes are kept \
+             is not known"
+        ))
+    }
+}
+
+impl std::fmt::Display for Unproven {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unproven {}
+
 const CUT_BY_STOP_MARK: &str = "\0celld-cut-by-stop\0";
 const HEAP_FULL_MARK: &str = "\0celld-heap-full\0";
+const UNPROVEN_MARK: &str = "\0celld-unproven\0";
 
 /// The text of a failed call on its way into JavaScript.
 pub(crate) fn call_error(error: &anyhow::Error) -> String {
@@ -321,6 +371,7 @@ pub(crate) fn call_error(error: &anyhow::Error) -> String {
     match (cut_by_stop(error), heap_full(error)) {
         (true, _) => format!("{CUT_BY_STOP_MARK}{text}"),
         (_, true) => format!("{HEAP_FULL_MARK}{text}"),
+        _ if is_or_failed_with::<Unproven>(error) => format!("{UNPROVEN_MARK}{text}"),
         // Nobody else sets a mark.
         _ if text.starts_with("\0celld-") => text.trim_start_matches('\0').to_string(),
         _ => text,
@@ -348,6 +399,11 @@ pub(crate) fn text_of_a_cut(error: &str) -> Option<&str> {
 /// As [`text_of_a_cut`], for [`HeapFull`].
 pub(crate) fn text_of_a_full_heap(error: &str) -> Option<&str> {
     error.strip_prefix(HEAP_FULL_MARK)
+}
+
+/// The same for a write whose fate is not known.
+pub(crate) fn text_of_unproven(error: &str) -> Option<&str> {
+    error.strip_prefix(UNPROVEN_MARK)
 }
 
 /// Per-worker compatibility switches, derived from the manifest's

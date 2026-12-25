@@ -33,6 +33,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::RwLock;
 
 use anyhow::Result;
@@ -321,8 +322,11 @@ impl Drop for QueueProducerPermit {
     }
 }
 
+type WhenFull = Box<dyn Fn(Arc<Slot>) + Send + Sync>;
+
 /// One isolate, and everything the decision core needs to know about it.
 pub struct Slot {
+    when_full: OnceLock<WhenFull>,
     /// The index used only inside this pool's placement snapshot and slot
     /// vector. Distinct pools can use the same value.
     pub id: IsolateId,
@@ -550,6 +554,7 @@ impl Slot {
     /// A dynamic Worker owns exactly one isolate, so it needs no
     /// admission, growth, or retirement policy.
     fn outside_pool(worker: js::Worker, loaded_worker: bool) -> Arc<Self> {
+        let heap = worker.heap_gauge();
         Arc::new_cyclic(|me| Slot {
             me: me.clone(),
             id: 0,
@@ -562,12 +567,13 @@ impl Slot {
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: None,
+            when_full: OnceLock::new(),
             loaded_worker,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
-            heap: None,
+            heap,
             #[cfg(celld_internal_tests)]
             turn_observations: Mutex::new(Vec::new()),
         })
@@ -597,6 +603,7 @@ impl Slot {
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: None,
+            when_full: OnceLock::new(),
             loaded_worker: false,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
@@ -669,6 +676,11 @@ impl Slot {
     /// the next maintenance pass after the last of them frees it.
     pub(crate) fn condemn(&self, reason: &str) -> bool {
         let Some(reclaim) = &self.reclaim else {
+            if let (true, Some(told), Some(me)) =
+                (self.heap_full(), self.when_full.get(), self.me.upgrade())
+            {
+                told(me);
+            }
             return false;
         };
         self.retiring.store(true, Ordering::Relaxed);
@@ -678,6 +690,16 @@ impl Slot {
         }
         reclaim.notify_one();
         true
+    }
+
+    /// See [`js::HeapLimitState::full`].
+    pub(crate) fn heap_full(&self) -> bool {
+        self.heap.as_ref().is_some_and(|heap| heap.full())
+    }
+
+    /// Whom to tell when the heap of a slot outside a pool is full.
+    pub(crate) fn when_its_heap_is_full(&self, told: WhenFull) {
+        let _ = self.when_full.set(told);
     }
 
     fn left(&self) {
@@ -897,6 +919,7 @@ impl Pool {
             requests: AtomicUsize::new(0),
             freed: self.freed.clone(),
             reclaim: Some(self.reclaim.clone()),
+            when_full: OnceLock::new(),
             loaded_worker: false,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),

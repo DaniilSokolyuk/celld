@@ -549,7 +549,8 @@ fn mono_us() -> u64 {
 }
 
 /// The eviction policy, defaults per the design doc, every constant an E8
-/// target the lab can override.
+/// target the lab can override. The `CELLD_LOG_EVICT_*` settings are for tests and
+/// measurements and not for operators, so neither the documents nor `env_vars` name them.
 pub fn eviction_policy_from_env() -> anyhow::Result<celld_logic::log_evict::EvictionPolicy> {
     let default = celld_logic::log_evict::EvictionPolicy::default();
     Ok(celld_logic::log_evict::EvictionPolicy {
@@ -7919,6 +7920,7 @@ impl NodeLogManager {
         let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
         let bytes = body.len();
         let put = self.bucket.put(&key, body).await;
+        self.ltx.direct.note_upload(put.is_ok());
         // The rows and the bundle.
         crate::memory::large_buffers_freed(2 * bytes);
         match put {

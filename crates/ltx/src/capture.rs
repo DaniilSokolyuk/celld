@@ -67,6 +67,7 @@ impl WalPages {
         file: &mut HostFile,
         resume: Option<(i64, u32, u32)>,
         end: Option<u64>,
+        moved: &dyn Fn(u64),
     ) -> io::Result<std::result::Result<Self, WalError>> {
         let file_len = file.file_len()?;
         if file_len < WAL_HEADER_SIZE as u64 {
@@ -95,6 +96,7 @@ impl WalPages {
             }
             cursor = offset as u64;
         }
+        let from = cursor;
         let salts = chain.salts();
         let file_len = end.map_or(file_len, |end| end.min(file_len));
 
@@ -140,6 +142,7 @@ impl WalPages {
                 }
                 cursor += frame_size as u64;
             }
+            moved(cursor - from);
             wanted = (wanted * 2).min(most);
         }
 
@@ -275,26 +278,29 @@ pub(crate) fn decode(
 }
 
 /// A file that takes the small writes of the encoder in windows.
-pub(crate) struct CutFile {
+pub(crate) struct CutFile<'a> {
     file: HostFile,
+    /// Hears how much is written.
+    moved: &'a dyn Fn(u64),
     waiting: Vec<u8>,
     written: u64,
     /// The time in the writes to the file, which the encoder does not see.
     write_us: u64,
 }
 
-impl CutFile {
+impl CutFile<'_> {
     fn write_waiting(&mut self) -> io::Result<()> {
         let started = crate::host::telemetry_us();
         self.file.write_all(&self.waiting)?;
         self.write_us += crate::host::telemetry_us().saturating_sub(started);
         self.written += self.waiting.len() as u64;
+        (self.moved)(self.written);
         self.waiting.clear();
         Ok(())
     }
 }
 
-impl Write for CutFile {
+impl Write for CutFile<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if !self.waiting.is_empty() && self.waiting.len() + bytes.len() > WINDOW {
             self.write_waiting()?;
@@ -321,11 +327,13 @@ pub(crate) fn write_atomic(
     host: &LtxHost,
     tmp_path: &Path,
     final_path: &Path,
-    encode: impl FnOnce(&mut CutFile) -> Result<bool>,
+    moved: &dyn Fn(u64),
+    encode: impl FnOnce(&mut CutFile<'_>) -> Result<bool>,
 ) -> Result<Option<Written>> {
     let result = (|| {
         let mut cut = CutFile {
             file: host.create(tmp_path)?,
+            moved,
             waiting: Vec::new(),
             written: 0,
             write_us: 0,
