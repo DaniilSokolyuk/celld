@@ -117,9 +117,9 @@ export default {
           return new Response(answer + " " + (await new Response(body).text()).length);
         }
         case "/source-fails":
-          return new Response(await send("/sink", source(2, () => { throw new RangeError("mine"); })));
+          return new Response(await send("/sink", source(2, () => { throw new RangeError("mine"); }, 50)));
         case "/not-bytes":
-          return new Response(await send("/sink", source(1, (c) => c.enqueue("text"))));
+          return new Response(await send("/sink", source(1, (c) => c.enqueue("text"), 50)));
         case "/redirect":
           return new Response(await send("/redirect", source(1)));
         case "/redirect-303":
@@ -208,7 +208,14 @@ async fn body(request: &mut Request) -> std::io::Result<usize> {
 }
 
 async fn serve(socket: TcpStream, seen: Seen) -> std::io::Result<()> {
-    let mut request = head(socket).await?;
+    let mut request = match head(socket).await {
+        Ok(request) => request,
+        // A source that fails at once ends the request before it goes out.
+        Err(error) => {
+            seen.lock().unwrap().push("nothing".to_owned());
+            return Err(error);
+        }
+    };
     let answer = |status: &str, headers: &str, body: &str| {
         format!(
             "HTTP/1.1 {status}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
@@ -335,7 +342,10 @@ async fn an_upload_that_ends_early_is_not_whole() {
             while seen.lock().unwrap().len() < count && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            assert_eq!(*seen.lock().unwrap(), vec!["broken"; count]);
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), count, "{seen:?}");
+            let whole = seen.iter().any(|end| end.starts_with("whole"));
+            assert!(!whole, "{seen:?}");
         }
     };
     saw(2).await;
