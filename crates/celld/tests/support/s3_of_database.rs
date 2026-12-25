@@ -54,6 +54,8 @@ pub enum Fault {
     Say(&'static str),
     /// Carry the request out, and answer once the rule says something else.
     Hold,
+    /// Carry the request out, and break the answer off after so many bytes of its body.
+    Break(usize),
 }
 
 type Rule = Box<dyn Fn(&Call) -> Fault + Send>;
@@ -216,7 +218,9 @@ async fn answer(
                 inner.carry_out(&request);
                 plain(StatusCode::SERVICE_UNAVAILABLE)
             }
-            Fault::None | Fault::Slow(_) | Fault::Hold => inner.carry_out(&request),
+            Fault::None | Fault::Slow(_) | Fault::Hold | Fault::Break(_) => {
+                inner.carry_out(&request)
+            }
         };
         let mut call = request.call;
         call.bytes = call.bytes.max(answered.2.len() as u64);
@@ -236,6 +240,18 @@ async fn answer(
     let mut response = Response::builder().status(status);
     for (name, value) in extra {
         response = response.header(name, value);
+    }
+    if let Fault::Break(at) = fault {
+        if at < answer.len() {
+            let cut = futures_util::stream::iter([
+                Ok(answer.slice(..at)),
+                Err(std::io::Error::other("cut")),
+            ]);
+            return response
+                .header("content-length", answer.len())
+                .body(axum::body::Body::from_stream(cut))
+                .unwrap();
+        }
     }
     response.body(answer.into()).unwrap()
 }
@@ -379,6 +395,10 @@ impl Inner {
         let Some(object) = self.objects.get(key) else {
             return plain(StatusCode::NOT_FOUND);
         };
+        let wanted = headers.get("if-match").and_then(|etag| etag.to_str().ok());
+        if wanted.is_some_and(|wanted| wanted != etag(object.etag).1) {
+            return plain(StatusCode::PRECONDITION_FAILED);
+        }
         let mut head = object.metadata.clone();
         head.push(etag(object.etag));
         let modified = httpdate::fmt_http_date(object.modified);

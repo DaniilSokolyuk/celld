@@ -14,12 +14,14 @@ use crate::bucket::BlobRange;
 use crate::bucket::BlobRead;
 use crate::bucket::Bucket;
 use crate::host_channels::R2_STORE;
+use futures_util::stream::{self, BoxStream};
 use futures_util::StreamExt as _;
 use object_store::MultipartUpload;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -36,6 +38,9 @@ const LIST_HEADS: usize = 16;
 /// The part size a streaming `put` cuts at once it is too big to write in
 /// one request. Above S3's 5 MiB floor, and a round number of pages.
 const STREAM_PART: usize = 8 << 20;
+
+/// How often in a row a body may break off before its next byte arrives.
+const READ_TRIES: u32 = 3;
 
 /// The user-metadata name the R2 object record lives under. See
 /// [`Envelope`]. The bucket stores it as `celld_r2` on Azure, which
@@ -404,16 +409,100 @@ pub(crate) async fn head(bucket_name: &str, key: &str) -> Result<Option<BlobMeta
 ///
 /// Shared with `celld r2 get`, which drains the body to stdout instead of
 /// handing it to an isolate.
+///
+/// The client of the store gives one request 15 seconds with its body, and begins it anew
+/// for 30 seconds at most. A large object or a slow reader needs more, and R2 has no such
+/// limit. So a body that breaks off goes on with another request, from the byte that it
+/// had reached and for the same version of the object.
 pub(crate) async fn read(
     bucket_name: &str,
     key: &str,
     range: BlobRange,
     conditions: &BlobConditions,
 ) -> Result<BlobRead, String> {
-    store()?
-        .get_blob(&blob_key(bucket_name, key), range, conditions)
-        .await
-        .map_err(|error| error.to_string())
+    let blob_key = blob_key(bucket_name, key);
+    let read = store()?.get_blob(&blob_key, range, conditions).await;
+    let mut read = read.map_err(|error| error.to_string())?;
+    if let BlobRead::Hit(blob) = &mut read {
+        // Without an etag nobody can say that it is the same version.
+        if let Some(etag) = blob.meta.etag.clone() {
+            let (offset, length) = blob.range;
+            let end = offset + length;
+            let first = std::mem::replace(&mut blob.body, stream::empty().boxed());
+            blob.body = unbroken(offset, end, first, move |offset| {
+                rest_of(blob_key.clone(), etag.clone(), offset, end - offset)
+            });
+        }
+    }
+    Ok(read)
+}
+
+type Chunks = BoxStream<'static, Result<Vec<u8>, String>>;
+
+/// The bytes of one version of an object, or `None` when the key has another one.
+async fn rest_of(
+    key: String,
+    etag: String,
+    offset: u64,
+    length: u64,
+) -> Result<Option<Chunks>, String> {
+    let range = BlobRange::Bounded { offset, length };
+    let conditions = BlobConditions {
+        if_match: Some(etag),
+        ..BlobConditions::default()
+    };
+    let read = store()?.get_blob(&key, range, &conditions).await;
+    Ok(match read.map_err(|error| error.to_string())? {
+        BlobRead::Hit(blob) => Some(blob.body),
+        BlobRead::Missing | BlobRead::Unmet(_) => None,
+    })
+}
+
+/// The bytes from `offset` to `end`: `first`, and what `rest` gives from an offset where
+/// that breaks off.
+fn unbroken<F>(
+    offset: u64,
+    end: u64,
+    first: Chunks,
+    rest: impl Fn(u64) -> F + Send + 'static,
+) -> Chunks
+where
+    F: Future<Output = Result<Option<Chunks>, String>> + Send,
+{
+    let state = (offset, Some(first), rest);
+    stream::try_unfold(state, move |(mut offset, mut body, rest)| async move {
+        let mut failed = 0;
+        while offset < end {
+            let chunk = match &mut body {
+                Some(body) => match body.next().await {
+                    Some(chunk) => chunk,
+                    None => Err("the store ended the object too early".to_string()),
+                },
+                None => match rest(offset).await {
+                    Ok(Some(more)) => {
+                        body = Some(more);
+                        continue;
+                    }
+                    Ok(None) => return Err("the object was replaced while it was read".into()),
+                    Err(error) => Err(error),
+                },
+            };
+            match chunk {
+                Ok(chunk) => {
+                    offset += chunk.len() as u64;
+                    return Ok(Some((chunk, (offset, body, rest))));
+                }
+                Err(error) if failed == READ_TRIES => return Err(error),
+                Err(error) => {
+                    tracing::debug!(offset, end, %error, "an R2 object goes on with another request");
+                    failed += 1;
+                    body = None;
+                }
+            }
+        }
+        Ok(None)
+    })
+    .boxed()
 }
 
 /// Remove every named key. Shared with `celld r2 delete`.
@@ -753,4 +842,66 @@ static PUTS: OnceLock<Open<PutStream>> = OnceLock::new();
 
 pub(crate) fn puts() -> &'static Open<PutStream> {
     PUTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The chunks of `script`, one list for each request. An error ends its request.
+    fn read(end: u64, script: Vec<Vec<Result<&str, &str>>>) -> (Result<String, String>, Vec<u64>) {
+        let chunks = |request: Vec<Result<&str, &str>>| {
+            let owned = |chunk: Result<&str, &str>| {
+                chunk.map(|c| c.as_bytes().to_vec()).map_err(str::to_owned)
+            };
+            let request: Vec<_> = request.into_iter().map(owned).collect();
+            stream::iter(request).boxed()
+        };
+        let mut script: Vec<_> = script.into_iter().map(chunks).collect();
+        let first = script.remove(0);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let rest = {
+            let (asked, script) = (asked.clone(), Mutex::new(script));
+            move |offset| {
+                asked.lock().unwrap().push(offset);
+                let mut script = script.lock().unwrap();
+                let next = (!script.is_empty()).then(|| script.remove(0));
+                async move { Ok(next) }
+            }
+        };
+        let body = unbroken(0, end, first, rest);
+        let body = futures_util::TryStreamExt::try_concat(body);
+        let body = futures_util::FutureExt::now_or_never(body).expect("nothing waits");
+        let asked = asked.lock().unwrap().clone();
+        (body.map(|body| String::from_utf8(body).unwrap()), asked)
+    }
+
+    #[test]
+    fn a_body_that_breaks_off_goes_on_where_it_was() {
+        let whole = read(4, vec![vec![Ok("ab"), Ok("cd")]]);
+        assert_eq!(whole, (Ok("abcd".into()), vec![]));
+        // Each byte that arrives gives it all its tries again, however long that takes.
+        let mut script = vec![vec![Ok("a"), Err("cut")]];
+        for _ in 0..20 {
+            script.extend([vec![Err("cut")], vec![], vec![Ok("b"), Err("cut")]]);
+        }
+        let (body, asked) = read(21, script);
+        assert_eq!(body.unwrap(), format!("a{}", "b".repeat(20)));
+        assert_eq!((asked.len(), asked[0], asked[59]), (60, 1, 20));
+    }
+
+    #[test]
+    fn a_body_without_an_end_is_an_error() {
+        let dead = || vec![Err("cut")];
+        let (body, asked) = read(
+            2,
+            vec![vec![Ok("a"), Err("cut")], dead(), dead(), dead(), dead()],
+        );
+        assert_eq!((body, asked), (Err("cut".into()), vec![1, 1, 1]));
+        // Another version of the object is no rest of this one.
+        let (body, asked) = read(2, vec![vec![Ok("a")]]);
+        let replaced = "the object was replaced while it was read";
+        assert_eq!((body, asked), (Err(replaced.into()), vec![1]));
+    }
 }
