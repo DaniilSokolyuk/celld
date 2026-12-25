@@ -1301,6 +1301,27 @@ const __r2PutStream = async (bucketName, key, stream, options) => {
   }
   return JSON.parse(await __r2_put_end(id, false));
 };
+// Give a streamed part to the host chunk by chunk, which keeps it until the stream has
+// ended. To collect it here first takes three times its size.
+const __r2PartBody = async (stream) => {
+  const reader = stream.getReader();
+  const id = __r2_mp_chunk(undefined, new Uint8Array(0));
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return id;
+      const chunk = value instanceof Uint8Array
+        ? value
+        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      if (__r2_mp_chunk(id, chunk) !== id) {
+        throw new Error("R2 uploadPart: the event of this part has ended");
+      }
+    }
+  } catch (error) {
+    __r2_mp_chunk(id);
+    throw error;
+  }
+};
 // One open multipart upload. `id` resolves to the host's upload id, so
 // `resumeMultipartUpload` can hand back a handle without awaiting -- as R2
 // does -- and surface a bad id on the first method that uses it.
@@ -1314,8 +1335,8 @@ const __r2Multipart = (binding, bucketName, key, id) => ({
       __r2Reject(binding, "uploadPart(ssecKey)", "celld has no customer-key encryption");
     }
     const body = await __r2Value(binding, value);
-    const bytes = body instanceof Uint8Array ? body : await __r2Drain(body);
-    const r = JSON.parse(await __r2_mp_part(await id.host, partNumber | 0, bytes));
+    const part = body instanceof Uint8Array ? body : await __r2PartBody(body);
+    const r = JSON.parse(await __r2_mp_part(await id.host, partNumber | 0, part));
     // The object store owns the part list this completion acts on, so it
     // never hands back a part etag to name one with.
     return { partNumber: r.partNumber, etag: "" };
