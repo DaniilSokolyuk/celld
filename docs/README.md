@@ -803,6 +803,9 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_DEPLOY_MAX_AGE_S` | Seconds before celld forces a resident Durable Object onto a new deployment (default: 60; 0 forces at once) |
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for an operation other than a restore or a running alarm (default: 15000) |
 | `CELLD_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
+| `CELLD_ADMISSION_WAIT_MS` | How long an event for a Worker outside a Durable Object waits for a place when its script has `CELLD_MAX_REQUESTS` of them in progress on the node, in milliseconds (default: 1000; 0 refuses at once). Without a place in that time a public request gets `503`, and a Queue batch comes again without a spent attempt. A node that sheds load refuses at once. The setting does nothing without `CELLD_MAX_REQUESTS`, which has no default |
+| `CELLD_MAX_STATELESS_ISOLATES` | The isolates that one Worker script may have for its events outside Durable Objects (default: the CPU count). The node starts with one and adds more under load. At the limit the events share the isolates; none is refused for it. Each isolate has its own heap of up to `CELLD_V8_HEAP_LIMIT_MB`, so a smaller value saves memory and a larger one lets more events run JavaScript at once. Durable Objects have their own isolates, which this does not limit |
+| `CELLD_MAX_OUTBOUND_WEBSOCKETS` | Open outbound WebSockets for one Durable Object, with those of its facets (default: 32). celld refuses the next one. Each such socket keeps its object in memory, so with `CELLD_MAX_RESIDENT_CELLS` the objects that have one can also be at most half of that number; this setting does not change the share. The sockets of a Worker outside a Durable Object are not counted |
 | `CELLD_REQUEST_BODY_BUDGET_MB` | What the bodies of public requests may hold together while they go through the node (default: about 1/64 of its memory, 4 MB in a container of 256 MiB; 0 for no limit). Each body is copied several times until its write is safe. A request without room waits its turn before its body is read; it is not refused. One without a body, or with one of at most 4 KiB, never waits. A request gives its room back with its answer, and after 5 seconds at the latest. A node that stops still serves the requests that wait; those without a turn when the time for its handlers ends get a 503. A body that is read as a stream, from 1 MiB on or without a length, counts 64 KiB, so a Worker that collects such bodies whole can still use more |
 | `CELLD_UPLOAD_GRACE_MS` | How long the node goes on reading, and throws away, what a client still sends after the last answer on its connection (default: 1000, as workerd; 0 closes at once). A client whose upload nobody reads gets its answer that way, and not a connection reset |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
@@ -840,7 +843,7 @@ A larger source object spills to temporary files in the cell's local LTX
 directory, so the node needs free disk for the source and the output.
 
 These settings are removed. Remove them from the environment, including an
-empty value or the former default:
+empty value or the former default, unless the table says otherwise:
 
 | removed setting | current behavior |
 | --- | --- |
@@ -858,3 +861,5 @@ empty value or the former default:
 | `CELLD_QUEUE_PRODUCER_GROUP_MS` | A Queue owner groups producer calls with a 4 ms timer |
 | `CELLD_LOG_GROUP_COMMIT_MS` | A node waits 1 ms before a fleet log capture when Queue writes are pending |
 | `CELLD_PACED_HANDOFF` | A node always attempts the handoff within `CELLD_SHUTDOWN_TOTAL_MS` |
+| `CELLD_WORKER_LOADER` | Declare [`worker_loaders`](services/dynamic-workers.md) in the Wrangler configuration. An empty value is permitted |
+| `CELLD_VARS_FILE`, `CELLD_VAR_<NAME>` | Set `vars` in the Wrangler configuration, or use `.dev.vars` for `celld dev` |
