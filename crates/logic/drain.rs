@@ -15,6 +15,9 @@
 //! lapses with its node lease. Readiness stays fail-closed when the token or fleet capacity
 //! is unsettled, so the orchestrator's rollout deadline bounds that wait.
 
+/// How long one claim lives without a renewal.
+pub const TOKEN_TTL_MS: u64 = 120_000;
+
 /// The fleet drain token as stored at its well-known bucket key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrainToken {
@@ -34,6 +37,10 @@ pub struct RestorationBaseline {
 /// Whether another node holds a live claim: it has not expired, and by its lease
 /// in `peers` the holder lives and still drains. One that was killed releases
 /// nothing, and a new process of the same name knows nothing of the claim.
+///
+/// A donor does not wait for the lease that says that it drains, and on a slow
+/// bucket its claim is there first. So a lease that says otherwise counts only when
+/// it was written after the claim. Both times are from the clock of the holder.
 pub fn held_by_another(
     existing: Option<&DrainToken>,
     node: &str,
@@ -41,8 +48,11 @@ pub fn held_by_another(
     peers: &[crate::CapacityPeer],
 ) -> bool {
     existing.is_some_and(|token| {
+        let claimed_ms = token.expires_ms.saturating_sub(TOKEN_TTL_MS);
         let drains = |peer: &crate::CapacityPeer| {
-            peer.node == token.node && peer.expires_ms > now_ms && peer.draining
+            peer.node == token.node
+                && peer.expires_ms > now_ms
+                && (peer.draining || peer.sampled_ms <= claimed_ms)
         };
         token.node != node && token.expires_ms > now_ms && peers.iter().any(drains)
     })
@@ -50,7 +60,8 @@ pub fn held_by_another(
 
 /// Whether a draining node may claim the token: it is absent, expired, or
 /// already its own, so a restarted logical node resumes its earlier claim. Or
-/// the lease of its holder in `peers` is over or says that it does not drain.
+/// the lease of its holder in `peers` is over, or a later one than the claim says
+/// that it does not drain.
 pub fn may_claim(
     existing: Option<&DrainToken>,
     node: &str,
