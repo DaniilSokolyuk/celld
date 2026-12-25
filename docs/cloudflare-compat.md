@@ -292,6 +292,29 @@ check of the keys off. Differences from Cloudflare:
   not take this pragma. So such a dump fails there until somebody sorts its tables.
 - A file is limited by its time and by the disk of the node, and not to 5 GiB.
 
+### [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
+
+`celld cell history` and `celld cell restore` stand for `wrangler d1 time-travel info` and
+`restore`, and [a request to a node](data-api.md#put-a-cell-back-to-a-point) for that of
+Cloudflare's API. It answers with `bookmark` and `previous_bookmark` as well. A time and a bookmark are given as there, and the bookmarks of a database sort
+by their age as text. Differences from Cloudflare:
+
+- Both work for a Durable Object too. There Cloudflare has methods of `ctx.storage`
+  (`getCurrentBookmark`, `getBookmarkForTime`, `onNextSessionRestoreBookmark`), which celld
+  does not have.
+- Cloudflare goes back to any minute. celld goes back to the end of an object in the bucket,
+  because it keeps no other copy. `at` in the answer says how far that is from the time.
+- Cloudflare ends the queries that run. celld gives them `CELLD_OPERATION_DEADLINE_MS` to
+  end, and new ones wait for the restored database. A restore whose queries do not end
+  fails, and changes nothing. So a restore costs an application less.
+- A restore takes an `id` and `seen`, the last bookmark that its caller knows. A request that
+  comes twice or late does not undo what was written since.
+- An object with facets is refused, because each facet has a history of its own.
+- Cloudflare allows ten restores in ten minutes. celld runs one at a time on each node.
+- Cloudflare keeps 30 days, or 7 on the free plan. celld keeps everything, or as long as
+  `CELLD_LTX_RETENTION_SECS` says. A time before the first point is no error: `point` is
+  `null`, and `earliest` names the first one.
+
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
 - An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the

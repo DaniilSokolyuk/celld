@@ -5,14 +5,15 @@
 #![allow(clippy::disallowed_methods)]
 
 //! `celld cell restore` over the histories that a fleet leaves in the bucket:
-//! an epoch that paged its predecessor in, epoch GC, and the late rows of a
-//! dead owner.
+//! the points that `celld cell history` finds, an epoch that paged its predecessor in, epoch
+//! GC, and the late rows of a dead owner.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use celld::bucket::Bucket;
+use celld::cell_history::history;
 use celld::cell_restore::{restore, Point};
 use celld::ltx_repl::{scan_epochs, EpochGcOutcome};
 use celld::ltx_replication::Replication;
@@ -92,6 +93,15 @@ impl Fleet {
             (number(min), number(max))
         })
         .collect()
+    }
+
+    /// When the first object of an epoch came to the bucket.
+    fn first_object_from(&self, epoch: u64) -> i64 {
+        let sql = "SELECT min(modified_ms) FROM objects WHERE key LIKE ?1";
+        let keys = format!("cells/{CELL}/ltx/e{epoch}/%");
+        self.objects()
+            .query_row(sql, [keys], |row| row.get(0))
+            .unwrap()
     }
 
     /// Everything in the bucket is `ms` older than it was.
@@ -188,6 +198,76 @@ async fn collect(node: &Replication, epoch: u64, grace_ms: u64) -> EpochGcOutcom
     tokio::time::timeout(limit, decided).await.unwrap()
 }
 
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as i64
+}
+
+/// Each word is there at a time after it, and not at a time before it. That holds in each
+/// epoch, in one that was opened without a write, and after restores.
+#[test]
+fn a_time_has_the_last_point_that_is_not_later() {
+    RUNTIME.block_on(async {
+        for paged in [false, true] {
+            let fleet = Fleet::new();
+            let node = fleet.node("node", paged);
+            let pause = || tokio::time::sleep(Duration::from_millis(20));
+            let begin = now_ms();
+            pause().await;
+            let (mut said, mut times) = (Vec::new(), Vec::new());
+            for (epoch, words) in [(1, &["a", "b"][..]), (2, &[]), (3, &["c", "d", "e"])] {
+                let active = open(&node, epoch).await;
+                for word in words {
+                    active.say(&node, word).await;
+                    said.push(*word);
+                    pause().await;
+                    times.push((now_ms(), said.join(" ")));
+                    pause().await;
+                }
+                active.evict(&node).await;
+            }
+            fleet.free(3).await;
+
+            let answer = history(&fleet.bucket, CELL, Some(begin)).await.unwrap();
+            assert_eq!(answer.point, None);
+            let mut earlier = answer.earliest.point;
+            for (at, words) in times.iter().chain(times.iter().rev()) {
+                let found = history(&fleet.bucket, CELL, Some(*at)).await.unwrap();
+                assert_eq!(found.earliest.point, answer.earliest.point);
+                let found = found.point.unwrap();
+                assert!(found.at_ms <= *at && found.bytes >= 4096, "{found:?}");
+                restore(&fleet.bucket, CELL, found.point).await.unwrap();
+                assert_eq!(fleet.rows(&node).await, *words, "paged: {paged}");
+                let text = found.point.to_string();
+                assert_eq!(text.parse::<Point>().unwrap(), found.point);
+                if *at > times[0].0 && earlier < found.point {
+                    assert!(earlier.to_string() < text, "{earlier} {text}");
+                }
+                earlier = found.point;
+            }
+            // The last point is that of the last restore, which is made now.
+            let last = history(&fleet.bucket, CELL, None).await.unwrap();
+            let last = last.point.unwrap();
+            assert_eq!(last.point.epoch, 3 + 2 * times.len() as u64);
+            assert!(last.at_ms > times.last().unwrap().0);
+        }
+    });
+}
+
+#[test]
+fn what_is_no_bookmark_is_refused() {
+    let point = Point { epoch: 2, txid: 17 };
+    let text = "0000000000000002-0000000000000011";
+    assert_eq!(point.to_string(), text);
+    assert_eq!(text.parse::<Point>().unwrap(), point);
+    let zero = "0000000000000000-0000000000000011";
+    let long = "00000000000000002-0000000000000011";
+    let signed = "+000000000000002-0000000000000011";
+    for text in ["", "2-17", zero, long, signed, "0000000000000002"] {
+        assert!(text.parse::<Point>().is_err(), "{text}");
+    }
+}
+
 /// A database above the paging threshold: its epoch has no snapshot, and each
 /// of its transactions needs the epoch that its marker names.
 #[test]
@@ -245,8 +325,17 @@ fn a_point_inside_epochs_that_became_one_object() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(joined(), "{:?}", fleet.names(8));
-        // The first row of the last visit, before the second one.
+        // The object of many epochs hides no point of the epoch before it.
         let (marker, _) = *fleet.names(8).iter().find(|(min, _)| *min > 1).unwrap();
+        let there = fleet.first_object_from(8);
+        let first = history(&fleet.bucket, CELL, Some(there)).await.unwrap();
+        let first = first.point.unwrap();
+        assert_eq!((first.point.epoch, first.point.txid), (8, marker));
+        // The transaction is older than its object, so its own time counts.
+        let found = history(&fleet.bucket, CELL, Some(first.at_ms - 1)).await;
+        let found = found.unwrap().point.unwrap().point;
+        assert_eq!((found.epoch, found.txid), (7, marker - 1));
+        // The first row of the last visit, before the second one.
         fleet.free(8).await;
         let to = Point {
             epoch: 8,
@@ -297,6 +386,61 @@ fn epoch_gc_keeps_the_point_before_a_restore_for_the_grace() {
             active.evict(&node).await;
             assert_eq!(fleet.rows(&node).await, "a b d");
         }
+    });
+}
+
+/// An object that cannot be read is no reason to call an earlier point the last one.
+#[test]
+fn an_object_that_cannot_be_read_is_an_error() {
+    RUNTIME.block_on(async {
+        let fleet = Fleet::new();
+        let node = fleet.node("node", true);
+        visit(&node, 1, &["a"]).await;
+        visit(&node, 2, &["b"]).await;
+        fleet.free(2).await;
+        let last = history(&fleet.bucket, CELL, None).await.unwrap().point;
+        let last = last.unwrap().point;
+        assert_eq!(last.epoch, 2);
+        // It names the epoch that this one went on from.
+        let damage = "UPDATE objects SET body = zeroblob(length(body)) WHERE key = \
+                      (SELECT min(key) FROM objects WHERE key LIKE ?1)";
+        let first = format!("cells/{CELL}/ltx/e2/%");
+        assert_eq!(fleet.objects().execute(damage, [first]).unwrap(), 1);
+        let answer = history(&fleet.bucket, CELL, None).await;
+        assert!(answer.is_err(), "{answer:?}");
+        let error = restore(&fleet.bucket, CELL, last).await.unwrap_err();
+        assert!(
+            !format!("{error:#}").contains("has no transaction"),
+            "{error:#}"
+        );
+    });
+}
+
+/// Epoch GC deletes from the oldest on, and can stop between two epochs. What goes on with
+/// a deleted one is no point to go back to.
+#[test]
+fn the_history_begins_with_a_whole_database() {
+    RUNTIME.block_on(async {
+        let fleet = Fleet::new();
+        let node = fleet.node("node", true);
+        visit(&node, 1, &["a"]).await;
+        visit(&node, 2, &["b", "c"]).await;
+        fleet.free(2).await;
+        let first = Point {
+            epoch: 1,
+            txid: fleet.names(1)[0].1,
+        };
+        let earliest = || async {
+            let found = history(&fleet.bucket, CELL, None).await.unwrap();
+            (found.earliest.point, found.point.unwrap().point)
+        };
+        let back = restore(&fleet.bucket, CELL, first).await.unwrap();
+        assert_eq!(earliest().await, (first, back.now));
+        let gone = format!("cells/{CELL}/ltx/e1/%");
+        let deleted = fleet.objects();
+        let deleted = deleted.execute("DELETE FROM objects WHERE key LIKE ?1", [gone]);
+        assert!(deleted.unwrap() > 0 && !fleet.names(2).is_empty());
+        assert_eq!(earliest().await, (back.now, back.now));
     });
 }
 
