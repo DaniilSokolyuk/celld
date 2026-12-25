@@ -104,14 +104,13 @@ async fn deploy(root: &Path) {
     deploy_with(root, CONFIG, 1, LONG_MS).await;
 }
 
-async fn deploy_with(root: &Path, config: &str, long_runs: usize, long_ms: u64) {
+fn build(root: &Path, config: &str, long_runs: usize, long_ms: u64) -> deploy::Built {
     std::fs::write(root.join("wrangler.json"), config).unwrap();
     let worker = WORKER
         .replace("LONG_RUNS", &long_runs.to_string())
         .replace("LONG_MS", &long_ms.to_string());
     std::fs::write(root.join("index.js"), worker).unwrap();
-    let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
-    let built = deploy::build(&deploy::Options {
+    deploy::build(&deploy::Options {
         config: Some(root.to_owned()),
         bucket: None,
         endpoint: None,
@@ -122,7 +121,12 @@ async fn deploy_with(root: &Path, config: &str, long_runs: usize, long_ms: u64) 
         local_images: true,
         no_activate: false,
     })
-    .unwrap();
+    .unwrap()
+}
+
+async fn deploy_with(root: &Path, config: &str, long_runs: usize, long_ms: u64) {
+    let built = build(root, config, long_runs, long_ms);
+    let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
     celld::wake_format::ensure_ready(&bucket).await.unwrap();
     deploy::write(&bucket, &built).await.unwrap();
 }
@@ -604,6 +608,51 @@ fn a_stop_during_a_deployment_does_not_wait_for_it() {
         let asked = Instant::now();
         assert_eq!(second.get("/version").await.unwrap(), (200, "2".into()));
         assert!(asked.elapsed() < Duration::from_secs(4));
+    });
+}
+
+/// A node cannot read a new version at first, as when S3 fails for a moment. It
+/// stays on the old one and takes the new one when it can.
+#[test]
+fn a_node_tries_again_to_load_a_deployment() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CONFIG.replace(r#""* * * * *""#, "");
+        deploy_with(root.path(), &config, 0, 1).await;
+        let env = [("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        assert_eq!(node.get("/version").await.unwrap(), (200, "1".into()));
+
+        let bucket = celld::dev::open_local_bucket(&root.path().join("objects.sqlite3")).unwrap();
+        let built = build(root.path(), &config, 0, 2);
+        deploy::write_staged(&bucket, &built).await.unwrap();
+        let module = format!("{}/index.js", built.prefix);
+        let (body, _) = bucket.get(&module).await.unwrap().unwrap();
+        bucket.delete(&module).await.unwrap();
+        let version = deploy::VersionRef {
+            script: built.script_name.clone(),
+            version: built.version.clone(),
+        };
+        deploy::activate(&bucket, &[version], None).await.unwrap();
+        let started = Instant::now();
+        while !node
+            .log
+            .lock()
+            .unwrap()
+            .contains("deployment_adoption_failed")
+        {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(node.get("/version").await.unwrap(), (200, "1".into()));
+
+        bucket.put(&module, body.to_vec()).await.unwrap();
+        let started = Instant::now();
+        while node.get("/version").await.unwrap().1 != "2" {
+            let log = node.log.lock().unwrap().clone();
+            assert!(started.elapsed() < Duration::from_secs(20), "{log}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     });
 }
 
