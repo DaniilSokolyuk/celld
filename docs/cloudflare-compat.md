@@ -193,6 +193,14 @@ Differences from Cloudflare:
   call can take up to 1 GiB more before its isolate ends. The kernel kills a node in a
   container that does not have this memory. A loop never comes near it.
 
+### [Storage limits of a Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/)
+
+- On Cloudflare a write fails with `SQLITE_FULL` when the object has 10 GB. celld has no
+  such limit. There a write fails when the disk of the node is full, and so do the writes
+  of its other objects.
+- Reads go on in both. A database that is larger than the disk, or came to a node without
+  room for it, is read from the bucket, each time again.
+
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
 - An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the

@@ -5675,6 +5675,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let mut disk_checks = FuturesUnordered::new();
     let mut disk_check = tokio::time::interval(DISK_CHECK_PERIOD);
     disk_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The check of the disk waits longer after an error, and this must not.
+    let mut paged_memory = tokio::time::interval(DISK_CHECK_PERIOD);
+    paged_memory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut public_accept = AcceptBackoff::new(HttpSurface::Public.name())
         .with_reserve(celld::startup::open_file_limit());
     let mut internal_accept = AcceptBackoff::new(HttpSurface::Internal.name());
@@ -5802,6 +5805,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         tracing::warn!(%error, "local cache pruning task failed");
                     }
                 }
+            }
+            _ = paged_memory.tick(), if local_cache_replication.is_some() => {
+                local_cache_replication.as_ref().unwrap().rest_paged_memory();
             }
             _ = disk_check.tick(), if local_cache_replication.is_some()
                 && disk_checks.is_empty() => {

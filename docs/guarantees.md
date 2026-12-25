@@ -480,7 +480,9 @@ there, so no page is read twice. The places of the other pages stay in memory me
 Above that the one that has slept the longest begins anew at its next wake. A facet above
 4 MiB keeps its file too, when no other connection to it is left at the stop of its object.
 Its next epoch uses that only in the same process and right after the last one: a facet
-that a wake does not open is read from the bucket at the next. A chain is
+that a wake does not open is read from the bucket at the next. While the file system has
+little room, the pages that a request reads stay in memory for a short time and do not come
+to the file (`CELLD_LTX_PAGED_MEMORY_MB`), so they are read again. A chain is
 downloaded whole when it and its database are smaller than
 `CELLD_LTX_PAGED_MIN_MB`.
 

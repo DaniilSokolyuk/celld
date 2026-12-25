@@ -669,6 +669,9 @@ pub(crate) struct LtxConfig {
     /// The chain size, in bytes, from which a restore pages instead of
     /// cloning (`CELLD_LTX_PAGED_MIN_MB`).
     pub(crate) paged_min_bytes: u64,
+    /// The memory for pages that a disk without room does not get, of all paged cells
+    /// together (`CELLD_LTX_PAGED_MEMORY_MB`).
+    paged_memory_bytes: u64,
     /// The checkpoint threshold of a non-Queue cell, 0 for the one of `Db` and no
     /// truncation (`CELLD_LTX_TRUNCATE_PAGES`).
     pub(crate) truncate_pages: u32,
@@ -723,6 +726,10 @@ impl LtxConfig {
             paged_min_bytes: optional_u64("CELLD_LTX_PAGED_MIN_MB")
                 .unwrap_or(None)
                 .unwrap_or(DEFAULT_PAGED_MIN_MB)
+                .saturating_mul(1 << 20),
+            paged_memory_bytes: optional_u64("CELLD_LTX_PAGED_MEMORY_MB")
+                .unwrap_or(None)
+                .unwrap_or(DEFAULT_PAGED_MEMORY_MB)
                 .saturating_mul(1 << 20),
             truncate_pages: lookup("CELLD_LTX_TRUNCATE_PAGES")
                 .and_then(|value| {
@@ -1249,9 +1256,13 @@ const DEFAULT_TRUNCATE_PAGES: u32 = 128;
 /// 500 MB take 4 to 6, and 2 GB take 44.
 const DEFAULT_PAGED_MIN_MB: u64 = 512;
 
-/// What a clone and the fill of a paged cell leave free on the disk, for the writes of the
-/// live cells.
+/// What a clone and the pages of a paged cell leave free on the disk, for the writes of
+/// the live cells.
 const CLONE_LEAVES_FREE: u64 = 64 << 20;
+
+/// The memory, in MiB, for pages that a disk without room does not get. A scan has up to
+/// 2 MiB of them in use.
+const DEFAULT_PAGED_MEMORY_MB: u64 = 16;
 
 /// The default background hydration rate of a paged cell, in MiB/s. A 2 GB
 /// whale fills in about two minutes; a fault of the foreground never waits
@@ -1698,6 +1709,8 @@ pub struct LtxRepl {
     /// prune answers without walking the data directory. See
     /// [`crate::replication::PreservedCache`].
     preserved: Arc<Mutex<crate::replication::PreservedCache>>,
+    /// Pages of paged cells that the disk has no room for.
+    beside: Arc<celld_ltx::paged_vfs::Beside>,
     /// The size of a database, in bytes, up to which an epoch may open with the
     /// whole of it, and a handoff uploads it ([`crate::chain_end`]).
     whole_image_bytes: AtomicU64,
@@ -1974,6 +1987,11 @@ impl LtxRepl {
             watch.to_path_buf(),
             parts_memory(config.memory_bytes),
         )));
+        let disk = preserved.lock().unwrap().disk.clone();
+        let beside = Arc::new(celld_ltx::paged_vfs::Beside::new(
+            config.paged_memory_bytes,
+            move |bytes| disk.free() >= bytes.saturating_add(CLONE_LEAVES_FREE),
+        ));
         let mut scratch_budget = crate::node_log::scratch::Budget::from_env();
         scratch_budget.cache = Some(preserved.clone());
         // Retain every root until the unique durability owner claims them.
@@ -2037,6 +2055,7 @@ impl LtxRepl {
             hydrate_bytes_per_s: config.hydrate_bytes_per_s,
             hydrations: Arc::new(Semaphore::new(1)),
             preserved,
+            beside,
             dirty_ship,
             dirty_tails: Mutex::new(BTreeMap::new()),
             taken_by_shutdown: Mutex::new(BTreeSet::new()),
@@ -3199,7 +3218,7 @@ impl LtxRepl {
                         &name,
                         self.vfs_name.as_deref(),
                         &dst,
-                        Cut::new(Arc::new(source)),
+                        Cut::beside(Arc::new(source), self.beside.clone()),
                     )
                     .map_err(|error| anyhow!("register paged vfs {cell}: {error}"))?;
                     registration = PagedRegistration(Some(name.clone()));
@@ -5167,6 +5186,12 @@ impl LtxRepl {
             .lock()
             .expect("preserved cache poisoned")
             .prune(max_bytes)
+    }
+
+    /// Give back the memory of the pages that the disk had no room for, once nobody reads
+    /// them or the disk has room.
+    pub fn rest_paged_memory(&self) {
+        self.beside.rest();
     }
 
     pub fn keep_disk_free(&self) -> std::io::Result<usize> {
