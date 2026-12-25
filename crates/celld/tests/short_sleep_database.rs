@@ -1036,15 +1036,25 @@ fn epochs_of(s3: &S3, stream: &str) -> usize {
 
 /// Wake all rooms again and again, with a write each, for so long. Returns how often.
 async fn keep_waking(node: &Node, rooms: &[String], time: Duration) -> Vec<u64> {
+    keep_waking_every(Duration::from_millis(2_300), node, rooms, time).await
+}
+
+async fn keep_waking_every(
+    pause: Duration,
+    node: &Node,
+    rooms: &[String],
+    time: Duration,
+) -> Vec<u64> {
     let ends = Instant::now() + time;
     let work = rooms.iter().enumerate().map(|(n, room)| async move {
         // They do not come in one wave.
-        tokio::time::sleep(Duration::from_millis(n as u64 * 571 % 2_300)).await;
+        let wave = n as u64 * 571 % pause.as_millis() as u64;
+        tokio::time::sleep(Duration::from_millis(wave)).await;
         let mut value = 0;
         while Instant::now() < ends {
             value += 1;
             node.ask(&format!("/{room}?put={value}")).await;
-            tokio::time::sleep(Duration::from_millis(2_300)).await;
+            tokio::time::sleep(pause).await;
         }
         value
     });
@@ -1056,12 +1066,23 @@ async fn epochs_go(pair: bool, count: usize, within: Duration) {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let s3 = deploy(root).await;
+    // In a pair a pass waits up to two seconds for a fold, so the object has to stay for
+    // longer than that, as it does with an idle time of ten.
+    let (idle, pause) = match pair {
+        true => (("CELLD_IDLE_EVICT_S", "4"), Duration::from_secs(6)),
+        false => (SLEEPY[0], Duration::from_millis(2_300)),
+    };
     // The first turn of an object must find something to delete.
     let node = Node::start(root, &s3, "node", &SLEEPY).await;
-    let names: Vec<String> = (0..count).map(|n| format!("room{n}")).collect();
+    // Every fourth one writes in a facet.
+    let name = |n| match n % 4 {
+        3 => format!("facet{n}"),
+        _ => format!("room{n}"),
+    };
+    let names: Vec<String> = (0..count).map(name).collect();
     let mut wakes = keep_waking(&node, &names, Duration::from_secs(12)).await;
     node.stop().await;
-    let env = [SLEEPY[0], ("CELLD_LTX_RETENTION_SECS", "1")];
+    let env = [idle, ("CELLD_LTX_RETENTION_SECS", "1")];
     let node = Node::start(root, &s3, "node", &env).await;
     let second = match pair {
         true => Some(Node::start(root, &s3, "second", &env).await),
@@ -1073,12 +1094,15 @@ async fn epochs_go(pair: bool, count: usize, within: Duration) {
     let mut rooms = Vec::new();
     for name in &names {
         let reply = node.ask(&format!("/{name}")).await;
-        rooms.push((reply.cell(), name.clone()));
+        let facets = format!("{}facets/", reply.cell());
+        let facet = s3.keys(&facets).into_iter().next();
+        let facet = facet.map(|key| key[..key.find("/ltx/").unwrap()].to_string());
+        rooms.push((facet.unwrap_or_else(|| reply.cell()), name.clone()));
     }
     let started = Instant::now();
     loop {
         // An object can be asleep at a pass, so nobody knows how many it takes.
-        let more = keep_waking(&node, &names, Duration::from_secs(20)).await;
+        let more = keep_waking_every(pause, &node, &names, Duration::from_secs(20)).await;
         for (all, more) in wakes.iter_mut().zip(more) {
             *all += more;
         }

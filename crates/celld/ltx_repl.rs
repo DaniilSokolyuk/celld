@@ -1394,6 +1394,8 @@ const EPOCH_GC_EPOCHS_PER_PASS: usize = 64;
 pub struct EpochScan {
     /// The newest listed epoch.
     pub newest: u64,
+    /// The listed epoch before that.
+    pub previous: Option<u64>,
     /// The restore chain over every listed epoch, oldest first.
     pub chain: Vec<u64>,
     /// The oldest listed epochs below the chain's base, ascending, at most
@@ -1508,6 +1510,7 @@ pub async fn scan_epochs(
         .filter_map(|(epoch, levels)| Some((*epoch, summary_of(levels.as_ref()?))))
         .collect();
     let epochs: Vec<u64> = listed.iter().map(|(epoch, _)| *epoch).collect();
+    let previous = epochs.iter().rev().nth(1).copied();
     let chain = chain_of(listed.into_iter(), client_for).await;
     let listed = epochs;
     let summary = |epoch| {
@@ -1627,6 +1630,7 @@ pub async fn scan_epochs(
     }
     Ok(Some(EpochScan {
         newest,
+        previous,
         chain,
         more_below: all_below > below.len(),
         below,
@@ -2561,16 +2565,12 @@ impl LtxRepl {
         // run this pass. A paged cell reads pages from its activation chain's
         // objects until its fill completes, and a paged cell whose fill is
         // off never completes one, so only a positive completion unpins it.
-        let pinned_reads = match self.cells.lock().unwrap().get(&(cell.to_string(), epoch)) {
-            None => return Ok(None),
-            Some(handle) => {
-                handle.paged_vfs.is_some()
-                    && handle
-                        .hydration
-                        .as_ref()
-                        .is_none_or(|fill| !fill.complete.load(Ordering::SeqCst))
-            }
+        let Some(handle) = self.handle(cell, epoch) else {
+            return Ok(None);
         };
+        let filled = |fill: &Arc<CellHydration>| fill.complete.load(Ordering::SeqCst);
+        let pinned_reads =
+            handle.paged_vfs.is_some() && !handle.hydration.as_ref().is_some_and(filled);
         // The plan below refuses pinned reads too; returning here skips the
         // listings it would not use.
         if pinned_reads {
@@ -2602,7 +2602,11 @@ impl LtxRepl {
             }
             return Ok(None);
         }
-        let below: Vec<_> = scan.below.iter().map(|b| b.listed).collect();
+        // The plan leaves the epoch before this one, as a margin. A facet has only the
+        // epochs in which it was open.
+        let margin = scan.previous.filter(|_| is_facet(cell));
+        let below = scan.below.iter().map(|b| b.listed);
+        let below: Vec<_> = below.filter(|l| Some(l.epoch) != margin).collect();
         let Some(plan) = celld_logic::epoch_gc::plan(
             epoch,
             &scan.chain,
@@ -2615,6 +2619,11 @@ impl LtxRepl {
             return Ok(None);
         };
         if !confirm_owner().await? {
+            return Ok(None);
+        }
+        // A facet can be deleted meanwhile, and one of the same name can be here now.
+        let now = self.handle(cell, epoch);
+        if !now.is_some_and(|now| Arc::ptr_eq(&now, &handle)) {
             return Ok(None);
         }
         if let Some(mark) = plan.record {
