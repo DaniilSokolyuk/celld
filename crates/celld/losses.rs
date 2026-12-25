@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use crate::bucket::Bucket;
+use crate::cell_history::{client, History};
 use crate::cell_restore::Point;
 use crate::ownership_store::{now_ms, BucketOwnership};
-use history::{client, History};
 
 mod cli;
 mod history;
