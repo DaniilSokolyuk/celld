@@ -20,6 +20,7 @@ export default {
   async fetch(request, env) {
     const name = new URL(request.url).pathname.split("/")[1];
     const answer = await env.ROOM.get(env.ROOM.idFromName(name)).fetch(request);
+    if (answer.webSocket) return answer;
     return new Response(answer.body, { headers: { "celld-not-run": "1" } });
   },
 };
@@ -34,6 +35,12 @@ export class Room {
     const n = Number(url.search.slice(1));
     switch (url.pathname.split("/")[2]) {
       case "write": this.sql.exec("INSERT INTO rows VALUES (?)", n); break;
+      case "socket": {
+        // It does not hibernate, so the object works for as long as the socket is open.
+        const [client, server] = Object.values(new WebSocketPair());
+        server.accept();
+        return new Response(null, { status: 101, webSocket: client });
+      }
       case "alarm": await this.storage.setAlarm(Date.now() + n); break;
       case "slow-alarm":
         await this.storage.put("slow", true);
@@ -534,5 +541,188 @@ async fn another_node_and_a_command_answer_for_a_silent_one() {
     assert_eq!(command("a").await["needed"], false);
     let within = Duration::from_secs(20);
     fleet.rows_until(&b, "warm0/read", &rows, within).await;
+    assert_eq!(fleet.losses(), [""; 0]);
+}
+
+/// A socket to an object, held by a client that never closes it.
+async fn socket(node: &Node, path: &str) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let address = node.public.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let hello = format!(
+        "GET /{path} HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream.write_all(hello.as_bytes()).await.unwrap();
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 101");
+    stream
+}
+
+/// The other node takes the cells one by one while the application writes through it. No
+/// write is refused, and none is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_leaves_while_the_application_writes() {
+    let fleet = std::sync::Arc::new(Fleet::leaver().await);
+    let [a, b] = fleet.pair(&[]).await;
+    const OBJECTS: usize = 5;
+    for n in 0..OBJECTS {
+        fleet.act_on(&a, &format!("busy{n}/write?0")).await;
+    }
+    let b = std::sync::Arc::new(b);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (fleet, b, stop) = (fleet.clone(), b.clone(), stop.clone());
+        async move {
+            let (mut written, mut slowest) = (0, Duration::ZERO);
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let begun = Instant::now();
+                let path = format!("busy{}/write?1", written % OBJECTS);
+                fleet.act_on(&b, &path).await;
+                slowest = slowest.max(begun.elapsed());
+                written += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            (written, slowest)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let left = fleet.leave(&a, "POST", "?nodes=one").await.1;
+    assert_eq!(left["state"], "left", "{left}");
+    signal(&a, "-KILL");
+    drop(a);
+    std::fs::remove_dir_all(fleet.root.path().join("a")).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (written, slowest) = writer.await.unwrap();
+    eprintln!("{written} writes, the slowest took {slowest:?}");
+    let mut rows = 0;
+    for n in 0..OBJECTS {
+        let count = fleet.act_on(&b, &format!("busy{n}/read")).await;
+        rows += count.parse::<usize>().unwrap();
+    }
+    assert_eq!(rows, OBJECTS + written);
+    assert_eq!(fleet.losses(), [""; 0]);
+}
+
+/// Each node of a pair is replaced by one with an empty disk, while a socket that nobody
+/// closes keeps an object at work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_with_an_open_socket_is_replaced_whole() {
+    let fleet = Fleet::leaver().await;
+    let [mut a, mut b] = fleet.pair(&[]).await;
+    let warm = fleet.act_on(&a, "warm0/read").await;
+    for turn in 1..=2 {
+        let _socket = socket(&a, "talks/socket").await;
+        fleet.act_on(&a, "talks/write?1").await;
+        let left = fleet.leave(&a, "POST", "?nodes=one&within_ms=8000").await.1;
+        assert_eq!(left["state"], "left", "{turn}: {left}");
+        signal(&a, "-TERM");
+        ends(a, Duration::from_secs(20)).await;
+        let name = ["a", "b"][turn - 1];
+        std::fs::remove_dir_all(fleet.root.path().join(name)).unwrap();
+        let new = fleet.node_with(["c", "d"][turn - 1], &[]).await;
+        let within = Duration::from_secs(20);
+        let rows = turn.to_string();
+        fleet.rows_until(&new, "talks/read", &rows, within).await;
+        (a, b) = (b, new);
+    }
+    fleet
+        .rows_until(&b, "warm0/read", &warm, Duration::from_secs(20))
+        .await;
+    drop(a);
+    assert_eq!(fleet.losses(), [""; 0]);
+}
+
+/// Both nodes go, and a new one starts in the middle of it. It writes at once, and has all
+/// that the two have acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_joins_a_pair_that_goes_writes_at_once() {
+    let fleet = Fleet::leaver().await;
+    let [a, b] = fleet.pair(&[]).await;
+    fleet.act_on(&a, "x/write?1").await;
+    fleet.act_on(&b, "y/write?1").await;
+    let begun = Instant::now();
+    let (left_a, left_b, new) = tokio::join!(
+        fleet.leave(&a, "POST", "?nodes=all"),
+        fleet.leave(&b, "POST", "?nodes=all"),
+        async {
+            let new = fleet.node_with("c", &[]).await;
+            for path in ["x/write?2", "y/write?2"] {
+                fleet
+                    .rows_until(&new, path, "2", Duration::from_secs(15))
+                    .await;
+            }
+            eprintln!("the new node wrote after {:?}", begun.elapsed());
+            new
+        },
+    );
+    assert_eq!(left_a.1["state"], "left", "{left_a:?}");
+    assert_eq!(left_b.1["state"], "left", "{left_b:?}");
+    signal(&a, "-KILL");
+    signal(&b, "-KILL");
+    drop((a, b));
+    for name in ["a", "b"] {
+        std::fs::remove_dir_all(fleet.root.path().join(name)).unwrap();
+    }
+    for path in ["x/read", "y/read"] {
+        fleet
+            .rows_until(&new, path, "2", Duration::from_secs(20))
+            .await;
+    }
+    assert_eq!(fleet.losses(), [""; 0]);
+}
+
+/// More cells than a node lets go at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_with_many_cells_leaves_with_all_of_them() {
+    const CELLS: usize = 200;
+    let fleet = Fleet::leaver().await;
+    let node = fleet.node("a").await;
+    for n in 0..CELLS {
+        assert_eq!(fleet.act_on(&node, &format!("m{n}/write?1")).await, "1");
+    }
+    let begun = Instant::now();
+    let left = fleet.leave(&node, "POST", "?nodes=all").await.1;
+    assert_eq!(left["state"], "left", "{left}");
+    eprintln!("{CELLS} cells left in {:?}", begun.elapsed());
+    signal(&node, "-KILL");
+    drop(node);
+    std::fs::remove_dir_all(fleet.root.path().join("a")).unwrap();
+    let next = fleet.node("b").await;
+    for n in 0..CELLS {
+        let path = format!("m{n}/read");
+        fleet
+            .rows_until(&next, &path, "1", Duration::from_secs(20))
+            .await;
+    }
+}
+
+/// The leader is gone with its disk right after a write, and the node with the only copy is
+/// told to stop in the same moment. It puts the rows into the bucket before it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_right_after_the_partner_died_keeps_its_rows() {
+    let env = [("CELLD_TTL_MS", "5000"), ("CELLD_LOG_FLUSH_MS", "600000")];
+    let fleet = Fleet::leaver().await;
+    let [a, b] = fleet.pair(&env).await;
+    let rows: Vec<String> = (2..6).map(|n| format!("warm0/write?{n}")).collect();
+    let mut last = String::new();
+    for path in &rows {
+        last = fleet.act_on(&a, path).await;
+    }
+    signal(&a, "-KILL");
+    signal(&b, "-TERM");
+    drop(a);
+    let took = ends(b, Duration::from_secs(60)).await;
+    eprintln!("it stopped after {took:?}");
+    for name in ["a", "b"] {
+        std::fs::remove_dir_all(fleet.root.path().join(name)).unwrap();
+    }
+    let next = fleet.node_with("c", &env).await;
+    fleet
+        .rows_until(&next, "warm0/read", &last, Duration::from_secs(30))
+        .await;
     assert_eq!(fleet.losses(), [""; 0]);
 }
