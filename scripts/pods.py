@@ -63,7 +63,7 @@ def docker(*a, check=True, input=None):
 
 WORKER = r'''
 import { DurableObject } from "cloudflare:workers";
-export default { fetch(request, env) {
+export default { async fetch(request, env) {
   const url = new URL(request.url);
   if (url.pathname === "/plain") return new Response("plain");
   if (url.pathname === "/d1") try { return Response.json(await env.DB.exec(url.searchParams.get("sql"))); }
@@ -624,7 +624,7 @@ def imports():
         for n in range(20): say("fill", d1(a, f"INSERT INTO load WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 11000) SELECT {n} * 11000 + i, NULL, hex(randomblob(75)) FROM n"))
     b = None
     if count == "pair": b = Pod(version, extra); in_fleet(a, b)
-    keys = http.client.HTTPConnection(*S3.backend, timeout=60); keys.request("GET", "/pods?list-type=2&prefix=cells/__D1Database"); cell = re.search(r"<Key>cells/(__D1Database:[^/]+)/", urllib.parse.unquote(keys.getresponse().read().decode()))[1]
+    cell = re.search(r"__D1Database:\w+", docker("exec", f"{P}-s3", "ls", "/data/pods/cells"))[0]
     waits = []; on = [True]
     def client(me):
         n = 0
