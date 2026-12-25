@@ -679,8 +679,8 @@ fn a_probe_that_goes_on_still_finds_what_nobody_serves() {
         (
             Mutation::CleanupRetriesUnreadable,
             unserved,
-            30843006106,
-            uploads(30843006106),
+            30843008386,
+            uploads(30843008386),
         ),
         (
             Mutation::AlarmsUnreported,
@@ -707,7 +707,10 @@ fn a_probe_that_goes_on_still_finds_what_nobody_serves() {
 /// from it while the lease still runs by that clock.
 #[test]
 fn a_clock_that_is_set_back_explains_a_stale_read() {
-    let config = SimConfig::swarm(30813060495);
+    let mut config = SimConfig::swarm(30813060495);
+    // A shutdown that is taken back is a run of its own, and has no stale read.
+    config.operator.stays = 0.0;
+    config.operator.asked = 0.0;
     let outcome = run(30813060495, &config);
     let stale = (outcome.violations.iter()).any(|v| v.kind == "stale-read");
     assert!(stale, "the run has no stale read any more");
