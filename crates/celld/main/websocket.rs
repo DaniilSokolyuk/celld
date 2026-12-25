@@ -468,7 +468,7 @@ impl OutboundWebSocketSink {
 /// The end of a socket pair that is not the caller's.
 enum FarEnd {
     Cell {
-        app: AppHandle,
+        app: Box<AppHandle>,
         route: SocketRoute,
         id: u64,
     },
@@ -554,7 +554,7 @@ async fn local_websocket_pipe(
     let far = match joined {
         Some(worker) => FarEnd::Worker(worker),
         None => FarEnd::Cell {
-            app,
+            app: Box::new(app),
             route: SocketRoute::of(&target),
             id: target.id,
         },
@@ -1269,7 +1269,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     };
     let runtime = app.runtime.as_ref().expect("WebSocket runtime checked");
     let body_started = Instant::now();
-    let (url, method, body, headers) = match request_payload(
+    let (url, method, body, headers) = match ingress_payload(
         request,
         app.trust_forwarded_headers,
         app.max_request_body_bytes,
@@ -1282,7 +1282,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     let body_read_us = body_started.elapsed().as_micros() as u64;
     let worker_started = Instant::now();
     let mut worker_response = match runtime
-        .fetch_worker_pool(url, method, body.into(), headers, cancellation)
+        .fetch_worker_pool(url, method, body, headers, cancellation)
         .await
     {
         Ok(response) => response,

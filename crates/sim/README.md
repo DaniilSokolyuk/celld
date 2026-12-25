@@ -49,10 +49,6 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
   with fleet durability: the replacement claims nothing, and a peer can already
   own the cell.
 
-- `slept-after-alarm`, only watched: the core counts the idle time from the last request, so
-  a cell that an alarm wakes leaves memory with the next load sample
-  (`crates/logic/tests/idle_lifecycle.rs`).
-
 - A panic with "has a live transport while not resident": the core registers a socket that
   opened on a cell which it has reset since (`crates/logic/tests/late_socket.rs`).
 

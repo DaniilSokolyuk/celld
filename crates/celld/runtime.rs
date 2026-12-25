@@ -1403,6 +1403,8 @@ impl RuntimeManager {
                     replicated_wake: self.wake.is_some(),
                     vfs: paged_vfs.as_deref(),
                     unproven,
+                    commits: (self.replication.as_ref())
+                        .and_then(|replication| replication.ltx().commit_signal(&cell, epoch)),
                 },
             )
             .await;
@@ -3725,8 +3727,12 @@ async fn drive_cell_inner(
                 (Vec::new(), Vec::new())
             }
             Wake::InstanceEnded(reason) => {
-                // No turn: the database can be closed or be the one of the next instance.
+                // No code of the event runs: the database can be closed or be the one of
+                // the next instance. An event that ended its instance itself can hold the
+                // gate, with a transaction open, and nobody else ends the two.
                 entry.end_with_instance(reason);
+                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                    .await;
                 abort_ops(&mut ops, &mut entry);
                 (Vec::new(), Vec::new())
             }

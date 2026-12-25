@@ -247,6 +247,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_HANDLER_BUDGET_S",
         "CELLD_IDLE_EVICT_S",
         "CELLD_LOG_PIPELINE",
+        "CELLD_LTX_BACKGROUND_SYNC_MS",
         "CELLD_LTX_COMPACTIONS",
         "CELLD_LTX_COMPACTION_MIN_TXIDS",
         "CELLD_LTX_DURABILITY_TIMEOUT_SECS",
@@ -290,6 +291,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_REBALANCE_INTERVAL_MS",
         "CELLD_RECOVERY_SCRATCH_MB",
         "CELLD_SQLITE_CACHE_MAX_MB",
+        "CELLD_UPLOAD_GRACE_MS",
     ] {
         optional::<u64>(name)?;
     }
@@ -416,4 +418,96 @@ where
     T::Err: std::fmt::Display,
 {
     Ok(positive(name)?.unwrap_or(default))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    /// The names that no document describes, each with the reason. A setting
+    /// that an operator has a reason to use belongs in docs/README.md instead.
+    const INTERNAL: &[(&str, &str)] = &[
+        (
+            "CELLD_CLOUD",
+            "joins a managed control plane, which is not part of celld; `celld -h` does not name it",
+        ),
+        (
+            "CELLD_LOG_TRANSPORT",
+            "`stream` selects a transport of the fleet log that is not released; the default is `http`",
+        ),
+        (
+            "CELLD_LOG_WINDOW",
+            "an experiment that replaces CELLD_LOG_PIPELINE, the setting for operators; off by default",
+        ),
+        (
+            "CELLD_LOG_WINDOW_BYTES",
+            "has an effect only with CELLD_LOG_WINDOW",
+        ),
+        (
+            "CELLD_PRESENCE_HEARTBEAT_MS",
+            "the period of the reports to the managed control plane; see CELLD_CLOUD",
+        ),
+        (
+            "CELLD_TEST_OTEL_SWEEP_MS",
+            "was for tests and is removed; the startup error says what to do",
+        ),
+    ];
+
+    fn names(text: &str) -> BTreeSet<&str> {
+        text.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            .filter(|word| word.starts_with("CELLD_"))
+            .collect()
+    }
+
+    #[allow(clippy::disallowed_methods)] // The files of the repository, not of a node.
+    fn read_documents(directory: &std::path::Path, text: &mut String) {
+        for entry in std::fs::read_dir(directory).expect("read the documents") {
+            let path = entry.expect("read the documents").path();
+            if path.is_dir() {
+                read_documents(&path, text);
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                text.push_str(&std::fs::read_to_string(&path).expect("read a document"));
+                text.push('\n');
+            }
+        }
+    }
+
+    #[test]
+    fn each_setting_is_described_or_internal() {
+        // The quoted names of this file, without those of this module.
+        let (code, _) = include_str!("env_vars.rs")
+            .split_once("\n#[cfg(test)]\n")
+            .expect("this module follows the code");
+        let known: BTreeSet<&str> = code
+            .split('"')
+            .filter(|part| names(part).first() == Some(part))
+            .collect();
+        assert!(known.contains("CELLD_NODE") && known.contains("CELLD_VAR_"));
+
+        let mut documents = String::new();
+        read_documents(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs"),
+            &mut documents,
+        );
+        let described = names(&documents);
+        let internal: BTreeSet<&str> = INTERNAL.iter().map(|(name, _)| *name).collect();
+
+        let missing: Vec<_> = known
+            .iter()
+            .filter(|name| !described.contains(*name) && !internal.contains(*name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "describe these settings in docs/README.md, or add them to INTERNAL with a reason: \
+             {missing:?}"
+        );
+        let stale: Vec<_> = internal
+            .iter()
+            .filter(|name| described.contains(*name) || !known.contains(*name))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "these names are described or gone, so remove them from INTERNAL: {stale:?}"
+        );
+    }
 }

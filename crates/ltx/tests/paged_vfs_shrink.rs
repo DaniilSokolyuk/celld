@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
 
-use celld_ltx::paged_vfs::{self, Hydrator, PageReader};
+use celld_ltx::paged_vfs::{self, Cut, Hydrator, PageReader};
 use rusqlite::{Connection, OpenFlags};
 
 const PAGE: usize = 4096;
@@ -74,7 +74,7 @@ impl Paged {
             bytes,
             held: Mutex::new(held),
         });
-        paged_vfs::register_paged_vfs(&name, None, &path, reader).unwrap();
+        paged_vfs::register_paged_vfs(&name, None, &path, Cut::new(reader)).unwrap();
         Self {
             root,
             name,

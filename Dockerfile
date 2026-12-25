@@ -43,6 +43,8 @@ RUN case "${TARGETARCH}" in \
     tar -xzf /tmp/esbuild.tgz -C /tmp package/bin/esbuild && \
     install -m 755 /tmp/package/bin/esbuild /usr/local/bin/esbuild && \
     rm -rf /tmp/esbuild.tgz /tmp/package
+# A test compares the settings that celld knows with the documents.
+COPY docs ./docs
 RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=celld-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=celld-target-${TARGETARCH},target=/src/target,sharing=locked \

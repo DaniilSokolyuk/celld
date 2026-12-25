@@ -1006,11 +1006,8 @@ impl Checker {
         self.violation(t, "wake-loop", detail);
     }
 
-    /// **The idle time counts from the last use**, whether that was a request or work
-    /// after its answer.
-    ///
-    /// Watched after an alarm: the core does not count one as a use, a known defect
-    /// (`crates/logic/tests/idle_lifecycle.rs`).
+    /// **The idle time counts from the last use**, whether that was a request, an alarm
+    /// or work after an answer.
     pub fn slept_early(
         &mut self,
         t: u64,
@@ -1023,10 +1020,7 @@ impl Checker {
         let detail =
             || format!("{who} evicted {cell} {quiet} ms after {what}, with an idle time of {idle}");
         let subject = format!("{who} {cell}");
-        match what {
-            AN_ALARM => self.hits(t).hit("slept-after-alarm", subject, detail),
-            _ => self.fail_once(t, "slept-early", subject, detail),
-        }
+        self.fail_once(t, "slept-early", subject, detail);
     }
 
     /// **A stop lets the handlers end that ran at the signal**, while there is time.

@@ -92,6 +92,10 @@ An unsupported feature that does not cause an error is a defect.
   value is `worker` when the application failed, and `stopped` when the stop of a node
   cut the request. A proxy can send a request that only reads again after `stopped`.
   celld removes this header from an answer of the application.
+- A Worker can answer without reading the body of its request. celld then reads on
+  for a second (`CELLD_UPLOAD_GRACE_MS`) before it closes the connection, so that
+  the client gets the answer. workerd has the same time, and stops at 64 KiB as
+  well. celld has no such limit, because a larger upload would lose its answer.
 
 ### [Bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/)
 
@@ -135,6 +139,14 @@ The `tail` and `email` handlers are unavailable.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
+
+### [Lifecycle of a Durable Object](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)
+
+- An idle object leaves memory only with `CELLD_IDLE_EVICT_S`, under memory pressure, or
+  at the residency cap. A request, an alarm, and the close of an ordinary WebSocket
+  begin the idle time again.
+- An alarm within the next hour keeps the object in memory, because its next start costs
+  requests to the bucket. `CELLD_ALARM_RESIDENT_MS=0` lets it sleep, as on Cloudflare.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 

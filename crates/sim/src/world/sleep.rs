@@ -18,7 +18,6 @@
 //! - `wake-loop`: a cell came to memory and left it [`LOOP_ROUNDS`] times in a row
 //!   and did nothing in between.
 //! - `slept-early`: a load sample evicted a cell that was used within the idle time.
-//!   After an alarm it is `slept-after-alarm`, which is only watched: a known defect.
 //! - `socket-forgotten`: a cell sleeps, and its core no longer knows a socket that
 //!   its client holds.
 

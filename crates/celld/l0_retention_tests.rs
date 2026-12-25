@@ -386,6 +386,9 @@ impl Node {
             .ltx
             .sync_wait(&self.cell, self.epoch, Duration::from_secs(10))
             .await;
+        if let SyncWait::Failed(error) = &synced {
+            panic!("no proof: {error:#}");
+        }
         assert!(matches!(synced, SyncWait::Durable));
     }
 

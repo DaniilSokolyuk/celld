@@ -414,6 +414,29 @@ fn a_broadcast_reaches_the_others() {
     });
 }
 
+/// The client reads all the time, and is slower than the application. It falls
+/// behind until the limit, and hears why it is closed.
+#[test]
+fn a_client_that_is_too_slow_hears_the_code() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let node = Node::start(root.path(), "node", POD).await;
+        let mut slow = node.open("hibernatable?n=slow").await;
+        say(&mut slow, &format!("flood 300 {MIB}")).await;
+        let mut heard = 0;
+        let code = loop {
+            match hear(&mut slow).await {
+                Ok(data) => assert_eq!(data[0], heard),
+                Err(code) => break code,
+            }
+            heard += 1;
+            sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(code, 1011, "after {heard}; {}", node.state());
+    });
+}
+
 /// A healthy client is late for a while, or its network is slow.
 #[test]
 fn a_client_that_catches_up_keeps_its_socket() {
