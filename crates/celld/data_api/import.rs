@@ -101,6 +101,19 @@ pub struct Running {
     pub ended: AtomicBool,
 }
 
+impl Running {
+    /// The node stops, or the cell leaves it.
+    pub fn is_over(&self) -> bool {
+        self.ended.load(Ordering::SeqCst) || crate::statement_limit::stops()
+    }
+}
+
+/// How long an import may take, with the wait for its proof.
+pub fn longest() -> anyhow::Result<Duration> {
+    let seconds = crate::env_vars::positive_or("CELLD_DATA_IMPORT_TIMEOUT_S", 3600)?;
+    Ok(Duration::from_secs(seconds))
+}
+
 /// When an import has to end before the file does.
 pub struct Limits {
     running: Arc<Running>,
@@ -116,7 +129,6 @@ pub struct Limits {
 
 impl Limits {
     pub fn start(database: &Path, running: Arc<Running>) -> anyhow::Result<Self> {
-        let seconds: u64 = crate::env_vars::positive_or("CELLD_DATA_IMPORT_TIMEOUT_S", 3600)?;
         let mut wal = database.as_os_str().to_owned();
         wal.push("-wal");
         let wal = PathBuf::from(wal);
@@ -126,7 +138,7 @@ impl Limits {
             wal_before: std::fs::metadata(&wal).map_or(0, |file| file.len()),
             wal,
             began: Instant::now(),
-            longest: Duration::from_secs(seconds),
+            longest: longest()?,
             spare: crate::node_log::scratch::FREE_BYTES,
             disk_seen_ms: AtomicU64::new(0),
         })
@@ -134,7 +146,7 @@ impl Limits {
 
     fn reached(&self) -> Option<String> {
         let took = self.began.elapsed();
-        if self.running.ended.load(Ordering::SeqCst) || crate::statement_limit::stops() {
+        if self.running.is_over() {
             return Some("the node gave the import up, because it stops or the cell leaves".into());
         }
         if took >= self.longest {

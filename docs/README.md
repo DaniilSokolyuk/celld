@@ -823,7 +823,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
 | `CELLD_DATA_TOKEN_FILE` | A file with the token that opens [the data of cells](data-api.md) on the internal listener, under `/data/`. The node reads it again on `POST /reload`. Without this setting the paths do not exist |
 | `CELLD_DATA_IMPORT_IDLE_S` | How long an import into D1 waits for the next piece of its file, in seconds (default: 60). After that it is undone |
-| `CELLD_DATA_IMPORT_TIMEOUT_S` | How long an import into D1 may take, in seconds (default: 3600). After that it is undone |
+| `CELLD_DATA_IMPORT_TIMEOUT_S` | How long an import into D1 may take, in seconds (default: 3600). After that it is undone. If only the bucket is missing, its end is then `unknown` |
 | `CELLD_DATA_READ_TIMEOUT_S` | How long one read under `/data/` may take, in seconds (default: 3600). After that it ends as not complete |
 | `CELLD_DATA_READ_WAL_MB` | How many MiB the WAL of a database may grow on the disk while one read under `/data/` holds its snapshot (default: 512). Above that the read ends as not complete, because the disk belongs to all cells of the node |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |

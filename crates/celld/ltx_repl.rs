@@ -4059,7 +4059,21 @@ impl LtxRepl {
         let handle = handle.ok_or_else(|| anyhow!("ltx cell not resident: {cell}"))?;
         let packed = asyncrt::blocking(move || {
             let mut replica = handle.replica.lock().unwrap();
-            managed_db_mut(&mut replica).map_or(Ok(()), |db| db.sync())
+            let Some(db) = managed_db_mut(&mut replica) else {
+                return Ok(());
+            };
+            db.sync()?;
+            let took = db.last_sync_timing();
+            info!(
+                event = "cell_packed",
+                read_ms = took.wal_read_us / 1000,
+                encode_ms = took.ltx_encode_us / 1000,
+                write_ms = took.file_write_us / 1000,
+                fsync_ms = took.fsync_us / 1000,
+                checkpoint_ms = took.checkpoint_us / 1000,
+                "a cell was packed before its proof"
+            );
+            Ok::<_, celld_ltx::Error>(())
         });
         Ok(packed.await??)
     }

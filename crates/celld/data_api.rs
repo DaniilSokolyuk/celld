@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use bytes::Bytes;
@@ -97,6 +97,7 @@ pub async fn import(
     closed: import::Closed,
     mut pieces: mpsc::Receiver<Piece>,
 ) -> anyhow::Result<Import> {
+    let (began, longest) = (Instant::now(), import::longest()?);
     // A statement that began before the database was closed ends first.
     runtime.turns_over(cell, epoch).await;
     let path = runtime.db_path(cell, epoch);
@@ -130,8 +131,17 @@ pub async fn import(
         }
     }
     let packed = crate::asyncrt::mono_ms();
-    // Position 0 stands for all that is committed by now.
-    let proof = runtime.await_durable(cell, epoch, 0).await;
+    // The bucket can be slow at the end of a large upload. The database stays closed as
+    // long as an import may take, and the caller hears "unknown" only after that.
+    let proof = loop {
+        // Position 0 stands for all that is committed by now.
+        let proof = runtime.await_durable(cell, epoch, 0).await;
+        let gone = runtime.published_epoch(cell) != Some(epoch);
+        if proof.is_ok() || gone || closed.running.is_over() || began.elapsed() >= longest {
+            break proof;
+        }
+        crate::asyncrt::sleep(Duration::from_secs(1)).await;
+    };
     tracing::info!(
         event = "import_proof",
         pack_ms = packed - begun,

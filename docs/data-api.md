@@ -144,7 +144,7 @@ The answer has one line of JSON for each second, and the last line says how it e
 |---|---|
 | `"done": true` | All of it is in the database and durable. `changes` counts the rows that were written, `rows_read` those that were read, both as D1 of celld counts them for a query. `size` is the size of the database in bytes. `duration_ms` is without the wait for the proof |
 | `"state": "failed"` | The database is as it was before. `error` says why, and `statement` is the number of the statement, from 1 |
-| `"state": "unknown"` | The rows were written, and nobody has proven that they stay |
+| `"state": "unknown"` | The rows were written, and nobody has proven that they stay. The node waits for the bucket for as long as an import may take, so this is an outage and no slow upload |
 | No such line | The connection broke. Ask, as below |
 
 An import that did not begin has a status other than 200 and `not_run`.

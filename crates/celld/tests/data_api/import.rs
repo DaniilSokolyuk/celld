@@ -67,6 +67,18 @@ impl Fleet {
         Ok(rows.iter().map(|row| row["x"].as_i64().unwrap()).collect())
     }
 
+    /// The same, once the application gets an answer.
+    async fn rows_soon(&self, node: &Node) -> Vec<i64> {
+        let begun = Instant::now();
+        loop {
+            match self.rows(node).await {
+                Ok(rows) => return rows,
+                Err(error) => assert!(begun.elapsed().as_secs() < 30, "{error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// The database of the application, with one row.
     async fn database(&self, node: &Node) -> String {
         let made = "CREATE TABLE kept (x INTEGER); INSERT INTO kept VALUES (1)";
@@ -266,10 +278,30 @@ async fn a_file_that_does_not_come_to_its_end_opens_the_database_again() {
 /// The rows are in the database, but only on this disk: nobody says that they stay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_end_is_unknown_until_the_bucket_has_the_rows() {
+    // A bucket that stands still for longer than a proof may is waited for.
+    let (end, rows) = an_outage_after_the_commit("60", Duration::from_secs(4)).await;
+    assert_eq!(end["done"], true, "{end}");
+    assert_eq!(rows, [1, 2]);
+}
+
+/// Nobody waits for the bucket for ever. The rows are there when it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wait_for_the_bucket_has_an_end() {
+    let (end, rows) = an_outage_after_the_commit("8", Duration::from_secs(12)).await;
+    assert_eq!(end["state"], "unknown", "{end}");
+    assert_eq!(rows, [1, 2]);
+}
+
+/// How an import ends whose bucket refuses for some time after the commit, and what is in
+/// the database when it is back.
+async fn an_outage_after_the_commit(longest: &str, outage: Duration) -> (Value, Vec<i64>) {
     let fleet = Fleet::deployed().await;
-    let node = fleet
-        .node_with("node", &[("CELLD_DURABILITY", "bucket")])
-        .await;
+    let env = [
+        ("CELLD_DURABILITY", "bucket"),
+        ("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "1"),
+        ("CELLD_DATA_IMPORT_TIMEOUT_S", longest),
+    ];
+    let node = fleet.node_with("node", &env).await;
     let cell = fleet.database(&node).await;
     let (file, end) = fleet.slowly(&node, &cell, "a").await;
     file.send(piece("INSERT INTO kept VALUES (2);"))
@@ -295,7 +327,7 @@ async fn the_end_is_unknown_until_the_bucket_has_the_rows() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    // The application hears so at once, and does not wait for the bucket.
+    // The application hears it at once, and does not wait for the bucket.
     let asked = Instant::now();
     let refused = fleet.exec(&node, "SELECT 1").await;
     assert!(
@@ -304,10 +336,10 @@ async fn the_end_is_unknown_until_the_bucket_has_the_rows() {
     );
     assert!(asked.elapsed() < Duration::from_secs(1));
     assert_eq!(fleet.export(&node, &cell, "").await.status(), 409);
+    tokio::time::sleep(outage).await;
     fleet.s3.behave();
     let (_, end) = end.await.unwrap();
-    assert_eq!(end["done"], true, "{end}");
-    assert_eq!(fleet.rows(&node).await.unwrap(), [1, 2]);
+    (end, fleet.rows_soon(&node).await)
 }
 
 /// A node that stops does not wait for a file that is still on its way.
