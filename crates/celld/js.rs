@@ -75,7 +75,7 @@ pub use crate::engine_api::WorkflowBinding;
 pub use crate::engine_api::WsTarget;
 pub(crate) use crate::engine_api::BARE_NODE_BUILTINS;
 pub use crate::engine_api::CELL_OVERLOAD_ERROR_MARKER;
-pub use crate::engine_api::{cut_by_stop, heap_full, CutByStop, HeapFull};
+pub use crate::engine_api::{cut_by_stop, heap_full, CutByStop, HeapFull, Unproven};
 #[cfg(celld_internal_tests)]
 pub use crate::host_channels::install_outbound_ws_connector_for_test;
 pub(crate) use crate::host_channels::outbound_ws_tx;
@@ -1538,7 +1538,9 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
         Err(e) => {
             let cut = crate::engine_api::text_of_a_cut(&e);
             let full = crate::engine_api::text_of_a_full_heap(&e);
-            let s = v8::String::new(tc, cut.or(full).unwrap_or(&e)).unwrap();
+            let unproven = crate::engine_api::text_of_unproven(&e);
+            let text = cut.or(full).or(unproven).unwrap_or(&e);
+            let s = v8::String::new(tc, text).unwrap();
             let ex = v8::Exception::error(tc, s);
             if cut.is_some() {
                 mark_cut_by_stop(tc, ex);
@@ -1548,6 +1550,10 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
                 Some(crate::engine_api::WORKER_HEAP_FULL) => set_true(tc, ex, &["overloaded"]),
                 Some(_) => set_true(tc, ex, &["overloaded", "durableObjectReset", "remote"]),
                 None => {}
+            }
+            if unproven.is_some() {
+                // Not `retryable`: the same write can be there twice then.
+                set_true(tc, ex, &["durableObjectReset"]);
             }
             r.reject(tc, ex);
         }
