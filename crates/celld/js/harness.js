@@ -4158,21 +4158,22 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     }
     if (script === __cell.script && entrypoint === null &&
         typeof __cell.selfFetch === "function") {
-      if (__cell.svcDepth >= 8)
+      const depth = __als_get()?.get(__svcDepthKey) ?? 0;
+      if (depth >= 8)
         throw new Error(
           "Service binding recursion limit exceeded (8)");
-      __cell.svcDepth = (__cell.svcDepth || 0) + 1;
       const ctx = __beginEvent();
       try {
-        const response = await __ctxRun(undefined,
-          () => __cell.selfFetch(req, __cell.env, ctx));
+        const response = await __ctxRun(undefined, () => {
+          __als_get().set(__svcDepthKey, depth + 1);
+          return __cell.selfFetch(req, __cell.env, ctx);
+        });
         if (signal)
           __attachResponseRequestCancellation(
             response, new AbortController(), true, signal);
         else if (response instanceof Response) __crossInIsolate(response);
         return __finishServiceFetch(response, req, redirectState);
       } finally {
-        __cell.svcDepth--;
         __endEvent();
       }
     }
@@ -4390,6 +4391,9 @@ const __tagged = (tag, sc) => {
 // foreign awaits and calls -- each with Workerd's exact error.
 let __nextCtxId = 1;
 const __ctxKey = Symbol("celld.ctx");
+// How many calls of a Worker to itself this one is inside of. It goes along with the
+// frame, so calls that are open side by side do not count for each other.
+const __svcDepthKey = Symbol("celld.svcDepth");
 const __ctxNow = () => {
   const frame = __als_get();
   return frame === undefined ? undefined : frame.get(__ctxKey);
