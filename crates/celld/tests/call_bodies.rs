@@ -211,7 +211,7 @@ async fn a_large_body_is_never_whole_in_memory() {
         tokio::pin!(call);
         let mut most = before;
         let answer = loop {
-            tokio::select! {
+            celld::asyncrt::select! {
                 answer = &mut call => break answer,
                 () = tokio::time::sleep(Duration::from_millis(30)) => {
                     most = most.max(dev.memory());

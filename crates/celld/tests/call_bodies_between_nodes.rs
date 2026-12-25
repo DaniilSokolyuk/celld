@@ -138,7 +138,7 @@ async fn a_body_crosses_nodes_in_parts() {
     let call = get(&second, "large");
     tokio::pin!(call);
     let answer = loop {
-        tokio::select! {
+        celld::asyncrt::select! {
             answer = &mut call => break answer,
             () = tokio::time::sleep(Duration::from_millis(30)) => {
                 most = [most[0].max(memory(&caller)), most[1].max(memory(&owner))];
