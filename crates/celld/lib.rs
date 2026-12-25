@@ -9,6 +9,10 @@
 //! `celld_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+/// `test_s3` names this crate as the tests outside of it do.
+#[cfg(test)]
+extern crate self as celld;
+
 mod tokio_select;
 #[doc(hidden)]
 pub use tokio_select::__asyncrt_select_support;
@@ -82,14 +86,6 @@ pub mod kv_cli;
 pub(crate) mod local_store;
 mod long_turn;
 pub mod losses;
-/// The bucket of the tests in `tests/`, for a test in here that counts requests or holds
-/// one back. It names this crate as they do.
-#[cfg(test)]
-extern crate self as celld;
-#[cfg(test)]
-#[allow(dead_code, clippy::disallowed_methods)]
-#[path = "tests/support/s3_of_database.rs"]
-mod test_s3;
 pub mod ltx_repl;
 pub mod ltx_replication;
 pub mod machine;
@@ -120,6 +116,12 @@ pub mod startup;
 pub mod statement_limit;
 pub mod storage;
 pub mod telemetry;
+/// The bucket of the tests in `tests/`, for a test in here that counts requests or holds
+/// one back. It names this crate as they do.
+#[cfg(test)]
+#[allow(dead_code, clippy::disallowed_methods)]
+#[path = "tests/support/s3_of_database.rs"]
+mod test_s3;
 pub mod wake;
 pub mod wake_entry;
 pub mod wake_format;

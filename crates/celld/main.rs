@@ -1285,9 +1285,8 @@ static LOSSES: std::sync::OnceLock<celld::bucket::Bucket> = std::sync::OnceLock:
 
 /// The cases of lost data, a page of them. The bucket has them, and not this node.
 async fn internal_losses(query: &str) -> HttpReply {
-    let error = |status, error: String| {
-        response(status, serde_json::json!({ "error": error }).to_string())
-    };
+    let error =
+        |status, error: String| response(status, serde_json::json!({ "error": error }).to_string());
     let (mut after, mut limit, mut all) = (None, 100, false);
     for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
         let known = match (&*name, &*value) {

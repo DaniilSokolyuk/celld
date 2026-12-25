@@ -14,7 +14,8 @@ impl Record for Case {
     fn text(&self) -> std::borrow::Cow<'_, str> {
         let word = |value: serde_json::Value| value.as_str().unwrap_or("-").to_string();
         let certainty = self
-            .row.certainty
+            .row
+            .certainty
             .map(|certainty| word(serde_json::json!(certainty)));
         format!(
             "{} {} {} {} {} {}..{}{}",
