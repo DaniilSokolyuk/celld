@@ -180,8 +180,9 @@ impl Drop for Upload {
     }
 }
 
-/// What is read of a body after the answer to a caller without a token.
+/// What is read of a body after the answer to a caller without a token, and for how long.
 const UNREAD_BYTES: u64 = 64 << 20;
+const UNREAD_TIME: Duration = Duration::from_secs(10);
 
 /// The body as the caller sends it. An answer can be there before the end of the body, and
 /// a connection that closes then can take the answer with it. So what nobody has read is
@@ -237,6 +238,7 @@ impl Drop for Caller {
             return;
         };
         let mut left = self.unread;
+        let knows_the_token = left == u64::MAX;
         tasks.spawn(async move {
             let read = async {
                 while let Ok(Some(Ok(frame))) =
@@ -249,7 +251,10 @@ impl Drop for Caller {
                     }
                 }
             };
-            let longest = import::longest().unwrap_or(Duration::from_secs(3600));
+            let longest = match knows_the_token {
+                true => import::longest().unwrap_or(Duration::from_secs(3600)),
+                false => UNREAD_TIME,
+            };
             let stops = async {
                 while !celld::statement_limit::stops() {
                     tokio::time::sleep(Duration::from_millis(250)).await;
