@@ -1426,7 +1426,7 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
     const uploadId = await __r2_mp_begin(bucketName, name, JSON.stringify(write));
     return __r2Multipart(binding, bucketName, name, {
       value: uploadId,
-      host: Promise.resolve(Number(uploadId)),
+      host: Promise.resolve(uploadId),
     });
   },
   // R2 hands back a handle without checking it; so does this, and the
@@ -1434,7 +1434,7 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
   resumeMultipartUpload(key, uploadId) {
     const name = __r2Key(binding, "resumeMultipartUpload", key);
     const id = String(uploadId);
-    const host = __r2_mp_resume(bucketName, name, id).then(Number);
+    const host = __r2_mp_resume(bucketName, name, id);
     // A handle nobody uses must not become an unhandled rejection; the
     // first method that awaits `host` still sees the failure.
     host.catch(() => {});

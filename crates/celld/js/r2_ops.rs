@@ -37,7 +37,6 @@ pub(crate) use crate::r2_store::read;
 pub(crate) use crate::r2_store::store;
 pub(crate) use crate::r2_store::Envelope;
 pub(crate) use crate::r2_store::GetRequest;
-pub(crate) use crate::r2_store::Open;
 pub(crate) use crate::r2_store::PutRequest;
 
 /// How long an untouched multipart upload or streaming write is kept
@@ -357,14 +356,29 @@ impl UploadEntry {
     }
 }
 
-static UPLOADS: OnceLock<Open<UploadEntry>> = OnceLock::new();
+/// The open uploads, by the id that the Worker has.
+type Uploads = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<UploadEntry>>>>;
 
-/// celld runs one deployment per node, so open writes deliberately share
-/// one deployment-global id space across that node's isolates.
+static UPLOADS: OnceLock<Uploads> = OnceLock::new();
+
+/// celld runs one deployment per node, so open streaming writes deliberately share
+/// one deployment-global id space across that node's isolates. No id of these leaves
+/// the call of `put` that opened it.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn uploads() -> &'static Open<UploadEntry> {
+fn uploads() -> &'static Uploads {
     UPLOADS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The id of a new upload. The Worker gives it to its client, who can bring it to any
+/// node and to any later process, and there it must be unknown: a node that has another
+/// upload under it takes the part into the wrong file. 128 random bits need no word
+/// between the nodes for that. After a billion uploads the chance that any two of all of
+/// them share an id is below 1 in 10^20.
+fn new_upload_id() -> String {
+    let mut bytes = [0_u8; 16];
+    rand::RngCore::fill_bytes(&mut asyncrt::rng("r2_upload_id"), &mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Abort every upload nothing has touched for [`IDLE`]. A dropped handle
@@ -381,7 +395,7 @@ fn reap_uploads() {
                     .try_lock()
                     .is_ok_and(|entry| entry.touched.elapsed() >= IDLE)
             })
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         ids.into_iter()
             .filter_map(|id| uploads.remove(&id))
@@ -396,8 +410,7 @@ fn reap_uploads() {
     }
 }
 
-/// `__r2_mp_begin(bucketName, key, requestJson)`. Resolves to the host id
-/// of the open upload.
+/// `__r2_mp_begin(bucketName, key, requestJson)`. Resolves to the id of the open upload.
 pub(super) fn op_r2_mp_begin(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -424,9 +437,9 @@ pub(super) fn op_r2_mp_begin(
             .begin_multipart(&blob_key(&bucket_name, &key), &envelope.write())
             .await
             .map_err(|error| error.to_string())?;
-        let upload_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let upload_id = new_upload_id();
         uploads().lock().unwrap().insert(
-            upload_id,
+            upload_id.clone(),
             Arc::new(tokio::sync::Mutex::new(UploadEntry {
                 bucket_name,
                 key,
@@ -439,12 +452,12 @@ pub(super) fn op_r2_mp_begin(
                 touched: Instant::now(),
             })),
         );
-        Ok(upload_id.to_string())
+        Ok(upload_id)
     });
     rv.set(promise_for(scope, id));
 }
 
-/// `__r2_mp_resume(bucketName, key, uploadId)`. Answers the host id when
+/// `__r2_mp_resume(bucketName, key, uploadId)`. Answers the id when
 /// the upload is one this node still holds open.
 pub(super) fn op_r2_mp_resume(
     scope: &mut v8::PinScope,
@@ -455,8 +468,7 @@ pub(super) fn op_r2_mp_resume(
     let key = args.get(1).to_rust_string_lossy(scope);
     let upload_id = args.get(2).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {
-        let parsed = upload_id.parse::<u64>().ok();
-        let entry = parsed.and_then(|id| uploads().lock().unwrap().get(&id).cloned());
+        let entry = uploads().lock().unwrap().get(&upload_id).cloned();
         let entry = match entry {
             Some(entry) => Some(entry.lock_owned().await),
             None => None,
@@ -492,7 +504,7 @@ pub(super) fn op_r2_mp_part(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let upload_id = args.get(0).to_rust_string_lossy(scope);
     let part_number = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u32;
     let bytes = view_bytes(args.get(2));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
@@ -557,7 +569,7 @@ pub(super) fn op_r2_mp_complete(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let upload_id = args.get(0).to_rust_string_lossy(scope);
     let claimed = serde_json::from_str::<Vec<u32>>(&args.get(1).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 multipart part list: {error}"));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
@@ -570,7 +582,7 @@ pub(super) fn op_r2_mp_complete(
             return Err(format!("R2 multipart upload {upload_id} is not open"));
         };
         let mut entry = entry.lock().await;
-        let result = complete(&mut entry, upload_id, claimed).await;
+        let result = complete(&mut entry, &upload_id, claimed).await;
         if result.is_err() {
             if let Err(error) = entry.upload.abort().await {
                 tracing::warn!(
@@ -589,7 +601,7 @@ pub(super) fn op_r2_mp_complete(
 /// upload rather than leave its parts on the store.
 async fn complete(
     entry: &mut UploadEntry,
-    upload_id: u64,
+    upload_id: &str,
     claimed: Vec<u32>,
 ) -> Result<String, String> {
     if claimed.len() < entry.flushed.len() || claimed[..entry.flushed.len()] != entry.flushed {
@@ -637,7 +649,7 @@ pub(super) fn op_r2_mp_abort(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let upload_id = args.get(0).to_rust_string_lossy(scope);
     let gate = uploads()
         .lock()
         .unwrap()
