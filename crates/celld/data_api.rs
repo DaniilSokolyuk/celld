@@ -73,13 +73,29 @@ impl Snapshot {
     }
 }
 
+/// How many exports a node runs at once. Each has a thread, a snapshot that keeps its
+/// WAL from starting over, and some pieces of its answer in memory.
+pub const EXPORTS: usize = 4;
+static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(EXPORTS);
+
+/// A place for one export, or none when all are taken.
+pub fn place() -> Option<Place> {
+    PLACES.try_acquire().ok()
+}
+
+pub type Place = tokio::sync::SemaphorePermit<'static>;
+
 /// The SQL of a database, from [`Snapshot::export`].
 pub type Text = futures_util::stream::BoxStream<'static, Bytes>;
 
 impl Snapshot {
     /// The database as SQL. The text is read as it is taken, and its last line says
     /// whether it is complete.
-    pub async fn export(self, options: export::Options) -> Result<Text, export::Error> {
+    pub async fn export(
+        self,
+        options: export::Options,
+        place: Place,
+    ) -> Result<Text, export::Error> {
         let plan = crate::asyncrt::blocking(move || {
             export::Plan::read(&self.connection, &options).map(|plan| (self, plan))
         });
@@ -87,6 +103,7 @@ impl Snapshot {
         let limit = snapshot.limit.clone();
         let (chunks, mut taken) = mpsc::channel(CHUNKS);
         let written = crate::asyncrt::blocking(move || {
+            let _place = place;
             let mut chunks = Chunks {
                 text: String::new(),
                 to: chunks,

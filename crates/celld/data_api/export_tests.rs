@@ -270,6 +270,80 @@ fn what_is_not_there_is_refused() {
     assert!(matches!(nothing, Err(Error::Refused(_))));
 }
 
+/// SQLite keeps the text of a virtual table as it was written.
+#[test]
+fn a_virtual_table_is_known_however_it_is_written() {
+    for (create, comment) in [
+        ("fts\nUSING fts5(a, content='')", true),
+        ("fts\tuSiNg\tfts5(a, content='')", true),
+        (
+            "fts/* using x( */USING -- a word\n fts5 (a, content='')",
+            true,
+        ),
+        ("[a using vec0(] USING \"fts5\"(a, content='')", true),
+        ("'it''s (' USING fts5(a, /* first */ content = \"\" )", true),
+        ("fts USING fts5(a, cont='')", true),
+        ("fts\nUSING fts5(a, content='src')", false),
+        (
+            "\"x using y(\" USING fts5(a, content=[src], content_rowid=id)",
+            false,
+        ),
+    ] {
+        let source = empty();
+        source
+            .execute_batch("CREATE TABLE src (id INTEGER PRIMARY KEY, a)")
+            .unwrap();
+        source
+            .execute_batch("INSERT INTO src VALUES (1, 'word')")
+            .unwrap();
+        let sql = format!("CREATE VIRTUAL TABLE {create}");
+        source.execute_batch(&sql).unwrap();
+        let name = "SELECT name FROM pragma_table_list WHERE type = 'virtual'";
+        let name: String = source.query_row(name, [], |row| row.get(0)).unwrap();
+        let name = identifier(&name);
+        let insert = format!("INSERT INTO {name}(rowid, a) VALUES (1, 'word')");
+        source.execute_batch(&insert).unwrap();
+
+        let sql = whole(&source);
+        assert_eq!(
+            sql.contains("does not store them"),
+            comment,
+            "{create}: {sql}"
+        );
+        assert_eq!(
+            sql.contains("VALUES('rebuild')"),
+            !comment,
+            "{create}: {sql}"
+        );
+        assert!(
+            !sql.contains(&format!("INSERT INTO {name} (")),
+            "{create}: {sql}"
+        );
+        load(&empty(), &sql);
+    }
+    for create in [
+        "vecs\nUSING vec0",
+        "vecs\tUSING/**/vec0",
+        "[vecs using x] USING [vec0]",
+    ] {
+        let source = empty();
+        let sql =
+            format!("CREATE VIRTUAL TABLE {create}(embedding float[2], kind TEXT, +note TEXT)");
+        source.execute_batch(&sql).unwrap();
+        let name = "SELECT name FROM pragma_table_list WHERE type = 'virtual'";
+        let name: String = source.query_row(name, [], |row| row.get(0)).unwrap();
+        let name = identifier(&name);
+        let insert =
+            format!("INSERT INTO {name}(embedding, kind, note) VALUES ('[1,2]', 'a text for a column', 'n')");
+        source.execute_batch(&insert).unwrap();
+        let sql = whole(&source);
+        assert_eq!(sql.matches("CREATE").count(), 1, "{create}: {sql}");
+        let copy = empty();
+        load(&copy, &sql);
+        assert_eq!(whole(&copy), sql);
+    }
+}
+
 #[test]
 fn the_place_of_the_text_of_an_fts5_table() {
     for (options, place) in [
@@ -282,8 +356,9 @@ fn the_place_of_the_text_of_an_fts5_table() {
             "a, tokenize=\"trigram ',content='\", content=x",
             Content::Elsewhere,
         ),
+        ("a, content_rowid='id'", Content::Own),
     ] {
-        let sql = format!("CREATE VIRTUAL TABLE t USING fts5({options})");
-        assert_eq!(content(&sql), place, "{sql}");
+        let sql = format!("CREATE VIRTUAL TABLE \"t(content='',\" USING fts5({options})");
+        assert_eq!(Virtual::parse(&sql).unwrap().content(), place, "{sql}");
     }
 }

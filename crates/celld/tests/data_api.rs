@@ -18,7 +18,12 @@ mod s3;
 
 const CONFIG: &str = r#"{
   "name":"data", "main":"index.js", "no_bundle":true,
-  "compatibility_date":"2026-01-01",
+  "compatibility_date":"2026-01-01", "compatibility_flags":["sqlite_vec"],
+  "d1_databases":[
+    {"binding":"DB","database_name":"db","database_id":"db"},
+    {"binding":"COPY","database_name":"copy","database_id":"copy"},
+    {"binding":"AGAIN","database_name":"again","database_id":"again"}
+  ],
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
   "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
 }"#;
@@ -26,7 +31,12 @@ const CONFIG: &str = r#"{
 /// Answers with the scope of the object, which has counted its constructions.
 const WORKER: &str = r#"
 export default {
-  fetch: (request, env) => env.ROOM.get(env.ROOM.idFromName("one")).fetch(request),
+  async fetch(request, env) {
+    if (new URL(request.url).pathname === "/exec") {
+      return Response.json(await env.AGAIN.exec(await request.text()));
+    }
+    return env.ROOM.get(env.ROOM.idFromName("one")).fetch(request);
+  },
 };
 export class Room {
   constructor(state) {
@@ -444,4 +454,92 @@ async fn an_owner_that_is_killed_leaves_no_complete_answer() {
         text.extend(chunk);
     }
     assert!(!String::from_utf8_lossy(&text).contains("-- complete"));
+}
+
+/// Holds what an application can put into a D1 database.
+const DATABASE: &str = r#"
+CREATE TABLE egg (id INTEGER PRIMARY KEY AUTOINCREMENT, hen REFERENCES hen(id));
+CREATE TABLE hen (id INTEGER PRIMARY KEY, egg REFERENCES egg(id), name TEXT NOT NULL);
+CREATE TABLE area (w INTEGER, h INTEGER, both INTEGER GENERATED ALWAYS AS (w * h) STORED);
+CREATE TABLE long (id INTEGER PRIMARY KEY, body TEXT CHECK (length(body) > 9));
+CREATE VIRTUAL TABLE docs
+USING fts5(title, body);
+CREATE VIRTUAL TABLE vecs
+USING vec0(embedding float[2]);
+CREATE INDEX of_name ON hen (name);
+CREATE VIEW names AS SELECT name FROM hen;
+INSERT INTO hen VALUES (1, NULL, 'Ä''s'), (2, NULL, 'b');
+INSERT INTO egg VALUES (9223372036854775806, 2);
+UPDATE hen SET egg = 9223372036854775806;
+INSERT INTO area (w, h) VALUES (3, 4);
+INSERT INTO long VALUES (1, hex(randomblob(500000)));
+INSERT INTO docs VALUES ('Moby', 'call me ishmael');
+INSERT INTO vecs (rowid, embedding) VALUES (7, '[1,2]');
+CREATE TRIGGER of_hen AFTER INSERT ON hen BEGIN DELETE FROM egg; END;
+"#;
+
+/// The file goes back in through the ways of an application, with their limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_d1_database_goes_out_and_back_in() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let execute = async |database: &str, sql: &str| {
+        std::fs::write(fleet.root.path().join("file.sql"), sql).unwrap();
+        let arguments = ["d1", "execute", database, "--file", "file.sql"];
+        let done = fleet.command("cli", &arguments).output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{database}: {stderr}");
+    };
+    // The names of the cells are hashes, so each new cell is the next database.
+    let mut known = std::collections::BTreeSet::new();
+    let mut created = || {
+        let keys = fleet.s3.keys("cells/__D1Database:");
+        let scopes = keys
+            .iter()
+            .map(|key| key.split('/').nth(1).unwrap().to_owned());
+        let new: Vec<_> = scopes.filter(|scope| known.insert(scope.clone())).collect();
+        new.into_iter().next().expect("a new database")
+    };
+    let text = async |scope: &str| {
+        let answer = fleet.export(&node, scope, "").await;
+        assert_eq!(answer.status(), 200);
+        answer.text().await.unwrap()
+    };
+
+    execute("db", DATABASE).await;
+    let sql = text(&created()).await;
+    assert!(
+        sql.ends_with("-- complete: 6 tables, 7 rows\n"),
+        "{sql:.3000}"
+    );
+    execute("copy", &sql).await;
+    assert!(text(&created()).await == sql);
+
+    let exec = fleet.http.post(format!("{}/exec", node.public));
+    let exec = exec.body(sql.clone()).send().await.unwrap();
+    assert_eq!(exec.status(), 200, "{}", exec.text().await.unwrap());
+    assert!(text(&created()).await == sql);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_export_too_many_is_refused() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let (scope, _) = fleet.visit(&node).await;
+    fleet.fill(&node, MANY).await;
+    let mut running = Vec::new();
+    for _ in 0..4 {
+        let answer = fleet.export(&node, &scope, "").await;
+        assert_eq!(answer.status(), 200);
+        running.push(answer);
+    }
+    let refused = fleet.export(&node, &scope, "").await;
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.json::<Value>().await.unwrap()["state"], "not_run");
+    // It needs no place to look at the cell.
+    let path = format!("/data/{scope}");
+    assert_eq!(fleet.get(&node, &path, Some("first")).await.0, 200);
+    let one = running.pop().unwrap().text().await.unwrap();
+    assert!(one.contains("-- complete"));
+    assert_eq!(fleet.export(&node, &scope, "").await.status(), 200);
 }

@@ -103,8 +103,9 @@ Run the file in one transaction. Rows can refer to rows that come later.
 
 ### Limits of an export
 
-The text goes out as it is read, so an export needs a few MiB of memory whatever the size
-of the database, and no disk for a copy. A slow reader makes the export wait.
+The text goes out as it is read. The node holds a few pieces of 64 KiB and one row of it,
+never a whole table, and needs no disk for a copy. A slow reader makes the export wait.
+The owner of the cells runs four exports at once. One more gets 503 with `not_run`.
 
 While it lasts, SQLite cannot start the WAL of the database over, so what the application
 writes takes more disk. The export ends when the WAL has grown by

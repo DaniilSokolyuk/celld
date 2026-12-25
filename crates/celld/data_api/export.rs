@@ -65,7 +65,6 @@ struct Object {
 struct Table {
     name: String,
     sql: String,
-    /// What `PRAGMA table_list` says: `table`, `virtual`, or `shadow`.
     is_virtual: bool,
     without_rowid: bool,
     /// The last value of its `AUTOINCREMENT`.
@@ -99,8 +98,13 @@ impl Plan {
         }
         let objects = objects(db)?;
         let kinds = kinds(db)?;
+        let is_virtual = |name: &str| kinds.get(name).is_some_and(|(kind, _)| kind == "virtual");
+        let is_vec0 = |object: &&Object| {
+            is_virtual(&object.name)
+                && Virtual::parse(&object.sql).is_some_and(|table| table.module == "vec0")
+        };
         let vectors: Vec<String> = (objects.iter())
-            .filter(|object| module(&object.sql).as_deref() == Some("vec0"))
+            .filter(is_vec0)
             .map(|object| object.name.to_ascii_lowercase())
             .collect();
         let of_application = |object: &&Object| {
@@ -148,7 +152,7 @@ impl Plan {
                     Table {
                         name: object.name.clone(),
                         sql: object.sql.clone(),
-                        is_virtual: kind.is_some_and(|(kind, _)| kind == "virtual"),
+                        is_virtual: is_virtual(&object.name),
                         without_rowid: kind.is_some_and(|(_, without)| *without),
                         counter: counters.remove(&object.name),
                     }
@@ -179,9 +183,13 @@ impl Plan {
             };
             for table in &self.tables {
                 let name = identifier(&table.name);
-                match module(&table.sql).as_deref() {
-                    Some("fts5vocab") => continue,
-                    Some("fts5") => match content(&table.sql) {
+                let parsed = table
+                    .is_virtual
+                    .then(|| Virtual::parse(&table.sql))
+                    .flatten();
+                match parsed.as_ref().map(|parsed| (&*parsed.module, parsed)) {
+                    Some(("fts5vocab", _)) => continue,
+                    Some(("fts5", parsed)) => match parsed.content() {
                         Content::Own => {}
                         Content::Elsewhere => {
                             rebuild.push(name);
@@ -438,17 +446,6 @@ fn keeps_data_of(table: &str, name: &str) -> bool {
     })
 }
 
-/// The module of a `CREATE VIRTUAL TABLE`.
-fn module(sql: &str) -> Option<String> {
-    let lower = sql.to_ascii_lowercase();
-    if !lower.starts_with("create virtual") {
-        return None;
-    }
-    let words = lower.split_once(" using ")?.1.trim_start();
-    let end = words.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-    Some(words[..end.unwrap_or(words.len())].to_owned())
-}
-
 /// Where an fts5 table has the text of its rows.
 #[derive(Debug, PartialEq)]
 enum Content {
@@ -457,34 +454,100 @@ enum Content {
     None,
 }
 
-fn content(sql: &str) -> Content {
-    let (mut depth, mut quote) = (0, None);
-    let arguments = sql.split_once('(').map_or("", |(_, arguments)| arguments);
-    let arguments = arguments.split(|c| {
-        match (quote, c) {
-            (Some(open), c) if c == open => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"' | '`') => quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => depth -= 1,
-            (None, ',') => return depth == 0,
-            _ => {}
-        }
-        false
-    });
-    for argument in arguments {
-        let Some((name, value)) = argument.split_once('=') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("content") {
-            let value = value.trim().trim_end_matches(')').trim();
-            return match value.trim_matches(['\'', '"', '`']) {
-                "" => Content::None,
-                _ => Content::Elsewhere,
+/// What a `CREATE VIRTUAL TABLE` says behind the name of the table. SQLite has no other
+/// way to ask for that, and keeps the statement as it was written.
+struct Virtual<'a> {
+    module: String,
+    arguments: Vec<&'a str>,
+}
+
+impl<'a> Virtual<'a> {
+    fn parse(sql: &'a str) -> Option<Self> {
+        let mut words = Words(sql);
+        // A name that is `using` is in quotes.
+        words.find(|word| word.eq_ignore_ascii_case("using"))?;
+        Some(Self {
+            module: unquoted(words.next()?).to_ascii_lowercase(),
+            arguments: words.skip(1).collect(),
+        })
+    }
+
+    fn content(&self) -> Content {
+        let mut depth = 0;
+        let mut arguments = self.arguments.split(|word| {
+            depth += match *word {
+                "(" => 1,
+                ")" => -1,
+                _ => 0,
             };
+            depth == 0 && *word == ","
+        });
+        // fts5 takes the beginning of the name of an option for the whole.
+        let is_content = |name: &str| "content".starts_with(&name.to_ascii_lowercase());
+        let value = arguments.find_map(|argument| match argument {
+            [name, "=", value, ..] if is_content(name) => Some(unquoted(value)),
+            _ => None,
+        });
+        match value.as_deref() {
+            None => Content::Own,
+            Some("") => Content::None,
+            Some(_) => Content::Elsewhere,
         }
     }
-    Content::Own
+}
+
+/// The words of a statement: names, strings in their quotes, and single characters.
+/// White space and comments are between them.
+struct Words<'a>(&'a str);
+
+impl<'a> Iterator for Words<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        loop {
+            self.0 = self.0.trim_start();
+            let end = match self.0.get(..2) {
+                Some("--") => "\n",
+                Some("/*") => "*/",
+                _ => break,
+            };
+            self.0 = self.0[2..].split_once(end).map_or("", |(_, rest)| rest);
+        }
+        let first = self.0.chars().next()?;
+        let in_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii();
+        let length = match first {
+            '\'' | '"' | '`' | '[' => {
+                let close = if first == '[' { ']' } else { first };
+                let mut from = 1;
+                loop {
+                    let Some(at) = self.0[from..].find(close) else {
+                        break self.0.len();
+                    };
+                    from += at + 1;
+                    // Twice is the character itself.
+                    if close == ']' || !self.0[from..].starts_with(close) {
+                        break from;
+                    }
+                    from += 1;
+                }
+            }
+            c if in_word(c) => self.0.find(|c| !in_word(c)).unwrap_or(self.0.len()),
+            c => c.len_utf8(),
+        };
+        let (word, rest) = self.0.split_at(length);
+        self.0 = rest;
+        Some(word)
+    }
+}
+
+fn unquoted(word: &str) -> String {
+    let close = match word.chars().next() {
+        Some('[') => ']',
+        Some(quote @ ('\'' | '"' | '`')) => quote,
+        _ => return word.to_owned(),
+    };
+    let inner = word[1..].strip_suffix(close).unwrap_or(&word[1..]);
+    inner.replace(&format!("{close}{close}"), &close.to_string())
 }
 
 fn identifier(name: &str) -> String {

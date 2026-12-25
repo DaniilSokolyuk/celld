@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
-use celld::data_api::{export, Snapshot};
+use celld::data_api::{self as data, export, Snapshot};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use subtle::ConstantTimeEq as _;
 
@@ -239,6 +239,12 @@ async fn carry_out(app: &AppHandle, request: u64, cell: &str, uri: &hyper::Uri) 
     // The cell stays open until this is dropped.
     let activity = app.activity(request, cell.to_owned());
     let failed = |status, error: String| refuse(status, State::Failed, error);
+    let is_export = uri.path().ends_with("/export");
+    let place = is_export.then(data::place).flatten();
+    if is_export && place.is_none() {
+        let error = format!("this node already runs {} exports", data::EXPORTS);
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error);
+    }
     let snapshot = async {
         let runtime = app.runtime.as_ref().context("no cell runtime")?;
         let epoch = runtime.published_epoch(cell).context("the cell has gone")?;
@@ -252,7 +258,7 @@ async fn carry_out(app: &AppHandle, request: u64, cell: &str, uri: &hyper::Uri) 
             return refuse(status, State::NotRun, format!("{error:#}"));
         }
     };
-    if !uri.path().ends_with("/export") {
+    let Some(place) = place else {
         return match snapshot.bytes().await {
             Ok(bytes) => {
                 let body = serde_json::json!({"cell": cell, "node": node, "bytes": bytes});
@@ -260,12 +266,12 @@ async fn carry_out(app: &AppHandle, request: u64, cell: &str, uri: &hyper::Uri) 
             }
             Err(error) => failed(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
         };
-    }
+    };
     let options = match export_options(uri.query().unwrap_or_default()) {
         Ok(options) => options,
         Err(error) => return failed(StatusCode::BAD_REQUEST, error),
     };
-    match snapshot.export(options).await {
+    match snapshot.export(options, place).await {
         Ok(text) => {
             let text = text.map(move |chunk| {
                 let _ = &activity;
