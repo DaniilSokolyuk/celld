@@ -263,6 +263,16 @@ async fn the_end_is_unknown_until_the_bucket_has_the_rows() {
         .node_with("node", &[("CELLD_DURABILITY", "bucket")])
         .await;
     let cell = fleet.database(&node).await;
+    let (file, end) = fleet.slowly(&node, &cell, "a").await;
+    file.send(piece("INSERT INTO kept VALUES (2);"))
+        .await
+        .unwrap();
+    // It has begun, so all that was before it is in the bucket.
+    let begun = Instant::now();
+    while fleet.asks(&node, &cell, "a").await["statements"] != 1 {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let of = format!("cells/{cell}/ltx");
     fleet
         .s3
@@ -270,10 +280,6 @@ async fn the_end_is_unknown_until_the_bucket_has_the_rows() {
             true => s3::Fault::Refuse,
             false => s3::Fault::None,
         });
-    let (file, end) = fleet.slowly(&node, &cell, "a").await;
-    file.send(piece("INSERT INTO kept VALUES (2)"))
-        .await
-        .unwrap();
     drop(file);
     let begun = Instant::now();
     while fleet.asks(&node, &cell, "a").await["state"] != "unknown" {

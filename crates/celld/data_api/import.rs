@@ -3,10 +3,13 @@
 //! An SQL file goes into a database as one transaction: all of it, or nothing.
 //!
 //! The file is read as it arrives, one statement at a time. Its statements have the
-//! guards of the statements of the application. Foreign keys are off meanwhile, as in the
-//! dumps of SQLite, and are checked at the end: a table can come before the one that it
-//! refers to, which SQLite refuses otherwise, also with `PRAGMA defer_foreign_keys`.
-//! Rows that referred to nothing before the file do not count.
+//! guards of the statements of the application, and foreign keys are enforced as at
+//! Cloudflare: `PRAGMA defer_foreign_keys` puts the check off to the end, and
+//! `ON DELETE CASCADE` runs all the same.
+//!
+//! A file that begins with `PRAGMA foreign_keys=OFF` is a dump of SQLite. Its tables can
+//! come before the ones that they refer to, and nothing cascades. Such a file is checked
+//! after its end, and rows that referred to nothing before it do not count.
 //!
 //! The database is closed to the application meanwhile, as at Cloudflare. The outcome is
 //! a row of the same transaction, so no crash can part the two.
@@ -164,15 +167,28 @@ pub fn load(
     pieces: impl IntoIterator<Item = Result<Vec<u8>, String>>,
     limits: Limits,
 ) -> Result<Loaded, Error> {
+    let mut pieces = pieces.into_iter();
+    let (begin, is_dump) = beginning(&mut pieces);
+    let pieces = begin.into_iter().chain(pieces);
     let limits = Arc::new(limits);
     let asked = limits.clone();
     db.progress_handler(10_000, Some(move || asked.reached().is_some()))?;
-    let loaded = transact(db, pieces, &limits);
+    let loaded = transact(db, pieces, is_dump, &limits);
     db.authorizer(None::<NoGuard>)?;
-    db.progress_handler(0, None::<fn() -> bool>)?;
+    // The rows that the commit refused have to be named before they are undone.
+    let refused = matches!(&loaded, Err(Error::Database(error)) if is_foreign_key(error));
+    let broken = match refused && !is_dump && !db.is_autocommit() {
+        true => broken_references(db)?,
+        false => Vec::new(),
+    };
     if !db.is_autocommit() {
         db.execute_batch("ROLLBACK")?;
     }
+    let loaded = match refused && !is_dump {
+        true => Err(Error::ForeignKey(first_new(db, broken)?)),
+        false => loaded,
+    };
+    db.progress_handler(0, None::<fn() -> bool>)?;
     // SQLite says no more than that it was interrupted.
     loaded.map_err(|error| match (&error, limits.reached()) {
         (Error::Statement { .. } | Error::Database(_), Some(why)) => Error::Ended(why),
@@ -183,16 +199,20 @@ pub fn load(
 fn transact(
     db: &mut Connection,
     pieces: impl IntoIterator<Item = Result<Vec<u8>, String>>,
+    is_dump: bool,
     limits: &Limits,
 ) -> Result<Loaded, Error> {
-    db.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE")?;
+    db.pragma_update(None, "foreign_keys", !is_dump)?;
+    db.execute_batch("BEGIN IMMEDIATE")?;
     let mut phase = Instant::now();
     let mut took = || {
         std::mem::replace(&mut phase, Instant::now())
             .elapsed()
             .as_millis() as u64
     };
-    note_broken_references(db)?;
+    if is_dump {
+        note_broken_references(db)?;
+    }
     let check_before_ms = took();
     let before = db.total_changes();
     crate::storage::guard_sql(db).map_err(|error| Error::Ended(format!("{error:#}")))?;
@@ -201,8 +221,10 @@ fn transact(
     db.authorizer(None::<NoGuard>)?;
     let changes = db.total_changes() - before;
     let file_ms = took();
-    if let Some(broken) = new_broken_reference(db)? {
-        return Err(Error::ForeignKey(broken));
+    if is_dump {
+        if let Some(broken) = new_broken_reference(db)? {
+            return Err(Error::ForeignKey(broken));
+        }
     }
     let check_ms = took();
     db.execute_batch(OUTCOMES)?;
@@ -289,9 +311,6 @@ fn run(
 }
 
 fn statement(db: &Connection, sql: &str) -> Result<(), String> {
-    if decides_on_foreign_keys(sql) {
-        return Ok(());
-    }
     let run = || {
         let mut statement = db.prepare(sql)?;
         let mut rows = statement.raw_query();
@@ -305,24 +324,86 @@ fn statement(db: &Connection, sql: &str) -> Result<(), String> {
         Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) => {
             format!("{error}: an import is one transaction, and some statements are not allowed")
         }
+        _ if is_foreign_key(&error) => format!(
+            "{error}: if the row that it refers to comes later, begin the file with \
+             PRAGMA defer_foreign_keys=TRUE"
+        ),
         _ => error.to_string(),
     })
 }
 
-/// `PRAGMA foreign_keys` and `PRAGMA defer_foreign_keys`: each export begins with one,
-/// and the import has decided.
-fn decides_on_foreign_keys(sql: &str) -> bool {
-    let mut words = sql
+fn is_foreign_key(error: &rusqlite::Error) -> bool {
+    let error = error.sqlite_error();
+    error.is_some_and(|error| error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+}
+
+type Pieces = Vec<Result<Vec<u8>, String>>;
+
+/// Read to the end of the first statement, and say whether it is
+/// `PRAGMA foreign_keys=OFF`. SQLite takes that only before a transaction begins.
+fn beginning(pieces: &mut impl Iterator<Item = Result<Vec<u8>, String>>) -> (Pieces, bool) {
+    let mut statements = Statements::new(STATEMENT_BYTES);
+    let (mut read, mut bytes) = (Vec::new(), 0);
+    // A file can begin with long comments. One that does is not the dump of a tool.
+    while bytes < 4 * STATEMENT_BYTES {
+        let Some(piece) = pieces.next() else {
+            break;
+        };
+        let mut first = None;
+        if let Ok(piece) = &piece {
+            bytes += piece.len();
+            // An error shows again when the file runs.
+            let _ = statements.push::<Broken>(piece, |sql, _| {
+                first.get_or_insert_with(|| turns_foreign_keys_off(sql));
+                Ok(())
+            });
+        }
+        let over = piece.is_err();
+        read.push(piece);
+        if first.is_some() || over {
+            return (read, first.unwrap_or(false));
+        }
+    }
+    (read, false)
+}
+
+fn turns_foreign_keys_off(sql: &str) -> bool {
+    let words = sql
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|word| !word.is_empty());
-    let pragma = words
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("pragma"));
-    let what = words.next().unwrap_or_default();
-    pragma
-        && ["foreign_keys", "defer_foreign_keys"]
-            .iter()
-            .any(|name| what.eq_ignore_ascii_case(name))
+    let words: Vec<_> = words.map(str::to_ascii_lowercase).collect();
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    matches!(
+        words[..],
+        ["pragma", "foreign_keys", "off" | "0" | "false" | "no"]
+    )
+}
+
+/// A row that refers to nothing: its table, its rowid, and the table that it refers to.
+type BrokenRow = (String, Option<i64>, String);
+
+/// Rows that refer to nothing now, as many as are worth a look.
+fn broken_references(db: &Connection) -> rusqlite::Result<Vec<BrokenRow>> {
+    let sql = "SELECT \"table\", rowid, parent FROM pragma_foreign_key_check LIMIT 1000";
+    let mut rows = db.prepare(sql)?;
+    let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    rows.collect()
+}
+
+/// The first of these rows that is not broken in the database as it is again.
+fn first_new(db: &Connection, broken: Vec<BrokenRow>) -> rusqlite::Result<String> {
+    let mut known = db.prepare(
+        "SELECT 1 FROM pragma_foreign_key_check(?1) WHERE rowid IS ?2 AND parent = ?3 LIMIT 1",
+    )?;
+    for (child, row, parent) in broken {
+        // The table can be one of the file, which is gone.
+        let before = known.exists((&child, row, &parent)).unwrap_or(false);
+        if !before {
+            let row = row.map_or(String::new(), |row| format!(" {row}"));
+            return Ok(format!("row{row} of {child} refers to nothing in {parent}"));
+        }
+    }
+    Ok("a row refers to nothing at the end of the file".into())
 }
 
 /// The tables with a foreign key.
@@ -553,7 +634,7 @@ mod tests {
             ("PRAGMA writable_schema = ON;", "statement 3 at line 3: not authorized"),
             ("SELECT 'open", "statement 3 at line 3: unrecognized token"),
             (
-                "CREATE TABLE p (id PRIMARY KEY); CREATE TABLE c (p REFERENCES p); INSERT INTO c VALUES (5);",
+                "PRAGMA defer_foreign_keys = ON; CREATE TABLE p (id PRIMARY KEY); CREATE TABLE c (p REFERENCES p); INSERT INTO c VALUES (5);",
                 "FOREIGN KEY constraint failed: row 1 of c refers to nothing in p",
             ),
         ] {
@@ -625,7 +706,8 @@ mod tests {
             let (_directory, mut db) = empty();
             db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
             db.execute_batch(broken).unwrap();
-            let error = import(&mut db, pieces(sql, 100))
+            let sql = format!("PRAGMA foreign_keys=OFF; {sql}");
+            let error = import(&mut db, pieces(&sql, 100))
                 .err()
                 .map(|error| error.to_string());
             match said {
@@ -699,5 +781,96 @@ mod tests {
         drop(closed);
         assert!(closed_to_application("import-test:a").is_none());
         drop(Closed::begin("import-test:b", "2").unwrap());
+    }
+
+    /// What the keys of a database do with a file, for each way that it can begin. The
+    /// second column is what Cloudflare documents, and SQLite does.
+    #[test]
+    fn foreign_keys_act_as_the_file_asks() {
+        let before = "CREATE TABLE p (id INTEGER PRIMARY KEY, t);
+            CREATE TABLE cascades (p REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE);
+            CREATE TABLE nulls (p REFERENCES p(id) ON DELETE SET NULL);
+            INSERT INTO p VALUES (1, 'a'), (2, 'b');
+            INSERT INTO cascades VALUES (1); INSERT INTO nulls VALUES (1);";
+        let replace = "INSERT OR REPLACE INTO p VALUES (1, 'new')";
+        let later = "INSERT INTO nulls VALUES (9); INSERT INTO p VALUES (9, 'c')";
+        let table = "CREATE TABLE early (l REFERENCES late(id)); INSERT INTO early VALUES (1);
+            CREATE TABLE late (id INTEGER PRIMARY KEY); INSERT INTO late VALUES (1)";
+        let (defer, off) = (
+            "PRAGMA defer_foreign_keys=TRUE;",
+            "PRAGMA foreign_keys=OFF;",
+        );
+        let fails = |why: &'static str| Err(why);
+        for (begin, sql, end) in [
+            ("", replace, Ok("- null")),
+            (defer, replace, Ok("- null")),
+            (off, replace, Ok("1 1")),
+            ("", "DELETE FROM p WHERE id = 1", Ok("- null")),
+            (defer, "DELETE FROM p WHERE id = 1", Ok("- null")),
+            (
+                off,
+                "DELETE FROM p WHERE id = 1",
+                fails("row 1 of cascades"),
+            ),
+            (
+                "",
+                "UPDATE p SET id = 5 WHERE id = 1; UPDATE nulls SET p = 2",
+                fails("constraint"),
+            ),
+            (
+                "",
+                "DELETE FROM nulls; UPDATE p SET id = 5 WHERE id = 1",
+                Ok("5 "),
+            ),
+            (
+                "",
+                later,
+                fails("begin the file with PRAGMA defer_foreign_keys"),
+            ),
+            (defer, later, Ok("1 1,9")),
+            (off, later, Ok("1 1,9")),
+            (defer, table, fails("no such table: main.late")),
+            (off, table, Ok("1 1")),
+            (
+                defer,
+                "INSERT INTO nulls VALUES (8)",
+                fails("row 2 of nulls refers to nothing in p"),
+            ),
+        ] {
+            let (_directory, mut db) = empty();
+            db.execute_batch(before).unwrap();
+            // The comment is no statement, and the first piece ends within the pragma.
+            let file = format!("-- a file\n{begin}{sql}");
+            let ran = import(&mut db, pieces(&file, 17)).map_err(|error| error.to_string());
+            let at = format!("{begin} {sql}: {ran:?}");
+            match end {
+                Ok(end) => {
+                    assert!(ran.is_ok(), "{at}");
+                    let rows =
+                        "SELECT coalesce((SELECT group_concat(p) FROM cascades), '-') || ' ' ||
+                        coalesce((SELECT group_concat(coalesce(p, 'null')) FROM nulls), '')";
+                    let rows: String = db.query_row(rows, [], |row| row.get(0)).unwrap();
+                    assert_eq!(rows, end, "{at}");
+                }
+                Err(why) => assert!(ran.unwrap_err().contains(why), "{at}"),
+            }
+        }
+    }
+
+    /// A deferred check names a row of the file, and not one that was broken before.
+    #[test]
+    fn a_deferred_check_names_the_row_of_the_file() {
+        let (_directory, mut db) = empty();
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF; CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE c (p REFERENCES p(id)); INSERT INTO c VALUES (5), (6);",
+        )
+        .unwrap();
+        let file = "PRAGMA defer_foreign_keys=ON; INSERT INTO c VALUES (7)";
+        let error = import(&mut db, pieces(file, 100)).unwrap_err().to_string();
+        assert!(
+            error.contains("row 3 of c refers to nothing in p"),
+            "{error}"
+        );
     }
 }

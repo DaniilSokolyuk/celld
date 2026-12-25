@@ -166,11 +166,15 @@ running, try again later`. Other databases and objects go on.
 - The statements have the limits of an application: 100,000 bytes for one, no `ATTACH` and
   no tables of celld (`_cf_*`).
 - `BEGIN`, `COMMIT`, `ROLLBACK` and `SAVEPOINT` are errors, because the import is one
-  transaction. `PRAGMA foreign_keys` and `PRAGMA defer_foreign_keys` have no effect.
-- Foreign keys are checked after the last statement, so a row can come before the one that
-  it refers to, and a table before its parent. Only what the file breaks is an error. Rows
-  that referred to nothing before it stay as they are. In a table without rowids only
-  their number is compared.
+  transaction.
+- Foreign keys are enforced, with `ON DELETE CASCADE` and the like. If a row comes before
+  the one that it refers to, begin the file with `PRAGMA defer_foreign_keys=TRUE`, as an
+  export does. The check then comes at the end.
+- A dump of the `sqlite3` tool begins with `PRAGMA foreign_keys=OFF`. As the **first**
+  statement, and only there, it has an effect: nothing cascades, a table can come before
+  the one that it refers to, and the whole database is checked at the end. That check takes
+  time in a large database. Rows that referred to nothing before the file are no error. In a
+  table without rowids only their number is compared.
 
 ### Limits of an import
 

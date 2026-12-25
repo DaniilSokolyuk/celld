@@ -526,7 +526,8 @@ async fn a_d1_database_goes_out_and_back_in() {
     let copy = created();
     assert!(text(&copy).await == sql);
     // The import takes the file too, into a database that has nothing left.
-    let empty = "DROP TABLE egg; DROP TABLE hen; DROP TABLE area; DROP TABLE long;
+    let empty =
+        "PRAGMA foreign_keys=OFF; DROP TABLE egg; DROP TABLE hen; DROP TABLE area; DROP TABLE long;
         DROP TABLE docs; DROP TABLE vecs; DROP VIEW names; DELETE FROM sqlite_sequence";
     let end = fleet.import(&node, &copy, "id=empty", empty).await;
     assert_eq!(end.1["done"], true, "{end:?}");
