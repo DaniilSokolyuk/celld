@@ -56,6 +56,7 @@ pub mod console;
 pub mod container;
 pub mod control_plane;
 pub mod d1_cli;
+pub mod data_api;
 pub mod dead_node_gc;
 pub mod deploy;
 pub mod dev;
