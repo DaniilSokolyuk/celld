@@ -95,9 +95,11 @@ without its root object. A socket that the facet accepts or opens keeps the root
 cell resident until it closes. The client end of a `101` response from another
 Durable Object does not. `getWebSockets()` returns the sockets of that facet.
 
-`ctx.facets.abort()` and `ctx.facets.delete()` close the sockets of each stopped
-facet with code `1001`, and the facet receives no close event. workerd drops the
-connection instead, so its client sees `1006`. A drain, an ownership move, or a
+`ctx.facets.abort()`, `ctx.facets.delete()` and `ctx.abort()` of the root object end
+the sockets of each stopped facet, and the facet receives no close event. A socket of
+`accept()` drops without a Close frame, as in workerd, so its client sees `1006`. A
+socket of `ctx.acceptWebSocket()` closes with code `1001`. workerd drops the
+connection there too. A drain, an ownership move, or a
 generation swap closes a facet socket with `1012`, and an output gate failure
 closes it with `1011`.
 
