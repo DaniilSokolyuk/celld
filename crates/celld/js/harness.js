@@ -664,6 +664,14 @@ const __fmt = (a) => a.map((x) => {
   if (x instanceof Error) return x.stack || (x.name + ": " + x.message);
   try { return JSON.stringify(x); } catch { return String(x); }
 }).join(" ");
+// What a handler of the application threw and the harness caught, once. The stop of the
+// node is nothing that the application did.
+const __failed = (what, error) => {
+  if (__is_cut(error)) return;
+  let remote = false;
+  try { remote = error?.remote === true; } catch {}
+  __console_failure(__fmt([what, error]), remote);
+};
 const __consoleNoop = () => {};
 globalThis.console = {
   debug: (...a) => __log("debug", __fmt(a)),
@@ -6104,6 +6112,7 @@ __celld.__dispatchEntrypointQueue = async (name, incoming) => {
     // A handler exception retries the batch but keeps explicit acks that the
     // handler made before it threw. The caller needs both facts together.
     outcome = "exception";
+    __failed("Uncaught", error);
     try {
       errorText = String(error);
     } catch {
@@ -6462,6 +6471,7 @@ class CelldCronSchedule {
         noRetry() { noRetry = true; },
       };
       const ctx = __beginEvent();
+      __console_cron(cron);
       try {
         if (typeof __cell.selfScheduled !== "function")
           throw new Error(
@@ -6471,9 +6481,7 @@ class CelldCronSchedule {
         // Swallowed on purpose: this handler owns the re-arm below, so
         // throwing would hand the deadline to the generic alarm retry and
         // lose the next occurrence with it.
-        console.error(
-          `scheduled handler for cron ${JSON.stringify(cron)} failed:`,
-          error);
+        __failed(`scheduled handler for cron ${JSON.stringify(cron)} failed:`, error);
         if (!noRetry) failed.push(cron);
       } finally {
         const drain = __endEvent();
@@ -11848,7 +11856,7 @@ if (!globalThis.global) globalThis.global = globalThis;
 // two requests sharing an isolate cannot pop each other's events.
 const __registerWaitUntil = __celld.__registerWaitUntil = (promise) => {
   const tracked = Promise.resolve(promise).catch((error) => {
-    console.error("waitUntil rejected", error);
+    __failed("waitUntil rejected", error);
   });
   __wait_until(tracked);
 };

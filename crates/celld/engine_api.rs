@@ -366,6 +366,7 @@ impl std::error::Error for Unproven {}
 const CUT_BY_STOP_MARK: &str = "\0celld-cut-by-stop\0";
 const HEAP_FULL_MARK: &str = "\0celld-heap-full\0";
 const UNPROVEN_MARK: &str = "\0celld-unproven\0";
+const REMOTE_MARK: &str = "\0celld-remote\0";
 
 /// The text of a failed call on its way into JavaScript.
 pub(crate) fn call_error(error: &anyhow::Error) -> String {
@@ -375,8 +376,10 @@ pub(crate) fn call_error(error: &anyhow::Error) -> String {
         (_, true) => format!("{HEAP_FULL_MARK}{text}"),
         _ if is_or_failed_with::<Unproven>(error) => format!("{UNPROVEN_MARK}{text}"),
         // Nobody else sets a mark.
-        _ if text.starts_with("\0celld-") => text.trim_start_matches('\0').to_string(),
-        _ => text,
+        _ if text.starts_with("\0celld-") => {
+            format!("{REMOTE_MARK}{}", text.trim_start_matches('\0'))
+        }
+        _ => format!("{REMOTE_MARK}{text}"),
     }
 }
 
@@ -385,6 +388,19 @@ pub(crate) fn call_error(error: &anyhow::Error) -> String {
 /// anybody reads the text.
 pub(crate) fn marked_as_cut(text: &str) -> String {
     format!("{CUT_BY_STOP_MARK}{text}")
+}
+
+const CALLER_GONE_MARK: &str = "\0celld-caller-gone\0";
+
+/// The text of an error of a request body whose sender went away in the middle.
+pub fn caller_gone(text: &str) -> String {
+    format!("{CALLER_GONE_MARK}{text}")
+}
+
+/// The text without the mark of [`caller_gone`], if it has one. What reads the body can have
+/// put its own words before it.
+pub fn text_of_a_caller_gone(error: &str) -> Option<String> {
+    (error.contains(CALLER_GONE_MARK)).then(|| error.replace(CALLER_GONE_MARK, ""))
 }
 
 /// The text without the mark of a cut, and whether it had one.
@@ -401,6 +417,11 @@ pub(crate) fn text_of_a_cut(error: &str) -> Option<&str> {
 /// As [`text_of_a_cut`], for [`HeapFull`].
 pub(crate) fn text_of_a_full_heap(error: &str) -> Option<&str> {
     error.strip_prefix(HEAP_FULL_MARK)
+}
+
+/// The same for any other error of a call to another isolate.
+pub(crate) fn text_of_a_remote_error(error: &str) -> Option<&str> {
+    error.strip_prefix(REMOTE_MARK)
 }
 
 /// The same for a write whose fate is not known.

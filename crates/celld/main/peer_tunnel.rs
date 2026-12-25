@@ -19,6 +19,7 @@
 //! whole ephemeral-port range into TIME_WAIT within seconds (~1k calls/s is
 //! the hard OS ceiling), which the pooled transport this replaces never hit.
 
+use celld::console::INNER_REQUEST_ID_HEADER;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
@@ -419,7 +420,12 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 http_body_util::BodyStream::new(limited)
                     .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
                     .map_ok(|data: Bytes| data.to_vec())
-                    .map_err(|error| error.to_string()),
+                    .map_err(
+                        |error| match error.is::<http_body_util::LengthLimitError>() {
+                            true => error.to_string(),
+                            false => celld::engine_api::caller_gone(&error.to_string()),
+                        },
+                    ),
             );
             let stream_id = match celld::js::register_body_stream(read.watch(chunks)) {
                 Ok(stream_id) => stream_id,
@@ -938,6 +944,8 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 .headers()
                 .get(hyper::header::CONTENT_TYPE)
                 .is_some_and(|value| value.as_bytes() == b"application/octet-stream");
+            let console_id = text(inner.headers(), INNER_REQUEST_ID_HEADER)
+                .and_then(|id| celld::console::request_id(&id));
             let Some(method) = text(inner.headers(), METHOD_HEADER) else {
                 return Ok::<_, Infallible>(peer_response(response(
                     StatusCode::BAD_REQUEST,
@@ -964,8 +972,16 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     }
                 }
             };
-            let reply =
-                dispatch_forwarded_rpc(app, scope, name, method, args, capacity_handoff).await;
+            let reply = dispatch_forwarded_rpc(
+                app,
+                scope,
+                name,
+                method,
+                args,
+                console_id,
+                capacity_handoff,
+            )
+            .await;
             Ok(reply)
         };
         async move { call.await.map(|reply| answering.until_written(reply)) }
@@ -980,6 +996,7 @@ pub(crate) async fn rpc(
     name: Option<&str>,
     method: &str,
     args: &celld::js::RpcData,
+    console_id: Option<&str>,
     capacity_handoff: bool,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
     let (content_type, payload) = match args {
@@ -998,6 +1015,9 @@ pub(crate) async fn rpc(
                 .header(hyper::header::CONTENT_TYPE, content_type);
             if let Some(name) = name {
                 inner = inner.header(NAME_HEADER, name);
+            }
+            if let Some(id) = console_id {
+                inner = inner.header(INNER_REQUEST_ID_HEADER, id);
             }
             if capacity_handoff {
                 inner = inner.header(HANDOFF_HEADER, "1");

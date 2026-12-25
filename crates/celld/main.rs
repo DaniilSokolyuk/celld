@@ -414,6 +414,12 @@ impl std::error::Error for RemoteHandlerFailure {}
 const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLD_DO_ROUTING_ERROR__:";
 
 fn owner_unreachable(scope: &str, owner: &str, source: anyhow::Error) -> anyhow::Error {
+    // The owner is well: the sender of the body went away, and with it the connection. The
+    // caller hears what it hears of an object on this node.
+    let cause = source.root_cause().to_string();
+    if celld::engine_api::text_of_a_caller_gone(&cause).is_some() {
+        return anyhow::anyhow!(cause);
+    }
     // Record how the attempt failed, not just that it did. `connect` is the
     // one that decides whether a retry is safe -- a request that never left
     // this node may be re-sent, a truncated read may not, because the owner
@@ -1767,6 +1773,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
         name,
         method,
         args,
+        console_id,
         reply,
     } = call;
     let result = async {
@@ -1804,7 +1811,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                             app.runtime
                                 .as_ref()
                                 .context("no cell runtime")?
-                                .rpc(scope, name, method, args, local_request_id)
+                                .rpc(scope, name, method, args, local_request_id, console_id)
                                 .await
                         })
                         .await;
@@ -1846,6 +1853,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     name.as_deref(),
                     &method,
                     &args,
+                    console_id.as_deref(),
                     epoch == 0,
                 )
                 .await;
@@ -2199,7 +2207,9 @@ fn ingress_payload_parts(
     max_body_bytes: usize,
 ) -> Result<IngressPayloadParts, String> {
     let (parts, body) = request.into_parts();
-    let headers: Vec<(String, String)> = header_pairs(&parts.headers).collect();
+    let headers: Vec<(String, String)> = header_pairs(&parts.headers)
+        .filter(|(name, _)| name != celld::console::INNER_REQUEST_ID_HEADER)
+        .collect();
     let url = request_url(&parts, trust_forwarded_headers);
     let method = parts.method.to_string();
     let declared = parts
@@ -2230,7 +2240,7 @@ fn ingress_payload_parts(
                 {
                     BODY_LIMIT_STREAM_ERROR.to_string()
                 } else {
-                    error.to_string()
+                    celld::engine_api::caller_gone(&error.to_string())
                 }
             })
         });
@@ -2709,6 +2719,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
     name: Option<String>,
     rpc_method: String,
     args: celld::js::RpcData,
+    console_id: Option<celld::console::RequestId>,
     capacity_handoff: bool,
 ) -> HttpReply {
     let routed = if capacity_handoff {
@@ -2727,7 +2738,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
                 return peer_response(response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"));
             };
             let completed = local
-                .run(runtime.rpc(scope, name, rpc_method, args, local_request_id))
+                .run(runtime.rpc(scope, name, rpc_method, args, local_request_id, console_id))
                 .await;
             match completed.result {
                 Ok(outcome) => Ok(outcome.data),
@@ -2951,6 +2962,7 @@ async fn dispatch_service_rpc(app: AppHandle, call: SvcRpcReq) {
                     call.entrypoint,
                     call.props,
                     call.operation,
+                    call.console_id,
                 )
                 .await
         }
@@ -4407,7 +4419,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .finish(log_sink);
     *LOG_GUARD.lock().unwrap() = Some(log_guard);
     if matches!(&action, Action::Run(_)) && celld::env_vars::flag("CELLD_CONSOLE_JSON", false)? {
-        celld::console::enable_json(log_writer.clone());
+        celld::console::enable_json(
+            log_writer.clone(),
+            celld::env_vars::header_name("CELLD_REQUEST_ID_HEADER")?,
+        );
     }
     tracing_subscriber::fmt()
         .with_writer(log_writer)

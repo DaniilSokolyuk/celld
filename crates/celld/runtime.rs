@@ -1094,12 +1094,13 @@ impl RuntimeManager {
         entrypoint: String,
         props: Vec<u8>,
         operation: crate::WorkerRpcOperation,
+        console_id: Option<crate::console::RequestId>,
     ) -> anyhow::Result<Vec<u8>> {
         let generation = self.generation_by_id(generation);
         generation
             .service(script)
             .ok_or_else(|| anyhow!("no service Worker for script {script}"))?
-            .rpc(entrypoint, props, operation)
+            .rpc(entrypoint, props, operation, console_id)
             .await
     }
 
@@ -2032,6 +2033,7 @@ impl RuntimeManager {
         method: String,
         args: js::RpcData,
         request_id: Option<js::RequestId>,
+        console_id: Option<crate::console::RequestId>,
     ) -> anyhow::Result<js::RpcOutcome> {
         unless_closed(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
@@ -2041,6 +2043,7 @@ impl RuntimeManager {
             name,
             method,
             args,
+            console_id,
             reply,
         };
         self.cell_event(&cell, job, receive, "cell isolate dropped RPC result")
@@ -3144,12 +3147,14 @@ impl StatelessRuntime {
         entrypoint: String,
         props: Vec<u8>,
         operation: crate::WorkerRpcOperation,
+        console_id: Option<crate::console::RequestId>,
     ) -> anyhow::Result<Vec<u8>> {
         self.dispatch(StatelessVerb::Rpc, move |reply| crate::WorkerJob::Rpc {
             entrypoint,
             operation,
             props,
             invocation_limits: None,
+            console_id,
             reply,
         })
         .await

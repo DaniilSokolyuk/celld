@@ -315,6 +315,8 @@ pub fn validate() -> anyhow::Result<()> {
         }
     }
 
+    header_name("CELLD_REQUEST_ID_HEADER")?;
+
     if let Some(megabytes) = positive::<usize>("CELLD_V8_HEAP_LIMIT_MB")? {
         if megabytes.checked_mul(1024 * 1024).is_none() {
             bail!("CELLD_V8_HEAP_LIMIT_MB is too large: {megabytes}");
@@ -419,6 +421,17 @@ where
         bail!("{name} must be greater than zero, not {value}");
     }
     Ok(Some(value))
+}
+
+/// The name of an HTTP header.
+pub fn header_name(name: &str) -> anyhow::Result<Option<String>> {
+    let Some(header) = value(name)? else {
+        return Ok(None);
+    };
+    match hyper::header::HeaderName::from_bytes(header.as_bytes()) {
+        Ok(_) => Ok(Some(header)),
+        Err(_) => bail!("{name} must be the name of an HTTP header, not {header:?}"),
+    }
 }
 
 pub fn positive_or<T>(name: &str, default: T) -> anyhow::Result<T>

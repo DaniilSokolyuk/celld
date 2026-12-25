@@ -611,6 +611,7 @@ pub enum CellJob {
         name: Option<String>,
         method: String,
         args: RpcData,
+        console_id: Option<crate::console::RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
     },
     WsOpen {
@@ -1545,20 +1546,35 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             r.resolve(tc, v);
         }
         Err(e) => {
+            let gone = crate::engine_api::text_of_a_caller_gone(&e);
+            let caller_is_gone = gone.is_some();
+            let e = gone.unwrap_or(e);
             let cut = crate::engine_api::text_of_a_cut(&e);
             let full = crate::engine_api::text_of_a_full_heap(&e);
             let unproven = crate::engine_api::text_of_unproven(&e);
-            let text = cut.or(full).or(unproven).unwrap_or(&e);
+            let remote = crate::engine_api::text_of_a_remote_error(&e);
+            let text = cut.or(full).or(unproven).or(remote).unwrap_or(&e);
             let s = v8::String::new(tc, text).unwrap();
             let ex = v8::Exception::error(tc, s);
             if cut.is_some() {
                 mark_cut_by_stop(tc, ex);
+            }
+            if caller_is_gone {
+                let key = caller_gone_key(tc);
+                let yes = v8::Boolean::new(tc, true).into();
+                let error = ex.to_object(tc).expect("an error is an object");
+                error.set_private(tc, key, yes);
             }
             match full {
                 // As workerd describes an overload, and one that resets an object.
                 Some(crate::engine_api::WORKER_HEAP_FULL) => set_true(tc, ex, &["overloaded"]),
                 Some(_) => set_true(tc, ex, &["overloaded", "durableObjectReset", "remote"]),
                 None => {}
+            }
+            if remote.is_some() {
+                // As workerd marks what another Worker or object threw
+                // (`exceptionToPropagate` in worker-entrypoint.c++).
+                set_true(tc, ex, &["remote"]);
             }
             if unproven.is_some() {
                 // Not `retryable`: the same write can be there twice then.
@@ -1567,6 +1583,19 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             r.reject(tc, ex);
         }
     }
+}
+
+fn caller_gone_key<'s>(tc: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(tc, "celldCallerGone").unwrap();
+    v8::Private::for_api(tc, Some(name))
+}
+
+/// Whether the error only says that nobody waits for the event any more: the sender of its
+/// body went away. The application did nothing wrong, and no answer can reach anybody.
+fn caller_is_gone(tc: &mut v8::PinScope, error: v8::Local<v8::Value>) -> bool {
+    let key = caller_gone_key(tc);
+    let error: Result<v8::Local<v8::Object>, _> = error.try_into();
+    error.is_ok_and(|error| error.has_private(tc, key).unwrap_or(false))
 }
 
 fn cut_by_stop_key<'s>(tc: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
@@ -1969,6 +1998,113 @@ fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Resul
 }
 
 /// The rejection reason of a settled-rejected promise, with a little stack.
+/// Whether the error came from another Worker or object, whose event has said more of it.
+fn is_remote(tc: &mut v8::PinScope, thrown: v8::Local<v8::Value>) -> bool {
+    v8::Local::<v8::Object>::try_from(thrown)
+        .ok()
+        .and_then(|error| {
+            let key = v8::String::new(tc, "remote")?;
+            error.get(tc, key.into())
+        })
+        .is_some_and(|remote| remote.is_true())
+}
+
+/// The promise of a handler, whose end celld looks at itself. V8 would report it as one
+/// that nobody handles.
+fn watched_promise(
+    tc: &mut v8::PinScope,
+    promise: v8::Local<v8::Promise>,
+) -> v8::Global<v8::Promise> {
+    promise.mark_as_handled();
+    v8::Global::new(tc, promise)
+}
+
+/// A promise that was rejected when nobody had asked for its result.
+struct Rejected {
+    promise: v8::Global<v8::Promise>,
+    context: Weak<IoContext>,
+    event: Arc<crate::console::Event>,
+}
+
+/// An application that rejects without end holds no more of them than this.
+const MAX_REJECTED: usize = 256;
+
+unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
+    if message.get_event() != v8::PromiseRejectEvent::PromiseRejectWithNoHandler {
+        return;
+    }
+    v8::callback_scope!(unsafe scope, &message);
+    let Some(context) = current_reaction_io_context(scope) else {
+        return;
+    };
+    let Some(event) = context.console_event.get().cloned() else {
+        return;
+    };
+    let promise = v8::Global::new(scope, message.get_promise());
+    let state = actor_runtime_state(scope);
+    let mut rejected = state.rejected.lock().unwrap();
+    if rejected.len() < MAX_REJECTED {
+        rejected.push(Rejected {
+            promise,
+            context: Arc::downgrade(&context),
+            event,
+        });
+    }
+}
+
+/// Say in the console which promises of an event that has ended were rejected and never
+/// looked at. Before its end the application can still wait for one that it began early.
+///
+/// Cloudflare shows them in the devtools only (`emitPromiseRejection` in global-scope.c++ of
+/// workerd). Without a line the error of a call that nobody awaits would be lost.
+fn log_rejected_promises(tc: &mut v8::PinScope, ended: Option<&Arc<IoContext>>) {
+    let state = actor_runtime_state(tc);
+    let mut rejected = state.rejected.lock().unwrap();
+    if rejected.is_empty() {
+        return;
+    }
+    let (over, waiting) = std::mem::take(&mut *rejected)
+        .into_iter()
+        .partition::<Vec<_>, _>(|one| match one.context.upgrade() {
+            Some(context) => ended.is_some_and(|ended| Arc::ptr_eq(ended, &context)),
+            None => true,
+        });
+    *rejected = waiting;
+    // The text of an error can run JavaScript of the application, which can reject again.
+    drop(rejected);
+    for Rejected { promise, event, .. } in over {
+        let promise = v8::Local::new(tc, promise);
+        if promise.has_handler() || event.is_internal() {
+            continue;
+        }
+        let thrown = promise.result(tc);
+        if is_cut_by_stop(tc, thrown) || caller_is_gone(tc, thrown) {
+            continue;
+        }
+        let text = format!("(in promise) {}", thrown_text(tc, thrown));
+        let remote = is_remote(tc, thrown);
+        crate::console::uncaught(&state.script_name, &text, &event, remote);
+    }
+}
+
+/// What was thrown, with its stack, as the console writes an error.
+fn thrown_text(tc: &mut v8::PinScope, thrown: v8::Local<v8::Value>) -> String {
+    let text = thrown.to_rust_string_lossy(tc);
+    let stack = v8::Local::<v8::Object>::try_from(thrown)
+        .ok()
+        .and_then(|error| {
+            let key = v8::String::new(tc, "stack")?;
+            let stack = error.get(tc, key.into())?;
+            stack.is_string().then(|| stack.to_rust_string_lossy(tc))
+        });
+    match stack {
+        Some(stack) if stack.starts_with(&text) => stack,
+        // The message was changed after the stack was taken.
+        Some(stack) if !stack.is_empty() => format!("{text}\n{stack}"),
+        _ => text,
+    }
+}
+
 fn reject_reason(tc: &mut v8::PinScope, p: v8::Local<v8::Promise>) -> String {
     let r = p.result(tc);
     let msg = r.to_rust_string_lossy(tc);
@@ -2771,6 +2907,7 @@ enum EgressPolicy {
 #[derive(Default)]
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
+    rejected: std::sync::Mutex<Vec<Rejected>>,
     termination: Arc<std::sync::Mutex<Option<ExecutionTermination>>>,
     /// Set while the CPU limit counts, see [`turn_limit::look`].
     running_turn: Arc<std::sync::Mutex<turn_limit::Running>>,
@@ -3820,6 +3957,7 @@ impl InFlight {
             .as_deref()
             .and_then(storage::sql_critical_failure)
         {
+            self.context.log_uncaught(&self.runtime_state, &error);
             let _ = end_event_context(tc);
             self.context.seal_wait_until();
             if self.trace.is_some_and(|trace| trace.sampled) {
@@ -3841,7 +3979,10 @@ impl InFlight {
                             response.observed_position = observed_position;
                             response
                         })
-                        .map_err(|error| fail_in_turn_error(error, positions))
+                        .map_err(|error| {
+                            self.context.log_uncaught(&self.runtime_state, &error);
+                            fail_in_turn_error(error, positions)
+                        })
                 });
                 if let Some(report) = &mut self.tail_report {
                     match &read {
@@ -3979,6 +4120,24 @@ impl InFlight {
     /// it. A write a handler made before it ran out of budget is therefore
     /// still an unproven commit with no barrier of its own.
     fn fail(&mut self, error: anyhow::Error) {
+        let error = self.own_error(error);
+        self.log_uncaught(&error);
+        self.answer_failure(error);
+    }
+
+    /// Say in the console what the application did not catch, once for each event.
+    ///
+    /// What an RPC method throws is an answer and does not fail its event, so it does not get
+    /// here. In workerd too it only goes to the caller: `EntrypointRpcSession::trackCall`
+    /// (worker-rpc.c++) marks it as delivered, and the event ends well. The event of an RPC
+    /// that is ended, by a limit for example, does fail, there and here.
+    fn log_uncaught(&self, error: &anyhow::Error) {
+        if self.reply.is_some() {
+            self.context.log_uncaught(&self.runtime_state, error);
+        }
+    }
+
+    fn answer_failure(&mut self, error: anyhow::Error) {
         let error = match heap_full(&error) {
             true => error,
             false => self.own_error(error),
@@ -4015,6 +4174,12 @@ impl InFlight {
     /// after writing it.
     fn fail_in_turn(&mut self, error: anyhow::Error) {
         let error = self.own_error(error);
+        self.log_uncaught(&error);
+        self.answer_failure_in_turn(error);
+    }
+
+    /// [`Self::fail_in_turn`] for an error that is none of the application.
+    fn answer_failure_in_turn(&mut self, error: anyhow::Error) {
         // As in workerd, or the alarm would hold its isolate again and again for ever. An
         // alarm that ends with the turn of another event does not get here, nor does it
         // count: it can do nothing about it. For the heap see `end_full_heap`.
@@ -4025,7 +4190,7 @@ impl InFlight {
             Ok(positions) => fail_in_turn_error(error, positions),
             Err(sample) => sample,
         };
-        self.fail(error);
+        self.answer_failure(error);
     }
 
     /// Fail the event of a client that has hung up. The write half of
@@ -4039,7 +4204,7 @@ impl InFlight {
             Ok(write_position) => fail_in_turn_error(error, (write_position, None)),
             Err(sample) => sample,
         };
-        self.fail(error);
+        self.answer_failure(error);
     }
 
     /// The alarm counts against its retry limit.
@@ -4264,10 +4429,10 @@ impl InFlight {
 
     /// End the event with its instance, as workerd ends the contexts of an actor.
     pub(crate) fn end_with_instance(&mut self, reason: String) {
-        self.fail(match reason == turn_limit::STOPPED {
-            true => turn_limit::End::Stop.error(),
-            false => anyhow!(reason),
-        });
+        match reason == turn_limit::STOPPED {
+            true => self.answer_failure(turn_limit::End::Stop.error()),
+            false => self.fail(anyhow!(reason)),
+        }
         self.background = None;
         self.completed_cell_event = false;
         self.disconnected_cell_event = false;
@@ -4919,7 +5084,15 @@ impl Worker {
                 }
                 let error = take_execution_termination(tc)
                     .or_else(|| cpu_error.map(anyhow::Error::msg))
-                    .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
+                    .unwrap_or_else(|| {
+                        let thrown = tc.exception();
+                        if let (Some(thrown), Some(event)) =
+                            (thrown, entry.context.console_event.get())
+                        {
+                            event.threw(thrown_text(tc, thrown), is_remote(tc, thrown));
+                        }
+                        anyhow!("fetch threw: {}", exc!(tc))
+                    });
                 entry.trace = trace;
                 entry.fail(error);
                 let previous_io_context = install_io_context(tc, &entry.context);
@@ -5171,6 +5344,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         return Vec::new();
     }
     let ops = adopt(entry);
+    log_rejected_promises(tc, entry.finished().then_some(&entry.context));
     // 7. **close the request's sockets** — see above.
     if entry.done_with_sockets() {
         entry.context.close_sockets();
@@ -5260,6 +5434,7 @@ fn begin<'s>(
             operation,
             props,
             invocation_limits,
+            console_id,
             reply,
         } => {
             return begin_entrypoint_rpc(
@@ -5268,6 +5443,7 @@ fn begin<'s>(
                 operation,
                 props,
                 invocation_limits,
+                console_id,
                 reply,
             );
         }
@@ -5282,7 +5458,7 @@ fn begin<'s>(
         url,
         method,
         body,
-        headers,
+        mut headers,
         request_id,
         tail_report,
         reply,
@@ -5310,6 +5486,8 @@ fn begin<'s>(
         effective_resource_limits(runtime_state.resource_limits, invocation_limits),
         tail_reporting,
     );
+    let console_id = crate::console::take_request_id(&mut headers);
+    context.set_console_event(crate::console::Event::new("fetch", None, console_id));
     if let Some(stream_id) = body.stream_id() {
         context.own_body_stream(stream_id);
     }
@@ -5354,7 +5532,7 @@ fn begin<'s>(
             }
             let entry = InFlight {
                 runtime_state,
-                promise: v8::Global::new(tc, promise),
+                promise: watched_promise(tc, promise),
                 context,
                 scope: None,
                 writes_before: None,
@@ -5392,6 +5570,7 @@ fn begin<'s>(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            context.log_uncaught(&actor_runtime_state(tc), &error);
             if let Some(mut report) = tail_report.take() {
                 report.record_failure(format!("{error:#}"));
                 report.finish(&context);
@@ -5416,6 +5595,7 @@ fn begin_entrypoint_rpc(
     operation: crate::WorkerRpcOperation,
     props: Vec<u8>,
     invocation_limits: Option<ResourceLimits>,
+    console_id: Option<crate::console::RequestId>,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
@@ -5424,6 +5604,13 @@ fn begin_entrypoint_rpc(
         effective_resource_limits(runtime_state.resource_limits, invocation_limits),
         false,
     );
+    let (crate::WorkerRpcOperation::Get { path } | crate::WorkerRpcOperation::Call { path, .. }) =
+        &operation;
+    context.set_console_event(crate::console::Event::new(
+        "rpc",
+        Some(path.join(".")),
+        console_id,
+    ));
     let guard = CurrentGuard::enter(context.clone());
     let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
@@ -5463,7 +5650,7 @@ fn begin_entrypoint_rpc(
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
                 runtime_state,
-                promise: v8::Global::new(tc, promise),
+                promise: watched_promise(tc, promise),
                 context,
                 scope: None,
                 writes_before: None,
@@ -5688,6 +5875,8 @@ fn begin_queue(
     let runtime_state = actor_runtime_state(tc);
     let context =
         IoContext::tracked_with_options(&runtime_state, runtime_state.resource_limits, false);
+    let queue = Some(batch.queue.clone());
+    context.set_console_event(crate::console::Event::new("queue", queue, None));
     let guard = CurrentGuard::enter(context.clone());
     let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
@@ -5710,7 +5899,7 @@ fn begin_queue(
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
                 runtime_state,
-                promise: v8::Global::new(tc, promise),
+                promise: watched_promise(tc, promise),
                 context,
                 scope: None,
                 writes_before: None,
@@ -5742,6 +5931,7 @@ fn begin_queue(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            context.log_uncaught(&actor_runtime_state(tc), &error);
             restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
@@ -5847,14 +6037,15 @@ struct AlarmClaim {
 fn start_cell_event<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     scope: &str,
+    event: crate::console::Event,
     answer: Answer,
     request_id: Option<RequestId>,
     body_stream_id: Option<u64>,
-    capture_frames: bool,
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
     let context = IoContext::of_object(&runtime_state, scope);
+    context.set_console_event(event.of_object(scope));
     if let Some(stream_id) = body_stream_id {
         context.own_body_stream(stream_id);
     }
@@ -5875,6 +6066,7 @@ fn start_cell_event<'s>(
         // one without the other.
         root: storage::embedded_root_gate(scope),
     });
+    let capture_frames = matches!(answer, Answer::WsMessage(_));
     if capture_frames {
         ws_capture_begin();
     }
@@ -5895,7 +6087,7 @@ fn start_cell_event<'s>(
             }
             let entry = InFlight {
                 runtime_state: runtime_state.clone(),
-                promise: v8::Global::new(tc, promise),
+                promise: watched_promise(tc, promise),
                 context,
                 scope: Some(scope.to_string()),
                 writes_before,
@@ -5936,6 +6128,7 @@ fn start_cell_event<'s>(
                 true => HeapFull::of(Some(scope)),
                 false => error,
             };
+            context.log_uncaught(&runtime_state, &error);
             if over_a_limit(&error) {
                 let said = match heap_full(&error) {
                     true => HeapFull::of(None).to_string(),
@@ -5967,7 +6160,7 @@ fn start_cell_event<'s>(
                     .expect("a finishing cell event can create a resolved promise");
                 Begun::Running(Box::new(InFlight {
                     runtime_state,
-                    promise: v8::Global::new(tc, promise),
+                    promise: watched_promise(tc, promise),
                     context,
                     scope: Some(scope.to_string()),
                     writes_before,
@@ -6031,10 +6224,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             url,
             method,
             body,
-            headers,
+            mut headers,
             reply,
             order: _,
         } => {
+            let console_id = crate::console::take_request_id(&mut headers);
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
                 let _ = reply.send(Err(error));
                 return Begun::Nothing;
@@ -6043,10 +6237,10 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             start_cell_event(
                 tc,
                 &scope,
+                crate::console::Event::new("fetch", None, console_id),
                 Answer::Fetch(reply),
                 request_id,
                 body_stream_id,
-                false,
                 |tc| {
                     let f = internal_function(tc, "__dispatchTo")?;
                     // A held body crosses as its bytes; a streamed body crosses as
@@ -6087,6 +6281,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             name,
             method,
             args,
+            console_id,
             reply,
         } => {
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
@@ -6096,10 +6291,10 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             start_cell_event(
                 tc,
                 &scope,
+                crate::console::Event::new("rpc", Some(method.clone()), console_id),
                 Answer::CellRpc(reply),
                 request_id,
                 None,
-                false,
                 |tc| {
                     let f = internal_function(tc, "__dispatchRpc")?;
                     let arguments = [
@@ -6126,7 +6321,8 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 let _ = reply.send(Err(refusal));
                 return Begun::Nothing;
             }
-            start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
+            let event = crate::console::Event::new("websocket", Some("open".into()), None);
+            start_cell_event(tc, &scope, event, Answer::Ack(reply), None, None, |tc| {
                 let f = internal_function(tc, "__wsOpen")?;
                 let arguments = [
                     v8::String::new(tc, &scope).unwrap().into(),
@@ -6153,10 +6349,10 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             start_cell_event(
                 tc,
                 &scope,
+                crate::console::Event::new("websocket", Some("message".into()), None),
                 Answer::WsMessage(reply),
                 None,
                 None,
-                true,
                 |tc| {
                     let (name, data) = match data {
                         WsIn::Text(text) => {
@@ -6192,7 +6388,8 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 let _ = reply.send(Ok(None));
                 return Begun::Nothing;
             }
-            start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
+            let event = crate::console::Event::new("websocket", Some("close".into()), None);
+            start_cell_event(tc, &scope, event, Answer::Ack(reply), None, None, |tc| {
                 let f = internal_function(tc, "__wsClosed")?;
                 let arguments = [
                     v8::String::new(tc, &scope).unwrap().into(),
@@ -6229,26 +6426,34 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             socket_id,
             terminate,
             reply,
-        } => start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
-            register_arm_gate_with_current_event(gate, installed_context());
-            if let Some(socket_id) = socket_id {
-                current_context().sockets.lock().unwrap().push(socket_id);
-            }
-            if terminate {
-                let state = actor_runtime_state(tc);
-                *state.termination.lock().expect("termination lock poisoned") =
-                    Some(ExecutionTermination {
-                        error: "synchronous V8 termination sentinel".to_string(),
-                        actor_scope: None,
-                        context_id: None,
-                        end: None,
-                    });
-                tc.terminate_execution();
-                Err(anyhow!("generic synchronous dispatch failure"))
-            } else {
-                Err(anyhow!("synchronous cell dispatch sentinel"))
-            }
-        }),
+        } => start_cell_event(
+            tc,
+            &scope,
+            crate::console::Event::new("test", None, None),
+            Answer::Ack(reply),
+            None,
+            None,
+            |tc| {
+                register_arm_gate_with_current_event(gate, installed_context());
+                if let Some(socket_id) = socket_id {
+                    current_context().sockets.lock().unwrap().push(socket_id);
+                }
+                if terminate {
+                    let state = actor_runtime_state(tc);
+                    *state.termination.lock().expect("termination lock poisoned") =
+                        Some(ExecutionTermination {
+                            error: "synchronous V8 termination sentinel".to_string(),
+                            actor_scope: None,
+                            context_id: None,
+                            end: None,
+                        });
+                    tc.terminate_execution();
+                    Err(anyhow!("generic synchronous dispatch failure"))
+                } else {
+                    Err(anyhow!("synchronous cell dispatch sentinel"))
+                }
+            },
+        ),
     }
 }
 
@@ -6332,10 +6537,10 @@ fn fire_alarm_handler(
     let begun = start_cell_event(
         tc,
         scope,
+        crate::console::Event::new("alarm", None, None),
         Answer::Alarm(reply),
         request_id,
         None,
-        false,
         |tc| {
             let f = internal_function(tc, "__fireAlarm")?;
             let arguments = [
@@ -6491,6 +6696,10 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 let reason = format!("rejected: {}", reject_reason(tc, promise));
                 let error = promise.result(tc);
                 let cut = is_cut_by_stop(tc, error);
+                let gone = caller_is_gone(tc, error);
+                if let Some(event) = entry.context.console_event.get() {
+                    event.threw(thrown_text(tc, error), is_remote(tc, error));
+                }
                 let error = match cut {
                     true => anyhow::Error::new(crate::engine_api::CutByStop(reason)),
                     false => anyhow!(reason),
@@ -6517,7 +6726,10 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                     finish_incoming_request(tc, request_id);
                 }
                 drop(guard);
-                entry.fail_in_turn(error);
+                match gone {
+                    true => entry.answer_failure_in_turn(error),
+                    false => entry.fail_in_turn(error),
+                }
             }
         }
     }
@@ -6666,6 +6878,7 @@ impl Worker {
             script_name: config.script_name.clone(),
             ..Default::default()
         });
+        let loaded_by_a_worker = matches!(config.origin, WorkerOrigin::Dynamic);
         let turn = turn_limit::begin();
         let worker = Self::load_into(config, runtime_state.clone());
         drop(turn);
@@ -6677,10 +6890,20 @@ impl Worker {
             false => error,
         });
         // The words are Cloudflare's. What the load says of itself is that it was ended.
-        match runtime_state.heap_full.load(Ordering::Relaxed) {
+        let worker = match runtime_state.heap_full.load(Ordering::Relaxed) {
             true => Err(anyhow!("Script startup exceeded memory limits.")),
             false => worker,
+        };
+        // As text it is in the log of the node already. The error of a loaded Worker goes
+        // to who calls it.
+        if let (Err(error), true, false) =
+            (&worker, crate::console::writes_json(), loaded_by_a_worker)
+        {
+            let event = crate::console::Event::new("startup", None, None);
+            let text = format!("{error:#}");
+            crate::console::uncaught(&runtime_state.script_name, &text, &event, false);
         }
+        worker
     }
 
     fn load_into(
@@ -6696,6 +6919,7 @@ impl Worker {
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
+        isolate.set_promise_reject_callback(promise_rejected);
         turn_limit::watch(isolate.thread_safe_handle(), &runtime_state);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState {
@@ -7708,6 +7932,8 @@ ops! { OP_NAMES, install_op_functions,
         "__is_cut" => op_is_cut,
         "__storage_transaction_control" => storage_ops::op_storage_transaction_control,
         "__log" => op_log,
+        "__console_cron" => op_console_cron,
+        "__console_failure" => op_console_failure,
         "__storage_put" => storage_ops::op_storage_put,
         "__storage_put_many" => storage_ops::op_storage_put_many,
         "__storage_queue_put" => storage_ops::op_storage_queue_put,
@@ -8047,6 +8273,7 @@ fn op_svc_rpc(
         entrypoint,
         props,
         operation,
+        console_id: console_id(scope),
         reply: tx,
     };
     let id = asyncrt::enqueue(async move {
@@ -8112,7 +8339,7 @@ fn op_svc_call_impl(
         };
         RequestBody::Bytes(bytes.into())
     };
-    let headers: Vec<(String, String)> =
+    let mut headers: Vec<(String, String)> =
         match serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)) {
             Ok(headers) => headers,
             Err(error) => {
@@ -8124,6 +8351,7 @@ fn op_svc_call_impl(
                 )
             }
         };
+    crate::console::pass_request_id(&mut headers, console_id(scope));
     let body_guard = match body.stream_id() {
         Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
@@ -9019,7 +9247,7 @@ fn op_loader_fetch(
         };
         RequestBody::Bytes(bytes.into())
     };
-    let headers: Vec<(String, String)> =
+    let mut headers: Vec<(String, String)> =
         match serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)) {
             Ok(headers) => headers,
             Err(error) => {
@@ -9031,6 +9259,7 @@ fn op_loader_fetch(
                 )
             }
         };
+    crate::console::pass_request_id(&mut headers, console_id(scope));
     let want_tail_report = args.get(9).boolean_value(scope);
     // The caller's AbortSignal cancels through the registry that
     // `__do_call_cancel` already reads, as a service-binding call does. Only a
@@ -9177,6 +9406,7 @@ fn op_loader_rpc(
         .get(&id)
         .map(|entry| entry.loaded.clone());
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
+    let console_id = console_id(scope);
     let async_id = asyncrt::enqueue(async move {
         // The same rule as `op_loader_fetch`: the call carries cell state.
         await_egress_gate(gate).await?;
@@ -9192,6 +9422,7 @@ fn op_loader_rpc(
             },
             props,
             invocation_limits,
+            console_id,
             reply,
         };
         let driving = tokio::spawn(crate::runtime::drive(slot, job, None));
@@ -9746,6 +9977,7 @@ fn op_facet_rpc(
     let host = FacetHost::of(loader);
     let starting = StartingFacet::begin(&parent, &parent_scope, &owner, &name);
     let trace = current_trace_context(scope);
+    let console_id = console_id(scope);
     let async_id = asyncrt::enqueue_on_own_task(async move {
         let facet = prepare_facet(
             host?,
@@ -9768,6 +10000,7 @@ fn op_facet_rpc(
             name: None,
             method,
             args: RpcData::V8(call_args.into()),
+            console_id,
             reply,
         };
         let driving = tokio::spawn(crate::runtime::drive_cell(
@@ -9826,11 +10059,12 @@ fn op_facet_fetch(
         };
         RequestBody::Bytes(bytes.into())
     };
-    let headers: Vec<(String, String)> =
+    let mut headers: Vec<(String, String)> =
         match serde_json::from_str(&args.get(10).to_rust_string_lossy(scope)) {
             Ok(headers) => headers,
             Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
         };
+    crate::console::pass_request_id(&mut headers, console_id(scope));
     let mut body_guard = match body.stream_id() {
         Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
@@ -10273,7 +10507,7 @@ fn op_do_call_impl(
         };
         RequestBody::Bytes(bytes.into())
     };
-    let headers: Vec<(String, String)> =
+    let mut headers: Vec<(String, String)> =
         match serde_json::from_str(&args.get(5).to_rust_string_lossy(scope)) {
             Ok(headers) => headers,
             Err(error) => {
@@ -10285,6 +10519,7 @@ fn op_do_call_impl(
                 )
             }
         };
+    crate::console::pass_request_id(&mut headers, console_id(scope));
     let body_guard = match body.stream_id() {
         Some(stream_id) => match transfer_body_stream(scope, stream_id) {
             Some(guard) => guard,
@@ -10515,6 +10750,7 @@ fn op_rpc_call(
         name,
         method,
         args,
+        console_id: console_id(scope),
         reply: tx,
     };
     let id = asyncrt::enqueue(async move {
@@ -10623,6 +10859,7 @@ fn op_fetch(
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Fetch);
+        crate::console::pass_request_id(&mut headers, console_id(scope));
         let request = SvcCallReq {
             cancel,
             generation: broker.generation,
@@ -11763,7 +12000,8 @@ fn op_log(
         "log".to_string()
     };
     let body = msg.join(" ");
-    if let Some(context) = current_reaction_or_untracked_io_context(scope) {
+    let context = current_reaction_or_untracked_io_context(scope);
+    if let Some(context) = &context {
         context.record_tail_log(&level, &body);
     }
     // Correlated by CPED, so a continuation logging after an await — or
@@ -11787,8 +12025,49 @@ fn op_log(
     let worker = scope
         .get_slot::<Arc<ActorRuntimeState>>()
         .map_or("unknown", |state| state.script_name.as_str());
-    crate::console::log(worker, &level, body);
+    let event = context
+        .as_ref()
+        .and_then(|context| context.console_event.get())
+        .map(Arc::as_ref);
+    crate::console::log(worker, &level, body, event);
 }
+
+/// `__console_failure(text, remote)`: a handler of the application has failed, and the
+/// harness has caught what it threw.
+fn op_console_failure(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let text = args.get(0).to_rust_string_lossy(scope);
+    let remote = args.get(1).is_true();
+    let context = event_context(scope);
+    if let Some(event) = context.console_event.get() {
+        let state = actor_runtime_state(scope);
+        crate::console::failure(&state.script_name, text, event, remote);
+    }
+}
+
+/// `__console_cron(cron)`: the event runs the handler of this cron expression now.
+fn op_console_cron(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cron = args.get(0).to_rust_string_lossy(scope);
+    if let Some(event) = event_context(scope).console_event.get() {
+        event.runs_cron(cron);
+    }
+}
+
+/// The id of the public request behind the running event, for a call that it makes.
+fn console_id(scope: &mut v8::PinScope) -> Option<crate::console::RequestId> {
+    if !crate::console::has_request_ids() {
+        return None;
+    }
+    event_context(scope).console_event.get()?.request_id()
+}
+
 /// `__isolate_condemn(reason)` -> whether this isolate will be replaced.
 ///
 /// The guest's own verdict that it cannot run here again: the Python bundle
@@ -12772,6 +13051,8 @@ pub struct IoContext {
     /// Whether this event records console calls for a Dynamic Worker tail.
     tail_reporting: bool,
     tail_logs: Mutex<TailLogCapture>,
+    /// What the lines of the console say of the event.
+    console_event: OnceLock<Arc<crate::console::Event>>,
 }
 
 /// An op enqueued by one event's continuation during another event's turn: the
@@ -12958,6 +13239,7 @@ impl IoContext {
             cpu_turn: Mutex::new(None),
             tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
+            console_event: OnceLock::new(),
         })
     }
 
@@ -12981,6 +13263,31 @@ impl IoContext {
     ) -> Arc<Self> {
         let id = allocate_io_context_id();
         Self::tracked_as(id, runtime_state, limits, tail_reporting)
+    }
+
+    fn set_console_event(&self, event: crate::console::Event) {
+        let _ = self.console_event.set(Arc::new(event));
+    }
+
+    /// Say in the console what the application did not catch.
+    fn log_uncaught(&self, runtime_state: &ActorRuntimeState, error: &anyhow::Error) {
+        let Some(event) = self
+            .console_event
+            .get()
+            .filter(|event| !event.is_internal())
+        else {
+            return;
+        };
+        let thrown = event.take_thrown();
+        // The node stops, which is nothing that the application did.
+        if error.is::<crate::engine_api::CutByStop>() {
+            return;
+        }
+        let (text, remote) = match thrown {
+            Some(thrown) if !heap_full(error) => thrown,
+            _ => (format!("Error: {error:#}"), false),
+        };
+        crate::console::uncaught(&runtime_state.script_name, &text, event, remote);
     }
 
     fn tracked_as(
@@ -13025,6 +13332,7 @@ impl IoContext {
             // context is constructed from the report sender in `begin`.
             tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
+            console_event: OnceLock::new(),
         });
         runtime_state
             .io_contexts
