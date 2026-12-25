@@ -6,15 +6,28 @@
 //! of its own. No JavaScript takes part, the object goes on, and nothing that the
 //! caller does to the connection outlives it.
 
+// The reads run on threads of their own, outside the execution domain.
+#![allow(clippy::disallowed_methods)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::Context as _;
+use bytes::Bytes;
+use futures_util::StreamExt as _;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
+use tokio::sync::mpsc;
 
 use crate::runtime::RuntimeManager;
+
+pub mod export;
 
 /// One state of a database. The writes that come after it do not change it.
 pub struct Snapshot {
     connection: Connection,
+    limit: Limit,
 }
 
 impl Snapshot {
@@ -29,10 +42,12 @@ impl Snapshot {
         };
         let snapshot = crate::asyncrt::blocking(move || {
             let connection = connect(&path, vfs.as_deref())?;
+            let limit = Limit::start(&path)?;
+            crate::storage::register_vec0_extension(&connection)?;
             // The first read takes the snapshot, and BEGIN alone does not.
             connection.execute_batch("PRAGMA query_only = ON; BEGIN")?;
             connection.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
-            anyhow::Ok(Self { connection })
+            anyhow::Ok(Self { connection, limit })
         })
         .await
         .context("the snapshot was given up")??;
@@ -58,6 +73,129 @@ impl Snapshot {
     }
 }
 
+/// The SQL of a database, from [`Snapshot::export`].
+pub type Text = futures_util::stream::BoxStream<'static, Bytes>;
+
+impl Snapshot {
+    /// The database as SQL. The text is read as it is taken, and its last line says
+    /// whether it is complete.
+    pub async fn export(self, options: export::Options) -> Result<Text, export::Error> {
+        let plan = crate::asyncrt::blocking(move || {
+            export::Plan::read(&self.connection, &options).map(|plan| (self, plan))
+        });
+        let (mut snapshot, plan) = plan.await.map_err(|_| export::Error::Closed)??;
+        let limit = snapshot.limit.clone();
+        let (chunks, mut taken) = mpsc::channel(CHUNKS);
+        let written = crate::asyncrt::blocking(move || {
+            let mut chunks = Chunks {
+                text: String::new(),
+                to: chunks,
+                limit: snapshot.limit.clone(),
+            };
+            let (to, limit) = (chunks.to.clone(), chunks.limit.clone());
+            // A step can sort a table, or pass many rows, before it has one.
+            let over = move || to.is_closed() || limit.reached().is_some();
+            snapshot.connection.progress_handler(100_000, Some(over))?;
+            let written = plan.write(&snapshot.connection, &mut chunks)?;
+            chunks.send()?;
+            Ok::<_, export::Error>(written)
+        });
+        let end = async move {
+            let line = match written.await {
+                Ok(Ok(all)) => format!("-- complete: {} tables, {} rows\n", all.tables, all.rows),
+                failed => {
+                    let error = match (limit.reached(), failed) {
+                        (Some(reached), _) => reached,
+                        (None, Ok(Err(export::Error::Sqlite(error)))) => error.to_string(),
+                        _ => "the read was given up".to_owned(),
+                    };
+                    let error = error.replace(['\n', '\r'], " ");
+                    format!("-- not complete: {error}\n")
+                }
+            };
+            Bytes::from(line)
+        };
+        let chunks = futures_util::stream::poll_fn(move |context| taken.poll_recv(context));
+        Ok(chunks.chain(futures_util::stream::once(end)).boxed())
+    }
+}
+
+/// How many pieces of an answer wait for its reader.
+const CHUNKS: usize = 4;
+const CHUNK_BYTES: usize = 64 * 1024;
+
+/// Collects statements to pieces, and waits while the reader has enough of them.
+struct Chunks {
+    text: String,
+    to: mpsc::Sender<Bytes>,
+    limit: Limit,
+}
+
+impl Chunks {
+    fn send(&mut self) -> Result<(), export::Error> {
+        let mut chunk = Bytes::from(std::mem::take(&mut self.text));
+        loop {
+            match self.to.try_send(chunk) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(back)) if self.limit.reached().is_none() => {
+                    chunk = back;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => return Err(export::Error::Closed),
+            }
+        }
+    }
+}
+
+impl export::Sink for Chunks {
+    fn push(&mut self, text: &str) -> Result<(), export::Error> {
+        if !self.text.is_empty() && self.text.len() + text.len() > CHUNK_BYTES {
+            self.send()?;
+        }
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+/// How long a snapshot may last. SQLite cannot start its WAL over beside one, so the
+/// writes of the application take disk that the other cells need too. What the file of
+/// the WAL has room for already costs nothing.
+#[derive(Clone)]
+struct Limit {
+    wal: Arc<PathBuf>,
+    wal_bytes: u64,
+    until_ms: u64,
+}
+
+impl Limit {
+    fn start(database: &std::path::Path) -> anyhow::Result<Self> {
+        let seconds: u64 = crate::env_vars::positive_or("CELLD_DATA_READ_TIMEOUT_S", 3600)?;
+        let megabytes: u64 = crate::env_vars::positive_or("CELLD_DATA_READ_WAL_MB", 512)?;
+        let mut wal = database.as_os_str().to_owned();
+        wal.push("-wal");
+        let mut limit = Self {
+            wal: Arc::new(wal.into()),
+            wal_bytes: 0,
+            until_ms: crate::asyncrt::mono_ms().saturating_add(seconds.saturating_mul(1000)),
+        };
+        let more = megabytes.saturating_mul(1024 * 1024);
+        limit.wal_bytes = limit.wal_now().saturating_add(more);
+        Ok(limit)
+    }
+
+    fn wal_now(&self) -> u64 {
+        std::fs::metadata(&*self.wal).map_or(0, |file| file.len())
+    }
+
+    fn reached(&self) -> Option<String> {
+        if crate::asyncrt::mono_ms() >= self.until_ms {
+            return Some("it took longer than CELLD_DATA_READ_TIMEOUT_S".to_owned());
+        }
+        (self.wal_now() >= self.wal_bytes)
+            .then(|| "the application wrote more than CELLD_DATA_READ_WAL_MB meanwhile".to_owned())
+    }
+}
+
 /// A connection beside the one of the object. It never copies the WAL into the
 /// database, also not when it closes: the replicator counts on being told of that.
 fn connect(path: &std::path::Path, vfs: Option<&str>) -> rusqlite::Result<Connection> {
@@ -69,5 +207,7 @@ fn connect(path: &std::path::Path, vfs: Option<&str>) -> rusqlite::Result<Connec
     };
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     connection.pragma_update(None, "wal_autocheckpoint", 0)?;
+    // What SQLite sorts goes to the disk.
+    connection.pragma_update(None, "temp_store", "FILE")?;
     Ok(connection)
 }

@@ -821,6 +821,8 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
 | `CELLD_DATA_TOKEN_FILE` | A file with the token that opens [the data of cells](data-api.md) on the internal listener, under `/data/`. The node reads it again on `POST /reload`. Without this setting the paths do not exist |
+| `CELLD_DATA_READ_TIMEOUT_S` | How long one read under `/data/` may take, in seconds (default: 3600). After that it ends as not complete |
+| `CELLD_DATA_READ_WAL_MB` | How many MiB the WAL of a database may grow on the disk while one read under `/data/` holds its snapshot (default: 512). Above that the read ends as not complete, because the disk belongs to all cells of the node |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
 | `CELLD_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |
 | `CELLD_WATCH` | The local work directory for SQLite and replication |

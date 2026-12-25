@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
-use celld::data_api::Snapshot;
+use celld::data_api::{export, Snapshot};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use subtle::ConstantTimeEq as _;
 
@@ -100,7 +100,7 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, "malformed cell");
     }
-    if !action.is_empty() {
+    if !["", "export"].contains(&action) {
         return refuse(StatusCode::NOT_FOUND, State::NotRun, "no such action");
     }
     if request.method() != hyper::Method::GET {
@@ -136,7 +136,7 @@ async fn dispatch(app: &AppHandle, cell: &str, uri: &hyper::Uri) -> HttpReply {
             Ok(Routed {
                 request,
                 route: Route::Local,
-            }) => return carry_out(app, request, cell).await,
+            }) => return carry_out(app, request, cell, uri).await,
             Ok(Routed {
                 route:
                     Route::Remote {
@@ -212,7 +212,12 @@ fn pass_on(reply: Response<peer_tunnel::PooledResponseBody>) -> HttpReply {
 }
 
 /// The request at the owner, for a peer that has checked the token.
-pub(crate) async fn from_peer(app: &AppHandle, cell: &str, capacity_handoff: bool) -> HttpReply {
+pub(crate) async fn from_peer(
+    app: &AppHandle,
+    cell: &str,
+    uri: &hyper::Uri,
+    capacity_handoff: bool,
+) -> HttpReply {
     let routed = match capacity_handoff {
         true => app.capacity_request(cell.to_owned()).await,
         false => app.request(cell.to_owned()).await,
@@ -221,7 +226,7 @@ pub(crate) async fn from_peer(app: &AppHandle, cell: &str, capacity_handoff: boo
         Ok(Routed {
             request,
             route: Route::Local,
-        }) => carry_out(app, request, cell).await,
+        }) => carry_out(app, request, cell, uri).await,
         // The caller looks for another node, or waits for one.
         Ok(_) | Err(RequestError::CapacityExhausted | RequestError::NoPeer) => {
             peer_tunnel::old_route()
@@ -230,24 +235,71 @@ pub(crate) async fn from_peer(app: &AppHandle, cell: &str, capacity_handoff: boo
     }
 }
 
-async fn carry_out(app: &AppHandle, request: u64, cell: &str) -> HttpReply {
+async fn carry_out(app: &AppHandle, request: u64, cell: &str, uri: &hyper::Uri) -> HttpReply {
     // The cell stays open until this is dropped.
-    let _activity = app.activity(request, cell.to_owned());
-    let size = async {
+    let activity = app.activity(request, cell.to_owned());
+    let failed = |status, error: String| refuse(status, State::Failed, error);
+    let snapshot = async {
         let runtime = app.runtime.as_ref().context("no cell runtime")?;
         let epoch = runtime.published_epoch(cell).context("the cell has gone")?;
-        let bytes = Snapshot::take(runtime, cell, epoch).await?.bytes().await?;
-        anyhow::Ok((runtime.node(), bytes))
+        anyhow::Ok((runtime.node(), Snapshot::take(runtime, cell, epoch).await?))
     };
-    match size.await {
-        Ok((node, bytes)) => {
-            let body = serde_json::json!({"cell": cell, "node": node, "bytes": bytes});
-            response(StatusCode::OK, body.to_string())
+    let (node, snapshot) = match snapshot.await {
+        Ok(taken) => taken,
+        // The cell can have left between its route and here.
+        Err(error) => {
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            return refuse(status, State::NotRun, format!("{error:#}"));
         }
-        Err(error) => refuse(
+    };
+    if !uri.path().ends_with("/export") {
+        return match snapshot.bytes().await {
+            Ok(bytes) => {
+                let body = serde_json::json!({"cell": cell, "node": node, "bytes": bytes});
+                response(StatusCode::OK, body.to_string())
+            }
+            Err(error) => failed(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+        };
+    }
+    let options = match export_options(uri.query().unwrap_or_default()) {
+        Ok(options) => options,
+        Err(error) => return failed(StatusCode::BAD_REQUEST, error),
+    };
+    match snapshot.export(options).await {
+        Ok(text) => {
+            let text = text.map(move |chunk| {
+                let _ = &activity;
+                Ok(Frame::data(chunk))
+            });
+            let mut reply = Response::new(StreamBody::new(text).boxed_unsync());
+            let sql = hyper::header::HeaderValue::from_static("application/sql");
+            reply.headers_mut().insert(CONTENT_TYPE, sql);
+            reply
+        }
+        Err(export::Error::Refused(error)) => failed(StatusCode::BAD_REQUEST, error),
+        Err(export::Error::Sqlite(error)) => {
+            failed(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+        Err(export::Error::Closed) => failed(
             StatusCode::INTERNAL_SERVER_ERROR,
-            State::Failed,
-            format!("{error:#}"),
+            "the read was given up".to_owned(),
         ),
     }
+}
+
+fn export_options(query: &str) -> Result<export::Options, String> {
+    let mut options = export::Options {
+        tables: Vec::new(),
+        schema: true,
+        data: true,
+    };
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match (&*name, &*value) {
+            ("table", table) => options.tables.push(table.to_owned()),
+            ("schema", "0" | "1") => options.schema = value == "1",
+            ("data", "0" | "1") => options.data = value == "1",
+            _ => return Err(format!("invalid parameter: {name}={value}")),
+        }
+    }
+    Ok(options)
 }

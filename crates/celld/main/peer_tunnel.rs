@@ -1022,7 +1022,9 @@ async fn serve_data(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             let reply = match scope {
                 _ if refuses() => old_route(),
                 None => malformed_scope(),
-                Some(scope) => data_api::from_peer(&app, &scope, capacity_handoff).await,
+                Some(scope) => {
+                    data_api::from_peer(&app, &scope, inner.uri(), capacity_handoff).await
+                }
             };
             Ok::<_, Infallible>(answering.until_written(peer_response(reply)))
         }
