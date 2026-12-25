@@ -428,7 +428,8 @@ bucket alone: no node has to run, and nothing is written.
 
 OPTIONS:
   --timestamp TIME    The last point that is not later: 2026-01-31T12:00:00Z,
-                      or a Unix time in seconds or milliseconds
+                      or a Unix time. Ten digits are seconds, other numbers
+                      milliseconds, as wrangler reads them
   --json              Print one JSON object
 {FLEET_HELP}
   -h, --help          Show this help"#
