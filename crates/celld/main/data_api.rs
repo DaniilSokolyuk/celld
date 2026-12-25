@@ -236,7 +236,7 @@ pub(crate) async fn from_peer(
 }
 
 async fn carry_out(app: &AppHandle, request: u64, cell: &str, uri: &hyper::Uri) -> HttpReply {
-    // The cell stays open until this is dropped.
+    // The cell stays open until this is dropped, which is when the database was read.
     let activity = app.activity(request, cell.to_owned());
     let failed = |status, error: String| refuse(status, State::Failed, error);
     let is_export = uri.path().ends_with("/export");
@@ -271,12 +271,9 @@ async fn carry_out(app: &AppHandle, request: u64, cell: &str, uri: &hyper::Uri) 
         Ok(options) => options,
         Err(error) => return failed(StatusCode::BAD_REQUEST, error),
     };
-    match snapshot.export(options, place).await {
+    match snapshot.export(options, (activity, place)).await {
         Ok(text) => {
-            let text = text.map(move |chunk| {
-                let _ = &activity;
-                Ok(Frame::data(chunk))
-            });
+            let text = text.map(|chunk| Ok(Frame::data(chunk)));
             let mut reply = Response::new(StreamBody::new(text).boxed_unsync());
             let sql = hyper::header::HeaderValue::from_static("application/sql");
             reply.headers_mut().insert(CONTENT_TYPE, sql);
