@@ -155,6 +155,14 @@ The `tail` and `email` handlers are unavailable.
 - A remote RPC retries only when the failed peer attempt did not start the
   method. Use a stable operation ID for an application retry.
 
+### [Console](https://developers.cloudflare.com/workers/observability/logs/)
+
+- There is no `wrangler tail` and no Tail Worker for a deployed Worker. The console lines of
+  a node have [the event and the id of the request](telemetry.md), and an error that a
+  handler does not catch is a line too.
+- A promise that fails and that nobody has awaited when its event ends is a line as well.
+  Cloudflare shows it in the devtools only, which celld does not have.
+
 ### [Streams](https://developers.cloudflare.com/workers/runtime-apis/streams/)
 
 - A `fetch()` waits 120 seconds (`CELLD_FETCH_TIMEOUT_S`) for the response, and as
