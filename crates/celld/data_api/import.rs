@@ -668,6 +668,9 @@ mod tests {
             ("COMMIT;", "statement 3 at line 3: not authorized"),
             ("BEGIN;", "statement 3 at line 3: not authorized"),
             ("SAVEPOINT a;", "statement 3 at line 3: not authorized"),
+            // The dump of the sqlite3 tool has them, and the end of one with an error.
+            ("BEGIN TRANSACTION; COMMIT;", "statement 3 at line 3: not authorized"),
+            ("ROLLBACK; -- due to errors", "statement 3 at line 3: not authorized"),
             ("ATTACH 'other.db' AS other;", "statement 3 at line 3: "),
             ("VACUUM;", "statement 3 at line 3: "),
             ("PRAGMA writable_schema = ON;", "statement 3 at line 3: not authorized"),
@@ -705,6 +708,56 @@ mod tests {
             .unwrap();
             let error = import(&mut db, pieces(sql, 100)).expect_err(sql).to_string();
             assert!(error.contains("not authorized") || error.contains("prohibited"), "{sql}: {error}");
+        }
+    }
+
+    /// Values at the limits of SQLite, names with quotes, and an empty file.
+    #[test]
+    fn odd_names_and_values_come_in_as_they_are() {
+        let (_directory, mut db) = empty();
+        let file = r#"CREATE TABLE "a ""b"";" ("c d", [e;f], `g``h`);
+            INSERT INTO "a ""b"";" VALUES (9007199254740993, -9223372036854775808, 1.0),
+                (9e999, X'', ''), ('it''s; "x"', X'00ff', 'a' || char(0) || 'b'), (NULL, 0.1, 'ряд');"#;
+        import(&mut db, pieces(file, 5)).unwrap();
+        let sql = r#"SELECT group_concat(quote("c d") || ' ' || quote([e;f]) || ' ' || hex(`g``h`), '|') FROM "a ""b"";""#;
+        let all: String = db.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(
+            all,
+            "9007199254740993 -9223372036854775808 312E30|9.0e+999 X'' |\
+             'it''s; \"x\"' X'00FF' 610062|NULL 0.1 D180D18FD0B4"
+        );
+        for nothing in ["", " \n", "-- a comment"] {
+            let (_directory, mut db) = empty();
+            assert_eq!(import(&mut db, pieces(nothing, 9)).unwrap().statements, 0);
+        }
+    }
+
+    /// An index for the search over a table, and vectors, with the statements of an export.
+    #[test]
+    fn search_tables_come_in() {
+        let (_directory, mut db) = empty();
+        let file = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body);
+            INSERT INTO notes VALUES (10, 'red apple'), (20, 'green pear');
+            CREATE VIRTUAL TABLE find USING fts5(body, content='notes', content_rowid='id');
+            INSERT INTO find(find) VALUES ('rebuild');
+            CREATE VIRTUAL TABLE near USING vec0(e float[2]);
+            INSERT INTO near (rowid, e) VALUES (5, '[1,2]');";
+        import(&mut db, pieces(file, 11)).unwrap();
+        let found =
+            "SELECT (SELECT rowid FROM find WHERE find MATCH 'pear') + (SELECT rowid FROM near)";
+        let found: i64 = db.query_row(found, [], |row| row.get(0)).unwrap();
+        assert_eq!(found, 25);
+    }
+
+    /// A statement over the limit is refused, and one of just the limit is not.
+    #[test]
+    fn a_statement_has_the_limit_of_an_application() {
+        for (over, runs) in [(0, true), (1, false)] {
+            let (_directory, mut db) = empty();
+            let (begin, end) = ("INSERT INTO before VALUES ('", "');");
+            let fill = STATEMENT_BYTES - begin.len() - end.len() + over;
+            let file = format!("{begin}{}{end}", "x".repeat(fill));
+            assert_eq!(import(&mut db, pieces(&file, 4096)).is_ok(), runs, "{over}");
         }
     }
 
@@ -885,6 +938,12 @@ mod tests {
                 defer,
                 "INSERT INTO nulls VALUES (8)",
                 fails("row 2 of nulls refers to nothing in p"),
+            ),
+            // SQLite forgets what it put off when the file ends the check itself.
+            (
+                defer,
+                "INSERT INTO nulls VALUES (8); PRAGMA defer_foreign_keys=OFF",
+                Ok("1 1,8"),
             ),
         ] {
             let (_directory, mut db) = empty();
