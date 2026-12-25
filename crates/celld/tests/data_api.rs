@@ -117,6 +117,11 @@ export class Room {
         return new Response(`${before} ${count()}`);
       });
     }
+    if (url.pathname === "/word") {
+      const now = [await this.storage.get("word"), this.storage.kv.get("word")];
+      this.word ??= now[0];
+      return new Response([...now, this.word].join());
+    }
     if (url.pathname === "/later") await this.storage.setAlarm(Date.now() + 5000);
     if (url.pathname === "/heard") this.heard(url.searchParams.get("of"));
     if (url.pathname === "/heard-of") {
