@@ -17,6 +17,7 @@
 
 use anyhow::bail;
 use anyhow::Context;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use std::borrow::Cow;
 
 use crate::cli_options::FleetFlags;
@@ -35,7 +36,12 @@ use crate::note;
 /// One Durable Object instance.
 struct Cell {
     scope: String,
+    /// With `--sizes`: the bytes of the database and of its history.
+    sizes: Option<Option<(u64, u64)>>,
 }
+
+/// How many cells are asked for their sizes at once.
+const SIZES_AT_ONCE: usize = 16;
 
 impl Record for Cell {
     fn json(&self) -> serde_json::Value {
@@ -57,16 +63,27 @@ impl Record for Cell {
         // Objects their application has does not mean these, so the row
         // says which it is and a reader can filter on it.
         let reserved = class.as_str().is_some_and(crate::deploy::is_reserved_class);
-        serde_json::json!({
+        let mut row = serde_json::json!({
             "scope": self.scope,
             "class": class,
             "id": id,
             "reserved": reserved,
-        })
+        });
+        if let Some(sizes) = self.sizes {
+            row["bytes"] = sizes.map(|(database, _)| database).into();
+            row["history_bytes"] = sizes.map(|(_, history)| history).into();
+        }
+        row
     }
 
     fn text(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.scope)
+        match self.sizes {
+            None => Cow::Borrowed(&self.scope),
+            Some(None) => format!("{}  no history yet", self.scope).into(),
+            Some(Some((database, history))) => {
+                format!("{}  {database} bytes, history {history} bytes", self.scope).into()
+            }
+        }
     }
 }
 
@@ -82,6 +99,7 @@ pub(crate) struct ListOptions {
     pub(crate) bounds: Bounds,
     pub(crate) class: Option<String>,
     pub(crate) json: bool,
+    pub(crate) sizes: bool,
 }
 
 pub(crate) fn list_options_from_arguments(
@@ -106,6 +124,7 @@ fn parse_listing(arguments: Vec<String>, command: &str) -> anyhow::Result<Option
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--json" => options.json = true,
+            "--sizes" if command == "list" => options.sizes = true,
             other => {
                 if options.fleet.consume(other, &mut value)? {
                     continue;
@@ -149,14 +168,16 @@ USAGE:
   celld cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
 
 Run `celld cell gc --help` for the report of superseded epochs,
-`celld cell history --help` for a point of a time, and `celld cell restore --help` to
-put a cell back to it.
+`celld cell history --help` for a point of a time, `celld cell file --help` for the
+database at a point, and `celld cell restore --help` to put a cell back to it.
 
 The listing is bounded by default, because a fleet can hold far more cells
 than an operator wants to read and each request returns at most {page}
 children. A bounded answer reports on stderr that more cells exist.
 
 OPTIONS:
+  --sizes             Also the size of each database and of its history; at least
+                      two requests for each cell
 {FLEET_HELP}
 {LISTING_HELP}
   -h, --help          Show this help
@@ -197,13 +218,16 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     match arguments.next().as_deref() {
         Some("list") => run_list(arguments.collect()).await,
         Some("gc") => run_gc(arguments.collect()).await,
+        Some("file") => crate::cell_file::run(arguments.collect()).await,
         Some("history") => crate::cell_history::run(arguments.collect()).await,
         Some("restore") => crate::cell_restore::run(arguments.collect()).await,
         None | Some("-h") | Some("--help") | Some("help") => {
             Output::new(Format::Text).help(&help_text())
         }
         Some(other) => {
-            bail!("unknown cell command: {other}; use celld cell list, gc, history or restore")
+            bail!(
+                "unknown cell command: {other}; use celld cell list, gc, file, history or restore"
+            )
         }
     }
 }
@@ -226,6 +250,7 @@ async fn run_list(arguments: Vec<String>) -> anyhow::Result<()> {
         .as_deref()
         .map_or_else(|| "cells/".to_string(), |class| format!("cells/{class}:"));
 
+    let with_sizes = options.sizes;
     let listed = list(&mut out, &options.bounds, |resume, want| {
         let store = &store;
         let class = class.clone();
@@ -245,14 +270,21 @@ async fn run_list(arguments: Vec<String>) -> anyhow::Result<()> {
                 .common_prefixes_page(&prefix, start_after.as_deref(), token, want)
                 .await
                 .context("enumerate Durable Object instances")?;
+            let scopes =
+                cell_scopes_from_prefixes(page.prefixes, class.as_deref(), boundary.as_deref());
+            let rows = scopes.map(|scope| async move {
+                let sizes = match with_sizes {
+                    true => {
+                        let sizes = crate::cell_history::sizes(store, &scope).await;
+                        Some(sizes.with_context(|| format!("the sizes of {scope}"))?)
+                    }
+                    false => None,
+                };
+                anyhow::Ok(Cell { scope, sizes })
+            });
+            let rows = futures_util::stream::iter(rows).buffered(SIZES_AT_ONCE);
             Ok(Page {
-                rows: cell_scopes_from_prefixes(
-                    page.prefixes,
-                    class.as_deref(),
-                    boundary.as_deref(),
-                )
-                .map(|scope| Cell { scope })
-                .collect(),
+                rows: rows.try_collect().await?,
                 next: page.page_token,
             })
         }

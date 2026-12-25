@@ -455,6 +455,17 @@ impl Record for Answer {
     }
 }
 
+/// How large the database of a cell and its history are, as the objects under the cell say
+/// it. None: it has no object yet.
+pub(crate) async fn sizes(store: &Bucket, scope: &str) -> anyhow::Result<Option<(u64, u64)>> {
+    let history = History::read(store, scope).await?;
+    if history.bytes() == 0 {
+        return Ok(None);
+    }
+    let last = history.point(None).await?;
+    Ok(last.map(|last| (last.bytes, history.bytes())))
+}
+
 /// The last point of a cell, or the last one that is not later than `at_ms`.
 pub async fn history(store: &Bucket, scope: &str, at_ms: Option<i64>) -> anyhow::Result<Answer> {
     let reads = |bundles| {

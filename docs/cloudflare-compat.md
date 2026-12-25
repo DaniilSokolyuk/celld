@@ -315,6 +315,17 @@ by their age as text. Differences from Cloudflare:
   `CELLD_LTX_RETENTION_SECS` says. A time before the first point is no error: `point` is
   `null`, and `earliest` names the first one.
 
+### [Export of a Durable Object](https://developers.cloudflare.com/durable-objects/observability/export-database/)
+
+`celld cell file` stands for `cf durable-objects export`. Both read the bucket and not the
+object, write a whole SQLite file with the internal tables, and take `--bookmark`,
+`--timestamp` and `--output`. Differences from Cloudflare:
+
+- It writes a D1 database as well.
+- The object is named as `celld cell list` prints it, and not by its Worker and its name.
+- `--output` has to be given, and the command does not overwrite a file.
+- A file is complete, or the command fails. Cloudflare can write one with `incomplete`.
+
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
 - An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the

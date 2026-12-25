@@ -721,6 +721,12 @@ celld cell list --all --json --bucket "$CELLD_BUCKET" |
   jq -r 'select(.reserved | not) | .scope'
 ```
 
+With `--sizes` each line also has the size of the database (`bytes`) and of its history
+(`history_bytes`), without those of facets. They are `null` for a cell that has no history
+in the bucket yet. No node has to run. This costs at least one `LIST` and one `GET` for each
+cell, so give a class, or do not ask often. A database that a pair has open can have grown
+since its last merge.
+
 The command stops at 1000 instances and prints the continuation on stderr:
 
 ```
@@ -788,6 +794,20 @@ about ten small `GET` requests. If a node has the cell, there is one `GET` more 
 each bundle that this node keeps, because the name of a bundle does not say whose
 transactions it has. The command says on stderr how many they are, and reads 16 at
 once.
+
+`celld cell file` writes the database of a cell to an SQLite file, to read it or to keep
+it: as it was at a `--bookmark` or at a `--timestamp`, or without either the last state that
+the bucket has. It also reads the bucket alone, and the cell stays as it is:
+
+```sh
+celld cell file "$SCOPE" --bookmark 0000000000000002-0000000000000007 \
+  --output point.sqlite3 --bucket "$CELLD_BUCKET"
+sqlite3 point.sqlite3 'SELECT count(*) FROM messages'
+```
+
+It reads the objects of the history up to the point once. Its memory does not depend on
+the size of the database. The file has the tables of celld too: the KV of an object is in
+`_cf_KV`, with the values as V8 stores them. The databases of facets are not in it.
 
 `celld cell restore` puts the database of one cell back to such a point. In place
 of `--bookmark` it takes `--epoch` and `--txid`, as they stand in the names of the

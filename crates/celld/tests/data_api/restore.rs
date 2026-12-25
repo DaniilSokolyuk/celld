@@ -31,15 +31,16 @@ impl Fleet {
 
     /// The last point that `celld cell history` finds, without a node.
     async fn point(&self, scope: &str) -> String {
-        let command = self
-            .command("cli", &["cell", "history", scope, "--json"])
-            .output()
-            .await;
-        let found = command.unwrap();
-        let stderr = String::from_utf8_lossy(&found.stderr);
-        assert!(found.status.success(), "{stderr}");
-        let found: Value = serde_json::from_slice(&found.stdout).unwrap();
+        let found = self.cli(&["cell", "history", scope, "--json"]).await;
         found["point"]["bookmark"].as_str().unwrap().to_owned()
+    }
+
+    /// What a command prints, one line of JSON at most.
+    async fn cli(&self, arguments: &[&str]) -> Value {
+        let done = self.command("cli", arguments).output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{stderr}");
+        serde_json::from_slice(&done.stdout).unwrap_or(Value::Null)
     }
 
     /// The status and the last line of a restore, by a caller that has just looked.
@@ -522,6 +523,141 @@ async fn each_write_of_a_pair_is_a_point() {
         last.as_str() > done["now"].as_str().unwrap(),
         "{last} {done}"
     );
+
+    // Nothing runs, and the database of a point is a file, also of one in a bundle.
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("point.sqlite3");
+    let path = file.to_str().unwrap();
+    let to = [
+        "cell",
+        "file",
+        &scope,
+        "--bookmark",
+        &last,
+        "--output",
+        path,
+    ];
+    fleet.cli(&to).await;
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let mut rows = db.prepare("SELECT x FROM kept ORDER BY x").unwrap();
+    let rows = rows.query_map([], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(rows.map(Result::unwrap).collect::<Vec<_>>(), [1, 2, 9]);
+    let list = ["cell", "list", "__D1Database", "--sizes", "--json"];
+    let listed = fleet.cli(&list).await;
+    let bytes = |name: &str| listed[name].as_u64().unwrap();
+    assert!(
+        bytes("bytes") >= 4096 && bytes("history_bytes") > 0,
+        "{listed}"
+    );
+}
+
+/// A question about the history makes no cell, and a time that is none is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_about_the_history_changes_nothing() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("a").await;
+    let scope = fleet.numbered(&node).await;
+    let path = format!("/data/{scope}/history");
+    for query in [
+        "?timestamp=yesterday",
+        "?timestamp=",
+        "?at=1",
+        "?timestamp=1&timestamp=2",
+    ] {
+        let (status, refused) = fleet
+            .get(&node, &format!("{path}{query}"), Some("first"))
+            .await;
+        assert_eq!(
+            (status, &refused["state"]),
+            (400, &json!("not_run")),
+            "{query}: {refused}"
+        );
+    }
+    // Before the first point there is none, and the answer names the first one.
+    let (status, early) = fleet
+        .get(&node, &format!("{path}?timestamp=1"), Some("first"))
+        .await;
+    assert_eq!((status, &early["point"]), (200, &Value::Null), "{early}");
+    assert!(early["earliest"]["bookmark"].is_string(), "{early}");
+
+    let missing = format!("__D1Database:{}", "0".repeat(64));
+    let path = format!("/data/{missing}/history");
+    let (status, _) = fleet.get(&node, &path, Some("first")).await;
+    assert_eq!(status, 404);
+    assert!(fleet.s3.keys("").iter().all(|key| !key.contains(&missing)));
+}
+
+/// The first write of a node that comes after a killed one is a point of its own, and not
+/// one with the second write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_write_after_a_kill_is_a_point() {
+    let fleet = Fleet::deployed().await;
+    let env = [("CELLD_DURABILITY", "bucket"), ("CELLD_LOG_FLUSH_MS", "3")];
+    let mut node = fleet.node_with("a", &env).await;
+    let scope = fleet.numbered(&node).await;
+    fleet.exec_ok(&node, "INSERT INTO kept VALUES (0)").await;
+    let directory = tempfile::tempdir().unwrap();
+    for n in [1, 3, 5] {
+        node.process.kill().await.unwrap();
+        node = fleet.node_with("a", &env).await;
+        fleet.numbers_soon(&node).await;
+        for write in [n, n + 1] {
+            let sql = format!("INSERT INTO kept VALUES ({write})");
+            fleet.exec_ok(&node, &sql).await;
+            let point = fleet.point(&scope).await;
+            let file = directory.path().join(format!("{write}.sqlite3"));
+            let path = file.to_str().unwrap();
+            fleet
+                .cli(&[
+                    "cell",
+                    "file",
+                    &scope,
+                    "--bookmark",
+                    &point,
+                    "--output",
+                    path,
+                ])
+                .await;
+            let last: i64 = rusqlite::Connection::open(&file)
+                .unwrap()
+                .query_row("SELECT max(x) FROM kept", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(last, write, "{point}");
+        }
+    }
+}
+
+/// Both kinds of search work on the restored database. Its pages come back as they were,
+/// so nothing builds their tables anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_works_after_a_restore() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("a").await;
+    let scope = fleet.numbered(&node).await;
+    for sql in [
+        "CREATE VIRTUAL TABLE docs USING fts5(body)",
+        "CREATE VIRTUAL TABLE vecs USING vec0(embedding float[2])",
+        "INSERT INTO docs VALUES ('call me ishmael')",
+        "INSERT INTO vecs (rowid, embedding) VALUES (7, '[1,2]')",
+    ] {
+        fleet.exec_ok(&node, sql).await;
+    }
+    let path = format!("/data/{scope}/history");
+    let (_, found) = fleet.get(&node, &path, Some("first")).await;
+    let point = found["point"]["bookmark"].as_str().unwrap().to_owned();
+    fleet.exec_ok(&node, "DROP TABLE docs").await;
+    fleet.exec_ok(&node, "DROP TABLE vecs").await;
+    let (_, done) = fleet.restore(&node, &scope, "one", &point).await;
+    assert_eq!(done["done"], true, "{done}");
+    for sql in [
+        "INSERT INTO docs VALUES ('ishmael again')",
+        "INSERT INTO vecs (rowid, embedding) VALUES (8, '[9,9]')",
+        "INSERT INTO kept SELECT 100 + count(*) FROM docs WHERE docs MATCH 'ishmael'",
+        "INSERT INTO kept SELECT rowid FROM vecs WHERE embedding MATCH '[1,2]' AND k = 1",
+    ] {
+        fleet.exec_ok(&node, sql).await;
+    }
+    assert_eq!(fleet.numbers(&node).await, [7, 102]);
 }
 
 /// A request that comes again, or late, restores nothing. What was written since stays.
