@@ -26,6 +26,7 @@
 //! that carries no CAS token is an error, never an empty token a later
 //! conditional write would trust.
 
+use crate::r2_upload::ReadUploadId;
 use anyhow::anyhow;
 use anyhow::Context;
 use bytes::Bytes;
@@ -42,6 +43,7 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::gcp::GoogleConfigKey;
 use object_store::list::PaginatedListOptions;
 use object_store::list::PaginatedListStore;
+use object_store::multipart::MultipartStore;
 use object_store::path::Path;
 use object_store::path::PathPart;
 use object_store::Attribute;
@@ -191,6 +193,9 @@ pub struct Bucket {
     /// so the concrete client has to be kept here as it is built —
     /// `Arc<dyn ObjectStore>` cannot be widened to it later.
     paginated: Arc<dyn PaginatedListStore>,
+    /// The same client again, for uploads that any node can go on with. `None` where the
+    /// store gives them no id.
+    pub(crate) uploads: Option<Arc<dyn MultipartStore>>,
     /// Conditional writes only, built with retries OFF: a retried CAS put
     /// can land on the first attempt's own token change and report a clean
     /// 412 — converting "may have committed" into a false rejection. The
@@ -339,10 +344,11 @@ pub fn cas_write_did_not_commit(error: &anyhow::Error) -> bool {
 type CredentialCheck = Arc<dyn Fn() -> BoxFuture<'static, object_store::Result<()>> + Send + Sync>;
 
 /// The parts of a [`Bucket`] that depend on its backend: `store`, `paginated`,
-/// `cas_store` and `credentials`.
+/// `uploads`, `cas_store` and `credentials`.
 type Clients = (
     Arc<dyn ObjectStore>,
     Arc<dyn PaginatedListStore>,
+    Option<Arc<dyn MultipartStore>>,
     Arc<dyn ObjectStore>,
     Option<CredentialCheck>,
 );
@@ -564,7 +570,7 @@ impl BlobAttributes {
 
     /// The same, as the store's write-side attribute set, with each
     /// metadata name spelled for `backend`.
-    fn write(&self, backend: StorageBackend) -> Attributes {
+    pub(crate) fn write(&self, backend: StorageBackend) -> Attributes {
         let mut attributes = Attributes::new();
         let mut set = |attribute: Attribute, value: &Option<String>| {
             if let Some(value) = value {
@@ -712,6 +718,7 @@ impl Bucket {
             cas_store: store.clone(),
             store,
             paginated,
+            uploads: None,
             backend: StorageBackend::S3,
             name: "telemetry-test".to_string(),
             prefix,
@@ -732,6 +739,7 @@ impl Bucket {
         Self {
             store,
             paginated: Arc::new(UnpaginatedStore),
+            uploads: None,
             cas_store,
             backend,
             name,
@@ -786,6 +794,7 @@ impl Bucket {
         Ok(Bucket {
             store: store.clone(),
             paginated: store.clone(),
+            uploads: Some(store.clone()),
             cas_store: store,
             backend: StorageBackend::Local,
             name: database.display().to_string(),
@@ -859,7 +868,7 @@ impl Bucket {
             retry_timeout: Duration::from_secs(30),
             ..RetryConfig::default()
         };
-        let (store, paginated, cas_store, credentials): Clients = match backend {
+        let (store, paginated, uploads, cas_store, credentials): Clients = match backend {
             StorageBackend::S3 => {
                 // An endpoint can also arrive through the environment:
                 // `AmazonS3Builder::from_env` reads the AWS SDK's standard
@@ -875,6 +884,7 @@ impl Bucket {
                 let mut builder = AmazonS3Builder::from_env()
                     .with_bucket_name(bucket)
                     .with_region(region)
+                    .with_http_connector(ReadUploadId)
                     .with_conditional_put(S3ConditionalPut::ETagMatch)
                     .with_retry(retry)
                     .with_client_options(options);
@@ -901,7 +911,8 @@ impl Bucket {
                 let credentials = credential_check(unsigned, client.credentials());
                 (
                     client.clone(),
-                    client,
+                    client.clone(),
+                    Some(client),
                     Arc::new(cas_builder.build().context("build s3 cas client")?),
                     credentials,
                 )
@@ -926,6 +937,7 @@ impl Bucket {
                 }
                 let builder = gcs_builder
                     .with_bucket_name(bucket)
+                    .with_http_connector(ReadUploadId)
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
@@ -934,7 +946,8 @@ impl Bucket {
                 let credentials = credential_check(unsigned, client.credentials());
                 (
                     client.clone(),
-                    client,
+                    client.clone(),
+                    Some(client),
                     Arc::new(cas_builder.build().context("build gcs cas client")?),
                     credentials,
                 )
@@ -967,6 +980,7 @@ impl Bucket {
                 (
                     client.clone(),
                     client,
+                    None,
                     Arc::new(cas_builder.build().context("build azure cas client")?),
                     credentials,
                 )
@@ -978,6 +992,7 @@ impl Bucket {
         Ok(Bucket {
             store,
             paginated,
+            uploads,
             cas_store,
             backend,
             name: bucket.to_string(),
@@ -1019,7 +1034,7 @@ impl Bucket {
     /// `a//b`, and `a/b/` one object where R2 keeps four. An empty segment
     /// is therefore stored as [`EMPTY_SEGMENT`], which `Path::from` never
     /// produces because it encodes every `%`.
-    fn blob_path(&self, key: &str) -> Path {
+    pub(crate) fn blob_path(&self, key: &str) -> Path {
         let prefix = self
             .prefix
             .split('/')

@@ -209,6 +209,11 @@ credentials, and celld ignores the storage region.
 
 The bucket credentials give full control of the fleet, so keep them safe.
 
+When a Worker uses multipart uploads of R2, give the bucket a lifecycle rule that
+aborts the uploads that nobody completes. celld does not end them, and their parts
+cost storage. [R2](services/r2.md#uploads-that-nobody-completes) has the rule, ready
+to copy. It must not expire or delete objects.
+
 A bucket value can add a key prefix, `s3://YOUR-BUCKET/PREFIX`, so two
 fleets can share one bucket. Without a prefix, the objects stay at the
 bucket root.

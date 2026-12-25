@@ -99,6 +99,7 @@ pub mod queue_cli;
 pub mod queue_policy;
 pub mod r2_cli;
 pub(crate) mod r2_store;
+pub(crate) mod r2_upload;
 mod recent;
 pub mod replication;
 pub mod runtime;

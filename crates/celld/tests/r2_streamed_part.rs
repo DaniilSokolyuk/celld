@@ -79,8 +79,10 @@ export default {
           cancel(reason) { cancelled = String(reason); },
         }, { highWaterMark: 9 });
         try {
-          if (id) await env.FILES.resumeMultipartUpload(key, id).uploadPart(1, stream);
-          else await env.FILES.put(key, stream);
+          if (id) {
+            const upload = env.FILES.resumeMultipartUpload(key, id);
+            await upload.complete([await upload.uploadPart(1, stream)]);
+          } else await env.FILES.put(key, stream);
           return new Response("stored");
         } catch (error) {
           return new Response(`${error.name}: ${error.message}, ${cancelled}`, { status: 409 });
@@ -350,7 +352,7 @@ fn a_part_that_breaks_off_is_not_in_the_upload() {
             .post(&format!("/part/one?id={id}&n=1"), vec![b'y'; 3 << 20])
             .await;
         assert_eq!(again.0, 200, "{again:?}");
-        let list = r#"[{"partNumber":1,"etag":""}]"#;
+        let list = format!("[{}]", again.1);
         let done = node
             .post(&format!("/complete/one?id={id}"), list.into())
             .await;
@@ -401,9 +403,6 @@ fn every_chunk_is_stored_or_the_write_fails() {
             let (_, id) = node.get("/begin/one").await;
             let part = node
                 .get(&format!("/chunks/one?id={id}&kind={kind}&end=1"))
-                .await;
-            let list = r#"[{"partNumber":1,"etag":""}]"#;
-            node.post(&format!("/complete/one?id={id}"), list.into())
                 .await;
             for (way, answer, key) in [("put", put, "put"), ("part", part, "one")] {
                 let stored = node.get(&format!("/bytes/{key}")).await.1;

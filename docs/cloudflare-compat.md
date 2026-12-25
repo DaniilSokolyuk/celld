@@ -26,7 +26,7 @@ An unsupported feature that does not cause an error is a defect.
 | [Queues](services/queues.md) | **Yes** |
 | [D1](services/d1.md) | **Yes** |
 | [Workflows](services/workflows.md) | **Yes** |
-| [R2](services/r2.md) | **Yes** |
+| [R2](services/r2.md) | **Yes** — `complete()` of a multipart upload takes no list with gaps; on Azure an upload stays on its node |
 | Workers AI | **No** |
 | Vectorize | **No** |
 | Hyperdrive | **No** |

@@ -1022,7 +1022,7 @@ __celld.__makeAssetsBinding = (script) => ({
 // rather than pretending -- a silent gap is the failure mode the binding
 // is written to avoid. Those are `ssecKey` (celld has no customer-key
 // encryption), a conditional `put` of a body too big for one request, and
-// a multipart upload resumed on a node other than the one that opened it.
+// a list of parts with a gap. On Azure an upload also stays on its node.
 const __r2Reject = (bucket, method, detail) => {
   throw new Error(
     `R2 ${method} is not implemented in celld (binding ${bucket})` +
@@ -1318,33 +1318,39 @@ const __r2PartBody = async (stream) => {
     throw error;
   }
 };
-// One open multipart upload. `id` resolves to the host's upload id, so
-// `resumeMultipartUpload` can hand back a handle without awaiting -- as R2
-// does -- and surface a bad id on the first method that uses it.
-const __r2Multipart = (binding, bucketName, key, id) => ({
+const __r2PartNumber = (number) => {
+  if (!(number >= 1 && number <= 10000)) {
+    throw new TypeError(
+      `Part number must be between 1 and 10000 (inclusive). Actual value was: ${number}`,
+    );
+  }
+  return Math.trunc(number);
+};
+// One multipart upload. As on R2, a handle says nothing about whether the
+// upload is still open; the first method that uses it does.
+const __r2Multipart = (binding, bucketName, key, uploadId) => ({
   key,
-  get uploadId() {
-    return String(id.value ?? "");
-  },
+  uploadId,
   async uploadPart(partNumber, value, options) {
     if (options?.ssecKey !== undefined) {
       __r2Reject(binding, "uploadPart(ssecKey)", "celld has no customer-key encryption");
     }
+    const number = __r2PartNumber(partNumber);
     const body = await __r2Value(binding, value);
     const part = body instanceof Uint8Array ? body : await __r2PartBody(body);
-    const r = JSON.parse(await __r2_mp_part(await id.host, partNumber | 0, part));
-    // The object store owns the part list this completion acts on, so it
-    // never hands back a part etag to name one with.
-    return { partNumber: r.partNumber, etag: "" };
+    return JSON.parse(await __r2_mp_part(bucketName, key, uploadId, number, part));
   },
   async complete(parts) {
-    const numbers = (parts ?? []).map((part) => part.partNumber | 0);
+    const list = (parts ?? []).map((part) => ({
+      partNumber: __r2PartNumber(part.partNumber),
+      etag: String(part.etag ?? ""),
+    }));
     return __r2Object(JSON.parse(
-      await __r2_mp_complete(await id.host, JSON.stringify(numbers)),
+      await __r2_mp_complete(bucketName, key, uploadId, JSON.stringify(list)),
     ));
   },
   async abort() {
-    await __r2_mp_abort(await id.host);
+    await __r2_mp_abort(bucketName, key, uploadId);
   },
 });
 __celld.__makeR2Bucket = (binding, bucketName) => ({
@@ -1441,21 +1447,11 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
       __r2Reject(binding, `createMultipartUpload(${name})`, "R2 takes a checksum on `put`");
     }
     const uploadId = await __r2_mp_begin(bucketName, name, JSON.stringify(write));
-    return __r2Multipart(binding, bucketName, name, {
-      value: uploadId,
-      host: Promise.resolve(uploadId),
-    });
+    return __r2Multipart(binding, bucketName, name, uploadId);
   },
-  // R2 hands back a handle without checking it; so does this, and the
-  // first method that uses it says whether the upload is still open.
   resumeMultipartUpload(key, uploadId) {
     const name = __r2Key(binding, "resumeMultipartUpload", key);
-    const id = String(uploadId);
-    const host = __r2_mp_resume(bucketName, name, id);
-    // A handle nobody uses must not become an unhandled rejection; the
-    // first method that awaits `host` still sees the failure.
-    host.catch(() => {});
-    return __r2Multipart(binding, bucketName, name, { value: id, host });
+    return __r2Multipart(binding, bucketName, name, String(uploadId));
   },
 });
 // A request that answers first drops its timers, and their entries would stay.

@@ -107,13 +107,17 @@ pub(crate) struct Envelope {
     pub(crate) checksums: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) storage_class: Option<String>,
+    /// The mark of the multipart upload that made the object. It never reaches the
+    /// application. See `r2_upload::UploadName`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) upload: Option<String>,
 }
 
 impl Envelope {
     /// The record on an object the store answered. The five content
     /// headers come off the response, because they are the object's own
     /// headers and stay right even for an object written by another tool.
-    fn read(attributes: &BlobAttributes) -> Self {
+    pub(crate) fn read(attributes: &BlobAttributes) -> Self {
         let mut envelope = attributes
             .metadata_value(ENVELOPE)
             .and_then(|value| serde_json::from_str::<Self>(value).ok())
@@ -543,6 +547,7 @@ pub(crate) async fn put_once(
         http: request.http,
         checksums,
         storage_class: request.storage_class,
+        upload: None,
     };
     let conditions = BlobConditions::from(request.only_if.unwrap_or_default());
     let meta = store()?
@@ -731,6 +736,7 @@ impl PutStream {
             http: self.request.http.clone(),
             checksums: self.request.verify.clone(),
             storage_class: self.request.storage_class.clone(),
+            upload: None,
         }
     }
 }

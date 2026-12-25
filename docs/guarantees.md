@@ -75,7 +75,9 @@ prefixes, except under `probe/` and `telemetry/`. Large values of KV are under
 `kv/` and the objects of R2 bindings under `r2/`; nothing else has a copy of
 them. celld reads the others to fence and restore cells, and celld deletes the
 objects that it no longer needs. A bucket lifecycle rule therefore must not
-select an object under another reserved prefix. With a key prefix, each reserved
+select an object under another reserved prefix. A rule that only aborts incomplete
+multipart uploads selects no object, and a bucket with R2 bindings
+[needs one](services/r2.md#uploads-that-nobody-completes). With a key prefix, each reserved
 prefix follows the key prefix, for example `PREFIX/telemetry/`.
 
 ## The supervisor
