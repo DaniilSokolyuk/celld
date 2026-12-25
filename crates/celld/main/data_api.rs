@@ -48,6 +48,50 @@ pub(crate) fn reload() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether a node whose application does not load can stay for its data. Where a healthy
+/// node runs, that one has the data, and this one would only take cells from it.
+pub(crate) async fn stays_without_application(ownership: &BucketOwnership) -> bool {
+    std::env::var_os(TOKEN_FILE).is_some() && matches!(healthy_node(ownership).await, Ok(None))
+}
+
+/// Another node that lives and does not stop. One for data only says that it stops, so
+/// nobody gives it cells or a log to follow.
+async fn healthy_node(ownership: &BucketOwnership) -> anyhow::Result<Option<String>> {
+    let now = celld::ownership_store::now_ms();
+    let peers = ownership.read_capacity_peers().await?;
+    let healthy = (peers.into_iter())
+        .find(|peer| peer.node != ownership.node() && !peer.draining && peer.expires_ms > now);
+    Ok(healthy.map(|peer| peer.node))
+}
+
+/// Stop a node for data only as soon as there is another deployment or a healthy node.
+/// The next start is an ordinary one.
+pub(crate) fn leave_when_healed(
+    ownership: Arc<BucketOwnership>,
+    broken: celld::generation::ServingIdentity,
+    shutdown: mpsc::UnboundedSender<ShutdownMode>,
+) {
+    ownership.live().data_only.store(true, Ordering::Relaxed);
+    tokio::spawn(async move {
+        let bucket = ownership.bucket_client();
+        let period = celld::generation::poll_interval().min(std::time::Duration::from_secs(10));
+        loop {
+            tokio::time::sleep(period).await;
+            let deployment = fleet::read_current_pointer(&bucket).await;
+            let another = deployment.is_ok_and(|pointer| !broken.names(&pointer));
+            let healthy = healthy_node(&ownership).await.ok().flatten();
+            if another || healthy.is_some() {
+                let reason = healthy.map_or("a new deployment".to_owned(), |node| {
+                    format!("the healthy node {node}")
+                });
+                eprintln!("celld serves data only and stops: there is {reason}");
+                let _ = shutdown.send(ShutdownMode::Handoff);
+                return;
+            }
+        }
+    });
+}
+
 fn read_token(file: &std::path::Path) -> anyhow::Result<String> {
     let read = || format!("read {TOKEN_FILE} {}", file.display());
     let token = std::fs::read_to_string(file).with_context(read)?;

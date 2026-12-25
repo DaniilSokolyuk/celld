@@ -473,9 +473,40 @@ pub struct Generation {
     /// See `Manifest::fence_image`; the first script's, they are all the
     /// same image when one celld deployed them.
     pub(crate) fence_image: Option<String>,
+    /// The application does not load. The cells open for the data API and run no event.
+    pub(crate) data_only: bool,
 }
 
+/// Answers the visitors of a node for data only.
+const NO_APPLICATION: &str =
+    "export default { fetch: () => new Response('no application', { status: 503 }) };";
+
 impl Generation {
+    /// The cells of this deployment open, with an empty module of celld in place of the
+    /// code. The scripts and classes stay, because the names of the cells come from them.
+    pub fn for_data_only(
+        mut graph: DeploymentGraph,
+        options: GenerationOptions,
+    ) -> anyhow::Result<Self> {
+        for deployment in std::iter::once(&mut graph.primary).chain(&mut graph.cohosted) {
+            deployment.options.src = NO_APPLICATION.to_owned();
+            deployment.options.modules.clear();
+            // Nothing is armed for these, and no container starts.
+            deployment.options.queue_consumers.clear();
+            deployment.crons.clear();
+            deployment.containers.clear();
+            deployment.assets = None;
+            deployment.asset_binding = None;
+        }
+        let mut generation = Self::build(FIRST_GENERATION, graph, options)?;
+        generation.data_only = true;
+        Ok(generation)
+    }
+
+    pub fn is_data_only(&self) -> bool {
+        self.data_only
+    }
+
     pub fn id(&self) -> GenerationId {
         self.id
     }
@@ -833,6 +864,7 @@ impl Generation {
             assets,
             containers: all_containers,
             fence_image,
+            data_only: false,
         })
     }
 }
