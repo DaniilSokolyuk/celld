@@ -112,7 +112,55 @@ pub async fn restore_with(
             FreeOwner::Absent => bail!("there is no cell {scope} in this bucket"),
         }
     };
-    // The compare-and-swap below proves that no owner added one since.
+    // The compare-and-swap in `place` proves that no owner added one since.
+    let facets = check_facets(store, scope, root_only).await?;
+    let history = History::read(store, scope).await?;
+    let before = history.end().await?;
+    // An epoch that opened from a local file counts from one again, so the point can
+    // have the higher number.
+    let built = build(
+        &history,
+        scope,
+        to,
+        before.txid.max(to.txid) + GAP,
+        Spare::Nothing,
+    )
+    .await?;
+    let epoch = free.0 + 1;
+    goes_above(scope, epoch, before, built.txid)?;
+    // From here on the epoch is this restore's: an owner takes the next one.
+    let taken = take_free_epoch(store, scope, "", epoch, &free.1).await?;
+    ensure!(
+        taken.is_some(),
+        "{scope} was opened meanwhile; nothing is changed, try again"
+    );
+    let written = place(store, scope, epoch, before, built).await?;
+    match read_free_owner(store, scope).await? {
+        FreeOwner::Free { epoch, .. } if epoch == written.now.epoch => {}
+        _ => bail!(
+            "{scope} was opened while its snapshot was written, before it or after; evict it and \
+             restore again"
+        ),
+    }
+    Ok(Restored {
+        facets_left: facets > 0,
+        ..written
+    })
+}
+
+/// How far the transaction of a restore is above the last one before it.
+///
+/// An owner that opens the cell before the snapshot is there continues the old chain with
+/// the next transaction, and a snapshot that ended there would pass for the chain that it
+/// continued. The gap also leaves room for what an owner writes while the snapshot is built.
+pub(crate) const GAP: u64 = 1 << 20;
+
+/// How many facets a cell has. An error if it has any and the caller did not allow it.
+pub(crate) async fn check_facets(
+    store: &Bucket,
+    scope: &str,
+    root_only: bool,
+) -> anyhow::Result<usize> {
     let facets = Path::from(format!("{}cells/{scope}/facets", store.prefix));
     let facets = store.store.list_with_delimiter(Some(&facets)).await?;
     let facets = facets.common_prefixes.len();
@@ -121,21 +169,58 @@ pub async fn restore_with(
         "{scope} has {facets} facet(s), whose databases would stay as they are now; nothing is \
          changed. Pass --root-only if the object can live with that"
     );
-    let epochs = History::read(store, scope).await?;
-    let whole = epochs
-        .chain(u64::MAX, u64::MAX)
-        .await
-        .context("read the cell's history")?;
-    let last = whole.spans().last().map_or(0, |(epoch, _)| *epoch);
-    let before = Point {
-        epoch: last,
-        txid: whole.max_txid().0,
+    Ok(facets)
+}
+
+impl Built {
+    /// The transaction that the snapshot ends with.
+    pub fn txid(&self) -> u64 {
+        self.txid
+    }
+}
+
+/// The database at a point, as one snapshot in a temporary file.
+pub struct Built {
+    snapshot: celld_ltx::UploadFile,
+    host: LtxHost,
+    pub(crate) txid: u64,
+    objects: usize,
+}
+
+/// What of the disk stays free beside a restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spare {
+    /// The command has the machine for itself.
+    Nothing,
+    /// An eighth, as beside the cache: the other cells and the logs write meanwhile.
+    OfANode,
+}
+
+/// Whether a restore of a plan with `bytes` fits on a disk. The objects are there once, and
+/// the snapshot of them is not larger.
+fn fits(disk: crate::node_log::scratch::Space, bytes: u64, spare: Spare) -> anyhow::Result<()> {
+    let spare = match spare {
+        Spare::Nothing => 0,
+        Spare::OfANode => disk.total / 8,
     };
+    let needed = bytes.saturating_mul(2);
     ensure!(
-        last <= free.0,
-        "{scope} has transactions of epoch {last}, and its ownership record says {}",
-        free.0
+        needed.saturating_add(spare) <= disk.free,
+        "the restore needs {needed} bytes in the temporary directory, where {} are free and \
+         {spare} have to stay free; nothing is changed",
+        disk.free
     );
+    Ok(())
+}
+
+/// Build the database at `to` as a snapshot that ends with transaction `txid`.
+pub(crate) async fn build(
+    history: &History<'_>,
+    scope: &str,
+    to: Point,
+    txid: u64,
+    spare: Spare,
+) -> anyhow::Result<Built> {
     let no_point = || {
         anyhow::anyhow!(
             "{scope} has no transaction {} of epoch {} to restore to; nothing is changed",
@@ -143,56 +228,72 @@ pub async fn restore_with(
             to.epoch
         )
     };
-    let (history, plan) = epochs.plan(to).await?.ok_or_else(no_point)?;
-
-    // The restore is a transaction after the last one. An owner that opens the
-    // cell before the snapshot is there continues the old chain with that
-    // transaction, and a snapshot that ended one earlier would pass for the
-    // chain it continued. An epoch that opened from a local file counts from
-    // one again, so the point can have the higher number.
-    let now = Point {
-        epoch: free.0 + 1,
-        txid: before.txid.max(to.txid) + 1,
-    };
+    let (chain, plan) = history.plan(to).await?.ok_or_else(no_point)?;
+    let bytes = plan
+        .iter()
+        .map(|file| u64::try_from(file.size).unwrap_or(0));
+    let bytes = bytes.sum();
+    let disk = crate::node_log::scratch::space(&std::env::temp_dir());
+    fits(disk.context("the temporary directory")?, bytes, spare)?;
     let host = LtxHost::default();
-    let snapshot = celld_ltx::point::snapshot_at(
-        &history,
-        &plan,
-        TXID(now.txid),
-        crate::asyncrt::wall_ms(),
-        &host,
-    )
-    .await
-    .context("build the database at that point; nothing is changed")?;
+    let now = crate::asyncrt::wall_ms();
+    let snapshot = celld_ltx::point::snapshot_at(&chain, &plan, TXID(txid), now, &host)
+        .await
+        .context("build the database at that point; nothing is changed")?;
+    Ok(Built {
+        snapshot,
+        host,
+        txid,
+        objects: plan.len(),
+    })
+}
 
-    // From here on the epoch is this command's: an owner takes the next one.
-    if !take_free_epoch(store, scope, now.epoch, &free.1).await? {
-        bail!("{scope} was opened meanwhile; nothing is changed, try again");
-    }
-    let written = client(store, scope, now.epoch)
+/// Whether a snapshot at `txid` can open `epoch`, after a history that ends at `before`.
+pub(crate) fn goes_above(scope: &str, epoch: u64, before: Point, txid: u64) -> anyhow::Result<()> {
+    ensure!(
+        before.epoch < epoch,
+        "{scope} has transactions of epoch {}, and its ownership record says {}",
+        before.epoch,
+        epoch - 1
+    );
+    ensure!(
+        before.txid.saturating_add(GAP) <= txid,
+        "{scope} was written too much meanwhile; nothing is changed, try again"
+    );
+    Ok(())
+}
+
+/// Write the snapshot as the first object of `epoch`, which the caller has taken.
+pub(crate) async fn place(
+    store: &Bucket,
+    scope: &str,
+    epoch: u64,
+    before: Point,
+    built: Built,
+) -> anyhow::Result<Restored> {
+    let now = Point {
+        epoch,
+        txid: built.txid,
+    };
+    let written = client(store, scope, epoch)
         .write_ltx_file_from_file(
             replica::SNAPSHOT_LEVEL,
             TXID(1),
             TXID(now.txid),
-            snapshot,
-            host,
+            built.snapshot,
+            built.host,
         )
         .await
-        .context("write the snapshot; the cell is as it was")?;
-    match read_free_owner(store, scope).await? {
-        FreeOwner::Free { epoch, .. } if epoch == now.epoch => {}
-        _ => bail!(
-            "{scope} was opened while its snapshot was written, before it or after; evict it and \
-             restore again"
-        ),
-    }
+        .context(
+            "write the snapshot; the cell is as it was, or restored if only the answer was lost",
+        )?;
     Ok(Restored {
         scope: scope.to_string(),
         now,
         before,
-        objects: plan.len(),
+        objects: built.objects,
         bytes: u64::try_from(written.size).unwrap_or(0),
-        facets_left: facets > 0,
+        facets_left: false,
     })
 }
 
@@ -311,4 +412,24 @@ pub(crate) async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     });
     out.row(&done)?;
     out.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restore_leaves_an_eighth_of_the_disk_of_a_node() {
+        let disk = |free| crate::node_log::scratch::Space { free, total: 800 };
+        for (free, bytes, spare, is_enough) in [
+            (300, 100, Spare::OfANode, true),
+            (299, 100, Spare::OfANode, false),
+            (200, 100, Spare::Nothing, true),
+            (199, 100, Spare::Nothing, false),
+            (800, u64::MAX, Spare::Nothing, false),
+        ] {
+            let fits = fits(disk(free), bytes, spare);
+            assert_eq!(fits.is_ok(), is_enough, "{free} {bytes} {spare:?}");
+        }
+    }
 }

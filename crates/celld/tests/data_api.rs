@@ -14,6 +14,8 @@ use tokio::process::{Child, Command};
 
 #[path = "data_api/import.rs"]
 mod import;
+#[path = "data_api/restore.rs"]
+mod restore;
 #[allow(dead_code)]
 #[path = "support/s3_of_database.rs"]
 mod s3;
@@ -51,12 +53,23 @@ export default {
 export class Room {
   constructor(state) {
     this.id = state.id.toString();
+    this.storage = state.storage;
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS built (x)");
     this.sql.exec("INSERT INTO built VALUES (1)");
   }
+  async alarm() {
+    this.sql.exec("INSERT INTO built VALUES (1)");
+    if (await this.storage.get("once")) return;
+    await this.storage.setAlarm(Date.now() + 200);
+  }
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/ring") await this.storage.setAlarm(Date.now() + 200);
+    if (url.pathname === "/once") {
+      await this.storage.put("once", true);
+      await this.storage.setAlarm(Date.now() + 3000);
+    }
     if (url.pathname === "/fill") {
       this.sql.exec("CREATE TABLE IF NOT EXISTS big (id INTEGER PRIMARY KEY, body TEXT)");
       this.sql.exec(`INSERT INTO big (body)

@@ -93,6 +93,34 @@ impl<'a> History<'a> {
         EpochChain::build_listed(epochs.collect(), TXID(last)).await
     }
 
+    /// The last transaction of the newest epoch.
+    pub(crate) async fn end(&self) -> anyhow::Result<Point> {
+        let whole = self.chain(u64::MAX, u64::MAX).await;
+        let whole = whole.context("read the cell's history")?;
+        Ok(Point {
+            epoch: whole.spans().last().map_or(0, |(epoch, _)| *epoch),
+            txid: whole.max_txid().0,
+        })
+    }
+
+    /// Whether the newest epoch goes on with the objects of `epoch`.
+    pub(crate) async fn goes_through(&self, epoch: u64) -> anyhow::Result<bool> {
+        let whole = self.chain(u64::MAX, u64::MAX).await?;
+        Ok(whole.spans().iter().any(|(span, _)| *span == epoch))
+    }
+
+    /// The last transaction of the epoch before this one.
+    pub(crate) fn last_before(&self, epoch: u64) -> Option<Point> {
+        let mut earlier = self.epochs.range(..epoch).rev();
+        earlier.find_map(|(epoch, levels)| {
+            let last = levels.iter().flatten().map(|file| file.max_txid.0).max()?;
+            Some(Point {
+                epoch: *epoch,
+                txid: last,
+            })
+        })
+    }
+
     /// The objects that end at the points of an epoch, the earliest first.
     fn ends(&self, epoch: u64) -> Vec<&FileInfo> {
         let Some(levels) = self.epochs.get(&epoch) else {
@@ -123,7 +151,7 @@ impl<'a> History<'a> {
     }
 
     /// The last point of the history, or the last one that is not later than `at_ms`.
-    async fn point(&self, at_ms: Option<i64>) -> anyhow::Result<Option<Found>> {
+    pub(crate) async fn point(&self, at_ms: Option<i64>) -> anyhow::Result<Option<Found>> {
         let epochs: Vec<_> = self.epochs.keys().copied().collect();
         let mut at = epochs.len();
         if let Some(at_ms) = at_ms {

@@ -790,6 +790,9 @@ curl -X POST "http://$NODE_INTERNAL/evict/$SCOPE?release"
 celld cell restore "$SCOPE" --bookmark "$BOOKMARK" --bucket "$CELLD_BUCKET"
 ```
 
+A node can do both while the application goes on: see
+[put a cell back to a point](data-api.md#put-a-cell-back-to-a-point).
+
 The eviction must release the ownership record, so ask the node that has the
 cell; an ordinary eviction keeps it. The command merges the history up to the
 point into one snapshot and writes it as an epoch of its own, above every other,

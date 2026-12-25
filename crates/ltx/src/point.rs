@@ -46,17 +46,15 @@ pub async fn snapshot_at<C: ReplicaClient>(
         let mut offset = 0;
         while offset < size {
             let len = (size - offset).min(CHUNK);
-            chunks.push((file, offset, len));
+            chunks.push((file.level, file.min_txid, file.max_txid, offset, len));
             offset += len;
         }
     }
 
     let mut spool = scratch(host).await?;
     let mut reads = stream::iter(chunks)
-        .map(|(file, offset, len)| async move {
-            let bytes = client
-                .read_range(file.level, file.min_txid, file.max_txid, offset, len)
-                .await?;
+        .map(|(level, min, max, offset, len)| async move {
+            let bytes = client.read_range(level, min, max, offset, len).await?;
             if bytes.len() as u64 != len {
                 return Err(Error::LTXCorrupted);
             }

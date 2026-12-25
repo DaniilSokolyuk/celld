@@ -209,6 +209,67 @@ database is as before, when:
 SQLite cannot be interrupted while it sorts for a `CREATE INDEX`, so such a statement ends
 before a limit is seen.
 
+## Put a cell back to a point
+
+`POST /data/<cell>/restore?id=<id>&bookmark=<bookmark>&seen=<bookmark>` puts a D1
+database or a Durable Object back to a point of its history. `celld cell history` prints the bookmarks
+([points of a cell](README.md#list-durable-objects)). The caller chooses the id, 1 to 100
+visible ASCII characters, and a new one for each restore. `seen` is the last bookmark of the
+history that it knows. If the cell was restored or opened anew and written since, the answer
+is 409 and nothing runs. So a request that comes late does not throw away what was written
+after it.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -X POST \
+  "http://10.0.0.12:8081/data/__D1Database:9f.../restore?id=r-17&bookmark=0000000000000002-0000000000000007&seen=0000000000000002-00000000000000c1"
+```
+
+The answer has one line of JSON for each second, and the last line says how it ended:
+
+```json
+{"id":"r-17","phase":"building","state":"running"}
+{"bookmark":"0000000000000002-0000000000000007","bytes":7340032,"done":true,"epoch":3,"id":"r-17","node":"node-1","now":"0000000000000003-00000000002000c1","previous_bookmark":"0000000000000002-00000000000000c1","state":"done"}
+```
+
+- `building`: the old state is put together from the bucket, and the application goes on.
+- `closing`: the requests that the cell has end, and new ones wait. If this takes longer
+  than `CELLD_OPERATION_DEADLINE_MS`, the restore fails and nothing is changed. That happens
+  to a request that calls another object which calls this one again: the two wait for each
+  other. Try again when there are fewer of them.
+- `writing`: the snapshot goes to the bucket. New requests still wait. One that waits longer
+  than `CELLD_OPERATION_DEADLINE_MS` fails, which happens with a database of some GB.
+
+The object starts anew. Its WebSockets are closed, also those that hibernate.
+
+What was written between the point and the restore is no longer in the cell. It stays in the
+history: a restore to `previous_bookmark` brings it back, for at least `CELLD_LTX_RETENTION_SECS`.
+
+| `state` | Meaning |
+|---|---|
+| `done` | The cell stands on the restored state |
+| `failed` | The cell is as it was |
+| `unknown` | Nobody can prove which of the two it is. If `error` says so, ask again: its node does not answer, and can still go on. Else look at the data |
+| `running` | It has no end yet |
+| `none` | None of the last 16 restores of the cell has this id |
+
+**Ask for the end** with `GET /data/<cell>/restore?id=<id>`. Any node answers, at once and in
+each phase, and the cell stays as it is. A `POST` with the id of one of the last 16
+restores gives its end again and restores nothing, and with another `bookmark` it is a 409. While one runs, or has no known end, another gets 409.
+
+If its node dies, a node takes the cell with the next scan for alarms. The first `GET` then
+finds out how the restore ended.
+
+A cell with facets is refused, because they have databases of their own
+([restore](README.md#list-durable-objects)). A node runs one restore at a time and needs
+room for the compressed database twice in its temporary directory, beside an eighth of that
+disk that stays free. It looks at that before it begins. The memory does not depend on the
+size of the database, if that directory is not in memory.
+
+In the bucket the last restore of a cell is `cells/<cell>/restore.json`. A restore reads the
+objects of the history up to the point once. It writes the snapshot, three times the
+ownership record, three times `restore.json`, and one entry for the scan. A `GET` reads
+`restore.json`, and lists the history only after a crash.
+
 ## Requests to the bucket
 
 A request costs one `GET` to see that the cell exists, and nothing if the node that is

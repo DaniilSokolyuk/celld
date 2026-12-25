@@ -211,7 +211,10 @@ async fn answer(
         let mut inner = s3.inner.lock().unwrap();
         let answered = match fault {
             Fault::Refuse => plain(StatusCode::SERVICE_UNAVAILABLE),
-            Fault::Say(body) => xml(body.to_owned()),
+            Fault::Say(body) => {
+                let (status, _, body) = xml(body.to_owned());
+                (status, vec![etag(0)], body)
+            }
             Fault::Lose => {
                 inner.carry_out(&request);
                 plain(StatusCode::SERVICE_UNAVAILABLE)

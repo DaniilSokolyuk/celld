@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
-use celld::data_api::{self as data, export, import, Snapshot};
+use celld::cell_restore::Point;
+use celld::data_api::{self as data, export, import, restore, Snapshot};
 use celld::js::RequestBody;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use subtle::ConstantTimeEq as _;
@@ -109,13 +110,17 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, "malformed cell");
     }
-    if !["", "export", "import"].contains(&action) {
+    if !["", "export", "import", "restore"].contains(&action) {
         return refuse(StatusCode::NOT_FOUND, State::NotRun, "no such action");
     }
     let loads = action == "import" && method == hyper::Method::POST;
-    if method != hyper::Method::GET && !loads {
+    let restores = action == "restore" && method == hyper::Method::POST;
+    if method != hyper::Method::GET && !loads && !restores {
         let error = "method not allowed";
         return refuse(StatusCode::METHOD_NOT_ALLOWED, State::NotRun, error);
+    }
+    if action == "restore" && !restores {
+        return or_not_run(restore_state(&app, cell, &uri, false).await);
     }
     // Before the route, which creates a cell.
     if loads && !cell.starts_with("__D1Database:") {
@@ -272,6 +277,10 @@ impl Drop for Caller {
 async fn dispatch(app: &AppHandle, cell: &str, uri: &hyper::Uri, upload: &Upload) -> HttpReply {
     let mut routes = RemoteRouteRetry::new(app.operation_deadline_ms, 0);
     loop {
+        // A request for the cell waits while it is closed.
+        if let Some(runs) = second_restore(cell, uri) {
+            return runs;
+        }
         let (node, addr, epoch, protocol) = match app.request(cell.to_owned()).await {
             Ok(Routed {
                 request,
@@ -334,6 +343,19 @@ async fn dispatch(app: &AppHandle, cell: &str, uri: &hyper::Uri, upload: &Upload
     }
 }
 
+/// The answer to a restore of a cell that one runs for already.
+fn second_restore(cell: &str, uri: &hyper::Uri) -> Option<HttpReply> {
+    let restores = uri.path().ends_with("/restore");
+    restores.then(|| restore_runs(cell, uri, true)).flatten()
+}
+
+fn or_not_run(reply: anyhow::Result<HttpReply>) -> HttpReply {
+    reply.unwrap_or_else(|error| {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        refuse(status, State::NotRun, format!("{error:#}"))
+    })
+}
+
 fn no_route(error: RequestError) -> HttpReply {
     let error = format!("no route to the cell: {error:?}");
     refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error)
@@ -364,6 +386,12 @@ pub(crate) async fn from_peer(
         Ok(upload) => upload,
         Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
     };
+    if uri.path().ends_with("/restore") && upload.0.is_none() {
+        return or_not_run(restore_state(app, cell, &uri, true).await);
+    }
+    if let Some(runs) = second_restore(cell, &uri) {
+        return runs;
+    }
     let routed = match capacity_handoff {
         true => app.capacity_request(cell.to_owned()).await,
         false => app.request(cell.to_owned()).await,
@@ -390,6 +418,11 @@ async fn carry_out(
 ) -> HttpReply {
     // The cell stays open until this is dropped, which is when the database was read.
     let activity = app.activity(request, cell.to_owned());
+    if uri.path().ends_with("/restore") {
+        // It evicts the cell.
+        drop(activity);
+        return or_not_run(run_restore(app, cell, uri).await);
+    }
     if uri.path().ends_with("/import") {
         return match (import_options(uri).map(|(id, _)| id), upload.0) {
             (Err(error), _) => refuse(StatusCode::BAD_REQUEST, State::NotRun, error),
@@ -640,26 +673,288 @@ async fn run_import(
         drop(activity);
         line
     });
-    let lines = futures_util::stream::unfold(Some((import, running)), move |state| {
-        let asked = asked.clone();
-        async move {
-            let (mut import, running) = state?;
-            let (line, state) = match tokio::time::timeout(PROGRESS_EVERY, &mut import).await {
-                Err(_) => (progress(&running), Some((import, running))),
-                Ok(Ok(line)) => (line, None),
-                Ok(Err(error)) => {
-                    let error = error.to_string();
-                    let line = serde_json::json!({"error": error, "state": "unknown", "id": asked});
-                    (line, None)
-                }
-            };
-            Some((Ok(Frame::data(Bytes::from(format!("{line}\n")))), state))
-        }
+    answer_lines(
+        import,
+        move || progress(&running),
+        move |error| serde_json::json!({"error": error, "state": "unknown", "id": asked}),
+    )
+}
+
+/// A line each second while `work` runs, and then the line with its end. `lost` is the
+/// last line if the work gave up without one.
+fn answer_lines(
+    work: tokio::task::JoinHandle<serde_json::Value>,
+    progress: impl Fn() -> serde_json::Value + Send + 'static,
+    lost: impl FnOnce(String) -> serde_json::Value + Send + 'static,
+) -> HttpReply {
+    let state = Some((work, progress, lost));
+    let lines = futures_util::stream::unfold(state, |state| async move {
+        let (mut work, progress, lost) = state?;
+        let (line, state) = match tokio::time::timeout(PROGRESS_EVERY, &mut work).await {
+            Err(_) => (progress(), Some((work, progress, lost))),
+            Ok(Ok(line)) => (line, None),
+            Ok(Err(error)) => (lost(error.to_string()), None),
+        };
+        Some((Ok(Frame::data(Bytes::from(format!("{line}\n")))), state))
     });
     let mut reply = Response::new(StreamBody::new(lines).boxed_unsync());
     let kind = hyper::header::HeaderValue::from_static("application/x-ndjson");
     reply.headers_mut().insert(CONTENT_TYPE, kind);
     reply
+}
+
+fn store() -> anyhow::Result<celld::bucket::Bucket> {
+    let api = API.get().context("the data paths are not open")?;
+    Ok(api.ownership.bucket_client())
+}
+
+/// `?id=<id>`, and for a new restore `&bookmark=<bookmark>` and `&seen=<bookmark>`.
+struct RestoreOptions {
+    id: String,
+    to: Option<Point>,
+    /// The last point of the cell that the caller knows.
+    seen: Option<Point>,
+}
+
+fn restore_options(uri: &hyper::Uri) -> Result<RestoreOptions, String> {
+    let (mut id, mut to, mut seen) = (None, None, None);
+    let point = |value: &str| value.parse::<Point>().map_err(|error| format!("{error:#}"));
+    for (name, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        let visible = value.bytes().all(|byte| byte.is_ascii_graphic());
+        match &*name {
+            "id" if visible && (1..=100).contains(&value.len()) => id = Some(value.into_owned()),
+            "bookmark" => to = Some(point(&value)?),
+            "seen" => seen = Some(point(&value)?),
+            _ => {
+                let error =
+                    "a restore takes id=, 1 to 100 visible ASCII characters, bookmark= and seen=";
+                return Err(error.to_owned());
+            }
+        }
+    }
+    let id = id.ok_or("a restore needs an id=")?;
+    Ok(RestoreOptions { id, to, seen })
+}
+
+/// The answer while a restore of the cell runs on this node.
+fn restore_runs(cell: &str, uri: &hyper::Uri, starts: bool) -> Option<HttpReply> {
+    let (phase, running) = restore::running(cell)?;
+    let asked = restore_options(uri).ok().map(|options| options.id);
+    if starts {
+        let error = format!("the restore {running} of this cell is running");
+        return Some(refuse(StatusCode::CONFLICT, State::NotRun, error));
+    }
+    let line = match asked.as_ref() == Some(&running) {
+        true => restore_line(&running, phase),
+        false => serde_json::json!({"id": asked, "state": "none"}),
+    };
+    Some(response(StatusCode::OK, line.to_string()))
+}
+
+fn restore_line(id: &str, phase: restore::Phase) -> serde_json::Value {
+    serde_json::json!({"id": id, "state": "running", "phase": phase.name()})
+}
+
+fn restore_end(record: &restore::Record) -> serde_json::Value {
+    let mut line = serde_json::to_value(record).expect("a record serializes");
+    for of_celld in ["earlier", "txid"] {
+        line.as_object_mut().map(|line| line.remove(of_celld));
+    }
+    line["done"] = (record.state == restore::State::Done).into();
+    line
+}
+
+/// `GET /data/<cell>/restore?id=`: how it goes, or how it ended. Any node answers, and the
+/// cell stays as it is. `here` is false when another node can be asked.
+async fn restore_state(
+    app: &AppHandle,
+    cell: &str,
+    uri: &hyper::Uri,
+    here: bool,
+) -> anyhow::Result<HttpReply> {
+    if let Some(running) = restore_runs(cell, uri, false) {
+        return Ok(running);
+    }
+    let id = match restore_options(uri) {
+        Ok(options) => options.id,
+        Err(error) => return Ok(refuse(StatusCode::BAD_REQUEST, State::NotRun, error)),
+    };
+    let ownership = &API.get().context("the data paths are not open")?.ownership;
+    let store = ownership.bucket_client();
+    let ok = |line: serde_json::Value| Ok(response(StatusCode::OK, line.to_string()));
+    let node = app.runtime.as_ref().map(|runtime| runtime.node());
+    let mut asked = here;
+    // Another node can say the end in between, and then that one counts.
+    for _ in 0..4 {
+        let known = restore::Record::read(&store, cell).await?;
+        let Some((record, etag)) = known else {
+            return ok(serde_json::json!({"id": id, "state": "none"}));
+        };
+        match record.end_of(&id) {
+            None => return ok(serde_json::json!({"id": id, "state": "none"})),
+            Some(end) if end.state != restore::State::Running => return ok(restore_end(end)),
+            Some(_) => {}
+        }
+        let is_here = node == Some(record.node.as_str());
+        if !asked && !is_here {
+            asked = true;
+            let lease = ownership.read_node_lease(&record.node).await?;
+            let now = celld::asyncrt::wall_ms().max(0) as u64;
+            if let Some(lease) = lease.filter(|lease| lease.expires_ms > now) {
+                let peer = peer_tunnel::Peer {
+                    http: &app.peer_http,
+                    auth: &app.peer_auth,
+                    addr: &lease.addr,
+                    node: &lease.node,
+                };
+                let nothing = RequestBody::Bytes(Bytes::new());
+                let reply = peer_tunnel::data(&peer, cell, uri, nothing, false).await;
+                return Ok(pass_on(reply.with_context(|| {
+                    format!("ask node {}, which runs the restore", lease.node)
+                })?));
+            }
+        }
+        // It can have begun or ended since the first look.
+        if let Some(running) = restore_runs(cell, uri, false) {
+            return Ok(running);
+        }
+        let Some(ended) = restore::after_a_crash(ownership, cell, record, is_here).await? else {
+            break;
+        };
+        if ended.write(&store, cell, Some(&etag)).await?.is_some() {
+            return ok(restore_end(&ended));
+        }
+    }
+    // Nothing is kept, so that a later question can find the proof.
+    ok(serde_json::json!({
+        "id": id,
+        "state": "unknown",
+        "done": false,
+        "error": "the node of this restore does not answer, and nobody has proven yet that it \
+                  has stopped; ask again",
+    }))
+}
+
+/// `POST /data/<cell>/restore?id=<id>&bookmark=<bookmark>&seen=<bookmark>`.
+async fn run_restore(app: &AppHandle, cell: &str, uri: &hyper::Uri) -> anyhow::Result<HttpReply> {
+    let refuse = |status, error: String| Ok(refuse(status, State::NotRun, error));
+    let (id, to, seen) = match restore_options(uri) {
+        Ok(RestoreOptions {
+            id,
+            to: Some(to),
+            seen: Some(seen),
+        }) => (id, to, seen),
+        Ok(_) => {
+            let error =
+                "a restore needs bookmark=, where it goes, and seen=, the last bookmark of \
+                         its history";
+            return refuse(StatusCode::BAD_REQUEST, error.into());
+        }
+        Err(error) => return refuse(StatusCode::BAD_REQUEST, error),
+    };
+    let class = cell.split(':').next().unwrap_or_default();
+    if celld::deploy::is_reserved_class(class) && class != celld::deploy::D1_CLASS {
+        let error = "only a D1 database or an object of the application can be restored";
+        return refuse(StatusCode::BAD_REQUEST, error.into());
+    }
+    let running = match restore::Running::begin(cell, &id) {
+        Ok(running) => running,
+        Err(error) => return refuse(StatusCode::CONFLICT, error.into()),
+    };
+    let store = store()?;
+    let known = restore::Record::read(&store, cell).await?;
+    if let Some((record, _)) = &known {
+        // The caller lost the answer and asks again, or its request comes late.
+        if let Some(end) = record.end_of(&id) {
+            if end.to != to.to_string() {
+                let error = format!("the restore {id} of this cell is one to {}", end.to);
+                return refuse(StatusCode::CONFLICT, error);
+            }
+            if end.state != restore::State::Running {
+                return Ok(response(StatusCode::OK, format!("{}\n", restore_end(end))));
+            }
+        }
+        if record.state == restore::State::Running {
+            let error = format!(
+                "the restore {} of this cell has no end yet; ask for it first",
+                record.id
+            );
+            return refuse(StatusCode::CONFLICT, error);
+        }
+    }
+    // The id can be one of a restore that nobody remembers, and its request a late one. It
+    // would throw away what was written since. Each restore begins an epoch.
+    let last = restore::last_point(&store, cell).await?;
+    if last.is_some_and(|last| last.epoch > seen.epoch) {
+        let error = "the cell has gone on since the bookmark in seen=; look at its history";
+        return refuse(StatusCode::CONFLICT, error.into());
+    }
+    let runtime = app.runtime.as_ref().context("no cell runtime")?;
+    let epoch = runtime.published_epoch(cell).context("the cell has gone")? + 1;
+    let last = known.as_ref().map(|(record, _)| record.clone());
+    let earlier = last.map_or_else(Vec::new, restore::Record::into_earlier);
+    let mut record = restore::Record {
+        id: id.clone(),
+        to: to.to_string(),
+        state: restore::State::Running,
+        node: runtime.node().to_owned(),
+        epoch,
+        txid: None,
+        before: None,
+        now: None,
+        error: None,
+        earlier,
+    };
+    let etag = known.as_ref().map(|(_, etag)| etag.as_str());
+    let Some(mut etag) = record.write(&store, cell, etag).await? else {
+        let error = "another restore of this cell began meanwhile";
+        return refuse(StatusCode::CONFLICT, error.into());
+    };
+    let (app, scope) = (app.clone(), cell.to_owned());
+    let work = tokio::spawn(async move {
+        let begun = async {
+            let built = restore::prepare(&store, &scope, to).await?;
+            // From here on the restore can change the cell. Whoever has said before that
+            // it failed has written this record, and then it ends here.
+            record.txid = Some(built.txid());
+            let now = record.write(&store, &scope, Some(&etag)).await?;
+            etag = now.context("another node took this restore for a dead one")?;
+            anyhow::Ok(built)
+        };
+        let end = match begun.await.map_err(restore::Error::NotRun) {
+            Ok(built) => restore::replace(&app, &store, &record.node, &running, epoch, built).await,
+            Err(error) => Err(error),
+        };
+        let record = record.end(&end);
+        let mut line = restore_end(&record);
+        if let Ok(restored) = &end {
+            line["bytes"] = restored.bytes.into();
+        }
+        match record.write(&store, &scope, Some(&etag)).await {
+            Ok(Some(_)) => {}
+            // A GET finds the end again from what is in the bucket.
+            other => tracing::warn!(cell = scope, ?other, "the end of a restore is not kept"),
+        }
+        drop(running);
+        // The alarm of a restored object is known once the cell is open.
+        if let Ok(Routed {
+            request,
+            route: Route::Local,
+        }) = app.request(scope.clone()).await
+        {
+            drop(app.activity(request, scope));
+        }
+        line
+    });
+    let (cell, asked) = (cell.to_owned(), id.clone());
+    Ok(answer_lines(
+        work,
+        move || match restore::running(&cell) {
+            Some((phase, _)) => restore_line(&id, phase),
+            None => serde_json::json!({"id": id, "state": "running", "phase": "opening"}),
+        },
+        move |error| serde_json::json!({"error": error, "state": "unknown", "id": asked}),
+    ))
 }
 
 /// The node takes the cell back, because it stops or changes the deployment.
