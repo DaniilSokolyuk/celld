@@ -108,8 +108,9 @@ An unsupported feature that does not cause an error is a defect.
 - The stop of a node cuts the calls that have not ended by then. The error of such a
   call to a Durable Object has `retryable` and `durableObjectReset` set to `true`, as
   for an object that Cloudflare resets. The call has run in part.
-- A call whose write is not proven durable in time fails with `durability unproven`, and
-  the message says that the call ran and that nobody knows whether its writes are kept.
+- A call whose write is not proven durable in time fails with
+  `route failed: durability unproven`, and the message says that the call ran and that
+  nobody knows whether its writes are kept.
   In D1 the same words follow `D1_ERROR`. The object begins again from what is proven,
   and the error has `durableObjectReset` set to `true` and no `retryable`: look before
   you write again. Cloudflare also tells you not to assume that a D1 write that timed out
@@ -160,6 +161,10 @@ The `tail` and `email` handlers are unavailable.
   long for each next part of its body. A body that goes on has no limit.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
+- celld closes an HTTP/2 connection whose host floods it with small frames, and every
+  `fetch()` on it fails. That takes about 10,000 unread DATA frames of 12 bytes on one
+  connection. Small frames that still arrive for an aborted `fetch()` count until larger
+  frames make up for them.
 - On Linux a `fetch()` fails with `Connection timed out` when the server takes no data
   of the request for 30 seconds (`CELLD_FETCH_WRITE_TIMEOUT_S`). Cloudflare documents
   the same time for the traffic that it proxies to an origin, and does not say whether
