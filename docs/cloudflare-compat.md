@@ -311,10 +311,11 @@ Differences from Cloudflare:
   sockets of its event stay open too, as in workerd.
 - A Worker or a Durable Object can return the response of a `fetch()` upgrade,
   and the client then talks to that server. celld carries the frames through the
-  isolate, so the limits of `send()` below hold for them, and an object that
-  does so stays in memory while the socket is open. An end without a code
-  reaches the other side as 1000, and a lost connection as 1011; workerd passes
-  on 1005 and 1006.
+  isolate, so an object that does so stays in memory while the socket is open. A side
+  that does not read holds back the other one: about 1 MiB waits for it, and the
+  message on its way. When the object is on another node than the client and its server
+  is lost, the client hears 1012 instead of 1006: its node cannot tell that from the loss
+  of the node of the object, which is 1012 too.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A
   message larger than 1 MiB uses the complete budget.
 - If the isolate stops polling, celld discards unread frames during cleanup. A
@@ -364,9 +365,6 @@ Differences from Cloudflare:
   See [TCP sockets](#tcp-sockets) for the limits.
 - `serializeAttachment()` has no limit of size. Cloudflare throws above 16,384
   bytes, and a Worker that is to run there too must stay below it.
-- A Durable Object can answer with a socket that it got from a loaded Worker or a
-  service binding only when its caller is on the same node. Otherwise the call
-  fails. A socket that the object itself makes has no such limit.
 - `acceptWebSocket()` throws above 90 percent of the V8 heap limit.
 - A response with a WebSocket to a request without `Upgrade: websocket` fails,
   as in workerd. A Durable Object's `stub.fetch()` call then rejects, and an

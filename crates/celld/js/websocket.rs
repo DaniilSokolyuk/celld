@@ -190,6 +190,7 @@ pub(super) fn ws_capture_flush_touched(tc: &mut v8::PinScope, runtime_state: &Ac
 /// cell A that runs inside another event's checkpoint is captured by and
 /// gated against A, not the checkpoint's owner.
 fn ws_emit(context: &Arc<IoContext>, id: u64, out: WsOut) {
+    ws_sent(id, &out);
     let mut capture = context.ws_capture.lock().unwrap();
     if !capture.is_empty() && ws_channel(id) == celld_logic::Channel::WsHibernatable {
         capture.last_mut().unwrap().frames.capture(id, out);
@@ -244,6 +245,20 @@ fn ws_emit(context: &Arc<IoContext>, id: u64, out: WsOut) {
         let held = await_egress_gate(gate).await;
         flushing.release(&registry, held);
     });
+}
+
+/// Both sockets carry the same conversation, each to its own peer.
+pub(super) fn op_ws_join(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = |at| {
+        args.get(at)
+            .to_integer(scope)
+            .map_or(0, |n| n.value() as u64)
+    };
+    ws_join(id(0), id(1));
 }
 
 pub(super) fn op_ws_send(

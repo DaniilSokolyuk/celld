@@ -446,28 +446,23 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 capacity_handoff: control.capacity_handoff,
             };
             let outcome = dispatch_forwarded_fetch(app.clone(), control.scope, fetch, body).await;
-            let (target, worker_headers) = match outcome {
+            let (websocket, worker_headers) = match outcome {
                 ForwardedFetchOutcome::Reply(reply) => return Ok(read.mark(reply)),
-                ForwardedFetchOutcome::WebSocket { target, headers } => (target, headers),
+                ForwardedFetchOutcome::WebSocket { websocket, headers } => (websocket, headers),
             };
             let Some((accept, upgrade)) = tunnel_upgrade else {
-                let refusal = super::websocket::refuse_websocket_without_upgrade(
-                    &app,
-                    HttpResponseWebSocket::Cell(target),
-                )
-                .await;
+                let refusal =
+                    super::websocket::refuse_websocket_without_upgrade(&app, websocket).await;
                 return Ok(peer_response(refusal));
             };
             // The cell accepted: hand the inner stream to the same socket
             // task a local client gets, and answer with the real 101. The
             // Worker's application headers ride along; the sidecars and
             // the hop framing die here.
+            let served = super::websocket::serve_upgrade(app, upgrade, websocket);
             tokio::spawn(async move {
-                match upgrade.await {
-                    Ok(socket) => super::websocket::websocket_task(app, target, socket).await,
-                    Err(error) => {
-                        eprintln!("celld tunneled upgrade failed: {error}");
-                    }
+                if let Err(error) = served.await {
+                    eprintln!("celld tunneled upgrade failed: {error:#}");
                 }
             });
             let (accept_parts, _) = accept.into_parts();
