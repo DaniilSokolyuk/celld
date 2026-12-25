@@ -368,7 +368,7 @@ pub(super) fn op_sql_ingest(
             "rowsWritten": rows_written,
             "statementCount": statement_count,
         }),
-        Err(error) => serde_json::json!({ "error": error }),
+        Err(error) => return throw_sql_error(scope, error),
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
 }
@@ -562,8 +562,12 @@ pub(super) fn op_sql_cursor_next(
 /// `SqlCursor` built in JS from the in-band `{"error": ...}` field that both
 /// ops used to answer with, and a Worker already matches on it.
 fn throw_sql_error(scope: &mut v8::PinScope, error: impl std::fmt::Display) {
-    let message = v8::String::new(scope, &format!("SQL error: {error}")).unwrap();
+    let (text, cut) = crate::engine_api::take_mark(&format!("SQL error: {error}"));
+    let message = v8::String::new(scope, &text).unwrap();
     let exception = v8::Exception::error(scope, message);
+    if cut {
+        super::mark_cut_by_stop(scope, exception);
+    }
     scope.throw_exception(exception);
 }
 

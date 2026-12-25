@@ -403,6 +403,9 @@ TUNING:
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
   CELLD_SQL_STATEMENT_TIMEOUT_MS  Time limit of one SQL statement of an application
                                   (default and maximum: the handler budget)
+  CELLD_SQL_LAST_STATEMENT_MS     How long a statement can run at least that begins
+                                  when the handlers of a stopping node have had
+                                  their time (default: 1000)
   CELLD_TOKIO_THREADS             Tokio runtime worker threads
   CELLD_DURABILITY                `fleet` acks when every follower holds the
                                   write on disk, or when the bucket upload
