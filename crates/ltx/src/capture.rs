@@ -225,43 +225,6 @@ impl Run {
     }
 }
 
-/// Whether the WAL has a frame with other salts than `known`, before the first one
-/// with the last of them. No frame is checked: those of an overwritten transaction
-/// count. Ported from `FrameSaltsUntil` (wal_reader.go:246-270) and its caller.
-pub(crate) fn foreign_salts(
-    file: &mut HostFile,
-    known: &[(u32, u32)],
-) -> io::Result<std::result::Result<bool, WalError>> {
-    let file_len = file.file_len()?;
-    if file_len < WAL_HEADER_SIZE as u64 {
-        return Ok(Err(WalError::Eof));
-    }
-    let head = file.read_exact_at(0, WAL_HEADER_SIZE)?;
-    let frame_size = match WalReader::new(&head) {
-        Ok(reader) => reader.page_size() as usize + WAL_FRAME_HEADER_SIZE,
-        Err(error) => return Ok(Err(error)),
-    };
-    let window = (WINDOW / frame_size).max(1) * frame_size;
-    let mut offset = WAL_HEADER_SIZE as u64;
-    while offset < file_len {
-        let bytes = file.read_exact_at(offset, window.min((file_len - offset) as usize))?;
-        offset += bytes.len() as u64;
-        for frame in bytes.chunks(frame_size) {
-            // The header of the last frame is enough.
-            let Some(salts) = frame.get(..WAL_FRAME_HEADER_SIZE).map(WalChain::salts_of) else {
-                break;
-            };
-            if !known.contains(&salts) {
-                return Ok(Ok(true));
-            }
-            if Some(&salts) == known.last() {
-                return Ok(Ok(false));
-            }
-        }
-    }
-    Ok(Ok(false))
-}
-
 /// Decode and verify an LTX file page by page, and hand each page to `page`. An error
 /// of the disk stays [`Error::Io`]: the decoder takes one inside a page for a damaged
 /// file, and that is a reason to give the file up.

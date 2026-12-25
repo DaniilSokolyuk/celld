@@ -31,7 +31,7 @@
 //!   re-acquire (`db.go:1875-1919`) and the two-phase WAL-restart handling
 //!   (`db.go:1808-1873`).
 //! - `checkpoint_if_needed`: the 3-tier policy + the three anti-feedback flags
-//!   (`synced_since_checkpoint`/`synced_to_wal_end`/`last_synced_wal_offset`,
+//!   (`synced_since_checkpoint`/`whole_wal`/`last_synced_wal_offset`,
 //!   issues #896/#927/#997).
 //! - Litestream #1292 / celld #150: seal passive checkpoints with a writer
 //!   barrier, retain database-growth pages, and snapshot truncate boundaries.
@@ -46,7 +46,7 @@
 //!   retention, and retry behavior are not implemented.
 //! - A `loom` model of the lock protocol.
 
-use crate::capture::{decode, foreign_salts, write_atomic, WalPages};
+use crate::capture::{decode, write_atomic, WalPages};
 use crate::error::{new_ltx_error, Error, Result};
 use crate::ltx::{self, lock_pgno, Crc64};
 use crate::wal::{WalError, WalIndex, WalReader, WAL_INDEX_REGION};
@@ -219,6 +219,21 @@ struct LastL0Header {
     final_page: Vec<u8>,
 }
 
+/// The end of a WAL of which every frame is captured and in the database file.
+///
+/// SQLite begins a WAL anew when all of it is in the database. Usually that is the work
+/// of our own checkpoint, which captures first. But a checkpoint without the write lock
+/// also moves commits that came after the capture, and one that found the lock taken
+/// goes on without it, whatever its mode. A WAL that begins anew after that has these
+/// commits in no transaction file, and nothing in it tells: the last captured frame can
+/// still be in its place. So the capture goes on in a new WAL only when it follows this
+/// one directly, and takes every page otherwise (litestream@db5db08).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WholeWal {
+    txid: TXID,
+    offset: i64,
+}
+
 /// Per-phase wall time of one `Db::sync` call, in microseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SyncTiming {
@@ -313,11 +328,10 @@ pub struct Db {
     /// We track a flag rather than holding a borrowing `rusqlite::Transaction`.
     read_lock_held: bool,
 
-    /// A checkpoint could not take the read lock again, and no capture since has every
-    /// commit of that time. Another connection can have moved the WAL into the
-    /// database then and begun it anew. So a WAL with another header than the last
-    /// capture saw leads to a copy of every page.
-    unproved_gap: bool,
+    /// The capture that had every commit when a checkpoint had moved the whole WAL into
+    /// the database. Only from there may the WAL begin anew and the next capture go on
+    /// from its header. See [`WholeWal`].
+    whole_wal: Option<WholeWal>,
 
     /// The last `sync` call's per-phase wall time. Telemetry only: the
     /// closed-book capture ledger reads it; nothing branches on it.
@@ -336,8 +350,6 @@ pub struct Db {
     // ── Anti-feedback-loop bookkeeping (issues #896/#927/#997) ──────────────
     /// True once data has synced since the last checkpoint (#896, db.go:80).
     synced_since_checkpoint: bool,
-    /// True if the last sync reached the exact WAL EOF (#927, db.go:88).
-    synced_to_wal_end: bool,
     /// Logical end of WAL content after the last sync = `WALOffset + WALSize`
     /// from the last LTX (#997, db.go:96). Used for checkpoint thresholds
     /// instead of file size (stale post-checkpoint frames inflate file size).
@@ -520,14 +532,13 @@ impl Db {
             rtx_conn,
             page_size: 0,
             read_lock_held: false,
-            unproved_gap: false,
+            whole_wal: None,
             last_sync_timing: SyncTiming::default(),
             min_checkpoint_page_n: Self::DEFAULT_MIN_CHECKPOINT_PAGE_N,
             truncate_page_n: Self::DEFAULT_TRUNCATE_PAGE_N,
             checkpoint_interval: Self::DEFAULT_CHECKPOINT_INTERVAL,
             busy_timeout: Self::DEFAULT_BUSY_TIMEOUT,
             synced_since_checkpoint: false,
-            synced_to_wal_end: false,
             last_synced_wal_offset: 0,
             last_db_pages: 0,
             checkpointed_wal_offset: 0,
@@ -891,11 +902,7 @@ impl Db {
         if txid == TXID(0) {
             return Ok(None);
         }
-        // `verify` consumes this for the sync that follows it, and none does here.
-        let synced_to_wal_end = self.synced_to_wal_end;
-        let info = self.verify();
-        self.synced_to_wal_end = synced_to_wal_end;
-        let info = info?;
+        let info = self.verify()?;
         if info.snapshotting {
             return Ok(None);
         }
@@ -1127,11 +1134,9 @@ impl Db {
         let schema_done = crate::host::telemetry_us();
         self.last_sync_timing.schema_check_us = schema_done.saturating_sub(phase);
 
-        // A checkpoint could not take it again.
-        if !self.read_lock_held {
-            self.unproved_gap = true;
-            self.acquire_read_lock()?;
-        }
+        // A checkpoint could not take it again. Whether the WAL began anew meanwhile, and
+        // what was in it, is for `verify` to find.
+        self.acquire_read_lock()?;
 
         // Ensure the WAL has at least one frame (db.go:1017-1020).
         self.ensure_wal_exists()?;
@@ -1245,43 +1250,38 @@ impl Db {
         info.salt2 = hdr.wal_salt2;
         info.prev_commit = hdr.commit;
 
-        // If the LTX WAL offset exceeds the real WAL size, the WAL was truncated.
-        let wal_size = self.wal_file_size()?;
-        if info.offset > wal_size {
-            // If we previously synced to the exact WAL end, this truncation is an
-            // expected checkpoint: reset to the header and continue incrementally
-            // rather than snapshotting (issue #927, db.go:1335-1355).
-            if self.synced_to_wal_end && !self.unproved_gap {
-                self.synced_to_wal_end = false;
-
-                let wal_hdr = self.wal_header_bytes()?;
-                info.offset = WAL_HEADER_SIZE as i64;
-                info.salt1 = be_u32(&wal_hdr[16..]);
-                info.salt2 = be_u32(&wal_hdr[20..]);
-                info.snapshotting = false;
-                info.reason = String::new();
-                return Ok(info);
-            }
-
-            info.reason = "wal truncated by another process".to_string();
-            return Ok(info);
-        }
-
-        // Compare WAL headers; restart from the beginning of the WAL if different.
+        // SQLite counts the first salt up when it begins a WAL anew, so a WAL that came
+        // and went in between shows.
         let wal_hdr = self.wal_header_bytes()?;
         let salt1 = be_u32(&wal_hdr[16..]);
         let salt2 = be_u32(&wal_hdr[20..]);
         let salt_match = salt1 == hdr.wal_salt1 && salt2 == hdr.wal_salt2;
+        let truncated = info.offset > self.wal_file_size()?;
+        if truncated || !salt_match {
+            let captured = WholeWal {
+                txid: pos.txid,
+                offset: info.offset,
+            };
+            info.snapshotting =
+                self.whole_wal != Some(captured) || salt1 != hdr.wal_salt1.wrapping_add(1);
+            if info.snapshotting {
+                info.reason = if truncated {
+                    "wal truncated by another process".to_string()
+                } else {
+                    "wal header salt reset, snapshotting".to_string()
+                };
+            }
+            info.offset = WAL_HEADER_SIZE as i64;
+            info.salt1 = salt1;
+            info.salt2 = salt2;
+            return Ok(info);
+        }
 
         // Edge case: LTX represents the start of the WAL (WALOffset=32, WALSize=0).
         // Handle this before computing prev_wal_offset to avoid underflow
         // (32 - 4120 = -4088). See issue #900 (db.go:1375-1383).
         if info.offset == WAL_HEADER_SIZE as i64 {
-            if salt_match {
-                info.snapshotting = false;
-                return Ok(info);
-            }
-            info.reason = "wal header salt reset, snapshotting".to_string();
+            info.snapshotting = false;
             return Ok(info);
         }
 
@@ -1289,11 +1289,7 @@ impl Db {
         // previous page (db.go:1386-1399).
         let prev_wal_offset = info.offset - frame_size;
         if prev_wal_offset == WAL_HEADER_SIZE as i64 {
-            if salt_match {
-                info.snapshotting = false;
-                return Ok(info);
-            }
-            info.reason = "wal header salt reset, snapshotting".to_string();
+            info.snapshotting = false;
             return Ok(info);
         } else if prev_wal_offset < WAL_HEADER_SIZE as i64 {
             return Err(Error::Other(
@@ -1323,27 +1319,6 @@ impl Db {
             info.reason =
                 "last page does not exist in last ltx file, wal overwritten by another process"
                     .to_string();
-            return Ok(info);
-        }
-
-        // Salt changed (possible FULL/RESTART checkpoint). With a last-page match
-        // we assume the WAL was not overwritten (db.go:1412-1431).
-        if !salt_match {
-            info.offset = WAL_HEADER_SIZE as i64;
-            info.salt1 = salt1;
-            info.salt2 = salt2;
-
-            if self.unproved_gap {
-                info.reason = "wal restarted while the read lock was away".to_string();
-                return Ok(info);
-            }
-            let detected =
-                self.detect_full_checkpoint(&[(salt1, salt2), (hdr.wal_salt1, hdr.wal_salt2)])?;
-            if detected {
-                info.reason = "full or restart checkpoint detected, snapshotting".to_string();
-            } else {
-                info.snapshotting = false;
-            }
             return Ok(info);
         }
 
@@ -1416,13 +1391,6 @@ impl Db {
             && data == hdr.final_page.as_slice())
     }
 
-    /// Detects whether a FULL or RESTART checkpoint occurred (we may have missed
-    /// frames). Ported from `DB.detectFullCheckpoint` (db.go:1477-1507).
-    fn detect_full_checkpoint(&mut self, known_salts: &[(u32, u32)]) -> Result<bool> {
-        let found = self.with_wal_file(|file| foreign_salts(file, known_salts))?;
-        found.map_err(Error::from)
-    }
-
     /// Copies pending bytes from the real WAL into a new L0 LTX file.
     ///
     /// Ported from `DB.sync` (db.go:1517-1723). Returns `true` if an LTX file was
@@ -1436,9 +1404,6 @@ impl Db {
     fn sync_inner(&mut self, mut info: SyncInfo) -> Result<bool> {
         for _ in 0..CAPTURE_ATTEMPTS {
             if let Some(written) = self.capture(&mut info)? {
-                // With the lock held, what comes now stays in the WAL until a capture
-                // has it.
-                self.unproved_gap &= !self.read_lock_held;
                 return Ok(written);
             }
             info.offset = WAL_HEADER_SIZE as i64;
@@ -1656,10 +1621,6 @@ impl Db {
         // (db.go:1704-1718, issues #997/#927).
         let final_offset = info.offset + sz;
         self.last_synced_wal_offset = final_offset;
-        self.synced_to_wal_end = match self.wal_file_size() {
-            Ok(wal_size) => final_offset == wal_size,
-            Err(_) => false,
-        };
 
         Ok(Some(true))
     }
@@ -1944,6 +1905,7 @@ impl Db {
             0
         };
 
+        self.whole_wal = None;
         // A passive checkpoint does not acquire SQLite's writer lock. Hold a
         // short write transaction on the dedicated read-lock connection, then
         // sync again to seal every commit before running the checkpoint on the
@@ -1963,6 +1925,18 @@ impl Db {
         // unpinned one does not retry at all.
         self.checkpointed_wal_offset =
             WAL_HEADER_SIZE as i64 + pragma.backfilled.max(0) * frame_size;
+        // `wal_frames` is what the WAL had when SQLite moved it, with commits that came
+        // after the last capture. TRUNCATE gives none.
+        let captured = (self.last_synced_wal_offset - WAL_HEADER_SIZE as i64) / frame_size;
+        if pragma.wal_frames > 0
+            && pragma.backfilled == pragma.wal_frames
+            && pragma.wal_frames <= captured
+        {
+            self.whole_wal = Some(WholeWal {
+                txid: self.pos()?.txid,
+                offset: self.last_synced_wal_offset,
+            });
+        }
         if let Some(hook) = post_barrier_hook {
             hook();
         }
