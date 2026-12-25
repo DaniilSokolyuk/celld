@@ -3409,7 +3409,15 @@ async fn answer_public(
     {
         return Ok(handle_ingress(request, app, connection).await);
     }
+    let data_only = || {
+        let runtime = app.runtime.as_ref();
+        runtime.is_some_and(|runtime| runtime.generation().is_data_only())
+    };
     let mut result = match path.as_str() {
+        "/.well-known/celld/health" if data_only() => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"ok\":false,\"reason\":\"data_only\"}",
+        ),
         "/.well-known/celld/health"
             if !app.is_draining() && app.fleet_ready() && app.healthy().await =>
         {
@@ -4624,6 +4632,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // watcher through. Without a deployment bucket the receiver is dropped
     // and a reload reports that there is no pointer to reload from.
     let (reload_tx, reload_rx) = celld::generation::reload_channel();
+    // The deployment that does not load, on a node that serves data only.
+    let mut broken = None;
     let (runtime, ownership, peer_key, wake_scan, deploy_bucket) =
         if settings.bucket.is_some() && settings.load_deployment {
             let client = node_bucket(&settings, managed_storage.as_ref(), false)?;
@@ -4651,6 +4661,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
             let peer_key = peer_auth::load_or_create(&client).await?;
             let graph = DeploymentGraph::load(&client, node.clone()).await?;
+            let bucket_ownership = Arc::new(
+                BucketOwnership::new(
+                    client.clone(),
+                    lease_client,
+                    node.clone(),
+                    probe_public_key.clone(),
+                )
+                .with_lease_ttl_ms(lease_ttl_ms_from_environment())
+                .with_fleet_sample_ms(fleet_sample_ms),
+            );
             let wake = Arc::new(celld::wake::WakeFlusher::new());
             celld::js::set_arm_gate(ArmGate {
                 bucket: client.clone(),
@@ -4674,14 +4694,20 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             )?);
             // The same two calls a reload makes: there is no boot-only way from
             // a deployment to a serving generation.
-            let generation = Generation::build(
-                FIRST_GENERATION,
-                graph,
-                GenerationOptions {
-                    node: node.clone(),
-                    region: settings.region.clone(),
-                },
-            )?;
+            let identity = graph.identity.clone();
+            let options = || GenerationOptions {
+                node: node.clone(),
+                region: settings.region.clone(),
+            };
+            let generation = match Generation::build(FIRST_GENERATION, graph, options()) {
+                Err(error) if data_api::stays_without_application(&bucket_ownership).await => {
+                    eprintln!("celld serves data only, the application does not load: {error:#}");
+                    broken = Some((identity, options()));
+                    let graph = DeploymentGraph::load(&client, node.clone()).await?;
+                    Generation::for_data_only(graph, options())?
+                }
+                built => built?,
+            };
             let runtime = RuntimeManager::start(
                 generation,
                 RuntimeOptions {
@@ -4694,18 +4720,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     bucket: Some(client.clone()),
                 },
             )?;
-            let deploy_bucket = Some(client.clone());
-            let bucket_ownership = Arc::new(
-                BucketOwnership::new(
-                    client.clone(),
-                    lease_client,
-                    node.clone(),
-                    probe_public_key.clone(),
-                )
-                .with_lease_ttl_ms(lease_ttl_ms_from_environment())
-                .with_fleet_sample_ms(fleet_sample_ms),
-            );
-            let wake_scan = Some((client, bucket_ownership.clone()));
+            // Without its application a node wakes no cell and adopts nothing.
+            let runs = broken.is_none();
+            let deploy_bucket = runs.then(|| client.clone());
+            let wake_scan = runs.then(|| (client, bucket_ownership.clone()));
             let ownership = Ownership::Bucket(bucket_ownership);
             (
                 Some(runtime),
@@ -5713,6 +5731,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         app.advertise
     ))?;
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
+    if let (Some((broken, options)), Some(ownership)) = (broken, &ready_ownership) {
+        data_api::leave_when_healed(ownership.clone(), broken, options, shutdown_tx.clone());
+    }
     #[cfg(all(test, celld_internal_tests))]
     if shutdown_accept_failure_test_active {
         let _ = shutdown_tx.send(ShutdownMode::Handoff);

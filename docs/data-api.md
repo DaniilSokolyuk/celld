@@ -49,6 +49,28 @@ A request that did not succeed has a JSON body with `error`, a text for people, 
 A cell that does not exist gets 404 and `no such cell`. The question creates nothing in
 the bucket.
 
+## When the application does not load
+
+A node whose deployment does not load exits when it starts. With `CELLD_DATA_TOKEN_FILE`
+it stays instead, if no healthy node of the fleet lives, and serves `/data/` only:
+
+- Cells open with an empty module in place of the code. No event of the application runs:
+  requests, alarms, crons, queues and Workflows are refused or stay asleep, and nothing of
+  them is lost.
+- `/.well-known/celld/health` answers 503 with `{"ok":false,"reason":"data_only"}`, and
+  every visitor gets 503. The error of the application is in the log of the node.
+- The peers read its lease as that of a node that stops, so they give it no cells and no
+  log to follow.
+- It tries the same deployment again after 10 seconds, and then after pauses that double
+  up to 5 minutes, because the reason can pass. It also looks for another deployment and
+  for a healthy node, every `CELLD_DEPLOY_POLL_S` and at least every 10 seconds. When the
+  application loads, or one of these is there, it hands its cells over and exits with 0.
+  The orchestrator starts it again, and that start is an ordinary one. `POST /reload` reads
+  the token file, but does not try the deployment.
+
+A deployment that cannot be read from the bucket is not such a case, and the node exits.
+On a node that already runs, a bad deployment changes nothing: the one before it goes on.
+
 ## Look at a cell
 
 `GET /data/<cell>` answers with the node that owns the cell, and with the size of its
@@ -120,7 +142,9 @@ that stops ends the export with its other requests.
 ## Requests to the bucket
 
 A request costs one `GET` to see that the cell exists, and nothing if the node that is
-asked has it open. A cell that no node has open costs its activation as well. The
+asked has it open. A cell that no node has open costs its activation as well. A node for
+data only makes one `GET` and one `LIST`, and a `GET` for each live node, every time it
+looks for its end. The
 answer waits until every write that it shows is durable, as an answer of the application
 does.
 

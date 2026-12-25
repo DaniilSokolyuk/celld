@@ -494,6 +494,15 @@ pub struct LiveLoad {
     /// Set for the rest of the process once a drain begins, so a peer never
     /// hands a cell to a node that is giving its own away.
     pub draining: AtomicBool,
+    /// The application does not load here. The peers read it as draining: such a node
+    /// takes no cells and follows no log.
+    pub data_only: AtomicBool,
+}
+
+impl LiveLoad {
+    fn leaves(&self) -> bool {
+        self.draining.load(Ordering::Relaxed) || self.data_only.load(Ordering::Relaxed)
+    }
 }
 
 impl LiveLoad {
@@ -575,6 +584,10 @@ impl BucketOwnership {
 
     pub(crate) fn bucket_ref(&self) -> &Bucket {
         &self.bucket
+    }
+
+    pub fn node(&self) -> &str {
+        &self.node
     }
 
     /// The counters this node publishes to its peers.
@@ -1168,7 +1181,7 @@ impl BucketOwnership {
                 shed_cells: self.live.shed_cells.load(Ordering::Relaxed),
                 restoring: self.live.restoring.load(Ordering::Relaxed),
                 rebalance_paused: Some(self.live.rebalance_paused.load(Ordering::Relaxed)),
-                draining: Some(self.live.draining.load(Ordering::Relaxed)),
+                draining: Some(self.live.leaves()),
                 container_instances: Default::default(),
             };
         }
@@ -1434,7 +1447,7 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
         shed_cells: live.shed_cells.load(Ordering::Relaxed),
         restoring: live.restoring.load(Ordering::Relaxed),
         rebalance_paused: Some(live.rebalance_paused.load(Ordering::Relaxed)),
-        draining: Some(live.draining.load(Ordering::Relaxed)),
+        draining: Some(live.leaves()),
         // Published each renewal, so a peer sees a start or stop within a
         // renewal and a sample refresh. Empty on a node with no engine.
         container_instances: crate::container::running_instances_by_class(),

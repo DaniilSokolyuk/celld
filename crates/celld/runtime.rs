@@ -1842,6 +1842,11 @@ impl RuntimeManager {
         cell: String,
         scheduled_ms: i64,
     ) -> anyhow::Result<(celld_logic::wake::AlarmSnapshot, bool, Option<u64>)> {
+        if self.generation().is_data_only() {
+            // The alarm stays in the database, and the core asks again at once.
+            crate::asyncrt::sleep(Duration::from_secs(10)).await;
+            return Err(anyhow!(NO_APPLICATION));
+        }
         let request_id = js::next_request_id();
         let cancel = self
             .alarm_requests
@@ -2180,6 +2185,7 @@ impl RuntimeManager {
 
     /// The isolate a published cell's events run in.
     fn cell_isolate(&self, cell: &str) -> anyhow::Result<crate::pool::Affiliation> {
+        anyhow::ensure!(!self.generation().is_data_only(), NO_APPLICATION);
         // The affiliation is taken UNDER the registry lock, while the
         // cell's Residency provably pins the slot, and it is held by the
         // driver for the event's entire async lifetime — including while
@@ -3188,6 +3194,9 @@ impl CellIsolateStartupTiming {
         total_us
     }
 }
+
+/// Why no event reaches a cell on a node for data only.
+const NO_APPLICATION: &str = "the application does not load; this node serves data only";
 
 /// Build one isolate for a Worker script's cells.
 ///
