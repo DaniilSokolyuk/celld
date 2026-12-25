@@ -630,7 +630,8 @@ itself.
 `POST /shutdown?handoff=preserve` prepares a same-node restart that keeps
 the ownership records. It cancels cold activations and uploads each
 stopped database first. If an upload fails, the next process uses normal
-recovery.
+recovery. The next process opens only the databases that the stop has
+certified in place, and removes any other that it finds open on the disk.
 
 With `fleet` durability this restart can lose acknowledged writes. The
 replacement opens its cells without a read of the ownership records. If a

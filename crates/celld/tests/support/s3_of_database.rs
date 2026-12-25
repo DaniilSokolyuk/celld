@@ -49,6 +49,8 @@ pub enum Fault {
     Lose,
     /// Do nothing, and answer 200 with this body.
     Say(&'static str),
+    /// Carry the request out, and answer once the rule says something else.
+    Hold,
 }
 
 type Rule = Box<dyn Fn(&Call) -> Fault + Send>;
@@ -188,6 +190,7 @@ async fn answer(
         let rule = s3.rule.lock().unwrap();
         rule.as_ref().map_or(Fault::None, |rule| rule(&call))
     };
+    let asked = call.clone();
     let request = Request {
         call,
         query,
@@ -203,7 +206,7 @@ async fn answer(
                 inner.carry_out(&request);
                 plain(StatusCode::SERVICE_UNAVAILABLE)
             }
-            Fault::None | Fault::Slow(_) => inner.carry_out(&request),
+            Fault::None | Fault::Slow(_) | Fault::Hold => inner.carry_out(&request),
         };
         let mut call = request.call;
         call.bytes = call.bytes.max(answered.2.len() as u64);
@@ -212,6 +215,13 @@ async fn answer(
     };
     if let Fault::Slow(time) = fault {
         tokio::time::sleep(time).await;
+    }
+    let held = |s3: &S3| {
+        let rule = s3.rule.lock().unwrap();
+        (rule.as_ref()).is_some_and(|rule| matches!(rule(&asked), Fault::Hold))
+    };
+    while held(&s3) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let mut response = Response::builder().status(status);
     for (name, value) in extra {
