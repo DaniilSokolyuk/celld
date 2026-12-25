@@ -275,6 +275,21 @@ Differences from Cloudflare:
   too many statements inside each other and was undone`. The error is celld's own. In a
   transaction of a Durable Object the object then starts again. The same holds in D1.
 
+### [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
+
+`celld cell history` and `celld cell restore` stand for `wrangler d1 time-travel info` and
+`restore`. A time and a bookmark are given as there, and the bookmarks of a database sort
+by their age as text. Differences from Cloudflare:
+
+- Both work for a Durable Object too. There Cloudflare has methods of `ctx.storage`
+  (`getCurrentBookmark`, `getBookmarkForTime`, `onNextSessionRestoreBookmark`), which celld
+  does not have.
+- Cloudflare goes back to any minute. celld goes back to the end of an object in the bucket,
+  because it keeps no other copy. `at` in the answer says how far that is from the time.
+- Cloudflare keeps 30 days, or 7 on the free plan. celld keeps everything, or as long as
+  `CELLD_LTX_RETENTION_SECS` says. A time before the first point is no error: `point` is
+  `null`, and `earliest` names the first one.
+
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
 - An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the

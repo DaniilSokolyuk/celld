@@ -748,11 +748,11 @@ With `CELLD_LTX_COMPACTION=0`, a cell on a fleet node waits for a handoff
 snapshot. One pass deletes at most 64 epochs of a cell.
 
 `celld cell history` prints a point that a cell can go back to: the last one,
-or with `--at` the last one that is not later than a time. It reads the bucket
+or with `--timestamp` the last one that is not later than a time. It reads the bucket
 alone, so no node has to run, and it writes nothing.
 
 ```sh
-celld cell history "$SCOPE" --at 2026-01-31T12:00:00Z --json --bucket "$CELLD_BUCKET"
+celld cell history "$SCOPE" --timestamp 2026-01-31T12:00:00Z --json --bucket "$CELLD_BUCKET"
 ```
 
 ```json
@@ -762,7 +762,7 @@ celld cell history "$SCOPE" --at 2026-01-31T12:00:00Z --json --bucket "$CELLD_BU
 - `bookmark` names the point. Of two bookmarks of a cell, the smaller text is the
   earlier point.
 - `at` is when its last transaction was made, by the clock of the node that made
-  it. If a clock was set back, `--at` can find a point that is wrong by about that
+  it. If a clock was set back, `--timestamp` can find a point that is wrong by about that
   much, and `at` shows it.
 - `point` is `null` if the history begins after the time. `earliest` is the first
   point that is left.
@@ -781,12 +781,12 @@ The command costs a few
 requests.
 
 `celld cell restore` puts the database of one cell back to such a point. In place
-of `--to` it takes `--epoch` and `--txid`, as they stand in the names of the
+of `--bookmark` it takes `--epoch` and `--txid`, as they stand in the names of the
 objects: `e2/0000/…-0000000000000007.ltx` ends with transaction 7 of epoch 2.
 
 ```sh
 curl -X POST "http://$NODE_INTERNAL/evict/$SCOPE?release"
-celld cell restore "$SCOPE" --to "$BOOKMARK" --bucket "$CELLD_BUCKET"
+celld cell restore "$SCOPE" --bookmark "$BOOKMARK" --bucket "$CELLD_BUCKET"
 ```
 
 The eviction must release the ownership record, so ask the node that has the

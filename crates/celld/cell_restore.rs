@@ -227,7 +227,7 @@ pub(crate) fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<O
             "-h" | "--help" => return Ok(None),
             "--json" => json = true,
             "--root-only" => root_only = true,
-            "--to" => to = Some(value("--to")?.parse::<Point>()?),
+            "--bookmark" => to = Some(value("--bookmark")?.parse::<Point>()?),
             "--epoch" => epoch = Some(number("--epoch", value("--epoch")?)?),
             "--txid" => txid = Some(number("--txid", value("--txid")?)?),
             other => {
@@ -257,7 +257,7 @@ pub(crate) fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<O
         _ => None,
     };
     let (Some(scope), Some(to)) = (scope, to) else {
-        bail!("celld cell restore takes a cell scope, and either --to or --epoch and --txid");
+        bail!("celld cell restore takes a cell scope, and either --bookmark or --epoch and --txid");
     };
     Ok(Some(Options {
         fleet,
@@ -273,7 +273,7 @@ pub(crate) fn help_text() -> String {
         r#"Put a cell's database back to one of its transactions.
 
 USAGE:
-  celld cell restore SCOPE --to BOOKMARK --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell restore SCOPE --bookmark BOOKMARK --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell restore SCOPE --epoch N --txid N --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
 
 No node may have the cell: evict it with its ownership record first
@@ -288,7 +288,7 @@ The facets of an object have databases of their own, with other transactions.
 The command does not restore them, so it refuses a cell that has any.
 
 OPTIONS:
-  --to BOOKMARK       The point, as `celld cell history` prints it
+  --bookmark BOOKMARK The point, as `celld cell history` prints it
   --epoch N           The epoch of the point
   --txid N            The transaction of the point
   --root-only         Restore a cell that has facets, and leave them as they are

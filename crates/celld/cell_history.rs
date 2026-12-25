@@ -365,14 +365,18 @@ struct Options {
     json: bool,
 }
 
-/// Milliseconds since 1970, or a time as RFC 3339 has it.
+/// A time as wrangler takes it for D1 Time Travel: with a date, or as a Unix time, where ten
+/// digits are seconds and other numbers milliseconds.
 fn parse_time(text: &str) -> anyhow::Result<i64> {
-    if let Ok(at_ms) = text.parse() {
-        return Ok(at_ms);
+    if let Ok(number) = text.parse::<i64>() {
+        let seconds = text.len() == 10;
+        return Ok(if seconds { number * 1000 } else { number });
     }
     let time = chrono::DateTime::parse_from_rfc3339(text);
     let time = time.with_context(|| {
-        format!("--at takes a time such as 2026-01-31T12:00:00Z, or milliseconds, not {text:?}")
+        format!(
+            "--timestamp takes a time such as 2026-01-31T12:00:00Z, or a Unix time, not {text:?}"
+        )
     })?;
     Ok(time.timestamp_millis())
 }
@@ -389,7 +393,7 @@ fn options(arguments: Vec<String>) -> anyhow::Result<Option<Options>> {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--json" => json = true,
-            "--at" => at_ms = Some(parse_time(&value("--at")?)?),
+            "--timestamp" => at_ms = Some(parse_time(&value("--timestamp")?)?),
             other if fleet.consume(other, &mut value)? => {}
             other if other.starts_with('-') || scope.is_some() => {
                 bail!("unknown cell history option: {other}")
@@ -417,14 +421,14 @@ pub(crate) async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             r#"Print a point that a cell can go back to, with `celld cell restore`.
 
 USAGE:
-  celld cell history SCOPE [--at TIME] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell history SCOPE [--timestamp TIME] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
 
-Without --at the point is the last one that the bucket has. The command reads the
+Without --timestamp the point is the last one that the bucket has. The command reads the
 bucket alone: no node has to run, and nothing is written.
 
 OPTIONS:
-  --at TIME           The last point that is not later: 2026-01-31T12:00:00Z,
-                      or milliseconds since 1970
+  --timestamp TIME    The last point that is not later: 2026-01-31T12:00:00Z,
+                      or a Unix time in seconds or milliseconds
   --json              Print one JSON object
 {FLEET_HELP}
   -h, --help          Show this help"#
@@ -443,6 +447,21 @@ OPTIONS:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_is_read_as_wrangler_does() {
+        for (text, at_ms) in [
+            ("2023-07-09T17:31:11Z", 1_688_923_871_000),
+            ("2023-07-09T19:31:11.250+02:00", 1_688_923_871_250),
+            ("1688923871", 1_688_923_871_000),
+            ("1688923871250", 1_688_923_871_250),
+        ] {
+            assert_eq!(parse_time(text).unwrap(), at_ms, "{text}");
+        }
+        for text in ["", "yesterday", "2023-07-09"] {
+            assert!(parse_time(text).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn only_the_own_objects_of_an_epoch_say_where_it_went_on() {
