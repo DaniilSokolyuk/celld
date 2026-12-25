@@ -4063,6 +4063,25 @@ impl LtxRepl {
         manager.rows_for(cell, epoch).await
     }
 
+    /// Wait until the bucket has all that a cell has committed. Its next upload brings it,
+    /// and this makes none.
+    pub(crate) async fn in_the_bucket(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        // What is committed is captured with this ticket.
+        self.await_durable(cell, epoch, 0).await?;
+        let handle = self.handle(cell, epoch);
+        let handle = handle.ok_or_else(|| anyhow!("ltx cell not resident: {cell}"))?;
+        let wanted = handle.req_seq.load(Ordering::SeqCst);
+        let deadline = asyncrt::mono_ms().saturating_add(self.durability_timeout_ms);
+        while handle.synced_seq.load(Ordering::SeqCst) < wanted {
+            anyhow::ensure!(
+                asyncrt::mono_ms() < deadline,
+                "the bucket does not have the last transactions of {cell} yet"
+            );
+            asyncrt::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
     /// Pack what a cell has committed, before a proof is asked for. The log packs all cells
     /// that wait for a proof in one round, so a large transaction in it makes the writes of
     /// the other cells wait. Packed already, it takes the round no time.

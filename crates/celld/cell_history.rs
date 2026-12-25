@@ -464,6 +464,20 @@ pub async fn history(store: &Bucket, scope: &str, at_ms: Option<i64>) -> anyhow:
     history.answer(at_ms).await
 }
 
+/// [`history`] at the node that has the cell open at `epoch`, with all that is committed.
+pub async fn of_open_cell(
+    replication: &crate::ltx_replication::Replication,
+    store: &Bucket,
+    scope: &str,
+    epoch: u64,
+    at_ms: Option<i64>,
+) -> anyhow::Result<Answer> {
+    let ltx = replication.ltx();
+    ltx.in_the_bucket(scope, epoch).await?;
+    let history = History::read_open(store, scope, &ltx, epoch).await?;
+    history.answer(at_ms).await
+}
+
 impl History<'_> {
     pub(crate) async fn answer(&self, at_ms: Option<i64>) -> anyhow::Result<Answer> {
         let (history, store, scope) = (self, self.store, self.scope);
@@ -491,16 +505,14 @@ struct Options {
 
 /// A time as wrangler takes it for D1 Time Travel: with a date, or as a Unix time, where ten
 /// digits are seconds and other numbers milliseconds.
-fn parse_time(text: &str) -> anyhow::Result<i64> {
+pub fn parse_time(text: &str) -> anyhow::Result<i64> {
     if let Ok(number) = text.parse::<i64>() {
         let seconds = text.len() == 10;
         return Ok(if seconds { number * 1000 } else { number });
     }
     let time = chrono::DateTime::parse_from_rfc3339(text);
     let time = time.with_context(|| {
-        format!(
-            "--timestamp takes a time such as 2026-01-31T12:00:00Z, or a Unix time, not {text:?}"
-        )
+        format!("a time is given such as 2026-01-31T12:00:00Z, or a Unix time, not {text:?}")
     })?;
     Ok(time.timestamp_millis())
 }

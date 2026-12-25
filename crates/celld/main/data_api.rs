@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
+use celld::cell_history;
 use celld::cell_restore::Point;
+use celld::cli_output::Record as _;
 use celld::data_api::{self as data, export, import, restore, Snapshot};
 use celld::js::RequestBody;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -110,7 +112,7 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, "malformed cell");
     }
-    if !["", "export", "import", "restore"].contains(&action) {
+    if !["", "export", "import", "restore", "history"].contains(&action) {
         return refuse(StatusCode::NOT_FOUND, State::NotRun, "no such action");
     }
     let loads = action == "import" && method == hyper::Method::POST;
@@ -118,6 +120,9 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     if method != hyper::Method::GET && !loads && !restores {
         let error = "method not allowed";
         return refuse(StatusCode::METHOD_NOT_ALLOWED, State::NotRun, error);
+    }
+    if action == "history" {
+        return or_not_run(history(&app, cell, &uri, false).await);
     }
     if action == "restore" && !restores {
         return or_not_run(restore_state(&app, cell, &uri, false).await);
@@ -386,6 +391,9 @@ pub(crate) async fn from_peer(
         Ok(upload) => upload,
         Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
     };
+    if uri.path().ends_with("/history") {
+        return or_not_run(history(app, cell, &uri, true).await);
+    }
     if uri.path().ends_with("/restore") && upload.0.is_none() {
         return or_not_run(restore_state(app, cell, &uri, true).await);
     }
@@ -764,6 +772,80 @@ fn restore_end(record: &restore::Record) -> serde_json::Value {
     line
 }
 
+/// The answer of another node, if it is another one and lives.
+async fn ask_node(
+    app: &AppHandle,
+    node: &str,
+    cell: &str,
+    uri: &hyper::Uri,
+) -> anyhow::Result<Option<HttpReply>> {
+    if app.runtime.as_ref().map(|runtime| runtime.node()) == Some(node) {
+        return Ok(None);
+    }
+    let ownership = &API.get().context("the data paths are not open")?.ownership;
+    let lease = ownership.read_node_lease(node).await?;
+    let now = celld::asyncrt::wall_ms().max(0) as u64;
+    let Some(lease) = lease.filter(|lease| lease.expires_ms > now) else {
+        return Ok(None);
+    };
+    let peer = peer_tunnel::Peer {
+        http: &app.peer_http,
+        auth: &app.peer_auth,
+        addr: &lease.addr,
+        node: &lease.node,
+    };
+    let nothing = RequestBody::Bytes(Bytes::new());
+    let reply = peer_tunnel::data(&peer, cell, uri, nothing, false).await;
+    let reply = reply.with_context(|| format!("ask node {}", lease.node))?;
+    Ok(Some(pass_on(reply)))
+}
+
+/// `GET /data/<cell>/history?timestamp=`: the last point, or the last one that is not later than
+/// a time. The node that has the cell open answers, and the cell is not opened for it.
+async fn history(
+    app: &AppHandle,
+    cell: &str,
+    uri: &hyper::Uri,
+    here: bool,
+) -> anyhow::Result<HttpReply> {
+    let query = uri.query().unwrap_or_default().as_bytes();
+    let given: Vec<_> = url::form_urlencoded::parse(query).collect();
+    let at_ms = match &given[..] {
+        [] => Ok(None),
+        [(name, time)] if name == "timestamp" => cell_history::parse_time(time).map(Some),
+        _ => Err(anyhow::anyhow!("a history takes timestamp=")),
+    };
+    let at_ms = match at_ms {
+        Ok(at_ms) => at_ms,
+        Err(error) => {
+            let error = format!("{error:#}");
+            return Ok(refuse(StatusCode::BAD_REQUEST, State::NotRun, error));
+        }
+    };
+    let ownership = &API.get().context("the data paths are not open")?.ownership;
+    let store = ownership.bucket_client();
+    let open = app.runtime.as_ref().and_then(|runtime| {
+        Some((
+            runtime.replication()?.clone(),
+            runtime.published_epoch(cell)?,
+        ))
+    });
+    if let Some((replication, epoch)) = open {
+        let answer = cell_history::of_open_cell(&replication, &store, cell, epoch, at_ms).await?;
+        return Ok(response(StatusCode::OK, answer.json().to_string()));
+    }
+    let Some(owner) = ownership.read_owner(cell).await? else {
+        return Ok(refuse(StatusCode::NOT_FOUND, State::NotRun, "no such cell"));
+    };
+    if let Some(node) = owner.node.filter(|_| !here) {
+        if let Some(reply) = ask_node(app, &node, cell, uri).await? {
+            return Ok(reply);
+        }
+    }
+    let answer = cell_history::history(&store, cell, at_ms).await?;
+    Ok(response(StatusCode::OK, answer.json().to_string()))
+}
+
 /// `GET /data/<cell>/restore?id=`: how it goes, or how it ended. Any node answers, and the
 /// cell stays as it is. `here` is false when another node can be asked.
 async fn restore_state(
@@ -798,20 +880,8 @@ async fn restore_state(
         let is_here = node == Some(record.node.as_str());
         if !asked && !is_here {
             asked = true;
-            let lease = ownership.read_node_lease(&record.node).await?;
-            let now = celld::asyncrt::wall_ms().max(0) as u64;
-            if let Some(lease) = lease.filter(|lease| lease.expires_ms > now) {
-                let peer = peer_tunnel::Peer {
-                    http: &app.peer_http,
-                    auth: &app.peer_auth,
-                    addr: &lease.addr,
-                    node: &lease.node,
-                };
-                let nothing = RequestBody::Bytes(Bytes::new());
-                let reply = peer_tunnel::data(&peer, cell, uri, nothing, false).await;
-                return Ok(pass_on(reply.with_context(|| {
-                    format!("ask node {}, which runs the restore", lease.node)
-                })?));
+            if let Some(reply) = ask_node(app, &record.node, cell, uri).await? {
+                return Ok(reply);
             }
         }
         // It can have begun or ended since the first look.

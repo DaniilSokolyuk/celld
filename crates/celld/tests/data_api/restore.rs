@@ -493,6 +493,21 @@ async fn each_write_of_a_pair_is_a_point() {
         tokio::time::sleep(Duration::from_millis(2500)).await;
         points.push(fleet.point(&scope).await);
     }
+    // The nodes know the last write at once, and an earlier time has an earlier point.
+    fleet.exec_ok(&node, "INSERT INTO kept VALUES (4)").await;
+    let path = format!("/data/{scope}/history");
+    for asked in [&node, &other] {
+        let (status, now) = fleet.get(asked, &path, Some("first")).await;
+        assert_eq!(status, 200, "{now}");
+        assert!(
+            now["point"]["bookmark"].as_str().unwrap() > points[2].as_str(),
+            "{now}"
+        );
+        let at = now["point"]["at_ms"].as_i64().unwrap() - 1;
+        let earlier = format!("{path}?timestamp={at}");
+        let (_, then) = fleet.get(asked, &earlier, Some("first")).await;
+        assert_eq!(then["point"]["bookmark"], points[2].as_str(), "{then}");
+    }
     assert!(points.windows(2).all(|two| two[0] < two[1]), "{points:?}");
     let (_, done) = fleet.restore(&node, &scope, "one", &points[1]).await;
     assert_eq!(done["done"], true, "{done}");
