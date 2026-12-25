@@ -264,6 +264,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_RELEASES",
         "CELLD_SQL_LAST_STATEMENT_MS",
         "CELLD_SQL_STATEMENT_TIMEOUT_MS",
+        "CELLD_TEE_BUFFER_MB",
         "CELLD_TOKIO_THREADS",
         "CELLD_TTL_MS",
         "CELLD_WAKER_TICK_MS",

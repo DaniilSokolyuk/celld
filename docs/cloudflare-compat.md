@@ -73,12 +73,6 @@ An unsupported feature that does not cause an error is a defect.
   plain `http:` URL on another host reaches the proxy without credentials, so a
   proxy that requires them refuses it.
 - The `statusText` of a `Response` does not reach an HTTP client. Workers sends it.
-- `clone()` of a `Response` whose body is a stream throws `Cannot clone a streaming
-  response before consumption`. The answer of a `fetch()` is one. Use the two streams
-  of `response.body.tee()`: `new Response(stream, response)` keeps the status and the
-  headers. `clone()` of a `Request` works.
-- A `Request` and a `Response` have no `bytes()`. Use
-  `new Uint8Array(await response.arrayBuffer())`.
 - `request.signal` does not fire when the client leaves during a streamed answer.
   The stream gets its `cancel()`; Workers does both.
 - `fetch()` with `redirect: "follow"` repeats a small body that came in with a
@@ -169,6 +163,12 @@ The `tail` and `email` handlers are unavailable.
   `This ReadableStream did not return bytes.` Workers sends a string on as UTF-8, and
   refuses it only in a body that is read whole, for example by `text()`. Use a
   `TextEncoderStream`.
+- After `clone()` or `tee()` of a body from the network, what one half has not read waits
+  in memory for it, up to `CELLD_TEE_BUFFER_MB`. In workerd both halves fail above its
+  limit. Here the faster half waits for the slower one, and only a half that nobody has
+  begun to read, or that takes nothing for 60 seconds, fails with the error of workerd.
+  Both halves end with the event that divided the body. The chunks of a stream that
+  JavaScript made wait in the isolate, without this limit, as in workerd.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.

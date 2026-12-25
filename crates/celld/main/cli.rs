@@ -401,6 +401,9 @@ TUNING:
   CELLD_MAX_OUTBOUND_WEBSOCKETS   Open outbound WebSockets per object (default: 32)
   CELLD_REQUEST_BODY_BUDGET_MB    What the bodies of all requests in work may hold
                                   (default: 1/64 of the memory; 0 for no limit)
+  CELLD_TEE_BUFFER_MB             What may wait for the slower half of a body after
+                                  clone() or tee() (default: 1/16 of the memory,
+                                  at most 128)
   CELLD_MAX_REQUEST_BODY_BYTES    Ingress request body limit (default: 1 GiB)
   CELLD_UPLOAD_GRACE_MS           Read an upload that nobody reads for so long after
                                   the answer (default: 1000; 0 closes at once)
