@@ -71,10 +71,14 @@ impl Instances {
             .unwrap_or(0)
     }
 
+    /// Whether code of the event context `id` runs for an instance that has not ended.
+    fn runs(&self, id: u64) -> bool {
+        serial_of(id).is_none_or(|serial| self.running.contains(&serial))
+    }
+
     /// Whether code of the event context `id` can still act. Code without an object can.
     pub(super) fn acts(&self, id: u64) -> bool {
-        serial_of(id).is_none_or(|serial| self.running.contains(&serial))
-            || self.answering.contains(&id)
+        self.runs(id) || self.answering.contains(&id)
     }
 
     pub(super) fn answered(&mut self, id: u64) {
@@ -154,6 +158,10 @@ pub(super) const fn acts_on_the_object(op: &str) -> bool {
 
 /// Refuse the op of an instance that has ended. What only cleans up does nothing instead:
 /// the end has rolled back and closed all that it could mean.
+///
+/// The event that ended its instance itself still answers, and its code goes on after a
+/// `ctx.abort()`. It writes nothing more, and a transaction that it has open cannot commit,
+/// but it can roll that back.
 pub(super) fn refuses(
     scope: &mut v8::PinScope,
     op: &str,
@@ -166,17 +174,26 @@ pub(super) fn refuses(
         return false;
     }
     let state = actor_runtime_state(scope);
-    if state.instances.lock().unwrap().acts(id) {
+    let (runs, answers) = {
+        let instances = state.instances.lock().unwrap();
+        (instances.runs(id), instances.acts(id))
+    };
+    if runs {
         return false;
     }
-    let cleans_up = match op {
-        "__storage_cancel_pending_puts" | "__sql_cursor_close" | "__ws_take_released" => true,
-        "__storage_transaction_control" => args
+    let rolls_back = op == "__storage_transaction_control"
+        && args
             .get(1)
             .to_rust_string_lossy(scope)
-            .starts_with("rollback"),
-        _ => false,
-    };
+            .starts_with("rollback");
+    if rolls_back && answers {
+        return false;
+    }
+    let cleans_up = rolls_back
+        || matches!(
+            op,
+            "__storage_cancel_pending_puts" | "__sql_cursor_close" | "__ws_take_released"
+        );
     if !cleans_up {
         let message = v8::String::new(scope, ENDED).unwrap();
         let error = v8::Exception::error(scope, message);
