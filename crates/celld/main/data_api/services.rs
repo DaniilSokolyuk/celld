@@ -167,17 +167,6 @@ pub(super) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     held_by_body(reply, admission)
 }
 
-/// Keep something until the body has gone out, or its reader has gone away.
-fn held_by_body(reply: HttpReply, held: impl Send + 'static) -> HttpReply {
-    reply.map(|body| {
-        body.map_frame(move |frame| {
-            let _ = &held;
-            frame
-        })
-        .boxed_unsync()
-    })
-}
-
 fn decoded(part: &str) -> Answer<String> {
     let decoded = percent_encoding::percent_decode_str(part).decode_utf8();
     decoded

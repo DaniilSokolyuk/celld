@@ -155,6 +155,41 @@ fn refuse(status: StatusCode, state: State, error: impl std::fmt::Display) -> Ht
     response(status, body.to_string())
 }
 
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// A call that works on the data of a cell, for [`idle`]. The node that is asked counts it
+/// until its answer has gone out, and the owner until the work has ended. A look at what is
+/// there is none.
+struct Call;
+
+impl Call {
+    fn begin() -> Self {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+
+    fn all() -> usize {
+        CALLS.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        CALLS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Keep something until the body has gone out, or its reader has gone away.
+fn held_by_body(reply: HttpReply, held: impl Send + 'static) -> HttpReply {
+    reply.map(|body| {
+        body.map_frame(move |frame| {
+            let _ = &held;
+            frame
+        })
+        .boxed_unsync()
+    })
+}
+
 /// The paths of a request that has the token.
 fn opened(headers: &hyper::HeaderMap) -> Result<&'static Api, Box<HttpReply>> {
     let Some(api) = API.get() else {
@@ -205,13 +240,14 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
         let error = "only a D1 database takes an import";
         return refuse(StatusCode::BAD_REQUEST, State::NotRun, error);
     }
+    let call = (loads || action == "export").then(Call::begin);
     // A new database can begin with an import, so there its caller can ask for the cell.
     let creates = loads && matches!(import_options(&uri), Ok((_, true)));
     let exists = match creates {
         true => Ok(true),
         false => exists(api, &app, cell).await,
     };
-    match exists {
+    let reply = match exists {
         Ok(true) => match Upload::of(&method, body) {
             Ok(upload) => dispatch(&app, cell, &uri, &upload).await,
             Err(error) => refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error),
@@ -222,6 +258,10 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
             State::NotRun,
             format!("cannot read the owner of the cell: {error:#}"),
         ),
+    };
+    match call {
+        Some(call) => held_by_body(reply, call),
+        None => reply,
     }
 }
 
@@ -478,11 +518,14 @@ async fn carry_out(
         return match (import_options(uri).map(|(id, _)| id), upload.0) {
             (Err(error), _) => refuse(StatusCode::BAD_REQUEST, State::NotRun, error),
             (Ok(id), None) => import_state(app, cell, &id).await,
-            (Ok(id), Some(stream)) => run_import(app, activity, cell, id, stream).await,
+            (Ok(id), Some(stream)) => {
+                run_import(app, (activity, Call::begin()), cell, id, stream).await
+            }
         };
     }
     let failed = |status, error: String| refuse(status, State::Failed, error);
     let is_export = uri.path().ends_with("/export");
+    let call = is_export.then(Call::begin);
     if let Some(closed) = import::closed_to_application(cell).filter(|_| is_export) {
         return refuse(StatusCode::CONFLICT, State::NotRun, closed);
     }
@@ -519,7 +562,11 @@ async fn carry_out(
     };
     match snapshot.export(options, (activity, place)).await {
         Ok(text) => {
-            let text = text.map(|chunk| Ok(Frame::data(chunk)));
+            // What was read is still on its way out when the cell is free.
+            let text = text.map(move |chunk| {
+                let _ = &call;
+                Ok(Frame::data(chunk))
+            });
             let mut reply = Response::new(StreamBody::new(text).boxed_unsync());
             let sql = hyper::header::HeaderValue::from_static("application/sql");
             reply.headers_mut().insert(CONTENT_TYPE, sql);
@@ -629,7 +676,7 @@ const PIECES: usize = 4;
 /// and ask for the end later.
 async fn run_import(
     app: &AppHandle,
-    activity: celld::actor::ActivityGuard,
+    (activity, call): (celld::actor::ActivityGuard, Call),
     cell: &str,
     id: String,
     stream: u64,
@@ -721,7 +768,7 @@ async fn run_import(
                 serde_json::json!({"error": format!("{error:#}"), "state": "unknown", "id": id})
             }
         };
-        drop(activity);
+        drop((activity, call));
         line
     });
     let lines = futures_util::stream::unfold(Some((import, running)), move |state| {

@@ -29,7 +29,7 @@ impl Fleet {
     }
 
     /// Begin an import whose file comes piece by piece.
-    async fn slowly(
+    pub(super) async fn slowly(
         &self,
         node: &Node,
         cell: &str,
@@ -80,7 +80,7 @@ impl Fleet {
     }
 
     /// The database of the application, with one row.
-    async fn database(&self, node: &Node) -> String {
+    pub(super) async fn database(&self, node: &Node) -> String {
         let made = "CREATE TABLE kept (x INTEGER); INSERT INTO kept VALUES (1)";
         let (status, text) = self.exec(node, made).await;
         assert_eq!(status, 200, "{text}");
