@@ -78,7 +78,7 @@ through JavaScript of celld in the objects of the runs, not through code of the 
 ```json
 {"runs":[{"id":"a","status":"waiting","created_ms":1798200000000,"modified_ms":1798200000420}],"cursor":"1798200000000.a","complete_since_ms":1798100000000}
 {"id":"a","status":"complete","created_ms":1798200000000,"ended_ms":1798200009000,"output":{"n":1}}
-{"steps":[{"ordinal":1,"name":"load","count":1,"type":"do","status":"completed","attempts":2,"started_ms":1798200000100,"ended_ms":1798200000900,"output":{"n":1}}],"cursor":null}
+{"steps":[{"ordinal":1,"name":"load","count":1,"type":"do","status":"completed","attempts":2,"started_ms":1798200000100,"ended_ms":1798200000900,"output":{"n":1}}],"cursor":null,"complete":true}
 {"runs":[{"id":"a","created":true},{"id":"b","created":false,"code":"exists"}]}
 {"id":"a","status":"paused","created_ms":1798200000000}
 {"deleted":["a"],"errors":[{"id":"b","code":"no_such_run","error":"there is no such run","state":"not_run"}]}
@@ -86,7 +86,8 @@ through JavaScript of celld in the objects of the runs, not through code of the 
 
 A page of the list takes `limit` (100, at most 1000), `cursor` from the page before,
 `status`, and `from` and `to`, the time of creation in milliseconds. A page of steps takes
-`limit` and `cursor`, and ends early with 4 MiB of results. `status` of a step is
+`limit` and `cursor`, and ends early with 4 MiB of results. `complete` is false for a run
+that an older celld began, whose first steps have no order and are left out. `status` of a step is
 `running`, `retrying`, `completed`, `failed`, `sleeping` or `waiting`; `next_ms` is when a
 retry, a sleep or a wait ends. A result comes as JSON: a `Map`, a `Date` and bytes lose
 their type. The error of the last attempt stays on a step that tries again.
@@ -99,6 +100,7 @@ An error has a `code` besides `error` and `state`:
 | `wrong_state` | 409 | the run has a status that does not permit this. It is in `status` |
 | `exists` | 200, in the run | the id is taken |
 | `invalid` | 400, 413 | |
+| `stopping` | 503 | the node stops. `state` says whether the request can have run |
 | `no_answer` | 502 | `state` says whether it can have run |
 
 The list:
@@ -110,7 +112,9 @@ The list:
 - `complete_since_ms` is when the list began. A run of an older celld that waits comes into
   the list when it wakes, and one that had ended never does.
 - A run does not wait for the list for longer than a second, and does not fail because of
-  it. If the list does not answer, the run goes on and writes its row about a minute later.
+  it. If the list does not answer, the run goes on, and its row comes one to two minutes
+  later, without another run of its code.
+- Rows of runs whose retention has ended are hidden, and leave with later writes.
 - After a sleep a run is `waiting` in the list until it has run for half a second, so that a
   short wake costs no write. `GET …/runs/<id>` has the exact status.
 

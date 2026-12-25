@@ -75,9 +75,10 @@ impl Refusal {
 
     /// A call that got no answer. One that only reads has changed nothing.
     fn unanswered(error: &anyhow::Error, reads: bool) -> Self {
-        let not_sent = error.chain().any(|cause| {
-            cause.is::<RoutedRequestError>() || cause.is::<peer_tunnel::NothingSent>()
-        });
+        let not_sent = cell_overload_error(error)
+            || error.chain().any(|cause| cause.is::<RoutedRequestError>())
+            || error.is::<peer_tunnel::NothingSent>()
+            || classify_remote_attempt(error) != celld_logic::routing::Attempt::Ambiguous;
         Self {
             status: StatusCode::BAD_GATEWAY,
             state: match reads || not_sent {
@@ -109,7 +110,29 @@ pub(super) async fn handle(
     app: AppHandle,
     path: String,
 ) -> HttpReply {
-    match answer(api, request, &app, &path).await {
+    // A stop waits for what has begun, as for a request of the application.
+    let Some(_admission) = app.admit_public() else {
+        let refusal = Refusal {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "stopping",
+            ..Refusal::invalid("this node stops")
+        };
+        return response(refusal.status, refusal.body().to_string());
+    };
+    let reads = request.method() == hyper::Method::GET;
+    let mut cut = app.public_cut.clone();
+    let answered = celld::asyncrt::select_biased! {
+        "an answer that is there goes out";
+        answered = answer(api, request, &app, &path) => answered,
+        // The stop has no more time, and a connection that only breaks says less.
+        Ok(_) = cut.wait_for(|cut| *cut) => Err(Refusal {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            state: if reads { State::NotRun } else { State::Unknown },
+            code: "stopping",
+            ..Refusal::invalid("this node stopped before the request had ended")
+        }),
+    };
+    match answered {
         Ok(body) => response(StatusCode::OK, body.to_string()),
         Err(refusal) => response(refusal.status, refusal.body().to_string()),
     }

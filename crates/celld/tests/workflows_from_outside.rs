@@ -275,10 +275,23 @@ async fn a_control_plane_drives_a_run() {
     let next = format!("{JOBS}/a/steps?limit=1&cursor={}", page["cursor"]);
     assert_eq!(fleet.get(&node, &next).await["steps"][0]["name"], "word");
 
+    // A restart that is refused leaves the list as it was.
+    let nowhere = json!({"from": {"name": "nowhere", "type": "do"}});
+    let (status, refused) = act("restart", nowhere).await;
+    assert_eq!((status, &refused["code"]), (400, &json!("invalid")));
+    assert_eq!(fleet.listed(&node, "a").await.as_deref(), Some("complete"));
+
     // From the second step on: the first one keeps its result.
     let from = json!({"from": {"name": "word", "type": "waitForEvent"}});
     assert_eq!(act("restart", from).await.0, 200);
-    fleet.reaches(&node, "a", "waiting").await;
+    let waiting = fleet.reaches(&node, "a", "waiting").await;
+    assert_eq!(waiting["ended_ms"], Value::Null, "{waiting}");
+    let steps = fleet.get(&node, &format!("{JOBS}/a/steps")).await;
+    assert_eq!(steps["steps"][0]["output"], json!({"n": 1, "attempt": 1}));
+    assert_eq!(
+        (&steps["steps"][1]["status"], &steps["complete"]),
+        (&json!("waiting"), &json!(true))
+    );
     assert_eq!(
         act("terminate", Value::Null).await.1["status"],
         "terminated"
@@ -428,15 +441,20 @@ async fn runs_do_not_wait_for_their_list() {
         }
     }
     eprintln!("20 runs without their list: {:?}", began.elapsed());
-    // Two are deleted before their rows are written.
+    // Two are deleted before their rows are written, and one of them runs again.
     assert_eq!(fleet.public(&node, "/delete/r3").await.0, 200);
     let path = format!("{JOBS}/r4");
     assert_eq!(
         fleet.ask(&node, Method::DELETE, &path, Value::Null).await.0,
         200
     );
+    let again = json!([{"id": "r4", "params": {"kind": "long"}}]);
+    assert_eq!(
+        fleet.post(&node, JOBS, again).await.1["runs"][0]["created"],
+        true
+    );
     fleet.s3.behave();
-    let deadline = Instant::now() + Duration::from_secs(150);
+    let deadline = Instant::now() + Duration::from_secs(200);
     loop {
         let page = fleet.get(&node, &format!("{JOBS}?status=complete")).await;
         if page["runs"].as_array().unwrap().len() == 19 {
@@ -445,12 +463,15 @@ async fn runs_do_not_wait_for_their_list() {
         assert!(Instant::now() < deadline, "{page}");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    // The alarms of the deleted ones ring as late as the others.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    fleet.reaches(&node, "r4", "waiting").await;
+    // The last alarm rings two minutes after the last silence.
+    tokio::time::sleep(Duration::from_secs(120).saturating_sub(began.elapsed())).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let page = fleet.get(&node, &format!("{JOBS}?limit=1000")).await;
     let found = ids(&page);
-    assert_eq!(found.len(), 19, "{page}");
-    assert!(!found.contains(&"r3") && !found.contains(&"r4"), "{page}");
+    // Of the two lives of the one, the list has the second.
+    assert_eq!(found.len(), 20, "{page}");
+    assert!(!found.contains(&"r3"), "{page}");
 }
 
 /// What the list costs. Run it by hand, also on the version before.
