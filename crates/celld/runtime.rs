@@ -2561,6 +2561,14 @@ async fn wake_with_cross_entry_gate(
         .await
     {
         js::input_gate_lifecycle::WaitOutcome::StateChanged => Wake::CrossEntryGateChanged,
+        // The operation and the end of the instance came together. No code of an instance
+        // that has ended runs, or it would hear of the end of its own sockets.
+        js::input_gate_lifecycle::WaitOutcome::Ordinary(Wake::Op(op, result)) => {
+            match entry.take_instance_end() {
+                Some(reason) => Wake::InstanceEnded(reason),
+                None => Wake::Op(op, result),
+            }
+        }
         js::input_gate_lifecycle::WaitOutcome::Ordinary(wake) => wake,
     }
 }
