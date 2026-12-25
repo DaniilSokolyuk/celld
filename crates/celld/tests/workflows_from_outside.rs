@@ -37,6 +37,18 @@ export class Job extends WorkflowEntrypoint {
       return { n: 1, attempt };
     });
     if (kind === "fail") throw new NonRetryableError("as asked");
+    if (kind === "same") return event.payload;
+    if (kind === "values") {
+      return await step.do('a "step" with \u2028 and \u00e4', async () => ({
+        big: 2n ** 63n, at: new Date(0), map: new Map([["a", 1]]), nothing: undefined, null: null,
+      }));
+    }
+    if (kind === "steps") {
+      for (let n = 0; n < 12; n++) await step.do("same name", async () => "x".repeat(1_000_000));
+    }
+    if (kind === "busy") {
+      for (let n = 0; n < 20; n++) await step.do("tick", () => new Promise((done) => setTimeout(done, 200)));
+    }
     if (kind === "long") await step.sleep("nap", "2 hours");
     if (kind === "event") {
       return { got: (await step.waitForEvent("word", { type: "word" })).payload };
@@ -410,6 +422,189 @@ async fn the_list_has_every_run_in_pages() {
     );
     let oldest = fleet.get(&node, &format!("{JOBS}?to={first}")).await;
     assert_eq!(ids(&oldest), ["by-another"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn odd_names_and_values() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    // Names of actions and prototypes are ids like others.
+    let odd = [
+        "delete",
+        "steps",
+        "constructor",
+        "__proto__",
+        "0",
+        "_",
+        &"a".repeat(100),
+    ];
+    let new: Vec<Value> = odd.iter().map(|id| json!({"id": id})).collect();
+    let (_, made) = fleet.post(&node, JOBS, new.into()).await;
+    assert!(
+        made["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["created"] == true),
+        "{made}"
+    );
+    for id in odd {
+        fleet.reaches(&node, id, "complete").await;
+    }
+    for id in ["a%2Fb", "-a", "a.b", "%C3%A4", "a%20b", &"a".repeat(101)] {
+        let path = format!("{JOBS}/{id}");
+        let (status, body) = fleet.ask(&node, Method::GET, &path, Value::Null).await;
+        assert_eq!(
+            (status, &body["code"]),
+            (404, &json!("no_such_run")),
+            "{id}: {body}"
+        );
+    }
+
+    // What goes in comes out: text of any kind, no value at all, and numbers up to 2^53.
+    for (id, params) in [
+        (
+            "text",
+            json!({"kind": "same", "a'\"b": "\u{0} \u{2028} \u{1f600} ä"}),
+        ),
+        (
+            "numbers",
+            json!({"kind": "same", "n": [9007199254740991_u64, -9007199254740991_i64, 0.1]}),
+        ),
+        (
+            "deep",
+            json!({"kind": "same", "a": {"b": [[], {}, null, true]}}),
+        ),
+    ] {
+        let new = json!([{"id": id, "params": params}]);
+        assert_eq!(fleet.post(&node, JOBS, new).await.0, 200);
+        assert_eq!(
+            fleet.reaches(&node, id, "complete").await["output"],
+            params,
+            "{id}"
+        );
+    }
+    let values = json!([{"id": "values", "params": {"kind": "values"}}]);
+    fleet.post(&node, JOBS, values).await;
+    let values = fleet.reaches(&node, "values", "complete").await;
+    let expected = json!({
+        "big": "9223372036854775808", "at": "1970-01-01T00:00:00.000Z", "map": {}, "null": null,
+    });
+    assert_eq!(values["output"], expected);
+    let steps = fleet.get(&node, &format!("{JOBS}/values/steps")).await;
+    assert_eq!(steps["steps"][1]["name"], "a \"step\" with \u{2028} and ä");
+
+    // Parameters over 1 MiB are refused, and leave no run behind.
+    let large = json!([{"id": "large", "params": "x".repeat(1 << 20)}]);
+    let (_, made) = fleet.post(&node, JOBS, large).await;
+    assert_eq!(made["runs"][0]["created"], false, "{made}");
+    assert_eq!(made["runs"][0]["code"], "invalid", "{made}");
+    let path = format!("{JOBS}/large");
+    assert_eq!(
+        fleet.ask(&node, Method::GET, &path, Value::Null).await.0,
+        404
+    );
+    let (status, _) = fleet.post(&node, JOBS, json!("x".repeat(9 << 20))).await;
+    assert_eq!(status, 413);
+
+    // Twelve steps of one name with a result of 1 MB each come in pages of about 4 MiB.
+    fleet
+        .post(
+            &node,
+            JOBS,
+            json!([{"id": "many", "params": {"kind": "steps"}}]),
+        )
+        .await;
+    fleet.reaches(&node, "many", "complete").await;
+    let (mut counts, mut pages, mut cursor) = (Vec::new(), 0, String::new());
+    loop {
+        let page = fleet
+            .get(&node, &format!("{JOBS}/many/steps?limit=1000{cursor}"))
+            .await;
+        assert!(page.to_string().len() < 6 << 20);
+        let steps = page["steps"].as_array().unwrap();
+        counts.extend(
+            steps
+                .iter()
+                .map(|step| (step["name"].clone(), step["count"].clone())),
+        );
+        pages += 1;
+        match page["cursor"].as_u64() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    let mut expected = vec![(json!("first"), json!(1))];
+    expected.extend((1..=12).map(|count| (json!("same name"), json!(count))));
+    assert_eq!(counts, expected);
+    assert!((3..=5).contains(&pages), "{pages}");
+
+    // A state that is there already is no error, and of two at a time one creates the run.
+    fleet
+        .post(
+            &node,
+            JOBS,
+            json!([{"id": "long", "params": {"kind": "long"}}]),
+        )
+        .await;
+    fleet.reaches(&node, "long", "waiting").await;
+    for _ in 0..2 {
+        let (status, paused) = fleet
+            .post(&node, &format!("{JOBS}/long/pause"), Value::Null)
+            .await;
+        assert_eq!((status, &paused["status"]), (200, &json!("paused")));
+    }
+    let twice = || fleet.post(&node, JOBS, json!([{"id": "twice"}]));
+    let (one, two) = tokio::join!(twice(), twice());
+    let created = [one, two].map(|(_, made)| made["runs"][0]["created"] == true);
+    assert_ne!(created[0], created[1]);
+}
+
+/// The only node is killed while runs work and wait. The next one goes on with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_dies_loses_no_run() {
+    let fleet = Fleet::deployed().await;
+    let mut first = fleet.node("node").await;
+    let kind = |n: usize| ["busy", "event", "quick"][n % 3];
+    let new: Vec<Value> = (0..12)
+        .map(|n| json!({"id": format!("r{n}"), "params": {"kind": kind(n)}}))
+        .collect();
+    assert_eq!(fleet.post(&first, JOBS, new.into()).await.0, 200);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    first._process.kill().await.unwrap();
+    let node = fleet.node("node").await;
+    let began = Instant::now();
+    for n in 0..12 {
+        let status = if kind(n) == "event" {
+            "waiting"
+        } else {
+            "complete"
+        };
+        loop {
+            let path = format!("{JOBS}/r{n}");
+            let (code, run) = fleet.ask(&node, Method::GET, &path, Value::Null).await;
+            let listed = match code {
+                200 => fleet.listed(&node, &format!("r{n}")).await,
+                _ => None,
+            };
+            if run["status"] == status && listed.as_deref() == Some(status) {
+                break;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(120),
+                "r{n}: {run}, {listed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    // Each step of a run has ended once.
+    let steps = fleet.get(&node, &format!("{JOBS}/r0/steps")).await;
+    let steps = steps["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 21);
+    assert!(
+        steps.iter().all(|step| step["status"] == "completed"),
+        "{steps:?}"
+    );
 }
 
 /// The bucket takes no write of the list, as when its node is gone.
