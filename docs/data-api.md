@@ -58,12 +58,14 @@ it stays instead, if no healthy node of the fleet lives, and serves `/data/` onl
   requests, alarms, crons, queues and Workflows are refused or stay asleep, and nothing of
   them is lost.
 - `/.well-known/celld/health` answers 503 with `{"ok":false,"reason":"data_only"}`, and
-  so does every visitor get 503. The error of the application is in the log of the node.
+  every visitor gets 503. The error of the application is in the log of the node.
 - The peers read its lease as that of a node that stops, so they give it no cells and no
   log to follow.
-- It looks for another deployment every `CELLD_DEPLOY_POLL_S`, at most 10 seconds apart,
-  and for a healthy node. When there is one, it hands its cells over and exits with 0. The
-  orchestrator starts it again, and that start is an ordinary one. `POST /reload` reads
+- It tries the same deployment again after 10 seconds, and then after pauses that double
+  up to 5 minutes, because the reason can pass. It also looks for another deployment and
+  for a healthy node, every `CELLD_DEPLOY_POLL_S` and at least every 10 seconds. When the
+  application loads, or one of these is there, it hands its cells over and exits with 0.
+  The orchestrator starts it again, and that start is an ordinary one. `POST /reload` reads
   the token file, but does not try the deployment.
 
 A deployment that cannot be read from the bucket is not such a case, and the node exits.

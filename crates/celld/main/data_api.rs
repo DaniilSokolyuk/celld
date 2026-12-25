@@ -64,32 +64,51 @@ async fn healthy_node(ownership: &BucketOwnership) -> anyhow::Result<Option<Stri
     Ok(healthy.map(|peer| peer.node))
 }
 
-/// Stop a node for data only as soon as there is another deployment or a healthy node.
-/// The next start is an ordinary one.
+/// Stop a node for data only as soon as its deployment loads, or there is another one, or
+/// a healthy node. The next start is an ordinary one.
 pub(crate) fn leave_when_healed(
     ownership: Arc<BucketOwnership>,
     broken: celld::generation::ServingIdentity,
+    options: GenerationOptions,
     shutdown: mpsc::UnboundedSender<ShutdownMode>,
 ) {
+    use std::time::Duration;
     ownership.live().data_only.store(true, Ordering::Relaxed);
     tokio::spawn(async move {
         let bucket = ownership.bucket_client();
-        let period = celld::generation::poll_interval().min(std::time::Duration::from_secs(10));
-        loop {
+        let period = celld::generation::poll_interval().min(Duration::from_secs(10));
+        let mut pause = Duration::from_secs(10);
+        let mut next_try = tokio::time::Instant::now() + pause;
+        let reason = loop {
             tokio::time::sleep(period).await;
-            let deployment = fleet::read_current_pointer(&bucket).await;
-            let another = deployment.is_ok_and(|pointer| !broken.names(&pointer));
-            let healthy = healthy_node(&ownership).await.ok().flatten();
-            if another || healthy.is_some() {
-                let reason = healthy.map_or("a new deployment".to_owned(), |node| {
-                    format!("the healthy node {node}")
-                });
-                eprintln!("celld serves data only and stops: there is {reason}");
-                let _ = shutdown.send(ShutdownMode::Handoff);
-                return;
+            if let Ok(Some(node)) = healthy_node(&ownership).await {
+                break format!("the node {node} is healthy");
             }
-        }
+            let deployment = fleet::read_current_pointer(&bucket).await;
+            if deployment.is_ok_and(|pointer| !broken.names(&pointer)) {
+                break "there is a new deployment".to_owned();
+            }
+            // What failed can pass: a busy machine, no memory, a full disk.
+            if tokio::time::Instant::now() >= next_try {
+                if loads(&bucket, options.clone()).await {
+                    break "the application loads".to_owned();
+                }
+                pause = (pause * 2).min(Duration::from_secs(300));
+                next_try = tokio::time::Instant::now() + pause;
+            }
+        };
+        eprintln!("celld serves data only and stops: {reason}");
+        let _ = shutdown.send(ShutdownMode::Handoff);
     });
+}
+
+/// Whether the current deployment loads now. What the try has built is given back.
+async fn loads(bucket: &Bucket, options: GenerationOptions) -> bool {
+    let Ok(graph) = DeploymentGraph::load(bucket, options.node.clone()).await else {
+        return false;
+    };
+    let build = move || Generation::build(FIRST_GENERATION, graph, options).is_ok();
+    tokio::task::spawn_blocking(build).await.unwrap_or(false)
 }
 
 fn read_token(file: &std::path::Path) -> anyhow::Result<String> {

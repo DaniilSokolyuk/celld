@@ -680,3 +680,37 @@ async fn a_node_for_data_only_gives_way_to_a_healthy_one() {
     let left = tokio::time::timeout(Duration::from_secs(30), other.process.wait()).await;
     left.expect("the node stays").unwrap();
 }
+
+/// The reason passes, and nobody deploys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_for_data_only_tries_its_deployment_again() {
+    let fleet = Fleet::deployed().await;
+    // The deployment keeps its name, and only its files change for a while.
+    let bucket = fleet.s3.open();
+    let files = fleet.s3.keys("deploy/data/");
+    let mut good = Vec::new();
+    for key in files.iter().filter(|key| !key.ends_with("current.json")) {
+        good.push((key, bucket.get(key).await.unwrap().unwrap().0));
+    }
+    let code = files.iter().find(|key| key.ends_with(".js")).unwrap();
+    let manifest = files.iter().find(|key| key.ends_with("manifest.json"));
+    let (body, _) = bucket.get(manifest.unwrap()).await.unwrap().unwrap();
+    let mut body: Value = serde_json::from_slice(&body).unwrap();
+    body["modules"][0]["bytes"] = json!(BROKEN.len());
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(BROKEN);
+    body["modules"][0]["sha256"] = json!(format!("{digest:x}"));
+    bucket.put(code, BROKEN).await.unwrap();
+    let body = serde_json::to_vec(&body).unwrap();
+    bucket.put(manifest.unwrap(), body).await.unwrap();
+
+    let mut node = fleet.node_with("node", &[LOOKS_OFTEN]).await;
+    let health = format!("{}/.well-known/celld/health", node.public);
+    assert!(fleet.text(health).await.1.contains("data_only"));
+    for (key, body) in good {
+        bucket.put(key, body).await.unwrap();
+    }
+    let left = tokio::time::timeout(Duration::from_secs(60), node.process.wait()).await;
+    assert!(left.expect("the node stays").unwrap().success());
+    let node = fleet.node("node").await;
+    assert_eq!(fleet.visit(&node).await.1, 1);
+}

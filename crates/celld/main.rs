@@ -4671,7 +4671,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             let generation = match Generation::build(FIRST_GENERATION, graph, options()) {
                 Err(error) if data_api::stays_without_application(&bucket_ownership).await => {
                     eprintln!("celld serves data only, the application does not load: {error:#}");
-                    broken = Some(identity);
+                    broken = Some((identity, options()));
                     let graph = DeploymentGraph::load(&client, node.clone()).await?;
                     Generation::for_data_only(graph, options())?
                 }
@@ -5673,8 +5673,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         app.advertise
     ))?;
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
-    if let (Some(broken), Some(ownership)) = (broken, &ready_ownership) {
-        data_api::leave_when_healed(ownership.clone(), broken, shutdown_tx.clone());
+    if let (Some((broken, options)), Some(ownership)) = (broken, &ready_ownership) {
+        data_api::leave_when_healed(ownership.clone(), broken, options, shutdown_tx.clone());
     }
     #[cfg(all(test, celld_internal_tests))]
     if shutdown_accept_failure_test_active {

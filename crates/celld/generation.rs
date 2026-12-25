@@ -441,6 +441,7 @@ fn dependencies_of(loaded: &LoadedDeployment) -> VecDeque<Dependency> {
 }
 
 /// Node-level inputs `Generation::build` needs beside the deployment itself.
+#[derive(Clone)]
 pub struct GenerationOptions {
     pub node: String,
     pub region: String,
