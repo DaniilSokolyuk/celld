@@ -1371,6 +1371,16 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
     return __r2Multipart(binding, bucketName, name, { value: id, host });
   },
 });
+// A request that answers first drops its timers, and their entries would stay.
+const __newTimer = () => {
+  const ids = __timers_dropped();
+  if (ids !== undefined) {
+    const dropped = new Set(ids);
+    for (const [id, armed] of __timers)
+      if (dropped.has(armed)) __timers.delete(id);
+  }
+  return __timer_alloc();
+};
 // A host timer op resolves once, so an interval arms a new one after every
 // round. `__timers` maps the id the caller holds to the op that is armed
 // right now: for a timeout that is the same id, and for an interval it is a
@@ -1384,7 +1394,7 @@ const __clearTimer = (id) => {
   __timer_cancel(armed);
 };
 globalThis.setTimeout = (cb, ms, ...a) => {
-  const id = __timer_alloc();
+  const id = __newTimer();
   __timers.set(id, id);
   __op_timer(id, ms | 0).then(() => {
     if (!__timers.delete(id)) return;
@@ -1393,7 +1403,7 @@ globalThis.setTimeout = (cb, ms, ...a) => {
   return id;
 };
 globalThis.setInterval = (cb, ms, ...a) => {
-  const id = __timer_alloc();
+  const id = __newTimer();
   const delay = ms | 0;
   const began = __wallNow();
   const arm = (armed) => {

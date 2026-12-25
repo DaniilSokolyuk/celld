@@ -71,5 +71,12 @@ fn a_request_that_answers_leaves_none_of_its_timers() {
         }
         let left = registered(first);
         assert!(left < 100, "{left} timers stay in the process");
+        // The harness has swept its own at the first timer of each request but the first.
+        let inner = worker.inner.as_ref().unwrap();
+        let unswept = inner.runtime_state.dropped_timers.lock().unwrap().len();
+        assert!(
+            (300..600).contains(&unswept),
+            "{unswept} timers stay in the isolate"
+        );
     });
 }
