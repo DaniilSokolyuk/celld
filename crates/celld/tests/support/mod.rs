@@ -61,7 +61,8 @@ impl Dev {
         let log = std::fs::File::create(project.path().join("dev.log")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
         for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("CELLD_") {
+            // The place of esbuild is about the machine and not about the node.
+            if name.to_string_lossy().starts_with("CELLD_") && name != "CELLD_ESBUILD" {
                 command.env_remove(name);
             }
         }
