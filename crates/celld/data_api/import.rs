@@ -615,7 +615,8 @@ pub fn closed_to_application(cell: &str) -> Option<&'static str> {
     if CLOSED_NOW.load(Ordering::SeqCst) == 0 {
         return None;
     }
-    running(cell).map(|_| "an import into this database is running, try again later")
+    // Cloudflare documents no text. This is what people report of its D1.
+    running(cell).map(|_| "Currently processing a long-running import.")
 }
 
 /// Why the last imports failed, by cell and id. The database itself says which are done.

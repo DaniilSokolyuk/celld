@@ -294,8 +294,8 @@ arrives.
 ### What the application sees
 
 The database is closed from the beginning until the rows are durable. Each query of the
-application, to read or to write, fails at once with `an import into this database is
-running, try again later`. An export gets the same error, with 409 and `not_run`. Other
+application, to read or to write, fails at once with `Currently processing a long-running
+import.` An export gets the same error, with 409 and `not_run`. Other
 databases and objects go on.
 
 An export that runs already goes on, and has nothing of the import. The import does not

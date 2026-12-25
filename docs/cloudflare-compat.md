@@ -177,18 +177,18 @@ The `tail` and `email` handlers are unavailable.
 - A `fetch()` sends a stream as it is read, and so does a call to a Durable Object,
   a service binding, a facet, or a loaded Worker, also when the object is on another
   node.
-- `fetch()` follows a 301 or a 302 with a stream as the body, and drops the body.
+- `fetch()` follows a 301 or a 302 of a `POST` with a stream as the body, and drops the body.
   Cloudflare rejects as for a 307, because it cannot send the stream again.
 - A write into a `TransformStream` waits until somebody reads, as in workerd.
   `CompressionStream` and `DecompressionStream` do not wait there either, so
   their output is in memory until it is read. `TextEncoderStream` and
   `TextDecoderStream` take one chunk ahead of the reader. On Cloudflare they take
   none from the compatibility date 2026-03-24 on.
-- Each chunk of a JavaScript stream has to be an `ArrayBuffer` or a view of one, where
-  the stream is a body or goes to KV, R2, or `HTMLRewriter`. Any other chunk fails with
-  `This ReadableStream did not return bytes.` Workers sends a string on as UTF-8, and
-  refuses it only in a body that is read whole, for example by `text()`. Use a
-  `TextEncoderStream`.
+- A chunk of a JavaScript stream that is a string goes out as its UTF-8 in the body of an
+  answer, a `fetch()`, or a call, as in workerd. KV, R2, `HTMLRewriter`, and whoever reads a
+  body whole, for example `text()`, take only an `ArrayBuffer` or a view of one. A number
+  or an object fails everywhere with `This ReadableStream did not return bytes.` In a body
+  that goes out, workerd can drop such a chunk without an error.
 - After `clone()` or `tee()` of a body from the network, what one half has not read waits
   in memory for it, up to `CELLD_TEE_BUFFER_MB`. In workerd both halves fail above its
   limit. Here the faster half waits for the slower one, and only a half that nobody has
@@ -274,10 +274,23 @@ Differences from Cloudflare:
   table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
   too many statements inside each other and was undone`. The error is celld's own. In a
   transaction of a Durable Object the object then starts again. The same holds in D1.
-- An SQL file that is [imported into D1](data-api.md#import-an-sql-file-into-d1) can begin
-  with `PRAGMA foreign_keys=OFF`, as the dumps of `sqlite3` do. celld then enforces no key
-  while the file runs, and checks the database at its end. Cloudflare enforces them all the
-  same, because each query runs in a transaction, where SQLite does not take this pragma.
+
+### [D1 import and export](https://developers.cloudflare.com/d1/best-practices/import-export-data/)
+
+An operator [loads and saves a database](data-api.md) as SQL text, as `wrangler d1 execute
+--file` and `wrangler d1 export` do. The requests are celld's own: wrangler's go through a
+bucket of Cloudflare's. As there, a query fails while an import runs, a statement has at most
+100,000 bytes, `BEGIN` and `COMMIT` are errors, and `PRAGMA defer_foreign_keys` puts the
+check of the keys off. Differences from Cloudflare:
+
+- An export holds nothing up. Cloudflare blocks the database while it runs.
+- An export has the virtual tables too. Cloudflare refuses a database with an `fts5` table.
+- An export has rows of any size. One that needs a longer statement comes in parts.
+- An SQL file can begin with `PRAGMA foreign_keys=OFF`, as the dumps of `sqlite3` do. celld
+  then enforces no key while the file runs, and checks the database at its end. Cloudflare
+  enforces them all the same, because each query runs in a transaction, where SQLite does
+  not take this pragma. So such a dump fails there until somebody sorts its tables.
+- A file is limited by its time and by the disk of the node, and not to 5 GiB.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
