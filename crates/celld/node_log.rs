@@ -50,9 +50,11 @@ use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailCopy, TailSource};
 use tail_reader::TailReader;
 
 mod bundle_reader;
+mod disk;
 mod fragment;
 mod last_copy;
 mod lost_rows;
+pub use disk::{disk_of, Disk};
 mod own_disk;
 mod recovery_fold;
 mod recovery_progress;

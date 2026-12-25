@@ -1655,6 +1655,46 @@ fn a_leader_says_whom_it_counts_on() {
     });
 }
 
+/// A disk is needed for the open log of the node itself and for those that it follows,
+/// and for a record that nobody can read.
+#[test]
+fn the_records_say_which_logs_need_a_disk() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("a/g1", "a:1", &["b"]).await;
+        fleet.dead_lease("b/g1", "b:1", &[]).await;
+        fleet.dead_lease("c/g1", "c:1", &["a"]).await;
+        let over = HashMap::new();
+        let of = async |node| disk_of(&fleet.bucket, node, &over).await.unwrap();
+        assert_eq!(of("a").await.needed_by, ["a/g1", "c/g1"]);
+        assert_eq!(of("b").await.needed_by, ["a/g1"]);
+        let nobody = of("d").await;
+        assert!(!nobody.needed && !nobody.known && of("b").await.known);
+
+        fleet.expire("a", u64::MAX / 2).await;
+        assert!(of("a").await.lease_ms > 0 && of("c").await.lease_ms == 0);
+
+        let broken = b"not json".to_vec();
+        fleet.bucket.put(&lease_key("x"), broken).await.unwrap();
+        let disk = of("d").await;
+        assert_eq!(
+            (disk.needed, disk.unreadable),
+            (true, vec!["x".to_string()])
+        );
+
+        // A record that this node knows to be over is not read again.
+        let listed = fleet.bucket.list("nodes/").await.unwrap();
+        let over: HashMap<String, String> = (listed.into_iter())
+            .map(|meta| {
+                let name = meta.location.filename().unwrap().replace(".json", "");
+                (name, meta.e_tag.unwrap())
+            })
+            .collect();
+        let disk = disk_of(&fleet.bucket, "a", &over).await.unwrap();
+        assert!(disk.known && !disk.needed);
+    });
+}
+
 /// Another node takes the place of the one that leaves, whose lease is live and does
 /// not say yet that it drains.
 #[test]

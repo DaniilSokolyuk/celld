@@ -149,7 +149,7 @@ enum Answer {
 }
 
 /// Whether followers can hold acknowledged writes that the bucket lacks.
-fn needs_followers(folded: &FoldedRead) -> bool {
+pub(super) fn needs_followers(folded: &FoldedRead) -> bool {
     folded.record.state != LogState::Sealed && folded.may_have_fleet_acks
 }
 

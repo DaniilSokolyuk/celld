@@ -69,6 +69,41 @@ the answer anew.
 | `{"state":"left","until_ms":…,"hold_ms":…}` | It can go |
 | `409 {"state":"stopping","error":"…"}` | The process was told to stop. `DELETE` is too late, and the door stays closed |
 
+## A node that is silent
+
+A node that does not answer cannot be asked to leave. Ask any other node about its disk,
+by the name of the silent one (`CELLD_NODE`):
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" 'http://10.0.0.13:8081/leave?node=node-a'
+```
+
+If no node lives, ask the bucket. The answer is the same:
+
+```sh
+celld node disk node-a --bucket "$CELLD_BUCKET"
+```
+
+```json
+{"node":"node-a","needed":true,"needed_by":["node-b/5f1c…"],"unreadable":[],"known":true,"lease_ms":0}
+```
+
+| Field | Meaning |
+|---|---|
+| `needed` | `true`: the disk can have acknowledged writes that the bucket lacks. Keep it |
+| `needed_by` | The sessions of these writes. One can be of the silent node itself |
+| `unreadable` | Nodes whose record cannot be read. Any disk can be needed for them |
+| `known` | `false`: no record has this name. The node never had a lease, or the name is wrong |
+| `lease_ms` | How long the lease of the node lasts. Until its end a log can begin to need the disk, so ask again after it |
+
+**The disk can go only when `needed` is `false`, `known` is `true` and `lease_ms` is `0`,
+all three together.** `needed` alone is not enough: a wrong name gives `false` too.
+
+A living node brings such a log to the bucket by itself, some seconds after the lease of
+its owner ends when a request needs it, and otherwise within about 30 seconds more. So ask
+again before you give a disk up. If every node that has a copy is gone for good, waiting
+brings nothing back.
+
 ## What a visitor sees
 
 A request that comes while the door is closed gets `503` with `Retry-After: 1` and
@@ -88,7 +123,9 @@ must not: it would restart the pod in the middle.
 
 ## Requests to the bucket
 
-`GET /leave` costs nothing. A leave costs what a stop costs: the last rows and one
+`GET /leave` costs nothing. A question about another node costs one `LIST` and one `GET`
+for each record. A node does not read again the records of nodes that are over for good,
+and the command reads them all. A leave costs what a stop costs: the last rows and one
 release for each cell, the drain token with `nodes=one`, and some writes of the node's
 lease. While it waits for another node, it reads the lease of that node up to once a
 second. After `left` nothing is asked for the sake of the leave: what goes on is what
