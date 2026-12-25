@@ -3709,7 +3709,13 @@ async fn drive_cell_inner(
         {
             Wake::Op(op, result) => {
                 slot.turn(|worker| {
-                    let started = worker.turn_deliver(&mut entry, op, result);
+                    // The turn before this one can have ended the instance while this event
+                    // waited for the isolate. Its code would run on without its object, and
+                    // an alarm would fail with an error of its own.
+                    let started = match entry.instance_has_ended() {
+                        true => Vec::new(),
+                        false => worker.turn_deliver(&mut entry, op, result),
+                    };
                     (started, worker.take_alarm_moves())
                 })
                 .await
