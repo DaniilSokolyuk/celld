@@ -18,8 +18,9 @@ namespace.
   `"stream"`. A missing key gives `null`.
 - `getWithMetadata(key, type)` also returns the metadata of the write.
 - `put(key, value, options)` takes a string, an `ArrayBuffer`, a typed array, or
-  a `ReadableStream`. The options are `expiration` (an absolute time in
-  seconds), `expirationTtl` (seconds from now), and `metadata`.
+  a `ReadableStream` [of bytes](../cloudflare-compat.md#streams). The options are
+  `expiration` (an absolute time in seconds), `expirationTtl` (seconds from now), and
+  `metadata`.
 - `delete(key)` removes a key.
 - `list({ prefix, cursor })` returns a page of key names and a cursor for the
   next page.

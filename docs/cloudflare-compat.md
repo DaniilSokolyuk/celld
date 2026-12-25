@@ -24,9 +24,9 @@ An unsupported feature that does not cause an error is a defect.
 | [Dynamic Workers](services/dynamic-workers.md) | **Yes** |
 | [KV](services/kv.md) | **Yes** |
 | [Queues](services/queues.md) | **Yes** |
-| [D1](services/d1.md) | **Yes** |
+| [D1](services/d1.md) | **Yes** — other [limits](services/d1.md#differences-from-cloudflare) of a result, of a `batch()`, and of the time of a statement |
 | [Workflows](services/workflows.md) | **Yes** |
-| [R2](services/r2.md) | **Yes** — `complete()` of a multipart upload takes no list with gaps; on Azure an upload stays on its node |
+| [R2](services/r2.md) | **Yes** — `complete()` of a multipart upload takes no list with gaps; on Azure an upload stays on its node; your bucket needs [a rule that ends abandoned uploads](services/r2.md#uploads-that-nobody-completes) |
 | Workers AI | **No** |
 | Vectorize | **No** |
 | Hyperdrive | **No** |
@@ -77,6 +77,21 @@ An unsupported feature that does not cause an error is a defect.
   The stream gets its `cancel()`; Workers does both.
 - `fetch()` with `redirect: "follow"` repeats a small body that came in with a
   request at a 307 or 308. Workers throws for every body of a stream.
+- After a redirect that `fetch()` follows, `response.url` is the first URL and
+  `response.redirected` is `false`. To know where it went, use `redirect: "manual"` and
+  follow the `Location` header yourself.
+- The answer of a `fetch()` has an empty `statusText`. Use `status`.
+- `fetch()` does not ask for a compressed answer, and does not unpack one: `text()` and
+  `json()` then see the packed bytes. Cloudflare asks for one and unpacks it. It happens
+  when the Worker sends `Accept-Encoding`, also with the headers of its client, or when
+  the server packs without being asked. Delete that header before the `fetch()`, or read
+  `response.body.pipeThrough(new DecompressionStream("gzip"))`. A Worker that only passes
+  the answer on needs nothing, because the client gets the bytes and their
+  `Content-Encoding`.
+- celld sends the body of a `Response` as it is, as Cloudflare does with
+  `encodeBody: "manual"`. By default Cloudflare packs a body whose `Content-Encoding`
+  says so. Pack it with a `CompressionStream`, or do not set the header, also when you
+  copy the headers of an answer that you have unpacked.
 - celld removes `Content-Length` from a Worker response, except for a `HEAD`
   response.
 - A remote Durable Object call cannot retry after request-body transmission
@@ -93,8 +108,17 @@ An unsupported feature that does not cause an error is a defect.
 - The stop of a node cuts the calls that have not ended by then. The error of such a
   call to a Durable Object has `retryable` and `durableObjectReset` set to `true`, as
   for an object that Cloudflare resets. The call has run in part.
+- A call whose write is not proven durable in time fails with `durability unproven`, and
+  the message says that the call ran and that nobody knows whether its writes are kept.
+  In D1 the same words follow `D1_ERROR`. The object begins again from what is proven,
+  and the error has `durableObjectReset` set to `true` and no `retryable`: look before
+  you write again. Cloudflare also tells you not to assume that a D1 write that timed out
+  was rolled back. An error that ends in `the call did not run` leaves no doubt.
 - An SQL statement that such a stop interrupts fails with the same two properties, also
   in D1. Its writes are undone. On Cloudflare the process ends with the statement.
+  JavaScript that runs without a pause ends a second later
+  (`CELLD_SQL_LAST_STATEMENT_MS`) with these properties too, and what it wrote can be
+  kept.
 - An answer that the application did not write has the header `x-celld-error`. Its
   value is `worker` when the application failed, `stopped` when the stop of a node
   cut the request, and `memory` when the heap of its isolate was full. A proxy can send
@@ -155,6 +179,17 @@ The `tail` and `email` handlers are unavailable.
   their output is in memory until it is read. `TextEncoderStream` and
   `TextDecoderStream` take one chunk ahead of the reader. On Cloudflare they take
   none from the compatibility date 2026-03-24 on.
+- Each chunk of a JavaScript stream has to be an `ArrayBuffer` or a view of one, where
+  the stream is a body or goes to KV, R2, or `HTMLRewriter`. Any other chunk fails with
+  `This ReadableStream did not return bytes.` Workers sends a string on as UTF-8, and
+  refuses it only in a body that is read whole, for example by `text()`. Use a
+  `TextEncoderStream`.
+- After `clone()` or `tee()` of a body from the network, what one half has not read waits
+  in memory for it, up to `CELLD_TEE_BUFFER_MB`. In workerd both halves fail above its
+  limit. Here the faster half waits for the slower one, and only a half that nobody has
+  begun to read, or that takes nothing for 60 seconds, fails with the error of workerd.
+  Both halves end with the event that divided the body. The chunks of a stream that
+  JavaScript made wait in the isolate, without this limit, as in workerd.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
@@ -174,6 +209,14 @@ The `tail` and `email` handlers are unavailable.
   Object starts again from its storage with an end of its other calls. The other objects
   of the isolate go on. An application whose top level runs that long does not load.
   Cloudflare limits the CPU time of an invocation instead, to 30 seconds by default.
+- An event that comes again by itself and whose turn is ended comes again as after an
+  exception: an alarm counts it against its six retries, a queue batch against
+  `max_retries`, a Workflow step against `retries.limit`, and a cron runs three times for
+  one `scheduledTime` at most. A Workflow whose turn is ended outside of a step ends with
+  an error. An alarm that ends with the turn of another event does not count.
+- A handler that waits for longer than `CELLD_HANDLER_BUDGET_S` fails too, but its alarm
+  does not count and comes again until it ends in time. Cloudflare gives an alarm 15
+  minutes and counts it. The messages of a queue batch come again when their lease ends.
 - On Cloudflare the writes of a Durable Object between two waits are kept or lost
   together. In celld `sql.exec()` and `storage.kv` commit at once, and
   `storage.put()` at the end of the turn. When a turn ends in the middle, because the
@@ -190,12 +233,18 @@ the next request gets a new isolate:
 - A Worker answers with status 503 and `Worker exceeded resource limits`, as Cloudflare's
   error 1102 says. The caller of a service binding or a loaded Worker gets
   `Worker has exceeded memory limit.` with `overloaded` set to `true`.
+- A loaded Worker starts again with its next call, and its facets with it. The object that
+  loaded it goes on. One that fills the heap at its start does not load again.
 - All objects of the isolate are reset, which can be up to 32. Their running calls fail
   with `Durable Object's isolate exceeded its memory limit and was reset.`, and
   `overloaded`, `durableObjectReset` and `remote` are `true`. `retryable` is not set. For
   D1 the text begins with `D1 DB's isolate`. A call has run in part: what it committed
   stays, and an open transaction is undone. An alarm runs again. Hibernatable WebSockets
   stay open, and other ones end with code 1006.
+- An event that comes again by itself does so as after an exception. An alarm that fills
+  the heap counts against its six retries, a queue batch against `max_retries`, and a
+  Workflow step against `retries.limit`. A Workflow that fills it outside of a step ends
+  with an error. A cron runs three times for one `scheduledTime` at most.
 - A Worker that needs that much at its start does not load:
   `Script startup exceeded memory limits.`
 
@@ -203,6 +252,8 @@ Differences from Cloudflare:
 
 - Cloudflare's limit is 128 MB for the heap and all buffers together. celld limits the
   heap alone. Between one and two times the limit a turn can still end well.
+- An alarm that ends because another object filled the heap comes again and does not count
+  against its retries. workerd counts it.
 - V8 cannot end a single call, such as one `JSON.parse()` or a very large array. Such a
   call can take up to 1 GiB more before its isolate ends. The kernel kills a node in a
   container that does not have this memory. A loop never comes near it.
@@ -210,10 +261,14 @@ Differences from Cloudflare:
 ### [Storage limits of a Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/)
 
 - On Cloudflare a write fails with `SQLITE_FULL` when the object has 10 GB. celld has no
-  such limit. There a write fails when the disk of the node is full, and so do the writes
-  of its other objects.
+  such limit. On celld a write fails when the disk of the node is full, and so do the
+  writes of its other objects.
 - Reads go on in both. A database that is larger than the disk, or came to a node without
   room for it, is read from the bucket, each time again.
+- SQL that leads back to itself through a virtual table, for example a trigger on a shadow
+  table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
+  too many statements inside each other and was undone`. The error is celld's own. In a
+  transaction of a Durable Object the object then starts again. The same holds in D1.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 

@@ -35,6 +35,7 @@ fn main() {
     let (mut nodes, mut surge, mut page_cache) = (None, None, false);
     let mut strict = false;
     let mut slow_store = false;
+    let mut large_uploads = false;
     let mut short_sleep = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -84,6 +85,8 @@ fn main() {
             "--short-sleep" => short_sleep = true,
             // Some requests to the store take seconds.
             "--slow-store" => slow_store = true,
+            // Uploads in parts, some of which the bucket refuses for a while.
+            "--large-uploads" => large_uploads = true,
             "--chaos" => config = SimConfig::chaos(),
             "--crashes" => {
                 let rate = args.next().and_then(|s| s.parse().ok());
@@ -110,6 +113,11 @@ fn main() {
         SimConfig {
             trace,
             mutation,
+            large_uploads: if large_uploads {
+                0.2
+            } else {
+                base.large_uploads
+            },
             operator,
             fleet: base.fleet || fleet,
             nodes: nodes.unwrap_or(base.nodes),

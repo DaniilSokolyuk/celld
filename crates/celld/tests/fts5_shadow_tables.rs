@@ -4,7 +4,7 @@
 #![allow(clippy::disallowed_methods)]
 
 //! FTS5 tables whose shadow tables have a trigger, an index or a foreign key. A
-//! write to one ended the node: see `crates/ltx/sqlite/celld_fts5_guard.h`.
+//! write to one ended the node: see `crates/ltx/sqlite/celld_sqlite_guard.h`.
 
 mod support;
 

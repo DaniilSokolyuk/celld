@@ -62,7 +62,7 @@ use crate::replication::RestoredSnapshot;
 use crate::replication::StorageCredentials;
 use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
-use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
+use celld_logic::durability::{Furthest, ProofProgress, ProofWait};
 
 #[cfg(test)]
 #[path = "facet_tail_tests.rs"]
@@ -678,6 +678,11 @@ pub(crate) struct LtxConfig {
     /// How long a commit that nobody waits for may be on this disk alone
     /// (`CELLD_LTX_BACKGROUND_SYNC_MS`).
     pub(crate) background_sync_ms: u64,
+    /// The size of a transaction, in bytes, from which it goes to the bucket from the
+    /// disk also beside a follower, 0 for never (`CELLD_LOG_DIRECT_MB`).
+    pub(crate) direct_bytes: u64,
+    /// How long the core lets an operation take (`CELLD_OPERATION_DEADLINE_MS`).
+    pub(crate) operation_deadline_ms: u64,
     /// The memory that the process may use, if it is known.
     memory_bytes: Option<u64>,
 }
@@ -710,6 +715,13 @@ impl LtxConfig {
                 .ok()
                 .flatten()
                 .unwrap_or(1_000),
+            operation_deadline_ms: optional_u64("CELLD_OPERATION_DEADLINE_MS")
+                .unwrap_or(None)
+                .unwrap_or(crate::actor::DEFAULT_OPERATION_DEADLINE_MS),
+            direct_bytes: optional_u64("CELLD_LOG_DIRECT_MB")
+                .unwrap_or(None)
+                .unwrap_or(DEFAULT_DIRECT_MB)
+                .saturating_mul(1 << 20),
             epoch_gc_grace_ms: optional_u64("CELLD_LTX_RETENTION_SECS")
                 .unwrap_or(None)
                 .filter(|secs| *secs > 0)
@@ -1000,6 +1012,14 @@ struct Cell {
     /// budget after it first began.
     capture_seq: AtomicU64,
     capture_started_ms: AtomicU64,
+    /// The highest ticket whose transaction is packed: a capture that covers it ended.
+    packed_seq: AtomicU64,
+    /// How far the captures and the uploads of this cell came.
+    captures: Arc<Mutex<Furthest>>,
+    uploads: Arc<Mutex<Furthest>>,
+    /// The last transaction that only the bucket may prove ([`Direct`]). Until it is
+    /// there, no round takes a row of this cell: see [`Cell::waits_for_bucket`].
+    direct_txid: AtomicU64,
     /// Node-wide: monotonic ms of the last proof any cell landed, shared by
     /// every handle. The queued-wait rule anchors on it.
     node_proof_ms: Arc<AtomicU64>,
@@ -1125,6 +1145,75 @@ pub(crate) struct Hole {
     pub(crate) rows: Vec<(u64, Vec<u8>)>,
 }
 
+/// Which transactions go to the bucket from the disk although followers could prove them.
+///
+/// On the way to a follower and into a bundle a row is in memory about five times: as it
+/// was read, as the body, as the body of the second copy, and twice for the bundle. The
+/// upload of a single cell ([`sync_cell`]) reads a large one from the disk, part by part,
+/// so such a row takes that way, and the rows of its cell wait behind it.
+pub(crate) struct Direct {
+    from_bytes: u64,
+    /// What may still go to the follower while the bucket takes nothing.
+    fits_bytes: u64,
+    /// The last upload of rows failed, of any cell or bundle.
+    refused: AtomicBool,
+}
+
+impl Direct {
+    fn new(config: &LtxConfig) -> Self {
+        Self {
+            from_bytes: match config.direct_bytes {
+                0 => u64::MAX,
+                bytes => bytes,
+            },
+            fits_bytes: config.memory_bytes.map_or(64 << 20, |memory| memory / 16),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether only the bucket may prove a row of this size.
+    fn takes(&self, bytes: u64) -> bool {
+        bytes >= self.from_bytes && !(self.is_refused() && bytes <= self.fits_bytes)
+    }
+
+    fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_upload(&self, taken: bool) {
+        self.refused.store(!taken, Ordering::SeqCst);
+    }
+}
+
+impl Cell {
+    /// Whether a transaction of this cell is on its way to the bucket alone. A follower
+    /// must not get a later row before it is there: it would prove a row whose
+    /// predecessor is nowhere, and the next owner could not open the database with it.
+    fn waits_for_bucket(&self) -> bool {
+        self.durable_txid.load(Ordering::SeqCst) < self.direct_txid.load(Ordering::SeqCst)
+    }
+
+    /// Whether the replica is gone. While a capture has it, it is not.
+    fn is_closed(&self) -> bool {
+        (self.replica.try_lock()).is_ok_and(|replica| replica.is_none())
+    }
+
+    /// The next row of a round, or `None` when it is for the bucket alone.
+    fn read_row(
+        &self,
+        db: &celld_ltx::Db,
+        txid: u64,
+        direct: &Direct,
+    ) -> celld_ltx::Result<Option<Vec<u8>>> {
+        let (mut file, length) = db.open_ltx_file(0, TXID(txid), TXID(txid))?;
+        if direct.takes(length) {
+            self.direct_txid.fetch_max(txid, Ordering::SeqCst);
+            return Ok(None);
+        }
+        Ok(Some(file.read_exact_at(0, length as usize)?))
+    }
+}
+
 /// How many of `rows`, ascending by txid, continue a chain that runs
 /// through `base`.
 fn continued(base: u64, rows: &[(u64, Vec<u8>)]) -> usize {
@@ -1172,6 +1261,62 @@ fn note_capture_at(handle: &Cell, captured: u64, began_ms: u64) {
     if handle.capture_seq.load(Ordering::SeqCst) < captured {
         handle.capture_started_ms.store(began_ms, Ordering::SeqCst);
         handle.capture_seq.fetch_max(captured, Ordering::SeqCst);
+        // The writes that it covers count from here, and not from a later capture.
+        handle.ready.notify_waiters();
+    }
+}
+
+fn note_progress(furthest: &Mutex<Furthest>, txid: u64, amount: u64) {
+    (furthest.lock().unwrap()).note(txid, amount, asyncrt::mono_ms());
+}
+
+/// Only a large transaction moves. Any other is packed at once, and the time that it waits
+/// is one of the things that a queue counts on.
+fn captures_of_large_ones(captures: Arc<Mutex<Furthest>>) -> celld_ltx::db::Progress {
+    let large = AtomicU64::new(0);
+    Arc::new(move |txid, amount| {
+        let bytes = amount & !celld_ltx::db::WRITTEN;
+        if amount != u64::MAX && bytes >= DRAIN_LARGE_BYTES as u64 {
+            large.store(txid, Ordering::Relaxed);
+        }
+        if large.load(Ordering::Relaxed) == txid {
+            note_progress(&captures, txid, amount);
+        }
+    })
+}
+
+/// The capture that covers the tickets up to `captured` ended with their transactions in
+/// files. From now on only the way to the bucket or to a follower is their progress.
+fn note_packed(handle: &Cell, captured: u64) {
+    if handle.packed_seq.fetch_max(captured, Ordering::SeqCst) < captured {
+        handle.ready.notify_waiters();
+    }
+}
+
+/// The file of an upload in parts. The upload reads a part when the bucket has all before
+/// it, so the offset of the read is how much is there.
+struct Uploading {
+    file: celld_ltx::HostFile,
+    txid: u64,
+    furthest: Arc<Mutex<Furthest>>,
+}
+
+impl celld_ltx::HostFileIo for Uploading {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.file.write_all(bytes)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        note_progress(&self.furthest, self.txid, offset);
+        self.file.read_exact_at(offset, len)
+    }
+
+    fn sync_all(&mut self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+
+    fn file_len(&mut self) -> std::io::Result<u64> {
+        self.file.file_len()
     }
 }
 
@@ -1239,6 +1384,10 @@ fn epochs_remembered(memory_bytes: Option<u64>) -> usize {
 /// fixed 10s fences the cell out from under an active request, so operators
 /// can raise it via `CELLD_LTX_DURABILITY_TIMEOUT_SECS`.
 const DEFAULT_DURABILITY_TIMEOUT_SECS: u64 = 10;
+
+/// A transaction of this many MiB costs about 20 MiB of memory on its way to a follower,
+/// and one is sent well within the time that a follower may take for it.
+const DEFAULT_DIRECT_MB: u64 = 4;
 
 /// The size of the WAL, in pages, at which it starts over. A PASSIVE checkpoint
 /// does that, and only what was written leaves the node. When a reader keeps it
@@ -1727,6 +1876,7 @@ pub struct LtxRepl {
     dirty_ship: Arc<Notify>,
     /// Wakes the bundle loop before its tick.
     pub(crate) flush_soon: Arc<Notify>,
+    pub(crate) direct: Arc<Direct>,
     /// Cells whose last epoch ended quietly with acked rows outside the
     /// per-cell layout (`note_undrained_tail`'s predicate). The ending
     /// itself cannot write — release serves fenced nodes — so the
@@ -1750,6 +1900,7 @@ pub struct LtxRepl {
     /// The budget for one durability proof, in milliseconds. Fixed at
     /// construction, so the hot write path pays no environment lookup.
     durability_timeout_ms: u64,
+    operation_deadline_ms: u64,
     /// Monotonic ms of the last proof any cell on this node landed. Every
     /// cell handle shares it; see `Cell::node_proof_ms`.
     node_proof_ms: Arc<AtomicU64>,
@@ -1997,6 +2148,7 @@ impl LtxRepl {
         ));
         let mut scratch_budget = crate::node_log::scratch::Budget::from_env();
         scratch_budget.cache = Some(preserved.clone());
+        let direct = Arc::new(Direct::new(&config));
         // Retain every root until the unique durability owner claims them.
         // Dropping a task handle detaches the task, so a cloneable replicator
         // cannot be the final lifecycle capability.
@@ -2011,6 +2163,7 @@ impl LtxRepl {
                 tasks.clone(),
                 flush_ms,
                 config.background_sync_ms,
+                direct.clone(),
             ),
         );
         tasks.spawn_owned(
@@ -2021,6 +2174,8 @@ impl LtxRepl {
                 registration.clone(),
                 stop.clone(),
                 crate::queue_batching::timing().log_ms,
+                direct.clone(),
+                dirty.clone(),
             ),
         );
         tasks.spawn_owned(
@@ -2031,6 +2186,7 @@ impl LtxRepl {
                 registration.clone(),
                 stop.clone(),
                 flush_ms,
+                direct.clone(),
             ),
         );
         let compaction_queue =
@@ -2067,6 +2223,7 @@ impl LtxRepl {
             beside,
             dirty_ship,
             flush_soon,
+            direct,
             dirty_tails: Mutex::new(BTreeMap::new()),
             taken_by_shutdown: Mutex::new(BTreeSet::new()),
             registration,
@@ -2082,6 +2239,7 @@ impl LtxRepl {
             #[cfg(celld_internal_tests)]
             panic_next_release_close: AtomicBool::new(false),
             durability_timeout_ms,
+            operation_deadline_ms: config.operation_deadline_ms,
             node_proof_ms: Arc::new(AtomicU64::new(0)),
             snapshot_budget_bytes: AtomicU64::new(snapshot_budget(
                 durability_timeout_ms,
@@ -3350,6 +3508,8 @@ impl LtxRepl {
         // Capture must finish opening before the application's SQLite connection
         // or schema setup runs. An earlier write can hide a torn WAL header and
         // let capture resume from a stale LTX cursor after a crash.
+        let captures = Arc::<Mutex<Furthest>>::default();
+        let captures_ = captures.clone();
         let (db, mut seed, marker) = asyncrt::blocking(move || {
             let open_db = |ltx_host: LtxHost| match vfs_name.as_deref() {
                 Some(vfs_name) => Db::open_with_host_and_vfs(&dst_, ltx_host, vfs_name),
@@ -3359,6 +3519,7 @@ impl LtxRepl {
             let mut db = crate::fault::with_connection_role("celld_ltx_db", || open_db(ltx_host))?;
             #[cfg(not(celld_internal_tests))]
             let mut db = open_db(ltx_host)?;
+            db.on_progress(captures_of_large_ones(captures_));
             if let Some(pages) = truncate_pages {
                 db.truncate_page_n = pages;
                 if pages > 0 {
@@ -3457,6 +3618,10 @@ impl LtxRepl {
             last_sync_ms: AtomicU64::new(asyncrt::wall_ms().max(0) as u64),
             capture_seq: AtomicU64::new(0),
             capture_started_ms: AtomicU64::new(0),
+            packed_seq: AtomicU64::new(0),
+            captures,
+            uploads: Arc::default(),
+            direct_txid: AtomicU64::new(0),
             node_proof_ms: self.node_proof_ms.clone(),
             durable_txid: Arc::new(AtomicU64::new(seed.map_or(0, |pos| pos.txid.0))),
             // The restore read the per-cell prefix, so the seed IS the
@@ -3880,7 +4045,7 @@ impl LtxRepl {
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         let source = self
-            .wait_for_durability_ticket(&handle, cell, epoch, ticket)
+            .wait_for_durability_ticket(&handle, cell, epoch, ticket, false)
             .await?;
         Ok((position, source))
     }
@@ -3908,7 +4073,7 @@ impl LtxRepl {
         let ticket = handle.take_ticket();
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
-        self.wait_for_durability_ticket(&handle, cell, epoch, ticket)
+        self.wait_for_durability_ticket(&handle, cell, epoch, ticket, true)
             .await
     }
 
@@ -3976,12 +4141,15 @@ impl LtxRepl {
         cell: &str,
         epoch: u64,
         ticket: u64,
+        fixed: bool,
     ) -> anyhow::Result<celld_logic::ProofSource> {
-        let wait = ProofWait {
-            started_ms: asyncrt::mono_ms(),
+        let mut wait = ProofWait::new(
+            asyncrt::mono_ms(),
             ticket,
-            budget_ms: self.durability_timeout_ms,
-        };
+            self.durability_timeout_ms,
+            self.operation_deadline_ms,
+            fixed,
+        );
         let started = wait.started_ms;
         loop {
             // Register the waiter before checking, so a sync that completes
@@ -4013,14 +4181,19 @@ impl LtxRepl {
             // push it out (`celld_logic::durability`). So a timer firing is
             // a cue to recompute, and only a deadline that is still in the
             // past fails the proof.
-            let deadline = proof_deadline(
-                &wait,
-                &ProofProgress {
-                    node_proof_ms: handle.node_proof_ms.load(Ordering::SeqCst),
-                    capture_seq: handle.capture_seq.load(Ordering::SeqCst),
-                    capture_started_ms: handle.capture_started_ms.load(Ordering::SeqCst),
-                },
-            );
+            let packed_seq = handle.packed_seq.load(Ordering::SeqCst);
+            // Nobody packs it any more. What is packed can still arrive.
+            if packed_seq < ticket && handle.is_closed() {
+                anyhow::bail!("{cell} epoch {epoch} closed before the capture of a write");
+            }
+            let deadline = wait.deadline(&ProofProgress {
+                node_proof_ms: handle.node_proof_ms.load(Ordering::SeqCst),
+                capture_seq: handle.capture_seq.load(Ordering::SeqCst),
+                capture_started_ms: handle.capture_started_ms.load(Ordering::SeqCst),
+                packed_seq,
+                captures_ms: handle.captures.lock().unwrap().at_ms(),
+                uploads_ms: handle.uploads.lock().unwrap().at_ms(),
+            });
             if asyncrt::mono_ms() >= deadline {
                 anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
             }
@@ -5382,6 +5555,7 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
             warn!(%error, "ltx wal capture failed");
             return Some(Err(anyhow::Error::new(error).context("ltx wal capture")));
         }
+        note_packed(&handle_, captured);
         match db.pos() {
             Ok(pos) => Some(Ok((captured, pos.txid.0))),
             Err(error) => {
@@ -5514,6 +5688,11 @@ fn read_drain_window(
             .and_then(|(mut file, length)| {
                 if length >= DRAIN_LARGE_BYTES as u64 {
                     check_end(length, |offset, len| file.read_exact_at(offset, len))?;
+                    let file = celld_ltx::HostFile::from_io(Uploading {
+                        file,
+                        txid,
+                        furthest: handle.uploads.clone(),
+                    });
                     return Ok((Some(UploadFile { file, length }), Vec::new()));
                 }
                 let bytes = file.read_exact_at(0, length as usize)?;
@@ -6136,6 +6315,7 @@ async fn sync_loop(
     sync_tasks: TaskGroup,
     flush_ms: u64,
     background_sync_ms: u64,
+    direct: Arc<Direct>,
 ) {
     loop {
         asyncrt::select_biased! {
@@ -6182,9 +6362,10 @@ async fn sync_loop(
                     // tickets by themselves.
                     c.ask_for_commits(mono, background_sync_ms);
                     c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
-                        && !bundling
+                        && (!bundling || c.waits_for_bucket())
                         && !c.pauses(mono)
                         && (!paced
+                            || c.waits_for_bucket()
                             || now.saturating_sub(c.last_sync_ms.load(Ordering::SeqCst))
                                 >= flush_ms)
                 })
@@ -6203,6 +6384,7 @@ async fn sync_loop(
             let slots = slots.clone();
             let dirty = dirty.clone();
             let worker_stop = stop.clone();
+            let direct = direct.clone();
             sync_tasks.spawn_owned("ltx_cell_sync", async move {
                 // Keep syncing this cell while it stays dirty, rather than
                 // notifying the main loop to re-scan every completion — that made
@@ -6225,6 +6407,7 @@ async fn sync_loop(
                     let Some(result) = &ok else {
                         break;
                     };
+                    direct.note_upload(result.is_ok());
                     if result.is_ok() || !cell.is_awaited() {
                         let pause_ms = cell.note_background_upload(result.is_ok());
                         if let Err(error) = result {
@@ -6241,7 +6424,7 @@ async fn sync_loop(
                     }
                     // Under pacing, one upload per wake: the next round waits
                     // for the flush interval instead of re-syncing here.
-                    if paced {
+                    if paced && !cell.waits_for_bucket() {
                         break;
                     }
                     if !matches!(ok, Some(Ok(()))) {
@@ -6283,7 +6466,13 @@ struct BundleCapture {
 
 /// Capture these cells and read the rows that the bucket does not have, up to
 /// the one that brings them to `max_bytes`.
-fn capture_bundle(work: Vec<((String, u64), CellHandle)>, max_bytes: usize) -> BundleCapture {
+///
+/// A row for the bucket alone ends the rows of its cell. The upload of the cell takes it.
+fn capture_bundle(
+    work: Vec<((String, u64), CellHandle)>,
+    max_bytes: usize,
+    direct: &Direct,
+) -> BundleCapture {
     let mut entries = Vec::new();
     let mut credits = Vec::new();
     let mut full = None;
@@ -6308,8 +6497,13 @@ fn capture_bundle(work: Vec<((String, u64), CellHandle)>, max_bytes: usize) -> B
         let mut complete = true;
         let mut through = pos.txid.0;
         for txid in from..=pos.txid.0 {
-            match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                Ok(bytes) => {
+            match handle.read_row(db, txid, direct) {
+                Ok(None) => {
+                    through = txid - 1;
+                    complete = txid > from;
+                    break;
+                }
+                Ok(Some(bytes)) => {
                     held += bytes.len();
                     entries.push(celld_ltx::bundle::BundleEntry {
                         cell: cell.clone(),
@@ -6337,6 +6531,7 @@ fn capture_bundle(work: Vec<((String, u64), CellHandle)>, max_bytes: usize) -> B
         // this bundle, and their cell waits for its turn.
         if let Some(tickets) = tickets {
             note_capture_at(&handle, tickets, began_ms);
+            note_packed(&handle, tickets);
         }
         if complete {
             credits.push((handle, tickets, through));
@@ -6367,6 +6562,7 @@ async fn bundle_loop(
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     flush_ms: u64,
+    direct: Arc<Direct>,
 ) {
     if flush_ms == 0 {
         return;
@@ -6425,9 +6621,12 @@ async fn bundle_loop(
             entries,
             credits,
             full,
-        } = asyncrt::blocking(move || capture_bundle(work, BUNDLE_BYTES))
-            .await
-            .unwrap_or_default();
+        } = asyncrt::blocking({
+            let direct = direct.clone();
+            move || capture_bundle(work, BUNDLE_BYTES, &direct)
+        })
+        .await
+        .unwrap_or_default();
         if credits.is_empty() {
             continue;
         }
@@ -6482,6 +6681,8 @@ async fn ship_loop(
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     group_commit_ms: u64,
+    direct: Arc<Direct>,
+    dirty: Arc<Notify>,
 ) {
     // The truncation ledger is a core decision
     // (celld_logic::log_tier::ShipLedger): outstanding batches carry the
@@ -6665,6 +6866,8 @@ async fn ship_loop(
                     let req = cell.req_seq.load(Ordering::SeqCst);
                     req > cell.submitted_seq.load(Ordering::SeqCst)
                         && req > cell.synced_seq.load(Ordering::SeqCst)
+                        // An outage can begin while it waits.
+                        && (!cell.waits_for_bucket() || direct.is_refused())
                 })
                 .map(|(key, cell)| (key.clone(), cell.clone()))
                 .collect()
@@ -6688,6 +6891,7 @@ async fn ship_loop(
         type Credits = Vec<(CellHandle, u64, u64)>;
         let spawned = asyncrt::mono_us();
         let captures = futures_util::future::join_all(chunks.into_iter().map(|chunk| {
+            let (direct, dirty) = (direct.clone(), dirty.clone());
             asyncrt::blocking(move || {
                 // The closed-book ledger: pool_wait is the blocking-pool
                 // queue delay before this chunk ran at all; phases below
@@ -6753,13 +6957,25 @@ async fn ship_loop(
                     if synced.is_err() {
                         continue;
                     }
+                    note_packed(&handle, tickets);
                     let Ok(pos) = db.pos() else { continue };
                     let from = handle.submitted_txid.load(Ordering::SeqCst) + 1;
                     let mut complete = true;
+                    let before = entries.len();
                     let read_started = asyncrt::mono_us();
                     for txid in from..=pos.txid.0 {
-                        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                            Ok(bytes) => entries.push(ShipEntry {
+                        match handle.read_row(db, txid, &direct) {
+                            // A round begins there again after a failed one.
+                            Ok(None) if txid <= handle.durable_txid.load(Ordering::SeqCst) => {}
+                            // Nor do the rows before it go in this round: the upload
+                            // takes them along.
+                            Ok(None) => {
+                                entries.truncate(before);
+                                dirty.notify_one();
+                                complete = false;
+                                break;
+                            }
+                            Ok(Some(bytes)) => entries.push(ShipEntry {
                                 cell: cell.clone(),
                                 epoch,
                                 txid,
@@ -7125,7 +7341,11 @@ fn node_config(
         secret_access_key,
         session_token,
         skip_verify: false,
-        part_size: 0,
+        // As many requests as parts, and as much memory as uploads at once.
+        part_size: match crate::machine::total_memory_bytes() {
+            Some(memory) if memory < 512 << 20 => 0,
+            _ => 8 << 20,
+        },
         timestamp_metadata_key: TimestampMetadataKey::default(),
     }
 }
@@ -7286,6 +7506,8 @@ fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
 fn close_replica_staged(handle: &CellHandle) -> (Closed, anyhow::Result<()>) {
     cancel_compaction(handle);
     let replica = handle.replica.lock().unwrap().take();
+    // A write that no capture took yet waits for nothing now.
+    handle.ready.notify_waiters();
     let Some(mut db) = replica.and_then(Replica::into_db) else {
         return (Closed::default(), Ok(()));
     };
