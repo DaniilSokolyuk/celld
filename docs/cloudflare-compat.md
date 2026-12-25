@@ -77,6 +77,21 @@ An unsupported feature that does not cause an error is a defect.
   The stream gets its `cancel()`; Workers does both.
 - `fetch()` with `redirect: "follow"` repeats a small body that came in with a
   request at a 307 or 308. Workers throws for every body of a stream.
+- After a redirect that `fetch()` follows, `response.url` is the first URL and
+  `response.redirected` is `false`. To know where it went, use `redirect: "manual"` and
+  follow the `Location` header yourself.
+- The answer of a `fetch()` has an empty `statusText`. Use `status`.
+- `fetch()` does not ask for a compressed answer, and does not unpack one: `text()` and
+  `json()` then see the packed bytes. Cloudflare asks for one and unpacks it. It happens
+  when the Worker sends `Accept-Encoding`, also with the headers of its client, or when
+  the server packs without being asked. Delete that header before the `fetch()`, or read
+  `response.body.pipeThrough(new DecompressionStream("gzip"))`. A Worker that only passes
+  the answer on needs nothing, because the client gets the bytes and their
+  `Content-Encoding`.
+- celld sends the body of a `Response` as it is, as Cloudflare does with
+  `encodeBody: "manual"`. By default Cloudflare packs a body whose `Content-Encoding`
+  says so. Pack it with a `CompressionStream`, or do not set the header, also when you
+  copy the headers of an answer that you have unpacked.
 - celld removes `Content-Length` from a Worker response, except for a `HEAD`
   response.
 - A remote Durable Object call cannot retry after request-body transmission
@@ -250,6 +265,10 @@ Differences from Cloudflare:
   writes of its other objects.
 - Reads go on in both. A database that is larger than the disk, or came to a node without
   room for it, is read from the bucket, each time again.
+- SQL that leads back to itself through a virtual table, for example a trigger on a shadow
+  table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
+  too many statements inside each other and was undone`. The error is celld's own. In a
+  transaction of a Durable Object the object then starts again. The same holds in D1.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
