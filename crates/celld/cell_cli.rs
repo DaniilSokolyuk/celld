@@ -489,6 +489,7 @@ async fn cell_epochs(
         &store.prefix,
         scope,
         usize::MAX,
+        None,
         client_for,
     )
     .await

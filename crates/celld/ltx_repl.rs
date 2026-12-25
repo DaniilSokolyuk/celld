@@ -1384,9 +1384,9 @@ pub(crate) async fn read_retired_mark(
     }
 }
 
-/// The most superseded epochs one owner pass summarizes and deletes. A cell
-/// with thousands of them spends one listing per epoch, so a pass takes the
-/// oldest few and the next pass continues.
+/// The most superseded epochs one owner pass summarizes and deletes. A delete
+/// costs a listing and a request, so a pass takes the oldest few and the next
+/// pass continues.
 const EPOCH_GC_EPOCHS_PER_PASS: usize = 64;
 
 /// A read-only view of one stream's epochs for epoch GC.
@@ -1399,7 +1399,7 @@ pub struct EpochScan {
     /// The oldest listed epochs below the chain's base, ascending, at most
     /// the scan's bound.
     pub below: Vec<EpochBelowBase>,
-    /// More epochs below the base exist than the scan summarized.
+    /// More superseded epochs exist than `below` has.
     pub more_below: bool,
 }
 
@@ -1412,13 +1412,29 @@ pub(crate) async fn list_chain(
     wanted: impl Fn(u64) -> bool,
     client_for: impl Fn(u64) -> ObjectStoreClient,
 ) -> anyhow::Result<(Vec<u64>, celld_ltx::Result<EpochChain<ObjectStoreClient>>)> {
-    let path = format!("{prefix}cells/{cell}/ltx");
-    let listed = celld_ltx::client::object_store::list_stream(store, &path).await?;
+    let listed = list_epochs(store, prefix, cell).await?;
     let epochs = listed.iter().map(|(epoch, _)| *epoch).collect();
     let wanted = listed.into_iter().filter(|(epoch, _)| wanted(*epoch));
-    let clients = wanted.map(|(epoch, files)| (epoch, client_for(epoch), files));
-    let chain = EpochChain::build_listed(clients.collect(), TXID(u64::MAX)).await;
-    Ok((epochs, chain))
+    Ok((epochs, chain_of(wanted, client_for).await))
+}
+
+type ListedEpochs = Vec<(u64, Option<Vec<Vec<celld_ltx::FileInfo>>>)>;
+
+async fn list_epochs(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    cell: &str,
+) -> anyhow::Result<ListedEpochs> {
+    let path = format!("{prefix}cells/{cell}/ltx");
+    Ok(celld_ltx::client::object_store::list_stream(store, &path).await?)
+}
+
+async fn chain_of(
+    listed: impl Iterator<Item = (u64, Option<Vec<Vec<celld_ltx::FileInfo>>>)>,
+    client_for: impl Fn(u64) -> ObjectStoreClient,
+) -> celld_ltx::Result<EpochChain<ObjectStoreClient>> {
+    let clients = listed.map(|(epoch, files)| (epoch, client_for(epoch), files));
+    EpochChain::build_listed(clients.collect(), TXID(u64::MAX)).await
 }
 
 fn earlier(one: Option<u64>, other: Option<u64>) -> Option<u64> {
@@ -1451,20 +1467,61 @@ async fn summarize(
     Ok((newest_ms, bytes, opened_ms))
 }
 
+/// [`summarize`] from the listing of the whole stream, which costs no request.
+fn summary_of(levels: &[Vec<celld_ltx::FileInfo>]) -> (u64, u64, Option<u64>) {
+    let (mut newest_ms, mut bytes, mut opened_ms) = (0_u64, 0_u64, None);
+    for file in levels.iter().flatten() {
+        let uploaded = file.created_at;
+        let uploaded = uploaded.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+        // An unknown time keeps the epoch.
+        let uploaded_ms = uploaded.map_or(u64::MAX, |at| at.as_millis() as u64);
+        newest_ms = newest_ms.max(uploaded_ms);
+        bytes = bytes.saturating_add(file.size.max(0) as u64);
+        if file.min_txid == TXID(1) {
+            opened_ms = earlier(opened_ms, Some(uploaded_ms));
+        }
+    }
+    (newest_ms, bytes, opened_ms)
+}
+
 /// Scan one stream's epochs the way a restore sees them: build the restore
 /// chain over every listed epoch with the restore code, require its restore
 /// plan to resolve, and summarize each epoch below its base. `None` when the
 /// stream has no epoch or no complete chain. The owner's pass and
 /// `celld cell gc --dry-run` share this, so the dry run reports what the
 /// owner would decide.
+///
+/// A stream of up to a thousand objects takes one listing. A longer one takes another for
+/// each epoch below the base. With `ripe`, the grace and the time now, the scan ends at
+/// the first epoch that has to wait, because the later ones wait longer.
 pub async fn scan_epochs(
     store: &dyn ObjectStore,
     prefix: &str,
     cell: &str,
     max_below: usize,
+    ripe: Option<(celld_logic::epoch_gc::Grace, u64)>,
     client_for: impl Fn(u64) -> ObjectStoreClient,
 ) -> anyhow::Result<Option<EpochScan>> {
-    let (listed, chain) = list_chain(store, prefix, cell, |_| true, client_for).await?;
+    let listed = list_epochs(store, prefix, cell).await?;
+    let summaries: BTreeMap<u64, (u64, u64, Option<u64>)> = listed
+        .iter()
+        .filter_map(|(epoch, levels)| Some((*epoch, summary_of(levels.as_ref()?))))
+        .collect();
+    let epochs: Vec<u64> = listed.iter().map(|(epoch, _)| *epoch).collect();
+    let chain = chain_of(listed.into_iter(), client_for).await;
+    let listed = epochs;
+    let summary = |epoch| {
+        let known = summaries.get(&epoch).copied();
+        async move {
+            match known {
+                Some(known) => Ok(known),
+                None => summarize(store, prefix, cell, epoch).await,
+            }
+        }
+    };
+    let waits = |above_base, superseded_ms| {
+        ripe.is_some_and(|(grace, now_ms)| !grace.is_over(above_base, superseded_ms, now_ms))
+    };
     let Some(&newest) = listed.last() else {
         return Ok(None);
     };
@@ -1515,17 +1572,24 @@ pub async fn scan_epochs(
         })
         .collect();
     let superseded: Vec<u64> = listed.into_iter().filter(|e| *e < base).collect();
-    let more_below = superseded.len() + passed_over.len() > max_below;
+    let all_below = superseded.len() + passed_over.len();
     let mut below: Vec<EpochBelowBase> = Vec::new();
     // Each epoch in `below` that waits for the next one that opens at TXID 1.
     let mut waiting = 0;
     for epoch in superseded {
         // Past the bound, look only for the successor of the last ones.
         let wanted = below.len() < max_below;
-        if !wanted && waiting == below.len() {
+        let resolved = waiting == below.len();
+        // The last one waits for its own objects, or for its successor. So do all after it,
+        // and those before it that have the same successor.
+        let last = below.last().map(|entry| entry.listed);
+        let ends = last.is_some_and(|last| {
+            waits(false, last.newest_ms) || resolved && waits(false, last.superseded_ms)
+        });
+        if ends || !wanted && resolved {
             break;
         }
-        let (newest_ms, bytes, opened_ms) = summarize(store, prefix, cell, epoch).await?;
+        let (newest_ms, bytes, opened_ms) = summary(epoch).await?;
         if let Some(opened_ms) = opened_ms {
             for entry in &mut below[waiting..] {
                 entry.listed.superseded_ms = opened_ms;
@@ -1548,7 +1612,10 @@ pub async fn scan_epochs(
         if below.len() >= max_below {
             break;
         }
-        let (newest_ms, bytes, _) = summarize(store, prefix, cell, epoch).await?;
+        if waits(true, superseded_ms) {
+            continue;
+        }
+        let (newest_ms, bytes, _) = summary(epoch).await?;
         below.push(EpochBelowBase {
             listed: celld_logic::epoch_gc::ListedEpoch {
                 epoch,
@@ -1561,8 +1628,8 @@ pub async fn scan_epochs(
     Ok(Some(EpochScan {
         newest,
         chain,
+        more_below: all_below > below.len(),
         below,
-        more_below,
     }))
 }
 
@@ -2509,11 +2576,20 @@ impl LtxRepl {
         if pinned_reads {
             return Ok(None);
         }
+        // The grace compares the store's upload times with this node's
+        // clock, so skew shortens or lengthens it. It is a margin for a slow
+        // unowned reader, not part of the safety argument.
+        let now_ms = asyncrt::wall_ms().max(0) as u64;
+        let grace = celld_logic::epoch_gc::Grace {
+            below_ms: grace_ms,
+            replaced_ms: self.replaced_grace_ms.load(Ordering::Relaxed),
+        };
         let Some(scan) = scan_epochs(
             self.store.as_ref(),
             &self.prefix,
             cell,
             EPOCH_GC_EPOCHS_PER_PASS,
+            Some((grace, now_ms)),
             |e| self.client_for(cell, e),
         )
         .await?
@@ -2527,10 +2603,6 @@ impl LtxRepl {
             return Ok(None);
         }
         let below: Vec<_> = scan.below.iter().map(|b| b.listed).collect();
-        // The grace compares the store's upload times with this node's
-        // clock, so skew shortens or lengthens it. It is a margin for a slow
-        // unowned reader, not part of the safety argument.
-        let now_ms = asyncrt::wall_ms().max(0) as u64;
         let Some(plan) = celld_logic::epoch_gc::plan(
             epoch,
             &scan.chain,
@@ -2538,10 +2610,7 @@ impl LtxRepl {
             self.retired_mark(cell).await,
             pinned_reads,
             now_ms,
-            celld_logic::epoch_gc::Grace {
-                below_ms: grace_ms,
-                replaced_ms: self.replaced_grace_ms.load(Ordering::Relaxed),
-            },
+            grace,
         ) else {
             return Ok(None);
         };
@@ -2595,24 +2664,25 @@ impl LtxRepl {
     /// still wants the opener, so a store fault would put every such cell
     /// into that loop.
     fn queue_epoch_opener(&self, cell: &str, epoch: u64) {
-        let Some(handle) = self
-            .cells
-            .lock()
-            .unwrap()
-            .get(&(cell.to_string(), epoch))
-            .cloned()
-        else {
-            return;
-        };
-        let Some(compaction) = &handle.compaction else {
-            return;
-        };
-        if compaction.base_txid == 1
-            && compaction.compacted_txid.load(Ordering::SeqCst) == 0
-            && handle.durable_txid.load(Ordering::SeqCst) > 0
-        {
+        if let Some(handle) = self.without_opener(cell, epoch) {
             enqueue_compaction(&handle, "epoch_opener");
         }
+    }
+
+    /// The activation, if it has durable rows and no fold has listed its epoch yet.
+    fn without_opener(&self, cell: &str, epoch: u64) -> Option<CellHandle> {
+        let cells = self.cells.lock().unwrap();
+        let handle = cells.get(&(cell.to_string(), epoch))?;
+        let compaction = handle.compaction.as_ref()?;
+        (compaction.base_txid == 1
+            && compaction.compacted_txid.load(Ordering::SeqCst) == 0
+            && handle.durable_txid.load(Ordering::SeqCst) > 0)
+            .then(|| handle.clone())
+    }
+
+    /// Does epoch GC wait for the fold that it has queued for this activation?
+    pub(crate) fn waits_for_opener(&self, cell: &str, epoch: u64) -> bool {
+        self.without_opener(cell, epoch).is_some()
     }
 
     /// Highest contiguous TXID prefix proved by the live per-cell L0/L1 objects.
