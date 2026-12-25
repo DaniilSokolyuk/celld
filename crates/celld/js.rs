@@ -7783,6 +7783,9 @@ ops! { OP_NAMES, install_op_functions,
         "__http_stream_read" => op_http_stream_read,
         "__http_stream_cancel" => op_http_stream_cancel,
         "__http_stream_tee" => op_http_stream_tee,
+        "__http_stream_abortable" => op_http_stream_abortable,
+        "__http_stream_abort" => op_http_stream_abort,
+        "__http_stream_is_abortable" => op_http_stream_is_abortable,
         "__response_stream_create" => op_response_stream_create,
         "__response_stream_write" => op_response_stream_write,
         "__fetch_stream_create" => op_fetch_stream_create,
@@ -10649,6 +10652,43 @@ fn op_http_stream_tee(
     rv.set(v8::String::new(scope, &json).unwrap().into());
 }
 
+/// Replace a body by one that `__http_stream_abort` can end, and return its id.
+fn op_http_stream_abortable(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let service = http_stream_service();
+    let source = service.checkout_transfer(stream_id, None).ok();
+    let Some(id) = source.and_then(|source| service.register_abortable(source)) else {
+        let message = v8::String::new(scope, "response stream is no longer available").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    event_context(scope).own_replacement(stream_id, id);
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+fn op_http_stream_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    http_stream_service().abort_body(stream_id);
+}
+
+fn op_http_stream_is_abortable(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    rv.set_bool(http_stream_service().is_abortable(stream_id));
+}
+
 fn op_http_stream_cancel(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -12987,6 +13027,15 @@ impl IoContext {
         // Move the exact service claim into the guard. A later asynchronous
         // drop cannot resolve through another ambient Domain.
         Some(RequestBodyGuard::transferred(claim))
+    }
+
+    /// Own `replacement` if this event owned the stream that is behind it now.
+    fn own_replacement(&self, stream_id: u64, replacement: u64) {
+        let original = self.body_streams.lock().unwrap().remove(&stream_id);
+        if original.is_some() {
+            self.own_body_stream(replacement);
+        }
+        drop(original);
     }
 
     /// Own the two halves of a source that was divided, in the place of that. So a
