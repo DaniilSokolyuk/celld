@@ -72,6 +72,11 @@ An unsupported feature that does not cause an error is a defect.
   proxy, or a direct one if `NO_PROXY` matches the new host. A redirect to a
   plain `http:` URL on another host reaches the proxy without credentials, so a
   proxy that requires them refuses it.
+- The `statusText` of a `Response` does not reach an HTTP client. Workers sends it.
+- `request.signal` does not fire when the client leaves during a streamed answer.
+  The stream gets its `cancel()`; Workers does both.
+- `fetch()` with `redirect: "follow"` repeats a small body that came in with a
+  request at a 307 or 308. Workers throws for every body of a stream.
 - celld removes `Content-Length` from a Worker response, except for a `HEAD`
   response.
 - A remote Durable Object call cannot retry after request-body transmission
@@ -105,6 +110,8 @@ Only the binding types in the [services table](#services) are available.
 
 - `passThroughOnException()` has no effect because celld has no CDN fallback.
 - `ctx.facets` is available only inside a Durable Object.
+- `ctx.waitUntil()` in the `close` listener of a socket that a Worker holds comes
+  too late when its request has ended, and the work is lost. Workers finishes it.
 
 ### [Handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
 
