@@ -504,7 +504,7 @@ async fn a_node_that_stops_ends_an_export() {
     assert!(sent.unwrap().success());
     loop {
         let now = bucket.get(&record).await.unwrap();
-        if now.map_or(true, |(now, _)| now != before) {
+        if now.is_none_or(|(now, _)| now != before) {
             break;
         }
         assert!(begun.elapsed().as_millis() < 12_500, "it holds the cell");
