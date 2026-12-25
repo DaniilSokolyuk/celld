@@ -14,6 +14,8 @@ use subtle::ConstantTimeEq as _;
 
 use super::*;
 
+pub(crate) mod idle;
+
 const TOKEN_FILE: &str = "CELLD_DATA_TOKEN_FILE";
 
 struct Api {
@@ -144,9 +146,11 @@ fn refuse(status: StatusCode, state: State, error: impl std::fmt::Display) -> Ht
     response(status, body.to_string())
 }
 
-pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpReply {
+/// The paths of a request that has the token.
+fn opened(request: &Request<Incoming>) -> Result<&'static Api, Box<HttpReply>> {
     let Some(api) = API.get() else {
-        return response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}");
+        let error = "{\"error\":\"not_found\"}";
+        return Err(response(StatusCode::NOT_FOUND, error).into());
     };
     let given = request.headers().get(AUTHORIZATION);
     let given = given.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
@@ -156,8 +160,16 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     });
     if !known {
         let error = "a valid token is required";
-        return refuse(StatusCode::UNAUTHORIZED, State::NotRun, error);
+        return Err(refuse(StatusCode::UNAUTHORIZED, State::NotRun, error).into());
     }
+    Ok(api)
+}
+
+pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpReply {
+    let api = match opened(&request) {
+        Ok(api) => api,
+        Err(refusal) => return *refusal,
+    };
     let path = request.uri().path().strip_prefix("/data/").unwrap_or("");
     let (cell, action) = path.split_once('/').unwrap_or((path, ""));
     if !celld_logic::cell::valid_cell_scope(cell) || !cell.contains(':') {

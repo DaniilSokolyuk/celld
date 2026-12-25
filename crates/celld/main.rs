@@ -3666,6 +3666,7 @@ async fn handle_internal(
             }
         }
         _ if path.starts_with("/data/") => data_api::handle(request, app).await,
+        "/idle" => data_api::idle::handle(request, app).await,
         _ if evict_scope.is_some() => {
             let cell = evict_scope.expect("checked prefix");
             if !celld_logic::cell::valid_cell_scope(cell) {
@@ -5121,6 +5122,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
 
     data_api::install(ready_ownership.clone())?;
+    data_api::idle::watch(&app);
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a

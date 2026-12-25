@@ -118,6 +118,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Limitations](limitations.md)
 - [Security](security.md)
 - [Data of cells for a control plane](data-api.md)
+- [Ask a node whether it works](idle.md)
 - [Telemetry](telemetry.md)
 - [Testing](testing.md)
 - [Build celld](building.md)
@@ -821,7 +822,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_ADDR` | The public Worker listener. The same as `--listen` |
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
-| `CELLD_DATA_TOKEN_FILE` | A file with the token that opens [the data of cells](data-api.md) on the internal listener, under `/data/`. The node reads it again on `POST /reload`. Without this setting the paths do not exist |
+| `CELLD_DATA_TOKEN_FILE` | A file with the token that opens [the data of cells](data-api.md) on the internal listener, under `/data/`, and [`/idle`](idle.md). The node reads it again on `POST /reload`. Without this setting the paths do not exist |
 | `CELLD_DATA_READ_TIMEOUT_S` | How long one read under `/data/` may take, in seconds (default: 3600). After that it ends as not complete |
 | `CELLD_DATA_READ_WAL_MB` | How many MiB the WAL of a database may grow on the disk while one read under `/data/` holds its snapshot (default: 512). Above that the read ends as not complete, because the disk belongs to all cells of the node |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |

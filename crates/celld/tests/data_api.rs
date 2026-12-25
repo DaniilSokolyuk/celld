@@ -16,6 +16,9 @@ use tokio::process::{Child, Command};
 #[path = "support/s3_of_database.rs"]
 mod s3;
 
+#[path = "data_api/idle.rs"]
+mod idle;
+
 const CONFIG: &str = r#"{
   "name":"data", "main":"index.js", "no_bundle":true,
   "compatibility_date":"2026-01-01", "compatibility_flags":["sqlite_vec"],
@@ -91,14 +94,18 @@ struct Node {
 
 impl Fleet {
     async fn deployed() -> Self {
+        Self::deployed_with(CONFIG, WORKER).await
+    }
+
+    async fn deployed_with(config: &str, worker: &str) -> Self {
         let fleet = Self {
             root: tempfile::tempdir().unwrap(),
             s3: s3::S3::serve().await,
             http: reqwest::Client::new(),
         };
-        std::fs::write(fleet.root.path().join("wrangler.json"), CONFIG).unwrap();
+        std::fs::write(fleet.root.path().join("wrangler.json"), config).unwrap();
         fleet.token("first\n");
-        fleet.deploy(WORKER).await;
+        fleet.deploy(worker).await;
         fleet
     }
 

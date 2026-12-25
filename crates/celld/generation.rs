@@ -646,6 +646,16 @@ impl Generation {
         freed
     }
 
+    /// The events that run in the isolates now, with what they left behind.
+    pub fn requests(&self) -> usize {
+        let services = self.services.values().map(|service| &service.isolates);
+        let pools = std::iter::once(&self.stateless.isolates).chain(services);
+        pools
+            .chain(self.cell_isolates.values())
+            .map(|pool| pool.requests())
+            .sum()
+    }
+
     /// The isolates this generation holds right now, for `/state`.
     pub(crate) fn isolate_census(&self) -> IsolateCensus {
         IsolateCensus {
