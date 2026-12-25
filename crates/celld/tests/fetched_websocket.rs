@@ -26,8 +26,15 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
+#[allow(dead_code)]
+#[path = "support/s3_of_database.rs"]
+mod s3;
+
 const MIB: usize = 1 << 20;
 const MESSAGES: usize = 3000;
+/// MiB that a side can send before the other one reads: about 1 MiB waits in each node,
+/// and the rest is in the buffers of the connections.
+const HELD_BACK: usize = 48;
 const IDLE: Duration = Duration::from_secs(12);
 
 const CONFIG: &str = r#"{
@@ -50,16 +57,21 @@ const act = async (request) => {
   return new Response(null, { status: 101, webSocket, headers: { "x-made": "yes" } });
 };
 export class Cell {
-  fetch(request) { return act(request); }
+  constructor(state) { this.state = state; }
+  fetch(request) {
+    // The messages of the socket wait for the proof of this write.
+    if (request.url.includes("/object-writes")) this.state.storage.put("a", crypto.randomUUID());
+    return act(request);
+  }
 }
 export default {
   fetch(request, env) {
+    if (request.url.endsWith("/version")) return new Response("VERSION");
     return new URL(request.url).pathname.startsWith("/object")
       ? env.CELL.getByName("one").fetch(request)
       : act(request);
   },
-};
-// VERSION"#;
+};"#;
 
 /// The deploy library runs in this process and takes one host runtime.
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -77,7 +89,8 @@ fn run(test: impl std::future::Future<Output = ()>) {
 /// `/chat` takes messages, answers `go` with [`MESSAGES`] and a close, and tells what it
 /// got when the other side closes. It answers `echo` with the same, closes at `close CODE
 /// REASON`, and leaves without a close at `drop`, and at `half` inside of a message.
-/// `/flood` sends 300 MiB, and `/refuse` is no socket.
+/// `/flood` sends 300 MiB, `/slow` reads nothing for ten seconds and then all, `/large`
+/// gives back what it gets, and `/refuse` is no socket.
 struct Server {
     address: String,
     /// The number of messages, and the code and the reason of the close.
@@ -110,7 +123,7 @@ async fn serve(
     let service = service_fn(|mut request| {
         let (told, sent) = (told.clone(), sent.clone());
         async move {
-            let flood = request.uri().path() == "/flood";
+            let path = request.uri().path().to_owned();
             if request.uri().path() == "/refuse" {
                 let refused = hyper::Response::builder().status(403);
                 let refused = refused.body("the room is closed".to_string().boxed());
@@ -120,11 +133,40 @@ async fn serve(
             tokio::spawn(async move {
                 let mut socket = socket.await.unwrap();
                 socket.set_auto_close(false);
-                if flood {
+                if path == "/slow" {
+                    sleep(Duration::from_secs(10)).await;
+                    socket.set_max_message_size(2 * MIB);
+                    let mut got = 0;
+                    while let Ok(frame) = socket.read_frame().await {
+                        if frame.opcode == OpCode::Close {
+                            let _ = told.send((got, close_of(&frame)));
+                            return;
+                        }
+                        got += frame.payload.len() / MIB;
+                    }
+                    let _ = told.send((got, "the connection broke".into()));
+                    return;
+                }
+                if path == "/large" {
+                    let mut socket = fastwebsockets::FragmentCollector::new(socket);
+                    while let Ok(frame) = socket.read_frame().await {
+                        if frame.opcode == OpCode::Close {
+                            return;
+                        }
+                        let data = Payload::Owned(frame.payload.to_vec());
+                        let frame = Frame::new(true, frame.opcode, None, data);
+                        if socket.write_frame(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    return;
+                }
+                if path == "/flood" {
                     let data = vec![7; MIB];
                     for _ in 0..300 {
                         let frame = Frame::binary(Payload::Borrowed(&data));
                         if socket.write_frame(frame).await.is_err() {
+                            let _ = told.send((0, "the flood was cut".into()));
                             return;
                         }
                         sent.fetch_add(1, Ordering::SeqCst);
@@ -211,12 +253,22 @@ impl Node {
     }
 
     async fn named(root: &Path, name: &str, env: &[(&str, &str)]) -> Self {
+        let store = root.join("objects.sqlite3");
+        let store = [("CELLD_INTERNAL_DEV_STORE", store.to_str().unwrap())];
+        let env: Vec<_> = store.iter().chain(env).copied().collect();
+        Self::over(root, name, "celld-dev", &env).await
+    }
+
+    async fn over_s3(root: &Path, bucket: &s3::S3) -> Self {
+        Self::over(root, "node", s3::BUCKET, &bucket.env()).await
+    }
+
+    async fn over(root: &Path, name: &str, bucket: &str, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
             .current_dir(root)
-            .args(["--no-control-plane", "--bucket", "celld-dev"])
+            .args(["--no-control-plane", "--bucket", bucket])
             .args(["--listen", "127.0.0.1:0"])
             .env_clear()
-            .env("CELLD_INTERNAL_DEV_STORE", root.join("objects.sqlite3"))
             .env("CELLD_WATCH", root.join(name))
             .env("CELLD_NODE", name)
             // As in a pod of 256 MiB.
@@ -258,6 +310,12 @@ impl Node {
         let mut socket = ws_client::connect(&url, Default::default()).await?.socket;
         socket.set_auto_close(false);
         Ok(Client(socket))
+    }
+
+    async fn stop(&self) {
+        let pid = self.child.id().unwrap().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(kill.unwrap().success());
     }
 
     async fn rss_mib(&self) -> usize {
@@ -308,10 +366,14 @@ async fn deploy(root: &Path) {
 }
 
 async fn deploy_version(root: &Path, version: &str) {
+    let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
+    deploy_to(root, version, &bucket).await;
+}
+
+async fn deploy_to(root: &Path, version: &str, bucket: &celld::bucket::Bucket) {
     std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
     let worker = WORKER.replace("VERSION", version);
     std::fs::write(root.join("index.js"), worker).unwrap();
-    let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
     let built = deploy::build(&deploy::Options {
         config: Some(root.to_owned()),
         bucket: None,
@@ -324,8 +386,8 @@ async fn deploy_version(root: &Path, version: &str) {
         no_activate: false,
     })
     .unwrap();
-    celld::wake_format::ensure_ready(&bucket).await.unwrap();
-    deploy::write(&bucket, &built).await.unwrap();
+    celld::wake_format::ensure_ready(bucket).await.unwrap();
+    deploy::write(bucket, &built).await.unwrap();
 }
 
 /// Everything that one side said before its close reaches the other one, and then the
@@ -391,11 +453,155 @@ fn a_client_that_does_not_read_holds_back_the_server() {
             }
             let taken = server.sent.load(Ordering::SeqCst);
             eprintln!("{how}: {before} MiB, then {peak} MiB, the server has sent {taken} MiB");
+            // The memory alone proves little: the system can compress it.
+            assert!(taken < HELD_BACK, "{how}: the server has sent {taken} MiB");
             assert!(peak < before + 32, "{how}: {before} MiB, then {peak} MiB");
             for number in 0..300 {
                 let message = client.next().await.map(|message| message.len());
                 assert_eq!(message, Ok(MIB), "{how}: message {number}");
             }
+        }
+    });
+}
+
+/// The other way round: the client sends 300 MiB to a server that does not read yet.
+#[test]
+fn a_server_that_does_not_read_holds_back_the_client() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let node = Node::start(root.path()).await;
+        let mut server = Server::start().await;
+        for how in ["worker", "object"] {
+            let mut client = node.open(how, &server, "/slow").await;
+            let before = node.rss_mib().await;
+            let sent = AtomicUsize::new(0);
+            let send = async {
+                let data = vec![7; MIB];
+                for _ in 0..300 {
+                    let frame = Frame::binary(Payload::Borrowed(&data));
+                    client.0.write_frame(frame).await.unwrap();
+                    sent.fetch_add(1, Ordering::SeqCst);
+                }
+                client.0.write_frame(Frame::close(4001, b"")).await.unwrap();
+            };
+            let look = async {
+                sleep(Duration::from_secs(7)).await;
+                let (sent, now) = (sent.load(Ordering::SeqCst), node.rss_mib().await);
+                eprintln!("{how}: the client has sent {sent} MiB, {before} to {now} MiB");
+                assert!(sent < HELD_BACK, "{how}: the client has sent {sent} MiB");
+            };
+            tokio::join!(send, look);
+            let got = timeout(Duration::from_secs(60), server.got.recv()).await;
+            assert_eq!(got.expect(how), Some((300, "4001 ".into())), "{how}");
+        }
+    });
+}
+
+/// The object is on another node than the client that does not read. Neither node
+/// collects the messages, and the end of one of them reaches the client.
+#[test]
+fn a_slow_client_of_an_object_on_another_node_holds_back_the_server() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let mut first = Node::named(root.path(), "first", &[]).await;
+        let server = Server::start().await;
+        assert!(first.open("object", &server, "/chat").await.echoes().await);
+        let second = Node::named(root.path(), "second", &[]).await;
+        let mut idle = second.open("object", &server, "/chat").await;
+        assert!(idle.echoes().await);
+        let before = [first.rss_mib().await, second.rss_mib().await];
+        let mut client = second.open("object", &server, "/flood").await;
+        sleep(Duration::from_secs(8)).await;
+        let sent = server.sent.load(Ordering::SeqCst);
+        let after = [first.rss_mib().await, second.rss_mib().await];
+        eprintln!("the server has sent {sent} MiB, the nodes had {before:?} and have {after:?}");
+        assert!(sent < 2 * HELD_BACK, "the server has sent {sent} MiB");
+        for number in 0..300 {
+            let message = client.next().await.map(|message| message.len());
+            assert_eq!(message, Ok(MIB), "message {number}");
+        }
+        // The node of the object stops, and that of the client stays.
+        first.stop().await;
+        let end = idle.next().await.unwrap_err();
+        assert!(end.starts_with("1012"), "{end}");
+        first.child.wait().await.unwrap();
+    });
+}
+
+/// The object writes, and the store takes its time. The messages wait for the proof of
+/// the write, and the server waits too.
+#[test]
+fn a_write_without_its_proof_holds_back_the_server() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = s3::S3::serve().await;
+        deploy_to(root.path(), "1", &bucket.open()).await;
+        let node = Node::over_s3(root.path(), &bucket).await;
+        let server = Server::start().await;
+        assert!(node.open("object", &server, "/chat").await.echoes().await);
+        bucket.misbehave(
+            |call| match call.is_class_a() && call.key.contains("/ltx/") {
+                true => s3::Fault::Slow(Duration::from_secs(6)),
+                false => s3::Fault::None,
+            },
+        );
+        let open = node.open("object-writes", &server, "/flood");
+        let look = async {
+            sleep(Duration::from_secs(5)).await;
+            server.sent.load(Ordering::SeqCst)
+        };
+        let (mut client, sent) = tokio::join!(open, look);
+        eprintln!("the server has sent {sent} MiB");
+        assert!(sent < HELD_BACK, "the server has sent {sent} MiB");
+        for number in 0..300 {
+            let message = client.next().await.map(|message| message.len());
+            assert_eq!(message, Ok(MIB), "message {number}");
+        }
+    });
+}
+
+/// Nothing that waits for a client keeps the node from its stop, and the server hears of
+/// the end.
+#[test]
+fn a_node_that_stops_does_not_wait_for_a_slow_client() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        for how in ["worker", "object"] {
+            let mut node = Node::start(root.path()).await;
+            let mut server = Server::start().await;
+            let client = node.open(how, &server, "/flood").await;
+            sleep(Duration::from_secs(2)).await;
+            node.stop().await;
+            let ended = timeout(Duration::from_secs(60), node.child.wait()).await;
+            assert!(ended.expect("the node waits").unwrap().success(), "{how}");
+            let heard = timeout(Duration::from_secs(10), server.got.recv()).await;
+            assert!(heard.expect(how).is_some(), "{how}");
+            drop(client);
+        }
+    });
+}
+
+/// The largest message goes both ways, and a ping is answered.
+#[test]
+fn a_ping_and_the_largest_message_pass() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let node = Node::start(root.path()).await;
+        let server = Server::start().await;
+        for how in ["worker", "object"] {
+            let mut client = node.open(how, &server, "/large").await;
+            let ping = Frame::new(true, OpCode::Ping, None, b"here".to_vec().into());
+            client.0.write_frame(ping).await.unwrap();
+            let pong = client.0.read_frame().await.unwrap();
+            assert_eq!((pong.opcode, &*pong.payload), (OpCode::Pong, &b"here"[..]));
+            let data = vec![7; 32 * MIB];
+            let frame = Frame::binary(Payload::Borrowed(&data));
+            client.0.write_frame(frame).await.unwrap();
+            assert!(client.next().await == Ok(data), "{how}");
         }
     });
 }
@@ -412,9 +618,7 @@ fn a_node_that_stops_closes_the_socket_with_1012() {
         for how in ["worker", "object"] {
             open.push((how, node.open(how, &server, "/chat").await));
         }
-        let pid = node.child.id().unwrap().to_string();
-        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
-        assert!(kill.unwrap().success());
+        node.stop().await;
         for (how, client) in &mut open {
             let end = client.next().await.unwrap_err();
             assert!(end.starts_with("1012"), "{how}: {end}");
@@ -550,12 +754,13 @@ fn a_client_without_a_socket_gets_an_answer() {
             assert_eq!(answer.body, b"the room is closed", "{how}");
         }
         for how in ["used", "object-used"] {
+            let before = node.log.lock().unwrap().len();
             let refused = node.try_open(how, &server.address, "/chat").await;
             let Err(ws_client::Error::Declined(answer)) = refused else {
                 panic!("{how}: a socket");
             };
             assert!(answer.status.is_server_error(), "{how}: {}", answer.status);
-            let log = node.log.lock().unwrap().clone();
+            let log = node.log.lock().unwrap().split_off(before);
             let said = String::from_utf8_lossy(&answer.body).into_owned() + &log;
             assert!(said.contains("accept"), "{how}: {said}");
         }
@@ -577,7 +782,26 @@ fn many_sockets_pass_at_once() {
             let mut open = futures_util::future::join_all(open).await;
             if how == "object" {
                 let refused = node.try_open(how, &server.address, "/chat").await;
-                assert!(refused.is_err(), "one more than the limit");
+                let Err(ws_client::Error::Declined(answer)) = refused else {
+                    panic!("one more than the limit");
+                };
+                assert!(answer.status.is_server_error(), "{}", answer.status);
+                let mut gone = open.pop().unwrap();
+                gone.0.write_frame(Frame::close(1000, b"")).await.unwrap();
+                while gone.next().await.is_ok() {}
+                // The object hears of the end a moment later.
+                let mut again = Err(());
+                for _ in 0..100 {
+                    again = node
+                        .try_open(how, &server.address, "/chat")
+                        .await
+                        .map_err(drop);
+                    if again.is_ok() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+                open.push(again.expect("no place is free after a close"));
             }
             let echo = open.iter_mut().map(|client| client.echoes());
             let echo = futures_util::future::join_all(echo).await;
@@ -604,7 +828,12 @@ fn a_new_version_does_not_break_a_socket() {
             open.push((how, node.open(how, &server, "/chat").await));
         }
         deploy_version(root.path(), "2").await;
-        sleep(Duration::from_secs(8)).await;
+        let url = format!("http://{}/version", node.address);
+        while reqwest::get(&url).await.unwrap().text().await.unwrap() != "2" {
+            sleep(Duration::from_millis(100)).await;
+        }
+        // The sockets of the version before have their time.
+        sleep(Duration::from_secs(5)).await;
         for (how, mut client) in open {
             let frame = Frame::text(b"echo".to_vec().into());
             let _ = client.0.write_frame(frame).await;
