@@ -530,6 +530,24 @@ fn a_slow_client_of_an_object_on_another_node_holds_back_the_server() {
     });
 }
 
+/// The node of the client lives, so it can say what became of the other one.
+#[test]
+fn a_client_hears_that_the_node_of_its_object_was_killed() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let mut first = Node::named(root.path(), "first", &[]).await;
+        let server = Server::start().await;
+        assert!(first.open("object", &server, "/chat").await.echoes().await);
+        let second = Node::named(root.path(), "second", &[]).await;
+        let mut client = second.open("object", &server, "/chat").await;
+        assert!(client.echoes().await);
+        first.child.kill().await.unwrap();
+        let end = client.next().await.unwrap_err();
+        assert!(end.starts_with("1012"), "{end}");
+    });
+}
+
 /// The object writes, and the store takes its time. The messages wait for the proof of
 /// the write, and the server waits too.
 #[test]
