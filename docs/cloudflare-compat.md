@@ -325,7 +325,15 @@ Differences from Cloudflare:
 - The object or the Worker gets these codes in an unclean close. The log has one
   line, `closed a WebSocket at a memory limit`, with the code and the cell.
 - `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,
-  as workerd does.
+  as workerd does. Without a code the close frame is empty, and the peer hears 1005.
+- `send()` throws a `TypeError` after the own close and before `accept()`, as in
+  workerd. After the connection is lost it discards the message.
+- `accept({ allowHalfOpen: true })` leaves the answer to a close of the peer to the
+  application, and so does every socket on a compatibility date before 2026-04-07.
+  Until the application calls `close()` it can still send. When it never does, the
+  connection stays until the peer hangs up or the event ends.
+- After `webSocketClose()` celld answers the close of the peer when the handler has not.
+  Cloudflare leaves the socket half closed, and the client then sees 1006.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect
   with the same application operation ID.
 - A tunneled connection forwards the owner's Close without an additional Close.
@@ -449,6 +457,7 @@ celld honors these compatibility flags:
 - `fetcher_no_get_put_delete`
 - `sqlite_vec`
 - `websocket_standard_binary_type`
+- `web_socket_auto_reply_to_close` and `web_socket_manual_reply_to_close`
 - The static-assets navigation flags
 
 celld accepts every other flag without effect.

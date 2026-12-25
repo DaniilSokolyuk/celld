@@ -585,6 +585,8 @@ pub struct WsRegistry {
     pub(crate) outputs: HashMap<u64, WsSender>,
     pub metadata: HashMap<u64, WsMeta>,
     pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
+    /// Their application answers the close of the peer, and not the host.
+    half_open: HashMap<u64, tokio_util::sync::CancellationToken>,
 }
 impl WsRegistry {
     #[doc(hidden)]
@@ -600,6 +602,9 @@ impl WsRegistry {
     }
 
     fn unregister(&mut self, id: u64) -> Option<WsMeta> {
+        if let Some(over) = self.half_open.remove(&id) {
+            over.cancel();
+        }
         let attached = self.outputs.remove(&id).is_some();
         let mut meta = self.metadata.remove(&id)?;
         let last = meta.pending.pop();
@@ -906,6 +911,30 @@ pub fn ws_unregister(id: u64) {
     asyncrt::services().websockets().ledger.leave(id);
     if let Some(meta) = meta.filter(|meta| !meta.hibernatable) {
         decrement_regular_ws(&meta.scope);
+    }
+}
+
+pub(crate) fn ws_set_half_open(id: u64) {
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    // One that is over already leaves no entry behind.
+    if registry.metadata.contains_key(&id) || registry.outputs.contains_key(&id) {
+        registry.half_open.entry(id).or_default();
+    }
+}
+
+/// Whether the application answers the close of the peer of this socket.
+pub fn ws_half_open(id: u64) -> bool {
+    ws_registry().lock().unwrap().half_open.contains_key(&id)
+}
+
+/// Wait until a socket whose application answers the close itself is over.
+pub(crate) fn ws_half_open_over(id: u64) -> impl std::future::Future<Output = ()> {
+    let over = ws_registry().lock().unwrap().half_open.get(&id).cloned();
+    async move {
+        if let Some(over) = over {
+            over.cancelled().await;
+        }
     }
 }
 

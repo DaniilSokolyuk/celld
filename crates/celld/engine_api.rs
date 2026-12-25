@@ -428,6 +428,11 @@ pub struct Compat {
     /// a binary message arrives as a `Blob`, per the WHATWG default. Without
     /// it celld keeps the historical `"arraybuffer"`.
     pub websocket_standard_binary_type: bool,
+    /// `web_socket_auto_reply_to_close` (off = `web_socket_manual_reply_to_close`,
+    /// default on for dates >= 2026-04-07): the close of a peer is answered before the
+    /// `close` event, so that the listener sees `CLOSED`. Without it the application
+    /// answers, as after `accept({ allowHalfOpen: true })`.
+    pub websocket_auto_reply_to_close: bool,
     /// Queue bodies default to JSON on compatibility dates after 2024-03-18;
     /// older deployments retain the V8 structured-clone default.
     pub queue_json_messages: bool,
