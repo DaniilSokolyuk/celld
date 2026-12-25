@@ -300,6 +300,10 @@ pub(crate) fn run(request: &serde_json::Value) -> Result<serde_json::Value> {
                 &current, &submitted,
             )))
         }
+        Some("release") => Ok(serde_json::json!(celld_logic::queue::release_at(
+            integer(request, "now")?,
+            integer(request, "rounds")?,
+        ))),
         Some("purge") => {
             let now = integer(request, "now")?;
             let rows = request

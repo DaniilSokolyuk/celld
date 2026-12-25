@@ -55,7 +55,9 @@ for the meaning of each key.
 celld does not guarantee a delivery order, and it delivers a message at least
 once. `message.id` stays the same across a redelivery, so an application can use
 it as an idempotency key. A handler that never settles its batch holds the lease
-until the lease expires, and celld counts that as one failed delivery. celld
+until the lease expires, and celld counts that as one failed delivery. A batch
+that finds its node full (`CELLD_MAX_REQUESTS`) has reached no consumer, so it
+counts as none and comes again after 2 to 32 seconds. celld
 adds no exponential backoff to a retry. Compute the delay from
 `message.attempts`. A message that passes `max_retries` moves to the
 `dead_letter_queue`, or celld deletes it when the consumer names none. While that

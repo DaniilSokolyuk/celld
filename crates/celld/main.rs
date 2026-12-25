@@ -2881,34 +2881,56 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
         Some(runtime) => runtime.queue_service(generation, &script, batch).await,
         None => Err(anyhow::anyhow!("no Worker runtime")),
     };
-    let result = match result {
-        Ok(result) => result,
+    let answer = match result {
+        Ok(result) => {
+            let outcome = match result.outcome {
+                celld::js::QueueOutcome::Ok => "ok",
+                celld::js::QueueOutcome::Exception => "exception",
+            };
+            QueueAnswer {
+                path: "__qSettle",
+                body: serde_json::json!({
+                    "leaseId": lease_id,
+                    "leases": leases,
+                    "outcome": outcome,
+                    "error": result.error,
+                    "ackAll": result.ack_all,
+                    "retryBatch": {
+                        "retry": result.retry_batch.retry,
+                        "delaySeconds": result.retry_batch.delay_seconds,
+                    },
+                    "explicitAcks": result.explicit_acks,
+                    "retryMessages": result.retry_messages.into_iter().map(|retry| serde_json::json!({
+                        "msgId": retry.msg_id,
+                        "delaySeconds": retry.delay_seconds,
+                    })).collect::<Vec<_>>(),
+                }),
+            }
+        }
+        // The handler did not begin, so the delivery is no attempt.
+        Err(error) if error.is::<celld::engine_api::AdmitError>() => {
+            tracing::warn!(%scope, %queue, %script, %error, "Queue batch found no place; it comes again");
+            QueueAnswer {
+                path: "__qRelease",
+                body: serde_json::json!({ "leaseId": lease_id, "leases": leases }),
+            }
+        }
         Err(error) => {
             tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
             return;
         }
     };
-    let outcome = match result.outcome {
-        celld::js::QueueOutcome::Ok => "ok",
-        celld::js::QueueOutcome::Exception => "exception",
-    };
-    let body = serde_json::json!({
-        "leaseId": lease_id,
-        "leases": leases,
-        "outcome": outcome,
-        "error": result.error,
-        "ackAll": result.ack_all,
-        "retryBatch": {
-            "retry": result.retry_batch.retry,
-            "delaySeconds": result.retry_batch.delay_seconds,
-        },
-        "explicitAcks": result.explicit_acks,
-        "retryMessages": result.retry_messages.into_iter().map(|retry| serde_json::json!({
-            "msgId": retry.msg_id,
-            "delaySeconds": retry.delay_seconds,
-        })).collect::<Vec<_>>(),
-    });
-    let body = celld::js::RequestBody::Bytes(body.to_string().into_bytes().into());
+    answer_queue(app, &scope, &queue, answer).await;
+}
+
+/// What became of a leased batch, for the broker.
+struct QueueAnswer {
+    path: &'static str,
+    body: serde_json::Value,
+}
+
+async fn answer_queue(app: AppHandle, scope: &str, queue: &str, answer: QueueAnswer) {
+    let body = celld::js::RequestBody::Bytes(answer.body.to_string().into_bytes().into());
     let (reply, receive) = oneshot::channel();
     dispatch_do_call(
         app,
@@ -2916,9 +2938,9 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
             request_id: None,
             cancel: None,
             deliver_abort_to_handler: false,
-            scope: scope.clone(),
+            scope: scope.to_string(),
             name: None,
-            url: "https://queue.celld.internal/__qSettle".to_string(),
+            url: format!("https://queue.celld.internal/{}", answer.path),
             method: "POST".to_string(),
             body_guard: celld::js::RequestBodyGuard::of(&body),
             body,

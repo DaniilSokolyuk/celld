@@ -82,6 +82,13 @@ pub fn retry_at(now: Ms, explicit_seconds: Option<u32>, configured_seconds: Opti
     now.saturating_add(Ms::from(seconds).saturating_mul(1000))
 }
 
+/// When messages come again that no consumer has seen, because their node had no
+/// place for one. A place comes free in seconds, so the pause ends at half a
+/// minute. It grows, because each round costs a write of the queue.
+pub fn release_at(now: Ms, rounds: i64) -> Ms {
+    now.saturating_add(2_000 << rounds.clamp(0, 4))
+}
+
 /// Whether a failed current delivery has spent the configured retry count.
 ///
 /// `attempt` is one for the first delivery. `max_retries = 3` therefore allows
