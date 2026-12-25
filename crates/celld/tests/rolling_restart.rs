@@ -2414,7 +2414,27 @@ fn a_stop_that_leaves_the_last_copy_behind_says_so() {
         let (log, took) = stop_pod(root.path(), "second", second).await;
         assert!(took < Duration::from_secs(8), "{took:?}");
         let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
-        assert!(line.is_some_and(|line| line.contains("first/")), "{log}");
+        let names = |line: &str| line.contains("first/") && line.contains("Some(");
+        assert!(line.is_some_and(names), "{log}");
+    });
+}
+
+/// The same for the log of the node itself: the bucket takes no rows until the end,
+/// so only its follower has them.
+#[test]
+fn a_stop_that_leaves_its_own_log_open_says_so() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [POD[0], ("CELLD_SHUTDOWN_TOTAL_MS", "5000")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, _second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        promise_through_the_log(&store, &first).await;
+        let log = first.stop().await;
+        let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
+        let names = |line: &str| line.contains("first/") && line.contains("Some(");
+        assert!(line.is_some_and(names), "{log}");
     });
 }
 

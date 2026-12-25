@@ -6558,7 +6558,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         Some(sessions) if sessions.is_empty() => {}
         sessions => tracing::error!(
             event = "shutdown_leaves_the_last_copy",
-            sessions = ?sessions.as_deref().unwrap_or_default(),
+            sessions = ?(follower.as_ref())
+                .map(|store| store.with_rows(sessions.as_deref().unwrap_or_default())),
             looked = sessions.is_some(),
             shutdown_total_ms,
             "this node stops while the logs of dead sessions still need its disk; \

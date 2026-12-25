@@ -614,8 +614,11 @@ dead nodes that it follows, also when a request that hangs keeps it from
 handing off its cells, or when the stop comes while the node still starts on
 a disk that it used before. A node that starts with no such log on its disk
 exits at once. If `CELLD_SHUTDOWN_TOTAL_MS` ends the recovery, the node logs
-the error `shutdown_leaves_the_last_copy` with the sessions: keep the disk
-of that node until another node has recovered them.
+the error `shutdown_leaves_the_last_copy` with the sessions and the number of
+their rows: keep the disk of that node until another node has recovered them.
+It logs the same error with `own=true` if its own log stays open and the bucket
+lacks rows of it. Then its followers have them, and must stay until a node has
+recovered that log.
 
 In a fleet of two nodes the leader has nobody else to follow it. From the
 moment its partner says that it leaves until the partner is back, each write

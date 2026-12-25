@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -29,6 +30,7 @@ use futures_util::StreamExt;
 use tracing::info;
 use tracing::warn;
 
+use super::log_from_wire;
 use super::read_record;
 use super::FoldedRead;
 use super::FollowerStore;
@@ -43,8 +45,10 @@ use celld_logic::log_tier::LogState;
 const LEAVES_MS: u64 = 5_000;
 /// How long one question to a leader may take.
 const LEADER_ANSWER: std::time::Duration = std::time::Duration::from_secs(2);
-/// The pause between two looks at the logs.
+/// The pause between two looks at the logs, and what it grows to while they all
+/// stay as they are.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(200);
+const LOOK_AGAIN_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 /// The question which session a node runs. Only a process that has started
 /// answers it.
 pub const SESSION_PATH: &str = "/peer/log/session";
@@ -89,6 +93,18 @@ pub struct SessionResp {
 }
 
 impl FollowerStore {
+    /// Each session with the number of its rows here, if this process knows it. It
+    /// reads no disk: a node asks this at the end of the time that it has.
+    pub fn with_rows(&self, sessions: &[String]) -> Vec<(String, Option<u64>)> {
+        let logs = self.logs.lock().unwrap();
+        let rows = |session: &String| {
+            let state = logs.get(session).map(|log| log.state);
+            let rows = state.map(|state| state.end.saturating_sub(state.base));
+            (session.clone(), rows)
+        };
+        sessions.iter().map(rows).collect()
+    }
+
     /// Answer [`SESSION_PATH`].
     pub fn answer_session(&self, body: &[u8]) -> anyhow::Result<SessionResp> {
         let asked: SessionReq = serde_json::from_slice(body)?;
@@ -122,19 +138,45 @@ impl NodeLogManager {
     /// Until the caller drops the returned future, keep `open` up to date and
     /// recover each of these logs as soon as the lease of its node is over.
     pub async fn keep_last_copies(self: Arc<Self>, store: Arc<FollowerStore>, open: LastCopies) {
+        let mut pause = LOOK_AGAIN;
         loop {
-            let sessions = self.last_copies(&store).await;
-            *open.lock().unwrap() = sessions
+            let sessions = (self.last_copies(&store).await)
                 .inspect_err(|error| warn!(%error, "cannot look for the logs on this disk"))
                 .ok();
-            crate::asyncrt::sleep(LOOK_AGAIN).await;
+            let before = std::mem::replace(&mut *open.lock().unwrap(), sessions.clone());
+            pause = match before == sessions {
+                true => (pause * 2).min(LOOK_AGAIN_MAX),
+                false => LOOK_AGAIN,
+            };
+            crate::asyncrt::sleep(pause).await;
         }
     }
 
     /// Recover the logs that need this node, and return when none does.
     pub async fn last_copies_are_safe(self: Arc<Self>, store: Arc<FollowerStore>) {
+        let mut pause = LOOK_AGAIN;
         while !matches!(self.last_copies(&store).await, Ok(open) if open.is_empty()) {
-            crate::asyncrt::sleep(LOOK_AGAIN).await;
+            crate::asyncrt::sleep(pause).await;
+            pause = (pause * 2).min(LOOK_AGAIN_MAX);
+        }
+    }
+
+    /// The log of this node stays open although it stops, and the bucket lacks rows
+    /// that a follower acknowledged: from now on only the followers have them.
+    pub(super) fn report_open_log(&self) {
+        let open = self.ownership.own_log().is_some_and(|log| {
+            log.may_have_fleet_acks
+                && log_from_wire(&log).is_ok_and(|log| log.state != LogState::Sealed)
+        });
+        let rows = self.ltx.rows_not_tiered();
+        if open && rows > 0 && !self.reported_open.swap(true, Ordering::SeqCst) {
+            tracing::error!(
+                event = "shutdown_leaves_the_last_copy",
+                sessions = ?[(&self.session, Some(rows))],
+                own = true,
+                "this node stops with an open log, and only its followers and its disk have \
+                 these rows; acknowledged writes are lost if both go before a node recovers it"
+            );
         }
     }
 

@@ -4170,6 +4170,8 @@ pub struct NodeLogManager {
     session: String,
     unanswered: last_copy::Unanswered,
     leaving: Arc<last_copy::Leaving>,
+    /// The stop has said that it leaves the log of this node open.
+    reported_open: std::sync::atomic::AtomicBool,
     /// When a blocked epoch went on, and when the bucket took a bundle last.
     resumed_ms: std::sync::atomic::AtomicU64,
     bundled_ms: std::sync::atomic::AtomicU64,
@@ -4491,6 +4493,7 @@ impl DurabilityOwner {
         };
         stack.node_log_tasks.stop.request_stop();
         stack.manager.close_gracefully().await;
+        stack.manager.report_open_log();
         stack.node_log_tasks.roots.join().await;
     }
 
@@ -4598,6 +4601,8 @@ impl DurabilityOwner {
         if let Some(stack) = &mut self.stack {
             stack.node_log_tasks.stop.request_stop();
             stack.registration.take();
+            // The rest forgets the cells, whose rows this counts.
+            stack.manager.report_open_log();
             stack.manager.shutdown_local_fallback();
             stack.ltx.shutdown_local_fallback();
         }
@@ -4747,6 +4752,7 @@ impl NodeLogManager {
             session: session.to_string(),
             unanswered: Default::default(),
             leaving: Default::default(),
+            reported_open: Default::default(),
             resumed_ms: Default::default(),
             bundled_ms: Default::default(),
             follower_asks: Mutex::default(),
