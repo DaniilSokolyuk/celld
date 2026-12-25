@@ -239,6 +239,16 @@ The `tail` and `email` handlers are unavailable.
   time, of the heap or of the turn, a part of its writes can be kept, so put writes that
   belong together into one `transactionSync()`. The caller gets an error or no answer.
 
+### [Dynamic Workers](https://developers.cloudflare.com/dynamic-workers/)
+
+- A node holds [a limited number of loaded Workers](services/dynamic-workers.md#the-places-of-a-node),
+  because all of them share its memory. An idle one gives way to a new one, so only that many
+  with work at a time fail. Cloudflare limits those with a request in progress for each
+  request and object instead.
+- A call through an old stub fails when the node has also forgotten the code of the Worker,
+  and says so. `get()` with the same id calls its callback again. Cloudflare can call the
+  callback of the old stub; here it belongs to a request that has ended.
+
 ### [Memory](https://developers.cloudflare.com/workers/platform/limits/#memory)
 
 JavaScript that takes the V8 heap of its isolate over twice `CELLD_V8_HEAP_LIMIT_MB` ends,
