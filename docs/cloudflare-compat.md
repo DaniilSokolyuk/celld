@@ -174,6 +174,14 @@ The `tail` and `email` handlers are unavailable.
   Object starts again from its storage with an end of its other calls. The other objects
   of the isolate go on. An application whose top level runs that long does not load.
   Cloudflare limits the CPU time of an invocation instead, to 30 seconds by default.
+- An event that comes again by itself and whose turn is ended comes again as after an
+  exception: an alarm counts it against its six retries, a queue batch against
+  `max_retries`, a Workflow step against `retries.limit`, and a cron runs three times for
+  one `scheduledTime` at most. A Workflow whose turn is ended outside of a step ends with
+  an error. An alarm that ends with the turn of another event does not count.
+- A handler that waits for longer than `CELLD_HANDLER_BUDGET_S` fails too, but its alarm
+  does not count and comes again until it ends in time. Cloudflare gives an alarm 15
+  minutes and counts it. The messages of a queue batch come again when their lease ends.
 - On Cloudflare the writes of a Durable Object between two waits are kept or lost
   together. In celld `sql.exec()` and `storage.kv` commit at once, and
   `storage.put()` at the end of the turn. When a turn ends in the middle, because the

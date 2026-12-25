@@ -75,7 +75,8 @@ pub use crate::engine_api::WorkflowBinding;
 pub use crate::engine_api::WsTarget;
 pub(crate) use crate::engine_api::BARE_NODE_BUILTINS;
 pub use crate::engine_api::CELL_OVERLOAD_ERROR_MARKER;
-pub use crate::engine_api::{cut_by_stop, heap_full, CutByStop, HeapFull};
+pub use crate::engine_api::{cut_by_stop, heap_full, over_a_limit, CutByStop, HeapFull};
+pub(crate) use crate::engine_api::{turn_too_long, TurnTooLong};
 #[cfg(celld_internal_tests)]
 pub use crate::host_channels::install_outbound_ws_connector_for_test;
 pub(crate) use crate::host_channels::outbound_ws_tx;
@@ -2761,6 +2762,9 @@ struct ActorRuntimeState {
     running_turn: Arc<std::sync::Mutex<turn_limit::Running>>,
     /// See [`HeapLimitState::end`].
     heap_full: AtomicBool,
+    /// Why the last event failed before it was suspended, if it went over a limit. An alarm
+    /// takes it, which has its claim only after that.
+    failed_over_a_limit: std::sync::Mutex<Option<String>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     /// When the interval began of each round that no event has taken yet, by the
     /// operation of the round.
@@ -3997,6 +4001,12 @@ impl InFlight {
     /// after writing it.
     fn fail_in_turn(&mut self, error: anyhow::Error) {
         let error = self.own_error(error);
+        // As in workerd, or the alarm would hold its isolate again and again for ever. An
+        // alarm that ends with the turn of another event does not get here, nor does it
+        // count: it can do nothing about it. For the heap see `end_full_heap`.
+        if self.alarm.is_some() && turn_too_long(&error) {
+            self.alarm_was_over_a_limit(&error);
+        }
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
             Err(sample) => sample,
@@ -4016,6 +4026,14 @@ impl InFlight {
             Err(sample) => sample,
         };
         self.fail(error);
+    }
+
+    /// The alarm counts against its retry limit.
+    fn alarm_was_over_a_limit(&mut self, error: &anyhow::Error) {
+        if let Some(scope) = &self.scope {
+            went_over_a_limit(scope, error);
+        }
+        self.settle_alarm(false, true);
     }
 
     /// Record how a claimed alarm ended. Runs once; later calls do nothing.
@@ -4202,12 +4220,17 @@ impl InFlight {
     /// Why the instance of this event has ended, once. Its driver ends the event then
     /// with [`Self::end_with_instance`] and drops its operations.
     pub(crate) fn take_instance_end(&mut self) -> Option<String> {
+        let now = self.instance_has_ended();
         let mut end = self.context.instance_end.lock().unwrap();
-        let answered = self.reply.is_none() && self.gated_reply.is_none();
-        let now = end
-            .as_ref()
-            .is_some_and(|(_, answering)| !answering || answered);
         now.then(|| end.take()).flatten().map(|(reason, _)| reason)
+    }
+
+    /// Whether [`Self::take_instance_end`] has a reason.
+    pub(crate) fn instance_has_ended(&self) -> bool {
+        let end = self.context.instance_end.lock().unwrap();
+        let answered = self.reply.is_none() && self.gated_reply.is_none();
+        end.as_ref()
+            .is_some_and(|(_, answering)| !answering || answered)
     }
 
     /// End the event of an isolate whose heap is full.
@@ -5029,14 +5052,13 @@ fn end_full_heap(tc: &mut v8::PinScope, entry: &mut InFlight) -> bool {
         return false;
     }
     let _ = take_execution_termination_in_context(tc, Some(&entry.context));
-    if let (Some(scope), Some(_)) = (&entry.scope, &entry.alarm) {
-        filled_the_heap(scope);
-    }
     // It counts against the retry limit, as in workerd (`alarmRetryCountsAgainstLimit` with
     // `resourceLimitExceeded`), or it would fill one isolate after another for ever. The
     // alarm of another object that ends with this isolate does not count: it can do nothing
     // about it.
-    entry.settle_alarm(false, true);
+    if entry.alarm.is_some() {
+        entry.alarm_was_over_a_limit(&HeapFull::of(None));
+    }
     entry.end_with_full_heap();
     ws_capture_flush_touched(tc, &entry.runtime_state);
     true
@@ -5900,6 +5922,13 @@ fn start_cell_event<'s>(
                 true => HeapFull::of(Some(scope)),
                 false => error,
             };
+            if over_a_limit(&error) {
+                let said = match heap_full(&error) {
+                    true => HeapFull::of(None).to_string(),
+                    false => error.to_string(),
+                };
+                *runtime_state.failed_over_a_limit.lock().unwrap() = Some(said);
+            }
             // The handler ran synchronously before it threw, and a
             // synchronous storage call both commits and reads, so the error
             // carries the positions it reached like a rejection does.
@@ -6261,14 +6290,16 @@ fn begin_alarm(
     )
 }
 
-/// The Workflow instances whose last run filled the heap, until their next one. A node that
-/// ends meanwhile forgets it, and that run then counts as little as one that a stop has cut.
-static FILLED_THE_HEAP: Mutex<std::collections::BTreeSet<String>> =
-    Mutex::new(std::collections::BTreeSet::new());
+/// The Workflow instances whose last run filled the heap or did not end its turn, and what
+/// to say of it, until their next one. A node that ends meanwhile forgets it, and that run
+/// then counts as little as one that a stop has cut.
+static OVER_A_LIMIT: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
-fn filled_the_heap(scope: &str) {
+fn went_over_a_limit(scope: &str, error: &anyhow::Error) {
     if scope.starts_with(crate::deploy::WORKFLOW_CLASS) {
-        FILLED_THE_HEAP.lock().unwrap().insert(scope.to_string());
+        let mut runs = OVER_A_LIMIT.lock().unwrap();
+        runs.insert(scope.to_string(), error.to_string());
     }
 }
 
@@ -6282,6 +6313,8 @@ fn fire_alarm_handler(
     request_id: Option<RequestId>,
     reply: tokio::sync::oneshot::Sender<Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>>,
 ) -> Begun {
+    let last_run = OVER_A_LIMIT.lock().unwrap().remove(scope);
+    *actor_runtime_state(tc).failed_over_a_limit.lock().unwrap() = None;
     let begun = start_cell_event(
         tc,
         scope,
@@ -6295,28 +6328,39 @@ fn fire_alarm_handler(
                 v8::String::new(tc, scope).unwrap().into(),
                 v8::Number::new(tc, scheduled_at as f64).into(),
                 v8::Number::new(tc, retry as f64).into(),
-                v8::Boolean::new(tc, FILLED_THE_HEAP.lock().unwrap().remove(scope)).into(),
+                match last_run {
+                    Some(error) => v8::String::new(tc, &error).unwrap().into(),
+                    None => v8::undefined(tc).into(),
+                },
             ];
             let recv = v8::undefined(tc).into();
             f.call(tc, recv, &arguments)
                 .ok_or_else(|| anyhow!("alarm threw"))
         },
     );
+    let over = actor_runtime_state(tc)
+        .failed_over_a_limit
+        .lock()
+        .unwrap()
+        .take();
     match begun {
         Begun::Running(mut entry) => {
             entry.alarm = claim;
+            if let Some(over) = over {
+                entry.alarm_was_over_a_limit(&anyhow!(over));
+            }
             Begun::Running(entry)
         }
         // The dispatcher never ran, so nothing can have changed the alarm.
         // Give the claim back as a failure that does not count against the
-        // retry limit: the handler is not what failed. It is when it filled the heap.
+        // retry limit: the handler is not what failed. It is when it went over a limit.
         begun => {
-            let filled = heap_is_full(tc);
-            if filled {
-                filled_the_heap(scope);
+            if let Some(over) = &over {
+                went_over_a_limit(scope, &anyhow!(over.clone()));
             }
             if let Some(claim) = claim {
-                storage::finish_alarm_handler_with_retry_policy(scope, false, claim.now_ms, filled);
+                let counts = over.is_some();
+                storage::finish_alarm_handler_with_retry_policy(scope, false, claim.now_ms, counts);
             }
             begun
         }

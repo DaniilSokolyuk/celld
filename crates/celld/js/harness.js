@@ -6253,13 +6253,13 @@ __celld.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
   }
 };
 // called by celld's scheduler when an alarm is due. Returns a promise.
-// `filledTheHeap` says how the last run of a Workflow instance ended.
-__celld.__fireAlarm = async (scope, scheduledTime, retryCount, filledTheHeap) => {
+// `overALimit` says why the last run of a Workflow instance was ended, if it was.
+__celld.__fireAlarm = async (scope, scheduledTime, retryCount, overALimit) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
     if (typeof inst.alarm !== "function") return;
-    if (inst instanceof __WorkflowCell) inst._wfFilledTheHeap = filledTheHeap;
+    if (inst instanceof __WorkflowCell) inst._wfOverALimit = overALimit;
     await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
   } finally {
     __endActorEvent(actorEvent);
@@ -9778,13 +9778,13 @@ const __WorkflowCell = (() => {
       waitUntil: __registerWaitUntil,
       passThroughOnException() {},
     };
-    // The last run filled the heap. That fails the attempts it was in, as in the
+    // The last run filled the heap, or a turn of it did not end. That fails the attempts it was in, as in the
     // engine of Cloudflare ("the engine died while executing this step"), or the
     // run itself when it was in no step. Without this the instance did the same
     // again and again.
-    if (this._wfFilledTheHeap) {
-      this._wfFilledTheHeap = false;
-      driver.lastRun = new Error("Worker has exceeded memory limit.");
+    if (this._wfOverALimit) {
+      driver.lastRun = new Error(this._wfOverALimit);
+      this._wfOverALimit = undefined;
       const steps = await storage.list({ prefix: driver.ledgerPrefix + "step." });
       if (![...steps.values()].some((record) => record.status === "running")) {
         driver.finish({ kind: "error", error: driver.lastRun });

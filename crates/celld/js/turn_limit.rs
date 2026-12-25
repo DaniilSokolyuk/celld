@@ -68,7 +68,9 @@ impl End {
     /// The budget has the words that a caller gets who waits for a promise.
     pub(super) fn error(self) -> anyhow::Error {
         match self {
-            Self::Budget => super::over_budget(super::handler_budget()),
+            Self::Budget => {
+                super::TurnTooLong(super::over_budget(super::handler_budget()).to_string()).into()
+            }
             Self::Stop => super::CutByStop(STOPPED.into()).into(),
         }
     }

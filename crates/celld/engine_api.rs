@@ -294,6 +294,20 @@ impl HeapFull {
     }
 }
 
+/// The turn of the event ran for longer than the handler budget and was ended. A handler
+/// that only waits for as long has the same words, and no type.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TurnTooLong(pub String);
+
+impl std::fmt::Display for TurnTooLong {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TurnTooLong {}
+
 fn is_or_failed_with<T: std::error::Error + 'static>(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<T>()
@@ -310,6 +324,16 @@ pub fn cut_by_stop(error: &anyhow::Error) -> bool {
 #[doc(hidden)]
 pub fn heap_full(error: &anyhow::Error) -> bool {
     is_or_failed_with::<HeapFull>(error)
+}
+
+pub(crate) fn turn_too_long(error: &anyhow::Error) -> bool {
+    is_or_failed_with::<TurnTooLong>(error)
+}
+
+/// Whether the event used up what an isolate has.
+#[doc(hidden)]
+pub fn over_a_limit(error: &anyhow::Error) -> bool {
+    heap_full(error) || turn_too_long(error)
 }
 
 const CUT_BY_STOP_MARK: &str = "\0celld-cut-by-stop\0";

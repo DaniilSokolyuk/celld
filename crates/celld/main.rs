@@ -2949,8 +2949,8 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
                 body: serde_json::json!({ "leaseId": lease_id, "leases": leases }),
             }
         }
-        // As a batch whose handler threw. Its acks went with the isolate.
-        Err(error) if celld::js::heap_full(&error) => QueueAnswer {
+        // As a batch whose handler threw. Its acks went with its turn.
+        Err(error) if celld::js::over_a_limit(&error) => QueueAnswer {
             path: "__qSettle",
             body: serde_json::json!({
                 "leaseId": lease_id,
