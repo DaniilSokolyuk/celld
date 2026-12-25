@@ -3955,6 +3955,23 @@ fn a_cell_that_left_nothing_behind_does_not_spoil_the_own_disk() {
     });
 }
 
+/// Epoch GC has deleted an epoch that a later one replaced. The files that the killed node
+/// left of it are no rows that anybody lacks.
+#[test]
+fn files_of_an_epoch_that_epoch_gc_deleted_do_not_spoil_the_own_disk() {
+    run(async {
+        let crashed = Crashed::new().await;
+        crashed.owner("woken", "n2", 3).await;
+        crashed.files("woken", 1, 1..=3);
+        let mark = br#"{"retired_below":3,"replaced_below":0}"#;
+        let key = "cells/woken/ltx/retired.json";
+        crashed.fleet.bucket.put(key, mark.to_vec()).await.unwrap();
+        crashed.recovers("n2/g1", false).await.unwrap();
+        assert_eq!(crashed.fleet.losses().await, [""; 0]);
+        assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
+    });
+}
+
 /// The record names another node, or a later epoch, and the bucket lacks rows.
 /// They are not added to a cell that went on, and are not passed over in
 /// silence. A cell that was released since has no other rows.
