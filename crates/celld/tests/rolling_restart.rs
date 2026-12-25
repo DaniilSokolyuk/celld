@@ -448,6 +448,30 @@ impl Node {
         logged_within(&self.log, text, seconds).await;
     }
 
+    /// Suspend the node, but not while it writes to the bucket. The bucket of these tests
+    /// is one file of SQLite, and a node that is suspended then keeps every other one from
+    /// writing. A real bucket knows no such thing.
+    async fn freeze(&self, store: &Store) {
+        let pid = self.child.id().unwrap().to_string();
+        let signal = async |how: &str| {
+            let done = Command::new("kill").args([how, &pid]).status().await;
+            assert!(done.unwrap().success());
+        };
+        for _ in 0..1000 {
+            signal("-STOP").await;
+            let free = rusqlite::Connection::open(&store.0).and_then(|db| {
+                db.busy_timeout(Duration::from_millis(200))?;
+                db.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+            });
+            if free.is_ok() {
+                return;
+            }
+            signal("-CONT").await;
+            tokio::time::sleep(Duration::from_millis(7)).await;
+        }
+        panic!("the node always writes to the bucket");
+    }
+
     /// Kill the node, as an out-of-memory kill does.
     async fn kill(mut self) {
         self.child.kill().await.unwrap();
@@ -1589,7 +1613,7 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
             };
             let mut stranger = None;
             if hangs {
-                signal("-STOP").await;
+                second.freeze(&store).await;
             } else {
                 let address = store.text("nodes/second.json", "$.addr");
                 signal("-KILL").await;
@@ -1641,7 +1665,7 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
 fn a_node_that_does_not_answer_is_no_follower() {
     run(async {
         let root = tempfile::tempdir().unwrap();
-        deploy(root.path()).await;
+        let store = deploy(root.path()).await;
         // The backstop leaves the time for a write to be held. The lease lasts
         // for as long as the node is silent, also on a slow machine: a node that
         // wakes up after its lease ends itself, and nobody is left for the pair.
@@ -1660,7 +1684,7 @@ fn a_node_that_does_not_answer_is_no_follower() {
             }
         };
         // It stays, with its lease and its port, and answers nothing.
-        signal("-STOP").await;
+        gone.freeze(&store).await;
         let node = start("node").await;
         let began = Instant::now();
         let mut slowest = Duration::ZERO;
@@ -1687,7 +1711,7 @@ fn a_node_that_does_not_answer_is_no_follower() {
 fn a_request_outlasts_the_silence_of_the_owner() {
     run(async {
         let root = tempfile::tempdir().unwrap();
-        deploy(root.path()).await;
+        let store = deploy(root.path()).await;
         let env = [
             ("CELLD_TTL_MS", "300000"),
             ("CELLD_OPERATION_DEADLINE_MS", "300000"),
@@ -1703,7 +1727,7 @@ fn a_request_outlasts_the_silence_of_the_owner() {
             async move { assert!(done.await.unwrap().success()) }
         };
 
-        signal("-STOP").await;
+        owner.freeze(&store).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         // The first is small, and the second crosses the nodes as a stream.
         let calls = [0, 2 << 20].map(|bytes| {
