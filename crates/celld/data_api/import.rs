@@ -122,7 +122,9 @@ fn statement(db: &Connection, sql: &str) -> Result<(), String> {
         while rows.next()?.is_some() {}
         Ok(())
     };
-    let ran: rusqlite::Result<()> = run();
+    // Without this the authorizer takes it for SQL of celld, which may touch the tables
+    // of celld.
+    let ran: rusqlite::Result<()> = crate::storage::as_user_sql(run);
     ran.map_err(|error| match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) => {
             format!("{error}: an import is one transaction, and some statements are not allowed")
@@ -237,6 +239,27 @@ mod tests {
             let rows: i64 = db.query_row("SELECT count(*) FROM before", [], |row| row.get(0)).unwrap();
             assert_eq!(rows, 1, "{rest}");
             assert!(db.is_autocommit());
+        }
+    }
+
+    /// The tables of celld are closed to a file, to read, to write and to replace.
+    #[test]
+    fn a_file_cannot_touch_the_tables_of_celld() {
+        for sql in [
+            "INSERT INTO _cf_KV VALUES ('a', 'b')",
+            "UPDATE _litestream_seq SET seq = 9",
+            "DROP TABLE _cf_KV",
+            "CREATE TABLE _cf_new (x)",
+            "CREATE TABLE copy AS SELECT * FROM _cf_KV",
+            "CREATE TRIGGER t AFTER INSERT ON before BEGIN DELETE FROM _cf_KV; END; INSERT INTO before VALUES (2)",
+        ] {
+            let (_directory, mut db) = empty();
+            db.execute_batch(
+                "CREATE TABLE _cf_KV (k, v); CREATE TABLE _litestream_seq (id INTEGER PRIMARY KEY, seq INTEGER)",
+            )
+            .unwrap();
+            let error = load(&mut db, pieces(sql, 100)).expect_err(sql).to_string();
+            assert!(error.contains("not authorized") || error.contains("prohibited"), "{sql}: {error}");
         }
     }
 

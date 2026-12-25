@@ -518,7 +518,7 @@ thread_local! {
 }
 
 /// Run `callback` with application-SQL restrictions in force.
-fn as_user_sql<T>(callback: impl FnOnce() -> T) -> T {
+pub(crate) fn as_user_sql<T>(callback: impl FnOnce() -> T) -> T {
     USER_SQL.with(|flag| flag.set(true));
     let result = callback();
     USER_SQL.with(|flag| flag.set(false));
