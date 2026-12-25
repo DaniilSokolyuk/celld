@@ -15,7 +15,7 @@ pub(crate) use crate::engine_api::StopMode;
 use crate::generation::{Generation, GenerationId};
 use crate::js::{self, CellJob, CellStorage, HttpResponse, Worker, WorkerConfig};
 
-pub use crate::clean_reload::take_clean_reload_generation;
+pub use crate::clean_reload::take_clean_reload;
 pub use crate::clean_reload::write_clean_reload_marker;
 pub use crate::engine_api::admission_wait;
 pub use crate::engine_api::AlarmObserver;
@@ -1185,11 +1185,12 @@ impl RuntimeManager {
 
     /// Detach every resident runtime, prove and retain its exact database path,
     /// and remove stale live-named epochs. The caller has already stopped
-    /// admission and drained request effects.
+    /// admission and drained request effects. Returns the databases that the next
+    /// process can open in place, and how many it removed.
     pub async fn prepare_clean_reload(
         &self,
         cells: &[celld_logic::PresenceCell],
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<(BTreeSet<(String, u64)>, usize)> {
         let replication = self
             .replication
             .as_ref()
@@ -1240,7 +1241,7 @@ impl RuntimeManager {
             keep.extend(kept?);
         }
         let pruned = replication.prune_stale_live(&keep)?;
-        Ok(pruned)
+        Ok((keep, pruned))
     }
 
     /// Take a cell out of its isolate for a generation swap.

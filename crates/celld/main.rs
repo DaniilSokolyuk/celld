@@ -4912,7 +4912,34 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .tcp_nodelay(true)
         .build()
         .unwrap();
-    let resume_generation = celld::runtime::take_clean_reload_generation(&data_dir, &node);
+    // A file that is not in the certificate came after it. The bucket has all that
+    // was acknowledged of that database, and the file can be mostly holes.
+    let clean_reload = celld::runtime::take_clean_reload(&data_dir, &node).filter(|reload| {
+        let replication = runtime.as_ref().and_then(|runtime| runtime.replication());
+        let pruned = replication
+            .map(|replication| replication.prune_stale_live(&reload.cells))
+            .transpose();
+        match pruned {
+            Ok(None | Some(0)) => true,
+            Ok(Some(pruned)) => {
+                tracing::info!(
+                    event = "clean_reload_pruned",
+                    pruned,
+                    "removed databases that the clean reload does not certify"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "clean_reload_abandoned",
+                    %error,
+                    "the local databases do not match the certificate; using normal recovery"
+                );
+                false
+            }
+        }
+    });
+    let resume_generation = clean_reload.map(|reload| reload.generation);
     let clean_reload_candidate = resume_generation.is_some();
     let drain_pins = DrainPinRegistry::default();
     let actor = Actor::from_environment_with_services(
@@ -6638,12 +6665,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             (_, None) => None,
         };
         match prepared {
-            Some(Ok(pruned)) => {
+            Some(Ok((cells, pruned))) => {
                 match before_process_deadline(process_deadline, app.healthy()).await {
                     Some(true) => match celld::runtime::write_clean_reload_marker(
                         &data_dir,
                         &clean_reload_node,
                         &process_generation,
+                        cells,
                     ) {
                         Ok(()) => tracing::info!(
                             event = "clean_reload_prepared",
