@@ -24,6 +24,7 @@ cargo build --profile sim -p celld-sim
 target/sim/celld-sim --swarm --seeds 0..1000
 target/sim/celld-sim --swarm --seed 42 --trace
 target/sim/celld-sim --short-sleep --seeds 0..100
+target/sim/celld-sim --short-sleep --releases 6 --seeds 0..100
 target/sim/celld-sim --rollout --killed 0.5 --pod-start 500..3000 --seeds 0..100
 target/sim/celld-sim --rollout --slow-store --asked 1 --seeds 0..100
 ```
@@ -31,7 +32,8 @@ target/sim/celld-sim --rollout --slow-store --asked 1 --seeds 0..100
 `--swarm` draws the fleet, its settings and its faults from the seed.
 `--short-sleep` is a fleet whose cells sleep after 1 to 10 seconds, and in which waking
 can take longer than that; a sweep of it prints how many slept and woke, and what came
-meanwhile (`src/world/sleep.rs`).
+meanwhile (`src/world/sleep.rs`). With `--releases` an operator takes the records of cells
+back at that rate, also of those whose alarm is near.
 `--rollout` is our production: a small fleet of pods without a disk, replaced
 one at a time, each once the readiness gate of the last one has opened. With
 `--memory ROOM --page-cache` the first database is larger than the memory. The profile `sim` checks `State::validate` after each event;

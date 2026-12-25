@@ -300,6 +300,7 @@ impl World {
                 };
                 // Production inserts into its registry inside the same step.
                 if result.is_ok() && self.config.mutation != Some(Mutation::SkipPublish) {
+                    self.let_go.remove(&cell);
                     let p = self.machines[node].proc_mut();
                     p.watch.touched.insert(cell.clone(), self.t);
                     p.published.insert(cell, epoch);
@@ -440,8 +441,7 @@ impl World {
         }
         let (_, timer, _) = n.timers.remove(&slot).unwrap();
         if let Timer::CellAlarm { cell, .. } = &timer {
-            let lost = self.config.mutation == Some(Mutation::SleepingAlarmLost);
-            if lost && self.sleeps(node, cell) {
+            if self.alarm_lost(node, cell) {
                 return;
             }
         }

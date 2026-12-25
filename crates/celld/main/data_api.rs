@@ -246,7 +246,10 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
     }
     if action == "restore" && !restores {
         let call = Call::begin();
-        return held_by_body(or_not_run(restore_state(&app, cell, &uri, false).await), call);
+        return held_by_body(
+            or_not_run(restore_state(&app, cell, &uri, false).await),
+            call,
+        );
     }
     // Before the route, which creates a cell.
     if loads && !cell.starts_with("__D1Database:") {

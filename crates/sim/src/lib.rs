@@ -382,6 +382,9 @@ pub enum Mutation {
     /// The timers and the wake hints of a cell that sleeps here do not reach the
     /// core. Caught by `alarm-late`.
     SleepingAlarmLost,
+    /// The same, but only for a cell whose record an operator released, until the cell
+    /// starts again. Caught by `alarm-late`.
+    ReleasedAlarmLost,
     /// The shell forgets that the wake entry of an alarm has landed. Caught by
     /// `alarm-without-entry`.
     EntryUnconfirmed,
@@ -444,7 +447,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 70] = [
+    pub const ALL: [Mutation; 71] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -496,6 +499,7 @@ impl Mutation {
         Mutation::RequestLostInEviction,
         Mutation::KeepWakeEntries,
         Mutation::SleepingAlarmLost,
+        Mutation::ReleasedAlarmLost,
         Mutation::EntryUnconfirmed,
         Mutation::IdleClockAhead,
         Mutation::SleepClosesSockets,
@@ -545,6 +549,9 @@ pub struct Operator {
     /// Share of the operator's evictions that also release the ownership
     /// record (`POST /evict/<cell>?release`).
     pub release: f64,
+    /// The operator evicts only cells that are in memory, and asks the node that has
+    /// the cell.
+    pub finds_the_cell: bool,
     /// A rolling update replaces a pod by one with a new name and an empty
     /// disk, one at a time (`world/replace.rs`).
     pub replacements: f64,
@@ -883,6 +890,23 @@ impl SimConfig {
         }
     }
 
+    /// An operator takes the record of a cell back, `per_minute` times across the fleet,
+    /// from the node that has the cell in memory. Nodes keep their cells for near alarms.
+    /// In half the seeds a cell gets a request about once a minute: more would start a
+    /// released cell before anyone could see that its alarm is lost.
+    pub fn releases(mut self, seed: u64, per_minute: f64) -> Self {
+        let mut r = Rng::new(seed ^ 0x4e45_4152_0000_0000);
+        self.operator.evictions = per_minute;
+        self.operator.release = 1.0;
+        self.operator.finds_the_cell = true;
+        self.alarm_resident_ms = *r.pick(&[10_000, 3_600_000]).unwrap();
+        self.alarm_probability = *r.pick(&[0.4, 0.8]).unwrap();
+        if r.chance(0.5) {
+            self.request_gap_ms = (2, 120_000 / self.cells as u64);
+        }
+        self
+    }
+
     /// A store that needs seconds for a request now and then, for the whole run.
     pub fn slow_store(mut self) -> Self {
         self.faults.store_spike_probability = 0.05;
@@ -1168,6 +1192,9 @@ pub struct Stats {
     pub alarms_aborted: u64,
     /// Evictions that released the ownership record.
     pub releases: u64,
+    /// Those of a cell in memory whose next alarm was so near that an idle node would
+    /// have kept it (`SimConfig::alarm_resident_ms`).
+    pub near_releases: u64,
     /// Cleanups that could not read their database.
     pub unreadable_cleanups: u64,
     /// Planned replacements, and databases a replacement resumed in place.
