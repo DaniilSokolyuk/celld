@@ -186,16 +186,25 @@ fn transact(
     limits: &Limits,
 ) -> Result<Loaded, Error> {
     db.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE")?;
+    let mut phase = Instant::now();
+    let mut took = || {
+        std::mem::replace(&mut phase, Instant::now())
+            .elapsed()
+            .as_millis() as u64
+    };
     note_broken_references(db)?;
+    let check_before_ms = took();
     let before = db.total_changes();
     crate::storage::guard_sql(db).map_err(|error| Error::Ended(format!("{error:#}")))?;
     let statements = run(db, pieces, limits)?;
     // What follows is of celld.
     db.authorizer(None::<NoGuard>)?;
     let changes = db.total_changes() - before;
+    let file_ms = took();
     if let Some(broken) = new_broken_reference(db)? {
         return Err(Error::ForeignKey(broken));
     }
+    let check_ms = took();
     db.execute_batch(OUTCOMES)?;
     let size = "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size";
     let size = db.query_row(size, [], |row| row.get(0))?;
@@ -209,6 +218,18 @@ fn transact(
     )?;
     limits.check()?;
     db.execute_batch("COMMIT")?;
+    tracing::info!(
+        event = "import_committed",
+        id = limits.running.id,
+        statements,
+        changes,
+        size,
+        check_before_ms,
+        file_ms,
+        check_ms,
+        commit_ms = took(),
+        "an import is in the database"
+    );
     Ok(Loaded {
         statements,
         changes,

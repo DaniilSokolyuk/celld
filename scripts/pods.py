@@ -22,8 +22,14 @@ their addresses. An image has celld as its entry point and is named by its tag:
     scripts/pods.py <run> killed new <seconds>|never [times]
     scripts/pods.py <run> third new [times]
     scripts/pods.py <run> update old,new term|kill keep|empty
+    scripts/pods.py <run> import new rows|large|index|create <MiB> pair|alone [kill]
 
-The last three keep the volume of a container that ends, as an emptyDir does.
+`import` loads a file of SQL into a D1 database while clients write to objects: small rows
+with a foreign key, rows of 1 MB, rows into a table with an index of 35 MB, or small rows
+and a CREATE INDEX at the end. It gives the memory, the disk, the time of each phase, and
+what the clients waited. `kill` ends the node when half of the file is there.
+
+The three before it keep the volume of a container that ends, as an emptyDir does.
 `killed` kills the pair at one moment under writes. The first is back at once, and
 the second after so many seconds, or never and is replaced. `third` starts a pod with
 an empty volume first, which recovers the logs of both. `update` ends both at once and
@@ -59,6 +65,8 @@ import { DurableObject } from "cloudflare:workers";
 export default { fetch(request, env) {
   const url = new URL(request.url);
   if (url.pathname === "/plain") return new Response("plain");
+  if (url.pathname === "/d1") try { return Response.json(await env.DB.exec(url.searchParams.get("sql"))); }
+    catch (error) { return new Response(error.message, { status: 409 }); }
   return env.ROOM.get(env.ROOM.idFromName(url.searchParams.get("cell"))).fetch(request);
 } };
 export class Room extends DurableObject {
@@ -72,7 +80,8 @@ export class Room extends DurableObject {
 }'''
 CONFIG = json.dumps({"name":"pods","main":"index.js","no_bundle":True,"compatibility_date":"2026-01-01",
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
-  "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]})
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}],
+  **({"d1_databases":[{"binding":"DB","database_name":"db","database_id":"db"}]} if SCENARIO == "import" else {})})
 
 # ---- the way to S3: one write of a key at a time, a latency, and a switch
 class S3(http.server.BaseHTTPRequestHandler):
@@ -543,6 +552,117 @@ def lease():
         b.stop()
     report("lease", version=version, case=case, outcomes=dict(outcomes), held=S3.held, stops=stops, lost=lost)
 
+# ---- an import into D1
+ROWS = "INSERT INTO load VALUES "
+def sql_file(kind, size):
+    """Pieces of a file of about `size` bytes."""
+    yield b"PRAGMA foreign_keys=OFF;\n"
+    if kind != "index": yield b"CREATE TABLE load (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id), body TEXT);\n"
+    sent = id = 0
+    while sent < size:
+        if kind == "large":     # a statement has at most 100,000 bytes, so a long value comes in parts
+            id += 1; part = "x" * 90_000
+            text = f"{ROWS}({id}, {id % 1000}, '');\n" + f"UPDATE load SET body = body || '{part}' WHERE id = {id};\n" * 11
+        else:
+            text = ""
+            for _ in range(10):
+                rows = []
+                for _ in range(300): id += 1; rows.append(f"({1_000_000 + id}, {id % 1000}, '{random.getrandbits(600):0150x}')")
+                text += ROWS + ",".join(rows) + ";\n"
+        sent += len(text); yield text.encode()
+    if kind == "create": yield b"CREATE INDEX load_body ON load (body);\n"
+    yield b"CREATE TABLE IF NOT EXISTS parent (id INTEGER PRIMARY KEY);\n"
+    yield b"INSERT OR IGNORE INTO parent WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999) SELECT i FROM n;\n"
+def data_api(pod, method, path, body=None, timeout=7200):
+    c = http.client.HTTPConnection(pod.ip, 8081, timeout=timeout)
+    try:
+        c.request(method, "/data/" + path, body=body, headers={"authorization": "Bearer pods"}, encode_chunked=body is not None and not isinstance(body, bytes))
+        r = c.getresponse(); return r.status, json.loads(r.read().decode().strip().splitlines()[-1])
+    finally: c.close()
+def d1(pod, sql, timeout=120): return get(pod.ip, "/d1?" + urllib.parse.urlencode({"sql": sql}), timeout)
+class Meter:
+    """The memory of the cgroup of a pod, read from outside, and what is on its disk."""
+    def __init__(self, pod):
+        self.pod = pod; self.on = True; self.anon = []; self.disk = 0; self.wal = 0
+        id = docker("inspect", "-f", "{{.Id}}", pod.name)
+        self.group = next(os.path.join(at, "") for at, names, _ in os.walk("/sys/fs/cgroup") if id in os.path.basename(at) and "memory.stat" in os.listdir(at))
+        self.threads = [threading.Thread(target=self.memory, daemon=True), threading.Thread(target=self.files, daemon=True)]
+        for t in self.threads: t.start()
+    def read(self, name):
+        with open(self.group + name) as f: return f.read()
+    def memory(self):
+        while self.on:
+            try: self.anon.append((time.time(), int(re.search(r"^anon (\d+)", self.read("memory.stat"), re.M)[1])))
+            except OSError: return      # the container is gone
+            time.sleep(0.1)
+    def files(self):
+        while self.on:
+            out = docker("exec", self.pod.name, "sh", "-c", "du -sk /data; find /data -name '*-wal' -exec du -sk {} +", check=False).split()
+            sizes = [int(x) for x in out[::2] if x.isdigit()]
+            if sizes: self.disk = max(self.disk, sizes[0]); self.wal = max([self.wal, *sizes[1:]])
+            time.sleep(2)
+    def result(self, since):
+        self.on = False; mb = lambda b: round(b / 2**20, 1)
+        before = [b for at, b in self.anon if at < since]; during = [b for at, b in self.anon if at >= since]
+        events = dict(line.split() for line in self.read("memory.events").splitlines())
+        return dict(anon_before=mb(sorted(before)[len(before) // 2]), anon_most=mb(max(during)), anon_grew=mb(max(during) - sorted(before)[len(before) // 2]),
+                    peak=mb(int(self.read("memory.peak"))), events=events, disk_most_mb=self.disk // 1024, wal_most_mb=self.wal // 1024)
+def imports():
+    version, kind, size, count = ARGS[0], ARGS[1], int(ARGS[2]) * 2**20, ARGS[3]; kills = "kill" in ARGS[4:]
+    with open(f"{OUT}/token", "w") as f: f.write("pods")
+    extra = ("-v", f"{os.path.abspath(OUT)}/token:/token:ro", "-e", "CELLD_DATA_TOKEN_FILE=/token")
+    a = Pod(version, extra); a.wait_ready()
+    made = "CREATE TABLE kept (x)"
+    if kind == "index": made += "; CREATE TABLE load (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id), body TEXT); CREATE INDEX load_body ON load (body)"
+    say("d1", d1(a, made))
+    if kind == "index":
+        for n in range(20): say("fill", d1(a, f"INSERT INTO load WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 11000) SELECT {n} * 11000 + i, NULL, hex(randomblob(75)) FROM n"))
+    b = None
+    if count == "pair": b = Pod(version, extra); in_fleet(a, b)
+    keys = http.client.HTTPConnection(*S3.backend, timeout=60); keys.request("GET", "/pods?list-type=2&prefix=cells/__D1Database"); cell = re.search(r"<Key>cells/(__D1Database:[^/]+)/", urllib.parse.unquote(keys.getresponse().read().decode()))[1]
+    waits = []; on = [True]
+    def client(me):
+        n = 0
+        while on[0]:
+            n += 1; at = time.time()
+            try: status = get(a.ip, f"/?cell=c{me}-{n % 10}&put={me}-{n}", 60)[0]
+            except (OSError, http.client.HTTPException) as e: status = type(e).__name__
+            waits.append((at, time.time() - at, status)); time.sleep(0.2)
+    for me in range(4): threading.Thread(target=client, args=(me,), daemon=True).start()
+    meter = Meter(a); time.sleep(15); began = time.time(); seen = {}
+    def watch():
+        while on[0]:
+            try: line = data_api(a, "GET", f"{cell}/import?id=one", timeout=30)[1]
+            except (OSError, ValueError, http.client.HTTPException): line = {}
+            seen.setdefault(line.get("state", "done" if line.get("done") else "no answer"), time.time())
+            if kills and line.get("bytes", 0) > size / 2: docker("kill", a.name, check=False); say("killed at", line); return
+            time.sleep(0.5)
+    threading.Thread(target=watch, daemon=True).start()
+    try: end = data_api(a, "POST", f"{cell}/import?id=one", sql_file(kind, size))
+    except (OSError, ValueError, http.client.HTTPException) as e: end = (0, {"error": type(e).__name__})
+    ended = time.time(); say("end", end); result = {}
+    if not kills: time.sleep(20); result = meter.result(began)
+    on[0] = False; meter.on = False
+    def times(those):
+        t = sorted(w for _, w, status in those if status == 200)
+        return dict(answers=len(t), others=dict(collections.Counter(str(s) for _, _, s in those if s != 200)), median_ms=round(1000 * t[len(t) // 2]) if t else None, p99_ms=round(1000 * t[len(t) * 99 // 100]) if t else None, longest_ms=round(1000 * t[-1]) if t else None)
+    phases = [dict(re.findall(r"(\w+_ms)=(\d+)", line)) for line in plain(a.log()).splitlines() if "import_committed" in line]
+    # The next opening: after a kill on the same disk or at the other one, else where the cell goes.
+    opened = time.time()
+    if kills and not b: a.end(); a = Pod(version, extra, before=a)
+    elif not kills and b: a.stop()
+    elif kills: a.remove()
+    at, rows = b or a, None
+    while time.time() - opened < 600:
+        try:
+            rows = d1(at, "SELECT count(*) FROM kept")
+            if rows[0] == 200: break
+        except (OSError, http.client.HTTPException): pass
+        time.sleep(0.2)
+    report("import", version=version, kind=kind, mib=int(ARGS[2]), pods=count, killed=kills, end=end, took=round(ended - began, 1), phases=phases,
+           closed_after_commit=round(ended - seen["unknown"], 1) if "unknown" in seen else None, **result, clients_before=times([w for w in waits if w[0] < began]),
+           clients_during=times([w for w in waits if began <= w[0] < ended]), next_opening_s=round(time.time() - opened, 1), opened=rows, state_there=data_api(at, "GET", f"{cell}/import?id=one")[1])
+
 # ---- a network, S3 and the deployment
 resource.setrlimit(resource.RLIMIT_NOFILE, (65536, 65536))
 NET = f"10.{90 + sum(RUN.encode()) % 100}.{sum(b * (i + 7) for i, b in enumerate(RUN.encode())) % 250}"
@@ -575,7 +695,7 @@ try:
         if r.returncode == 0: break
         say("deploy", r.stdout[-300:], r.stderr[-600:]); time.sleep(2)
     else: raise RuntimeError("no deployment")
-    {"rows24": rows24, "rolling": rolling, "oom": oom, "files": files, "lease": lease, "killed": killed, "third": third, "update": update}[SCENARIO]()
+    {"rows24": rows24, "rolling": rolling, "oom": oom, "files": files, "lease": lease, "killed": killed, "third": third, "update": update, "import": imports}[SCENARIO]()
 finally:
     for p in pods:
         if not p.gone:
