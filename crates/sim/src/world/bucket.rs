@@ -145,6 +145,12 @@ pub(super) enum StoreReq {
         from: u64,
         ensemble: Vec<usize>,
     },
+    /// A lease write of a log that lost its last follower: its record at
+    /// `log_epoch` says no more that it may have fleet acks.
+    Unmark {
+        session: String,
+        log_epoch: u64,
+    },
     /// One step of an owner's epoch GC pass.
     Gc(GcReq),
     /// One step of a wake loop.
@@ -365,6 +371,7 @@ impl World {
             StoreReq::Gc(_) => Work::Nothing,
             StoreReq::Bundle { .. } => Work::Log(LogWork::Bundled(Flushed::Failed)),
             StoreReq::Reopen { .. } => Work::Log(LogWork::Reopened(None)),
+            StoreReq::Unmark { .. } => Work::Log(LogWork::Unmarked),
             StoreReq::Compact { cell, epoch, .. } => Work::Replica(ReplicaWork::Compacted {
                 cell: cell.clone(),
                 epoch: *epoch,
@@ -603,6 +610,10 @@ impl World {
             } => Work::Log(LogWork::Reopened(
                 self.apply_reopen(&name, &session, from, ensemble),
             )),
+            StoreReq::Unmark { session, log_epoch } => {
+                self.apply_unmark(&name, &session, log_epoch);
+                Work::Log(LogWork::Unmarked)
+            }
             StoreReq::Waker(req) => self.waker_apply(node, req),
             StoreReq::Drain(req) => self.drain_apply(req),
             StoreReq::Wake {

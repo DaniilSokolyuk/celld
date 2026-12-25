@@ -152,6 +152,8 @@ pub(super) struct Log {
     /// Every member stalled at once: the fault is likely ours, so
     /// recruitment parks until a member answers a probe.
     suspect_self: bool,
+    /// The followers whose last probe failed.
+    silent: BTreeSet<usize>,
     /// When a fold may give up on a follower without a lease record, by log
     /// epoch and follower, on the monotonic clock (`absent_followers`).
     absent: BTreeMap<(u64, usize), u64>,
@@ -208,7 +210,8 @@ struct Frames {
 /// One session as its log record names it: its leader, its log epoch and
 /// that epoch's followers, how many frames it has shipped at it, and
 /// whether the fleet may have proved a write at it (`may_have_fleet_acks`,
-/// set by a lease write that carries it, cleared by a reopen).
+/// set by a lease write that carries it, cleared by a reopen, or once no
+/// follower is left and the bucket has every row).
 pub(super) struct Session {
     node: usize,
     inc: u64,
@@ -294,6 +297,11 @@ pub(super) enum LogWork {
         follower: usize,
         started: u64,
     },
+    /// The process of the follower is not there: its machine refuses the probe.
+    ProbeRefused {
+        follower: usize,
+        started: u64,
+    },
     /// An activation at `log_epoch` ran out of time.
     ActivationTimeout {
         log_epoch: u64,
@@ -317,6 +325,8 @@ pub(super) enum LogWork {
     /// A reopen's lease write answered: the record's epoch and ensemble
     /// if it moved past the shipper's, or nothing.
     Reopened(Option<(u64, Vec<usize>)>),
+    /// The lease write that takes the mark of an epoch back answered.
+    Unmarked,
     /// Ask the silent followers of the dead session of `owner` again.
     AskAgain {
         owner: String,
@@ -379,12 +389,14 @@ impl World {
             LogWork::Watch => self.watch(node),
             LogWork::Probe { leader, started } => self.answer_probe(node, leader, started),
             LogWork::ProbeAnswered { follower, started } => self.probed(node, follower, started),
-            LogWork::ProbeDeadline { follower, started } => {
-                self.probe_settled(node, follower, started);
+            LogWork::ProbeDeadline { follower, started }
+            | LogWork::ProbeRefused { follower, started } => {
+                self.probe_failed(node, follower, started);
             }
             LogWork::Tick => self.tick(node),
             LogWork::PeersRead(peers) => self.peers_read(node, peers),
             LogWork::Reopened(record) => self.reopened(node, record),
+            LogWork::Unmarked => self.pass_ended(node),
             LogWork::LeaseApplied { event, acks } => self.lease_applied(node, event, acks),
             LogWork::ActivationTimeout { log_epoch } => self.activation_timeout(node, log_epoch),
             LogWork::Flush => self.flush(node),
@@ -529,6 +541,7 @@ impl World {
             health: FollowerHealth::default(),
             sent: BTreeMap::new(),
             suspect_self: false,
+            silent: BTreeSet::new(),
             absent: BTreeMap::new(),
             pass: None,
             repair_tried: 0,

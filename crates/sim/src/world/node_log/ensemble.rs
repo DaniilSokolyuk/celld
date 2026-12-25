@@ -6,13 +6,18 @@
 //! - `maintain` runs from the posture watch while the shipper is degraded,
 //!   about once a second, and from the 30 s maintenance tick in any
 //!   posture. It reads the peers' leases, a bucket call that can fail, and
-//!   recruits the first two live by this node's clock. A healthy log
-//!   reconfigures only to grow wider (denoland/celld#245).
+//!   recruits the first two live by this node's clock, its own members
+//!   first. A healthy log reconfigures only to grow wider
+//!   (denoland/celld#245), or when a member that answers no probe has no
+//!   lease any more.
 //! - Once the bucket holds everything the log shipped, of open databases
 //!   and tails, and no round is outstanding (`may_reconfigure`), the
 //!   degraded leader reopens the log at
 //!   the next log epoch with them, by a lease write that applies only while
 //!   the lease is still its own and open.
+//! - Behind the same barrier, and with nobody to recruit, the record stops
+//!   to say that it may have fleet acks: a recovery then waits for nobody and
+//!   declares no loss of nothing.
 //! - The new epoch has no fleet acks yet, and its fragments start where the
 //!   old epoch's shipping stopped.
 
@@ -118,8 +123,9 @@ impl World {
         let Some(log) = p.log.as_ref().filter(|_| p.shutdown.is_none()) else {
             return;
         };
-        let width = self.session(&log.session).ensemble.len();
-        if log.pass.is_some() || (log.posture == Posture::Shipping && width >= FOLLOWERS) {
+        let ensemble = &self.session(&log.session).ensemble;
+        let full = ensemble.len() >= FOLLOWERS && ensemble.iter().all(|m| !log.silent.contains(m));
+        if log.pass.is_some() || (log.posture == Posture::Shipping && full) {
             return;
         }
         let log = self.machines[node]
@@ -167,18 +173,25 @@ impl World {
             let p = self.machines[node].proc_mut();
             p.log.as_mut().expect("checked").suspect_self = false;
         }
-        members.truncate(FOLLOWERS);
         let log = (self.machines[node].proc().log.as_ref()).expect("checked");
+        let ensemble = &self.session(&log.session).ensemble;
+        let gone = (ensemble.iter()).any(|m| log.silent.contains(m) && !members.contains(m));
+        members.sort_by_key(|member| !ensemble.contains(member));
+        members.truncate(FOLLOWERS);
         if log.posture == Posture::Shipping {
-            if members.len() <= width {
+            if members.len() <= width && !gone {
                 return self.pass_ended(node);
             }
-            self.degrade(node, "a wider ensemble is available");
+            self.degrade(node, "a wider ensemble is available, or a member is gone");
         }
         let untiered = self.config.mutation == Some(Mutation::ReopenUntiered);
         let barrier = !self.outstanding(node) && (untiered || self.all_shipped_tiered(node));
         // The write needs a running log (`transition.is_running()`).
         let stopping = self.machines[node].proc().shutdown.is_some();
+        if members.is_empty() && !stopping {
+            let untiered = self.config.mutation == Some(Mutation::UnmarkUntiered);
+            return self.unmark(node, barrier || untiered);
+        }
         if !barrier || members.is_empty() || stopping {
             return self.pass_ended(node);
         }
@@ -195,11 +208,38 @@ impl World {
         self.store_call(node, req);
     }
 
+    /// `nothing_left_to_lose`: no follower is left, and once the bucket holds
+    /// all that they acknowledged, the record says so. The degraded epoch ships
+    /// no more, so nothing sets the mark again.
+    fn unmark(&mut self, node: usize, barrier: bool) {
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("checked");
+        if !barrier || matches!(log.activation, Activation::Idle) {
+            return self.pass_ended(node);
+        }
+        log.activation = Activation::Idle;
+        let (session, log_epoch) = (log.session.clone(), log.epoch);
+        self.store_call(node, StoreReq::Unmark { session, log_epoch });
+    }
+
+    /// The lease write of `unmark` applies, if the lease is still this
+    /// session's and open.
+    pub(in crate::world) fn apply_unmark(&mut self, name: &str, session: &str, log_epoch: u64) {
+        let open = self.store.read_lease(name).is_some_and(|lease| {
+            lease.generation == session && lease.log_state == Some(LogState::Open)
+        });
+        let entry = self.session_mut(session);
+        if open && entry.epoch == log_epoch {
+            entry.proved = false;
+            entry.credited = false;
+        }
+    }
+
     /// A maintain pass ended. After a pass the watch began, the repair
     /// cadence resets while healthy, and doubles, up to the swap cadence,
     /// after a pass that stepped the epoch but left the shipper degraded.
     /// The tick's passes leave the watch's cadence alone.
-    fn pass_ended(&mut self, node: usize) {
+    pub(super) fn pass_ended(&mut self, node: usize) {
         let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
             return;
         };
@@ -291,6 +331,7 @@ impl World {
         };
         log.epoch = epoch;
         log.health.reset();
+        log.silent.clear();
         log.sent.clear();
         log.posture = Posture::Shipping;
         log.activation = Activation::Idle;

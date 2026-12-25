@@ -115,6 +115,11 @@ export class Room extends DurableObject {
       return new Response("the alarm ended");
     }
     if (params.has("hang")) await new Promise(() => setTimeout(() => {}, 1e6));
+    // One statement that no stop ends.
+    if (params.has("busy")) {
+      this.sql.exec(`INSERT INTO kept WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL
+        SELECT i + 1 FROM n WHERE i < 100000000000) SELECT count(*) FROM n`);
+    }
     if (params.has("facet")) {
       const facet = this.ctx.facets.get("f", () => ({ class: this.ctx.exports.Child }));
       await facet.put(params.get("facet"));
@@ -3850,5 +3855,49 @@ fn a_call_that_meets_a_full_node_goes_on() {
                 assert_eq!(hold.await.unwrap().unwrap().status(), 200);
             }
         }
+    });
+}
+
+/// The follower goes while its leader runs one long statement, and a node with an
+/// empty disk takes its place. The bucket has every row by then. When the leader goes
+/// too, nobody waits for the follower, and no loss is declared.
+#[test]
+fn a_follower_that_was_replaced_is_no_loss_when_the_bucket_has_its_rows() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = short_lease();
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        first.assert_rows(0, "").await;
+        assert_eq!(first.get("/0?put=a").await.unwrap(), (200, "a".into()));
+        let started = Instant::now();
+        while store.count("%.ltx%") == 0 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let busy = format!("http://{}/0?busy", first.address);
+        tokio::spawn(first.client.get(busy).send());
+
+        second.stop().await;
+        let third = start("third").await;
+        // The lease of the second one, and a tick of the maintenance.
+        let named = "SELECT count(*) FROM objects WHERE key LIKE '%nodes/first.json'
+                     AND json_extract(CAST(body AS TEXT), '$.log.ensemble[0]') = 'third'";
+        let started = Instant::now();
+        while store.with(|db| db.query_row(named, [], |row| row.get::<_, u32>(0))) == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the log stays with the node that is gone\n{}",
+                first.log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let log = first.stop().await;
+        assert!(log.contains("shutdown_handoff_stalled"), "{log}");
+        third.assert_rows(0, "a").await;
+        assert_eq!(store.count("%.loss.json"), 0);
     });
 }

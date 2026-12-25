@@ -2625,7 +2625,7 @@ impl std::error::Error for PeerHttpError {}
 
 // ── The leader side ─────────────────────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct Member {
     pub node: String,
@@ -4192,6 +4192,9 @@ pub struct NodeLogManager {
     /// or append Ok; 37 doomed epochs in one 45 s partition taught the
     /// alternative.
     suspect_self: Arc<std::sync::atomic::AtomicBool>,
+    /// The followers whose last probe failed. A refused connection fails at
+    /// once, so neither the backstop nor the latency rule sees it.
+    silent: Arc<Mutex<BTreeSet<String>>>,
     /// When we last said that the fleet posture is requested and not
     /// achieved. `maintain` runs on a ticker and used to return silently
     /// whenever it found no peer to recruit, so a fleet that never formed an
@@ -4701,6 +4704,7 @@ impl NodeLogManager {
             health: Arc::new(Mutex::new(celld_logic::log_evict::FollowerHealth::default())),
             policy: Arc::new(policy),
             suspect_self: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            silent: Arc::default(),
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             closing: std::sync::atomic::AtomicBool::new(false),
             flush_in_flight: std::sync::atomic::AtomicBool::new(false),
@@ -4975,7 +4979,7 @@ impl NodeLogManager {
     /// follower's state file, so a quiet fleet finds a dying follower disk
     /// before load does. One owned probe runs per quiet member per interval.
     /// A hanging probe marks the member outstanding and the backstop acts.
-    pub fn probe_followers(self: &Arc<Self>) {
+    pub fn probe_followers(&self) {
         const PROBE_QUIET_MS: u64 = 2_000;
         let inner = self.inner.lock().unwrap().clone();
         let Some(shipper) = inner else { return };
@@ -4997,6 +5001,7 @@ impl NodeLogManager {
             let node = member.node.clone();
             let health = self.health.clone();
             let suspect_self = self.suspect_self.clone();
+            let silent = self.silent.clone();
             let stop = self.task_stop.clone();
             self.child_tasks
                 .spawn_owned("node_log_follower_probe", async move {
@@ -5034,6 +5039,7 @@ impl NodeLogManager {
                     match outcome {
                         AppendSend::Answered(_) => {
                             suspect_self.store(false, Ordering::SeqCst);
+                            silent.lock().unwrap().remove(&node);
                         }
                         AppendSend::Incapable(error) => {
                             warn!(
@@ -5046,7 +5052,9 @@ impl NodeLogManager {
                                 .unwrap()
                                 .append_incapable(&shipper.policy, &node, done);
                         }
-                        AppendSend::Failed(_) => {}
+                        AppendSend::Failed(_) => {
+                            silent.lock().unwrap().insert(node);
+                        }
                     }
                 });
         }
@@ -6589,6 +6597,41 @@ impl NodeLogManager {
         );
     }
 
+    fn a_member_is_silent(&self) -> bool {
+        let inner = self.inner.lock().unwrap().clone();
+        let silent = self.silent.lock().unwrap();
+        inner.is_some_and(|shipper| {
+            (shipper.members.iter()).any(|member| silent.contains(&member.node))
+        })
+    }
+
+    /// Take back that the epoch may have fleet acks. The caller is behind the
+    /// reconfiguration barrier: no round is out, and the bucket has every row that
+    /// a follower acknowledged. Without a new ensemble the record would name the
+    /// lost followers until this session ends, and its recovery would wait for
+    /// them and then declare a loss of nothing.
+    ///
+    /// The epoch must not ship again, because nobody would set the mark a second
+    /// time. A follower that comes back gets a new epoch.
+    async fn nothing_left_to_lose(&self, transition: &LiveLogTransition<'_>) -> anyhow::Result<()> {
+        let Some(shipper) = self.inner.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let Some(mut log) = transition.current().filter(|log| {
+            log.may_have_fleet_acks && log.epoch == shipper.epoch && log.state == "open"
+        }) else {
+            return Ok(());
+        };
+        shipper.retired.store(true, Ordering::SeqCst);
+        log.may_have_fleet_acks = false;
+        transition.write(Some(log)).await?;
+        info!(
+            epoch = shipper.epoch,
+            "no follower is left, and the bucket has all that they acknowledged"
+        );
+        Ok(())
+    }
+
     /// The first `RECRUIT_FOLLOWERS` of the candidates that answer.
     ///
     /// A lease says that a node lived a moment ago, not that it can be reached.
@@ -6647,7 +6690,11 @@ impl NodeLogManager {
         // tail had one witness on a three-node fleet (denoland/celld#245).
         // The width check below returns before any change when no further
         // peer is eligible, so the cost is one peer listing per tick.
-        if self.healthy() && self.ensemble_width() >= RECRUIT_FOLLOWERS {
+        // A full ensemble reads them only when a probe of a member has failed.
+        if self.healthy()
+            && self.ensemble_width() >= RECRUIT_FOLLOWERS
+            && !self.a_member_is_silent()
+        {
             return Ok(());
         }
         let peers = self.ownership.read_capacity_peers().await?;
@@ -6687,7 +6734,7 @@ impl NodeLogManager {
             .filter(|peer| peer.expires_ms > now)
             .map(|peer| (peer.node.clone(), peer.addr.clone()))
             .collect();
-        let candidates: Vec<Member> = peers
+        let mut candidates: Vec<Member> = peers
             .into_iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             // A node that leaves is gone before its lease is.
@@ -6702,6 +6749,11 @@ impl NodeLogManager {
                 addr: peer.addr,
             })
             .collect();
+        // A member at work keeps its place, whatever the order of the listing.
+        let current: Vec<Member> = (self.inner.lock().unwrap().iter())
+            .flat_map(|shipper| shipper.members.clone())
+            .collect();
+        candidates.sort_by_key(|peer| !current.contains(peer));
         // Replication factor and the in-sync floor are separate numbers:
         // recruit to the target, serve on one.
         let members = self.reachable(candidates).await;
@@ -6715,8 +6767,19 @@ impl NodeLogManager {
         {
             let inner = self.inner.lock().unwrap().clone();
             if let Some(current) = inner {
+                // A member that answers no probe and has no lease at its address
+                // is gone, and maybe its disk too. The name is not enough: a pod
+                // can come back under it at another address and with an empty disk.
+                // One that serves and cannot renew its lease stays.
+                let gone = {
+                    let silent = self.silent.lock().unwrap();
+                    current.members.iter().any(|member| {
+                        silent.contains(&member.node)
+                            && !live.contains(&(member.node.clone(), member.addr.clone()))
+                    })
+                };
                 // Same strength available: nothing to improve.
-                if current.is_active() && members.len() <= current.members.len() {
+                if current.is_active() && !gone && members.len() <= current.members.len() {
                     return Ok(());
                 }
                 // Deactivate first: acks fall to the bucket and pacing
@@ -6740,7 +6803,7 @@ impl NodeLogManager {
         }
         if members.is_empty() {
             self.report_fleet_shortfall(live_peers, mono);
-            return Ok(());
+            return self.nothing_left_to_lose(&transition).await;
         }
         if !self.ltx.all_fragment_rows_tiered() {
             return Ok(()); // re-checked: the drain may regress between locks
@@ -6800,6 +6863,7 @@ impl NodeLogManager {
             "log ensemble open; fleet acks enabled"
         );
         self.health.lock().unwrap().reset();
+        self.silent.lock().unwrap().clear();
         // An unset override selects the adaptive deadline; a set value is
         // the lab's fixed override, and 0 disables hedging entirely.
         let hedge = match crate::env_vars::optional::<u64>("CELLD_LOG_HEDGE_MS")

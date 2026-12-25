@@ -4,7 +4,7 @@
 //! shipper.
 
 use super::super::{Work, World};
-use super::{append_deadline_ms, LogWork, Posture};
+use super::{append_deadline_ms, LogWork, Posture, PEER_MS};
 use celld_logic::log_evict::{EvictionPolicy, Verdict};
 
 /// How long a member must be quiet before it owes an idle probe.
@@ -46,6 +46,18 @@ impl World {
             }
         }
         for member in due {
+            // Without its process the machine refuses the connection at once.
+            // One that is cut off, or whose process is suspended, says nothing.
+            let refuses = |machine: &super::super::Machine| {
+                machine.partition.is_none() && machine.proc.is_none()
+            };
+            if refuses(&self.machines[member]) && self.machines[node].partition.is_none() {
+                let refused = Work::Log(LogWork::ProbeRefused {
+                    follower: member,
+                    started: mono,
+                });
+                self.work(node, 2 * PEER_MS.1, refused);
+            }
             let work = Work::Log(LogWork::Probe {
                 leader,
                 started: mono,
@@ -68,6 +80,15 @@ impl World {
                 .as_mut()
                 .expect("settled");
             log.suspect_self = false;
+            log.silent.remove(&follower);
+        }
+    }
+
+    /// A probe was refused, or ran out its lane deadline.
+    pub(super) fn probe_failed(&mut self, node: usize, follower: usize, started: u64) {
+        if self.probe_settled(node, follower, started) {
+            let log = self.machines[node].proc_mut().log.as_mut();
+            log.expect("settled").silent.insert(follower);
         }
     }
 

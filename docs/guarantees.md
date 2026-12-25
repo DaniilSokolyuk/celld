@@ -210,6 +210,15 @@ A node without an ensemble stays correct. It acknowledges each write on a bucket
 proof instead, at the cost of latency: an object store round trip is much slower
 than a follower fsync.
 
+A follower that answers no probe and has no lease at its address any more is gone,
+also while the leader writes nothing. The leader then opens a new ensemble with
+another node, or with the same one at its new address, within about 40 seconds: the
+lease has to end, and the leader looks every 30 seconds. If there is no other node,
+it notes in its log record that no follower holds a row that the bucket lacks. So the
+recovery of a leader that goes later waits for no lost follower and records no loss.
+This needs every row in the bucket. If the leader goes before, the recovery still
+waits for the follower, as described below.
+
 A slow or failed append takes the ensemble out of service, and a new one opens
 once the bucket holds every row of the old one. If the bucket does not take rows
 for three seconds, for example in an outage, the node goes on with the same

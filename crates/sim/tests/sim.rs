@@ -457,7 +457,7 @@ fn every_fault_at_once_breaks_nothing_but_the_known_core_bugs() {
 /// are pinned: if a change of the core moves them, look for others.
 #[test]
 fn a_replacement_in_place_loses_writes_when_a_clock_is_wrong() {
-    for (seed, ttl_ms) in [(17, 3_000), (242, 5_000), (328, 5_000)] {
+    for (seed, ttl_ms) in [(17, 3_000), (328, 5_000), (1_121, 5_000)] {
         let config = SimConfig {
             fleet: true,
             ttl_ms,
@@ -493,7 +493,7 @@ fn a_fault_that_a_run_allows_does_not_excuse_another_bug() {
     for (mutation, seeds) in [
         (Mutation::StaleRestore, [80, 114, 197]),
         (Mutation::NewestBase, [84, 148, 195]),
-        (Mutation::SkipLogRecovery, [3, 8, 60]),
+        (Mutation::SkipLogRecovery, [3, 8, 68]),
     ] {
         for seed in seeds {
             let config = SimConfig {
@@ -540,7 +540,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::GcUnlisted => &["base-deleted"],
         Mutation::CollectUnretired => &["alarm-undiscoverable"],
         Mutation::CreditAfterSeal => &["bundle-credit-unheld"],
-        Mutation::ReopenUntiered => &["lost-write"],
+        Mutation::ReopenUntiered | Mutation::UnmarkUntiered => &["lost-write"],
         Mutation::LossWithoutWaiting => &["unjustified-loss"],
         Mutation::CreditBeforeActivation => &["credit-before-activation"],
         Mutation::GcUncovered => &["bundle-deleted-uncovered"],
@@ -628,6 +628,22 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
                 partitions: 6.0,
                 max_partition_ms: 6_000,
                 store_lost_request: 0.1,
+                ..Faults::default()
+            },
+            ..SimConfig::crashing(0.0)
+        },
+        // Only a pair has nobody to recruit, and the follower must be down
+        // while its leader dies with rows that no bundle covers.
+        Mutation::UnmarkUntiered => SimConfig {
+            nodes: 2,
+            ttl_ms: 3_000,
+            fleet: true,
+            websocket_probability: 0.0,
+            faults: Faults {
+                crashes: 12.0,
+                partitions: 6.0,
+                max_partition_ms: 6_000,
+                store_lost_request: 0.2,
                 ..Faults::default()
             },
             ..SimConfig::crashing(0.0)

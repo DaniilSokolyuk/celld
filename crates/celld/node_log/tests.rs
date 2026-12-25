@@ -1406,6 +1406,135 @@ fn a_log_with_one_follower_takes_a_second_one() {
     });
 }
 
+/// A leader whose rows are all in the bucket, after `n1` acknowledged some.
+struct Quiet(Outage);
+
+impl Quiet {
+    async fn new() -> Self {
+        let outage = Outage::new().await;
+        *outage.leader.manager.inner.lock().unwrap() = Some(outage.shipper.clone());
+        assert_eq!(outage.ship(1, 0).await, Some(1));
+        Self(outage)
+    }
+
+    fn fleet(&self) -> &Fleet {
+        &self.0.leader.fleet
+    }
+
+    async fn after_a_pass(&self) -> (u64, Vec<String>, bool) {
+        after_a_pass(&self.0.leader.manager).await
+    }
+}
+
+/// What a probe of each member and one pass make of the log: its epoch, members and
+/// mark. No renewal carries a new record here, so a pass that writes one never ends.
+async fn after_a_pass(manager: &NodeLogManager) -> (u64, Vec<String>, bool) {
+    manager.health.lock().unwrap().reset();
+    manager.probe_followers();
+    crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
+    let wait = std::time::Duration::from_millis(1500);
+    let _ = crate::asyncrt::timeout(wait, manager.maintain()).await;
+    let log = manager.ownership.own_log().unwrap();
+    let mut ensemble = log.ensemble;
+    ensemble.sort();
+    (log.epoch, ensemble, log.may_have_fleet_acks)
+}
+
+impl Fleet {
+    /// A node that runs, on a disk of its own.
+    async fn joins(&self, node: &str, generation: &str, addr: &str) {
+        let session = format!("{node}/{generation}");
+        self.dead_lease(&session, addr, &[]).await;
+        self.expire(node, u64::MAX / 2).await;
+        self.listen(node, &format!("disk-{node}-{generation}"), addr);
+    }
+}
+
+/// Nothing is sent to a follower that goes while the leader is idle or runs one
+/// long statement, so only the probes see it.
+#[test]
+fn a_replaced_follower_leaves_the_log_of_an_idle_leader() {
+    run(async {
+        let quiet = Quiet::new().await;
+        quiet.0.listening(false);
+        quiet.fleet().joins("n2", "g1", "n2:1").await;
+        assert_eq!(quiet.after_a_pass().await, (2, vec!["n2".into()], false));
+    });
+}
+
+/// A pod of a StatefulSet keeps its name, and not its address.
+#[test]
+fn a_follower_that_is_back_at_another_address_is_a_new_one() {
+    run(async {
+        let quiet = Quiet::new().await;
+        quiet.0.listening(false);
+        quiet.fleet().joins("n1", "g2", "n1:2").await;
+        assert_eq!(quiet.after_a_pass().await, (2, vec!["n1".into()], false));
+    });
+}
+
+/// Everything that the followers acknowledged is in the bucket when the last one is
+/// gone, so a recovery has nobody to wait for and no loss to declare. While a round
+/// is out, the mark stays. A follower that comes back gets a new epoch.
+#[test]
+fn a_log_without_followers_has_nothing_to_lose_when_the_bucket_has_its_rows() {
+    run(async {
+        let quiet = Quiet::new().await;
+        let one = || vec!["n1".to_string()];
+        quiet.0.listening(false);
+        quiet.0.shipper.outstanding.store(1, Ordering::SeqCst);
+        assert_eq!(quiet.after_a_pass().await, (1, one(), true));
+
+        quiet.0.shipper.outstanding.store(0, Ordering::SeqCst);
+        assert_eq!(quiet.after_a_pass().await, (1, one(), false));
+        quiet.0.listening(true);
+        assert!(!quiet.0.resume(true).await);
+        quiet.fleet().expire("n1", u64::MAX / 2).await;
+        assert_eq!(quiet.after_a_pass().await, (2, one(), false));
+    });
+}
+
+/// Another node does not take the place of a follower that serves, also when the
+/// follower cannot renew its own lease.
+#[test]
+fn a_follower_that_serves_keeps_its_place() {
+    run(async {
+        let quiet = Quiet::new().await;
+        quiet.fleet().joins("m1", "g1", "m1:1").await;
+        assert_eq!(quiet.after_a_pass().await, (1, vec!["n1".into()], true));
+    });
+}
+
+/// A full ensemble costs no listing of the peers until a probe fails, and then only
+/// the follower that is gone loses its place.
+#[test]
+fn one_of_two_followers_is_replaced_while_the_leader_is_idle() {
+    run(async {
+        let fleet = Fleet::new();
+        for node in ["f1", "f2", "f3"] {
+            fleet.joins(node, "g1", &format!("{node}:1")).await;
+        }
+        let mut leader = Leader::lead(fleet, &["f2", "f3"]).await;
+        leader.manager.inner.lock().unwrap().take();
+        let members = ["f2", "f3"].map(|node| Member {
+            node: node.into(),
+            addr: format!("{node}:1"),
+        });
+        Arc::get_mut(&mut leader.shipper).unwrap().members = members.into();
+        *leader.manager.inner.lock().unwrap() = Some(leader.shipper.clone());
+        let (fleet, manager) = (&leader.fleet, &leader.manager);
+        let names = |names: [&str; 2]| names.map(String::from).to_vec();
+        let before = (1, names(["f2", "f3"]), true);
+        assert_eq!(after_a_pass(manager).await, before);
+
+        fleet.network.0.lock().unwrap().remove("f3:1");
+        assert_eq!(after_a_pass(manager).await, before, "its lease lives");
+        fleet.expire("f3", 1).await;
+        let after = (2, names(["f1", "f2"]), false);
+        assert_eq!(after_a_pass(manager).await, after);
+    });
+}
+
 /// The leader was killed and its container runs again, at the same address and
 /// within the five seconds in which its last append still counts. It answers,
 /// but as another session, and it needs this disk to recover the first one.

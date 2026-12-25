@@ -290,6 +290,10 @@ pub enum Mutation {
     /// shipped, so the new epoch's recovery finds no witness to the old
     /// epoch's fleet acks and needs none. Caught by `lost-write`.
     ReopenUntiered,
+    /// A log that lost its last follower says that it has no fleet acks before
+    /// the bucket holds what it shipped, so a recovery waits for nobody.
+    /// Caught by `lost-write`.
+    UnmarkUntiered,
     /// Recovery declares a bounded loss without waiting for the followers
     /// that might come back, forgiving writes their disks still hold.
     /// Caught by `unjustified-loss`.
@@ -406,7 +410,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 60] = [
+    pub const ALL: [Mutation; 61] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -433,6 +437,7 @@ impl Mutation {
         Mutation::CollectUnretired,
         Mutation::CreditAfterSeal,
         Mutation::ReopenUntiered,
+        Mutation::UnmarkUntiered,
         Mutation::LossWithoutWaiting,
         Mutation::CreditBeforeActivation,
         Mutation::GcUncovered,
