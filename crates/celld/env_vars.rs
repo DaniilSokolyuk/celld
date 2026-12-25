@@ -307,13 +307,14 @@ pub fn validate() -> anyhow::Result<()> {
     shutdown_timing()?;
 
     positive::<usize>("CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES")?;
-    header_name("CELLD_REQUEST_ID_HEADER")?;
 
     if let Some(value) = optional::<u64>("CELLD_PRESENCE_HEARTBEAT_MS")? {
         if !(50..=30_000).contains(&value) {
             bail!("CELLD_PRESENCE_HEARTBEAT_MS must be between 50 and 30000, not {value}");
         }
     }
+
+    header_name("CELLD_REQUEST_ID_HEADER")?;
 
     if let Some(megabytes) = positive::<usize>("CELLD_V8_HEAP_LIMIT_MB")? {
         if megabytes.checked_mul(1024 * 1024).is_none() {
