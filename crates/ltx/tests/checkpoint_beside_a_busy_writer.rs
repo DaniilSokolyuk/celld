@@ -187,6 +187,45 @@ fn beside_two_transactions(mode: CheckpointMode) {
     fixture.check();
 }
 
+/// A forced checkpoint that does not get the write lock goes on as a passive one, and
+/// moves commits into the database that no capture has. When the transaction that held
+/// the lock is rolled back, the WAL is whole in the database, and the next commit begins
+/// it anew.
+#[test]
+fn a_forced_checkpoint_beside_a_rollback_loses_no_page() {
+    for mode in [
+        CheckpointMode::Truncate,
+        CheckpointMode::Restart,
+        CheckpointMode::Passive,
+    ] {
+        let mut fixture = Fixture::new();
+        let object = object(&fixture.path());
+        let rows = "UPDATE kept SET value = randomblob(4000) WHERE id <= 40;";
+        object.execute_batch(rows).unwrap();
+        fixture.db.sync().unwrap();
+        object
+            .execute_batch("BEGIN IMMEDIATE; UPDATE kept SET value = randomblob(4000);")
+            .unwrap();
+        std::thread::scope(|scope| {
+            let checkpoint = scope.spawn(|| fixture.db.checkpoint(mode));
+            std::thread::sleep(Duration::from_millis(200));
+            object
+                .execute_batch(
+                    "COMMIT; BEGIN IMMEDIATE;
+                     UPDATE kept SET value = randomblob(4000) WHERE id = 1;",
+                )
+                .unwrap();
+            // It can have had the lock in between, and then there is nothing to lose.
+            let _ = checkpoint.join().unwrap();
+        });
+        object
+            .execute_batch("ROLLBACK; UPDATE kept SET value = randomblob(4000) WHERE id = 2;")
+            .unwrap();
+        drop(object);
+        fixture.check();
+    }
+}
+
 /// A disk error can end a checkpoint without the read lock. The next sync takes it again,
 /// and does not go on from a WAL that began meanwhile.
 #[test]

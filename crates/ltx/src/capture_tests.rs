@@ -426,9 +426,9 @@ fn a_wal_that_starts_over_twice_loses_nothing() {
         }
         fixture.db().sync().unwrap();
         assert!(BEFORE.take().is_none());
-        let timing = fixture.db().last_sync_timing();
+        // Nothing proves that the last capture had all of a WAL that somebody else
+        // started over.
+        assert!(fixture.db().last_sync_timing().snapshot);
         fixture.check();
-        // One start before the check costs no copy of the whole database.
-        assert_eq!(timing.snapshot, again);
     }
 }
