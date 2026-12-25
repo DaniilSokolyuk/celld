@@ -6,6 +6,7 @@
 
 use celld_logic::drain::{
     baseline_of_claim, fleet_status, may_claim, DrainToken, FleetUnsettled, RestorationBaseline,
+    TOKEN_TTL_MS,
 };
 use celld_logic::pressure::{Load, PressureConfig};
 use celld_logic::CapacityPeer;
@@ -248,4 +249,62 @@ fn a_donor_takes_the_token_of_a_dead_one_and_waits_for_a_live_one() {
     assert!(may("next", &[donor(12_000, false)]));
     assert!(may("next", &[]));
     assert!(may("donor", &[donor(12_000, true)]));
+}
+
+/// A donor claims the token without waiting for the lease that says that it drains.
+/// Until that one is in the bucket, the lease from before the claim proves nothing.
+#[test]
+fn a_fresh_token_holds_before_the_lease_of_its_donor_says_that_it_drains() {
+    let token = DrainToken {
+        node: "donor".into(),
+        expires_ms: 10_000 + TOKEN_TTL_MS,
+        restoration_baseline: Vec::new(),
+    };
+    let new = CapacityPeer {
+        expires_ms: 20_000,
+        ..peer("new", 0)
+    };
+    let written_at = |sampled_ms, draining| CapacityPeer {
+        expires_ms: 20_000,
+        sampled_ms,
+        draining,
+        ..peer("donor", 10)
+    };
+    let may = |donor: &CapacityPeer, now_ms| {
+        let donor = std::slice::from_ref(donor);
+        may_claim(Some(&token), "next", now_ms, donor)
+    };
+    let gate = |donor: &CapacityPeer| {
+        let peers = [new.clone(), donor.clone()];
+        fleet_status(Some(&token), "new", 11_000, &peers, 1)
+    };
+    for before in [written_at(9_000, false), written_at(10_000, false)] {
+        assert!(!may(&before, 11_000));
+        assert_eq!(gate(&before), Err(FleetUnsettled::Drain));
+        // The donor died before it could write another one.
+        assert!(may(&before, 20_000));
+    }
+    assert!(!may(&written_at(10_001, true), 11_000));
+    // A new process has the name of the donor.
+    let after = written_at(10_001, false);
+    assert!(may(&after, 11_000));
+    assert_eq!(gate(&after), Ok(()));
+    // Without a time it cannot be told from the one before the claim.
+    let timeless = written_at(0, false);
+    assert!(!may(&timeless, 11_000));
+    assert!(may(&timeless, 20_000));
+
+    // A renewal counts as the claim: it proves the donor alive at that time. The
+    // next lease of a new process is later again.
+    let renewed = DrainToken {
+        expires_ms: 15_000 + TOKEN_TTL_MS,
+        ..token.clone()
+    };
+    let may = |sampled_ms, draining| {
+        let donor = [written_at(sampled_ms, draining)];
+        may_claim(Some(&renewed), "next", 16_000, &donor)
+    };
+    assert!(!may(12_000, true));
+    assert!(!may(12_000, false));
+    assert!(may(15_001, false));
 }

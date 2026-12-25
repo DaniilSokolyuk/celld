@@ -22,7 +22,7 @@ pub const TOKEN_KEY: &str = "drain/token.json";
 
 /// How long one claim lives without a renewal, at most. The drain loop renews
 /// well before expiry. The claim of a dead holder ends with its node lease.
-pub const TOKEN_TTL_MS: u64 = 120_000;
+pub use celld_logic::drain::TOKEN_TTL_MS;
 
 /// Delay between claim attempts while another donor holds the token.
 const RETRY_DELAY: Duration = Duration::from_millis(1_000);
