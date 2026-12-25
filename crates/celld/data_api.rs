@@ -122,6 +122,12 @@ pub async fn import(
         Err(error) => return Ok(Import::Failed(error)),
     };
     closed.running.committed.store(true, Ordering::SeqCst);
+    if let Some(replication) = runtime.replication() {
+        // If this fails, the proof packs it again and says why it cannot.
+        if let Err(error) = replication.ltx().pack(cell, epoch).await {
+            tracing::warn!(%error, "an import could not be packed before its proof");
+        }
+    }
     // Position 0 stands for all that is committed by now.
     Ok(match runtime.await_durable(cell, epoch, 0).await {
         Ok(_) => Import::Done(loaded),

@@ -4050,6 +4050,20 @@ impl LtxRepl {
         Ok((position, source))
     }
 
+    /// Pack what a cell has committed, before a proof is asked for. The log packs all cells
+    /// that wait for a proof in one round, so a large transaction in it makes the writes of
+    /// the other cells wait. Packed already, it takes the round no time.
+    pub(crate) async fn pack(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let key = (cell.to_string(), epoch);
+        let handle = self.cells.lock().unwrap().get(&key).cloned();
+        let handle = handle.ok_or_else(|| anyhow!("ltx cell not resident: {cell}"))?;
+        let packed = asyncrt::blocking(move || {
+            let mut replica = handle.replica.lock().unwrap();
+            managed_db_mut(&mut replica).map_or(Ok(()), |db| db.sync())
+        });
+        Ok(packed.await??)
+    }
+
     /// Prove that every write before handoff nomination reached either the
     /// bucket or the live durability ensemble. The fleet proof is sufficient
     /// to close the runtime because ownership still names this donor. The
