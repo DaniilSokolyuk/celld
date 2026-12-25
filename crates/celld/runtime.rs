@@ -36,7 +36,10 @@ const REMOTE_COMPLETION_TTL: Duration = Duration::from_secs(60);
 const MAX_REMOTE_PENDING_ABORTS: usize = 65_536;
 #[doc(hidden)]
 pub const MAX_REMOTE_COMPLETIONS: usize = 65_536;
-const MAX_ALARM_COMPLETIONS: usize = 65_536;
+/// How many ended alarms the node remembers. An abort can come after the end of its
+/// alarm only until the core has read that end, so the last ones are enough. An entry
+/// takes some 300 bytes, and objects that sleep between their alarms fill any limit.
+const MAX_ALARM_COMPLETIONS: usize = 1_024;
 
 /// How often the isolate pool gives back what it no longer needs.
 const REAP_INTERVAL: Duration = Duration::from_secs(30);
@@ -3847,5 +3850,33 @@ fn install_container_specs(generation: &Generation) {
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(crate::container::prewarm());
+    }
+}
+
+#[cfg(test)]
+mod alarm_request_tests {
+    use super::*;
+
+    #[test]
+    fn ended_alarms_do_not_pile_up() {
+        let mut alarms = AlarmRequestRegistry::default();
+        let cell = "Room:a";
+        let running = 0;
+        let running_request = js::next_request_id();
+        assert!(!alarms.begin(cell.into(), running, running_request));
+        for op in 1..=20_000 {
+            let request = js::next_request_id();
+            assert!(!alarms.begin(cell.into(), op, request));
+            alarms.finish(cell, op, request);
+            // An abort that comes just after the end leaves nothing behind.
+            assert_eq!(alarms.aborting(cell, op), None);
+        }
+        assert!(alarms.states.len() <= 1_025, "{}", alarms.states.len());
+        assert!(alarms.completed.len() <= 1_024);
+        // One that still runs is never forgotten, and an abort can come before a begin.
+        assert_eq!(alarms.aborting(cell, running), Some(running_request));
+        let early = 20_001;
+        assert_eq!(alarms.aborting(cell, early), None);
+        assert!(alarms.begin(cell.into(), early, js::next_request_id()));
     }
 }
