@@ -186,8 +186,12 @@ pub(crate) fn log(worker: &str, method: &str, body: String, event: Option<&Event
 
 /// An error that the application did not catch. `remote`: it came from another event.
 pub(crate) fn uncaught(worker: &str, error: &str, event: &Event, remote: bool) {
-    let body = format!("Uncaught {error}");
-    write(worker, "error", body, Some(event), remote);
+    failure(worker, format!("Uncaught {error}"), event, remote);
+}
+
+/// The same with a text of its own.
+pub(crate) fn failure(worker: &str, text: String, event: &Event, remote: bool) {
+    write(worker, "error", text, Some(event), remote);
 }
 
 fn write(worker: &str, method: &str, body: String, event: Option<&Event>, remote: bool) {

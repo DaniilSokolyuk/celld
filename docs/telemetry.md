@@ -46,7 +46,9 @@ another value. The proxy must overwrite the header, or a visitor can choose the 
 An error that a handler does not catch is one line with `severity` `ERROR` and a `message`
 that begins with `Uncaught` and has the stack. This holds for `fetch`, `queue`, `alarm`,
 the WebSocket handlers, and a module that does not load. An error of a cron begins with
-`scheduled handler for cron`, and one of `waitUntil()` with `waitUntil rejected`. The answer
+`scheduled handler for cron`, and one of `waitUntil()` with `waitUntil rejected`. A promise
+that fails and that nobody has awaited when its event ends begins with
+`Uncaught (in promise)`; Cloudflare shows those in the devtools only. The answer
 and the retries do not change. A client that disconnects and the stop of a node are no
 errors.
 

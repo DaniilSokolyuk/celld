@@ -1976,6 +1976,84 @@ fn is_remote(tc: &mut v8::PinScope, thrown: v8::Local<v8::Value>) -> bool {
         .is_some_and(|remote| remote.is_true())
 }
 
+/// The promise of a handler, whose end celld looks at itself. V8 would report it as one
+/// that nobody handles.
+fn watched_promise(
+    tc: &mut v8::PinScope,
+    promise: v8::Local<v8::Promise>,
+) -> v8::Global<v8::Promise> {
+    promise.mark_as_handled();
+    v8::Global::new(tc, promise)
+}
+
+/// A promise that was rejected when nobody had asked for its result.
+struct Rejected {
+    promise: v8::Global<v8::Promise>,
+    context: Weak<IoContext>,
+    event: Arc<crate::console::Event>,
+}
+
+/// An application that rejects without end holds no more of them than this.
+const MAX_REJECTED: usize = 256;
+
+unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
+    if message.get_event() != v8::PromiseRejectEvent::PromiseRejectWithNoHandler {
+        return;
+    }
+    v8::callback_scope!(unsafe scope, &message);
+    let Some(context) = current_reaction_io_context(scope) else {
+        return;
+    };
+    let Some(event) = context.console_event.get().cloned() else {
+        return;
+    };
+    let promise = v8::Global::new(scope, message.get_promise());
+    let state = actor_runtime_state(scope);
+    let mut rejected = state.rejected.lock().unwrap();
+    if rejected.len() < MAX_REJECTED {
+        rejected.push(Rejected {
+            promise,
+            context: Arc::downgrade(&context),
+            event,
+        });
+    }
+}
+
+/// Say in the console which promises of an event that has ended were rejected and never
+/// looked at. Before its end the application can still wait for one that it began early.
+///
+/// Cloudflare shows them in the devtools only (`emitPromiseRejection` in global-scope.c++ of
+/// workerd). Without a line the error of a call that nobody awaits would be lost.
+fn log_rejected_promises(tc: &mut v8::PinScope, ended: Option<&Arc<IoContext>>) {
+    let state = actor_runtime_state(tc);
+    let mut rejected = state.rejected.lock().unwrap();
+    if rejected.is_empty() {
+        return;
+    }
+    let (over, waiting) = std::mem::take(&mut *rejected)
+        .into_iter()
+        .partition::<Vec<_>, _>(|one| match one.context.upgrade() {
+            Some(context) => ended.is_some_and(|ended| Arc::ptr_eq(ended, &context)),
+            None => true,
+        });
+    *rejected = waiting;
+    // The text of an error can run JavaScript of the application, which can reject again.
+    drop(rejected);
+    for Rejected { promise, event, .. } in over {
+        let promise = v8::Local::new(tc, promise);
+        if promise.has_handler() || event.is_internal() {
+            continue;
+        }
+        let thrown = promise.result(tc);
+        if is_cut_by_stop(tc, thrown) {
+            continue;
+        }
+        let text = format!("(in promise) {}", thrown_text(tc, thrown));
+        let remote = is_remote(tc, thrown);
+        crate::console::uncaught(&state.script_name, &text, &event, remote);
+    }
+}
+
 /// What was thrown, with its stack, as the console writes an error.
 fn thrown_text(tc: &mut v8::PinScope, thrown: v8::Local<v8::Value>) -> String {
     let text = thrown.to_rust_string_lossy(tc);
@@ -2796,6 +2874,7 @@ enum EgressPolicy {
 #[derive(Default)]
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
+    rejected: std::sync::Mutex<Vec<Rejected>>,
     termination: Arc<std::sync::Mutex<Option<ExecutionTermination>>>,
     /// Set while the CPU limit counts, see [`turn_limit::look`].
     running_turn: Arc<std::sync::Mutex<turn_limit::Running>>,
@@ -5227,6 +5306,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         return Vec::new();
     }
     let ops = adopt(entry);
+    log_rejected_promises(tc, entry.finished().then_some(&entry.context));
     // 7. **close the request's sockets** — see above.
     if entry.done_with_sockets() {
         entry.context.close_sockets();
@@ -5414,7 +5494,7 @@ fn begin<'s>(
             }
             let entry = InFlight {
                 runtime_state,
-                promise: v8::Global::new(tc, promise),
+                promise: watched_promise(tc, promise),
                 context,
                 scope: None,
                 writes_before: None,
@@ -5532,7 +5612,7 @@ fn begin_entrypoint_rpc(
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
                 runtime_state,
-                promise: v8::Global::new(tc, promise),
+                promise: watched_promise(tc, promise),
                 context,
                 scope: None,
                 writes_before: None,
@@ -5781,7 +5861,7 @@ fn begin_queue(
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
                 runtime_state,
-                promise: v8::Global::new(tc, promise),
+                promise: watched_promise(tc, promise),
                 context,
                 scope: None,
                 writes_before: None,
@@ -5969,7 +6049,7 @@ fn start_cell_event<'s>(
             }
             let entry = InFlight {
                 runtime_state: runtime_state.clone(),
-                promise: v8::Global::new(tc, promise),
+                promise: watched_promise(tc, promise),
                 context,
                 scope: Some(scope.to_string()),
                 writes_before,
@@ -6042,7 +6122,7 @@ fn start_cell_event<'s>(
                     .expect("a finishing cell event can create a resolved promise");
                 Begun::Running(Box::new(InFlight {
                     runtime_state,
-                    promise: v8::Global::new(tc, promise),
+                    promise: watched_promise(tc, promise),
                     context,
                     scope: Some(scope.to_string()),
                     writes_before,
@@ -6820,6 +6900,7 @@ impl Worker {
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
+        isolate.set_promise_reject_callback(promise_rejected);
         turn_limit::watch(isolate.thread_safe_handle(), &runtime_state);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState {
@@ -7833,6 +7914,7 @@ ops! { OP_NAMES, install_op_functions,
         "__storage_transaction_control" => storage_ops::op_storage_transaction_control,
         "__log" => op_log,
         "__console_cron" => op_console_cron,
+        "__console_failure" => op_console_failure,
         "__storage_put" => storage_ops::op_storage_put,
         "__storage_put_many" => storage_ops::op_storage_put_many,
         "__storage_queue_put" => storage_ops::op_storage_queue_put,
@@ -11592,8 +11674,25 @@ fn op_log(
         .map_or("unknown", |state| state.script_name.as_str());
     let event = context
         .as_ref()
-        .and_then(|context| context.console_event.get());
+        .and_then(|context| context.console_event.get())
+        .map(Arc::as_ref);
     crate::console::log(worker, &level, body, event);
+}
+
+/// `__console_failure(text, remote)`: a handler of the application has failed, and the
+/// harness has caught what it threw.
+fn op_console_failure(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let text = args.get(0).to_rust_string_lossy(scope);
+    let remote = args.get(1).is_true();
+    let context = event_context(scope);
+    if let Some(event) = context.console_event.get() {
+        let state = actor_runtime_state(scope);
+        crate::console::failure(&state.script_name, text, event, remote);
+    }
 }
 
 /// `__console_cron(cron)`: the event runs the handler of this cron expression now.
@@ -12600,7 +12699,7 @@ pub struct IoContext {
     tail_reporting: bool,
     tail_logs: Mutex<TailLogCapture>,
     /// What the lines of the console say of the event.
-    console_event: OnceLock<crate::console::Event>,
+    console_event: OnceLock<Arc<crate::console::Event>>,
 }
 
 /// An op enqueued by one event's continuation during another event's turn: the
@@ -12812,7 +12911,7 @@ impl IoContext {
     }
 
     fn set_console_event(&self, event: crate::console::Event) {
-        let _ = self.console_event.set(event);
+        let _ = self.console_event.set(Arc::new(event));
     }
 
     /// Say in the console what the application did not catch.

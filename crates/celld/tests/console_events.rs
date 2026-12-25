@@ -47,6 +47,7 @@ export class Cell extends DurableObject {
     }
     const text = await request.text();
     if (text === "fail") throw new Error("from object");
+    if (text === "fail queue") throw new Error("from queue");
     if (text === "fail through") throw new Error("through object");
     await wait(20);
     console.log("object " + text);
@@ -71,6 +72,14 @@ export default {
     if (path === "throw") throw new Error("from fetch");
     if (path === "later") { await wait(5); null.x; }
     if (path === "nothing") return "from no answer";
+    if (path === "lost") {
+      // One is awaited after it has failed, and one never.
+      const late = (async () => { throw new Error("awaited late"); })();
+      (async () => { await wait(5); throw new Error("from nobody"); })();
+      cell.fail();
+      await wait(50);
+      return new Response(await late.catch((error) => error.message));
+    }
     if (path === "through") return cell.fetch("http://cell", { method: "POST", body: "fail through" });
     if (path === "method") return new Response(await cell.fail());
     if (path === "caught") {
@@ -97,7 +106,10 @@ export default {
     console.log("large " + path + "x".repeat(70000));
     return seen;
   },
-  queue(batch) { console.log("queue"); throw new Error("from queue"); },
+  async queue(batch, env) {
+    console.log("queue");
+    await env.CELL.getByName("one").fetch("http://cell", { method: "POST", body: "fail queue" });
+  },
   async scheduled(controller) { await wait(5); throw new Error("from cron"); },
 };
 "#;
@@ -266,7 +278,6 @@ async fn a_record_names_its_event_on_each_node() {
             None,
             json!({"type": "alarm", "class": "Cell"}),
         ),
-        ("from queue", None, json!({"type": "queue", "name": "jobs"})),
         (
             "from message",
             None,
@@ -293,11 +304,44 @@ async fn a_record_names_its_event_on_each_node() {
             assert!(message.starts_with("Uncaught "), "{message}");
         }
     }
+    // The object threw, and the queue handler let it through.
+    let mut queue = with(&lines, "from queue");
+    queue.sort_by_key(|line| line["worker_event"]["remote"] == true);
+    let events: Vec<_> = queue
+        .iter()
+        .map(|line| line["worker_event"].clone())
+        .collect();
+    let expected = [
+        json!({"type": "fetch", "class": "Cell"}),
+        json!({"type": "queue", "name": "jobs", "remote": true}),
+    ];
+    assert_eq!(events, expected);
     let of_no_answer = |line: &&Value| line["request_id"] == "id-5" && line["severity"] == "ERROR";
     let all = lines.lock().unwrap().clone();
     assert_eq!(all.iter().filter(of_no_answer).count(), 1, "{all:?}");
     // The caller of the method caught it.
     assert!(with(&lines, "from rpc").is_empty());
+
+    // Nobody awaits two promises. One that is awaited late is no error.
+    assert_eq!(get(&second, "lost", "id-11").await.1, "awaited late");
+    let lost = only(&lines, "from nobody", soon).await;
+    let message = lost["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Uncaught (in promise) Error"),
+        "{message}"
+    );
+    assert_eq!(
+        (&lost["request_id"], &lost["severity"]),
+        (&json!("id-11"), &json!("ERROR"))
+    );
+    let call = only(&lines, "from rpc", soon).await;
+    assert_eq!(call["request_id"], "id-11");
+    assert_eq!(
+        call["worker_event"],
+        json!({"type": "fetch", "remote": true})
+    );
+    assert!(with(&lines, "awaited late").is_empty());
+    lines.lock().unwrap().clear();
 
     // The object throws through its Worker, and so does a method of it.
     assert_eq!(get(&second, "through", "id-9").await.0, 500);
