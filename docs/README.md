@@ -117,6 +117,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [What celld guarantees](guarantees.md)
 - [Limitations](limitations.md)
 - [Security](security.md)
+- [Data of cells for a control plane](data-api.md)
 - [Telemetry](telemetry.md)
 - [Testing](testing.md)
 - [Build celld](building.md)
@@ -820,6 +821,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_ADDR` | The public Worker listener. The same as `--listen` |
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
+| `CELLD_DATA_TOKEN_FILE` | A file with the token that opens [the data of cells](data-api.md) on the internal listener, under `/data/`. The node reads it again on `POST /reload`. Without this setting the paths do not exist |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
 | `CELLD_TRUST_FORWARDED_HEADERS` | Set to `1` only behind a proxy that replaces `X-Forwarded-Host` and `X-Forwarded-Proto` ([Security](security.md)). The same as `--trust-forwarded-headers` |
 | `CELLD_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |

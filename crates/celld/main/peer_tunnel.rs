@@ -65,6 +65,7 @@ const CONTROL_HEADERS: [&str; 5] = [
 enum TunnelKind {
     Do,
     Rpc,
+    Data,
 }
 
 /// The control fields of one tunneled call, carried as inner-request headers
@@ -143,6 +144,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
     {
         Some(b"do") => TunnelKind::Do,
         Some(b"rpc") => TunnelKind::Rpc,
+        Some(b"data") => TunnelKind::Data,
         _ => {
             return peer_response(response(StatusCode::BAD_REQUEST, "unknown tunnel kind"));
         }
@@ -156,6 +158,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
         match kind {
             TunnelKind::Do => serve_do(upgraded, app).await,
             TunnelKind::Rpc => serve_rpc(upgraded, app).await,
+            TunnelKind::Data => serve_data(upgraded, app).await,
         }
     });
     let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, "");
@@ -246,7 +249,13 @@ pub(crate) async fn close() {
     }
 }
 
-fn old_route() -> HttpReply {
+/// The owner has given the cell away, and nothing of the call has run.
+pub(crate) fn is_old_route(headers: &hyper::HeaderMap) -> bool {
+    let mark = headers.get(STALE_ROUTE_HEADER);
+    mark.is_some_and(|value| value == STALE_ROUTE_VALUE)
+}
+
+pub(crate) fn old_route() -> HttpReply {
     let mut old = response(StatusCode::CONFLICT, "stale route");
     old.headers_mut().insert(
         hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
@@ -996,6 +1005,50 @@ pub(crate) async fn rpc(
             Ok(inner.body(body)?)
         },
         celld::js::RequestBody::Bytes(payload),
+    )
+    .await
+}
+
+/// One inner request, one request of a control plane for the data of a cell. Node A has
+/// checked its token, and the signature of the tunnel vouches for node A.
+async fn serve_data(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
+    let service = service_fn(move |inner: Request<Incoming>| {
+        let app = app.clone();
+        let answering = Answering::start();
+        async move {
+            let scope = text(inner.headers(), SCOPE_HEADER)
+                .filter(|scope| celld_logic::cell::valid_cell_scope(scope));
+            let capacity_handoff = inner.headers().contains_key(HANDOFF_HEADER);
+            let reply = match scope {
+                _ if refuses() => old_route(),
+                None => malformed_scope(),
+                Some(scope) => data_api::from_peer(&app, &scope, capacity_handoff).await,
+            };
+            Ok::<_, Infallible>(answering.until_written(peer_response(reply)))
+        }
+    });
+    serve(upgraded, service).await;
+}
+
+/// Node A: one request for the data of a cell.
+pub(crate) async fn data(
+    peer: &Peer<'_>,
+    scope: &str,
+    uri: &hyper::Uri,
+    capacity_handoff: bool,
+) -> anyhow::Result<Response<PooledResponseBody>> {
+    let control = TunnelControl {
+        scope: scope.to_owned(),
+        name: None,
+        request_id: None,
+        capacity_handoff,
+    };
+    let url = uri.to_string();
+    send_inner(
+        peer,
+        "data",
+        |body| inner_request(&control, &url, "GET", &[], body),
+        celld::js::RequestBody::Bytes(Bytes::new()),
     )
     .await
 }

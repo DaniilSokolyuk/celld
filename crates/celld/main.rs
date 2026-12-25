@@ -2754,6 +2754,8 @@ pub(crate) async fn dispatch_forwarded_rpc(
     }
 }
 
+#[path = "main/data_api.rs"]
+mod data_api;
 #[path = "main/peer_tunnel.rs"]
 mod peer_tunnel;
 #[path = "main/websocket.rs"]
@@ -3445,7 +3447,18 @@ async fn handle_internal(
         "/reload" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
-        "/reload" => internal_reload(app).await,
+        "/reload" => match data_api::reload() {
+            Ok(()) => internal_reload(app).await,
+            Err(error) => response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({
+                    "ok": false,
+                    "outcome": "failed",
+                    "error": format!("{error:#}"),
+                })
+                .to_string(),
+            ),
+        },
         "/rebalance/pause" | "/rebalance/resume" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
@@ -3644,6 +3657,7 @@ async fn handle_internal(
                 }
             }
         }
+        _ if path.starts_with("/data/") => data_api::handle(request, app).await,
         _ if evict_scope.is_some() => {
             let cell = evict_scope.expect("checked prefix");
             if !celld_logic::cell::valid_cell_scope(cell) {
@@ -5087,6 +5101,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         operation_deadline_ms: celld::actor::operation_deadline_ms()?,
         follower: follower.clone(),
     };
+
+    data_api::install(ready_ownership.clone())?;
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a
