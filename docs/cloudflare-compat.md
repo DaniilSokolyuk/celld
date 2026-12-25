@@ -228,6 +228,10 @@ Differences from Cloudflare:
   writes of its other objects.
 - Reads go on in both. A database that is larger than the disk, or came to a node without
   room for it, is read from the bucket, each time again.
+- SQL that leads back to itself through a virtual table, for example a trigger on a shadow
+  table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
+  too many statements inside each other and was undone`. The error is celld's own. In a
+  transaction of a Durable Object the object then starts again. The same holds in D1.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
