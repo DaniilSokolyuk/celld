@@ -115,6 +115,21 @@ impl Dev {
         })
     }
 
+    /// Stop the node as Ctrl-C does, and keep the project with its state.
+    #[allow(dead_code)]
+    pub fn stop(self) -> tempfile::TempDir {
+        let Self {
+            _child: mut child,
+            project,
+            ..
+        } = self;
+        let pid = child.0.id().to_string();
+        let kill = Command::new("kill").args(["-INT", &pid]).status();
+        assert!(kill.unwrap().success());
+        child.0.wait().unwrap();
+        project
+    }
+
     #[allow(dead_code)]
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.project.path().join("dev.log")).unwrap_or_default()
