@@ -23,8 +23,10 @@ const CONFIG: &str = r#"{
 const WORKER: &str = r#"
 export default {
   async fetch(request) {
+    const params = new URL(request.url).searchParams;
+    if (params.has("unread")) return new Response("answered");
     const { byteLength } = await request.arrayBuffer();
-    const ms = Number(new URL(request.url).searchParams.get("ms"));
+    const ms = Number(params.get("ms"));
     await new Promise((resolve) => setTimeout(resolve, ms));
     return new Response(String(byteLength));
   },
@@ -114,4 +116,56 @@ async fn a_client_that_goes_away_holds_no_place() {
     let (status, _, took) = post(dev.url.clone(), 128 * KIB, 0).await;
     assert_eq!(status, 200);
     assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// What the node answers to these bytes, while the client keeps the rest to itself.
+async fn first_line(address: &str, sent: Vec<u8>) -> String {
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client.write_all(&sent).await.unwrap();
+    let line = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(client));
+    let line = tokio::time::timeout(Duration::from_secs(10), async {
+        { line }.next_line().await
+    });
+    let line = line.await.expect("the node waits for the whole body");
+    line.unwrap().unwrap_or_default()
+}
+
+/// A GET can have a body, and so can a request for a WebSocket. A large one is a stream
+/// as well and does not lie in the memory of the node, and a small one waits its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_body_of_a_get_is_a_body() {
+    let dev = start().await;
+    let address = dev.url.trim_start_matches("http://").to_string();
+    let upgrade = "connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\
+                   sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for more in ["", upgrade] {
+        for length in ["content-length: 5242880", "transfer-encoding: chunked"] {
+            let head = format!("GET /?unread HTTP/1.1\r\nhost: x\r\n{more}{length}\r\n\r\n");
+            // One chunk of 1000 bytes for the second, a part of the body for the first.
+            let sent = [head.into_bytes(), b"3e8\r\n".to_vec(), vec![7; 1000]].concat();
+            let line = first_line(&address, sent).await;
+            assert_eq!(line, "HTTP/1.1 200 OK", "{length} {more}");
+        }
+        // Three times as many as there is room for.
+        let started = Instant::now();
+        let all = (0..24).map(|_| {
+            let head = "GET /?ms=1500 HTTP/1.1\r\nhost: x\r\ncontent-length: 131072\r\n";
+            let sent = [format!("{head}{more}\r\n").into_bytes(), vec![7; 128 * KIB]].concat();
+            first_line(&address, sent)
+        });
+        for line in futures_util::future::join_all(all).await {
+            assert_eq!(line, "HTTP/1.1 200 OK", "{more}");
+        }
+        let took = started.elapsed();
+        assert!(took > Duration::from_millis(4_400), "{took:?} {more}");
+    }
+    // The Worker reads all of it.
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for bytes in [0, 100, 5 << 20] {
+        let get = client
+            .get(format!("{}/?ms=0", dev.url))
+            .body(vec![7; bytes]);
+        let said = get.send().await.unwrap().text().await.unwrap();
+        assert_eq!(said, bytes.to_string());
+    }
 }
