@@ -6,7 +6,6 @@ use crate::ltx::{
     PAGE_HEADER_FLAG_SIZE, PAGE_HEADER_SIZE, TRAILER_SIZE,
 };
 use crate::CHECKSUM_FLAG;
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +162,8 @@ pub(crate) struct Encoder<W> {
     pub(crate) header: Header,
     pub(crate) trailer: Trailer,
     hash: Crc64,
-    index: BTreeMap<u32, (u64, u64)>,
+    /// As it goes into the file. The pages ascend, so it is written in their order.
+    index: Vec<u8>,
     compressor: crate::lz4_block::Compressor,
     page_encoding: PageEncoding,
     bytes_written: u64,
@@ -187,7 +187,7 @@ impl<W: Write> Encoder<W> {
             header: Header::default(),
             trailer: Trailer::default(),
             hash: Crc64::new(),
-            index: BTreeMap::new(),
+            index: Vec::new(),
             compressor: crate::lz4_block::Compressor::default(),
             page_encoding,
             bytes_written: 0,
@@ -274,8 +274,9 @@ impl<W: Write> Encoder<W> {
         self.hash.update(data);
 
         self.previous_page_number = page.pgno;
-        self.index
-            .insert(page.pgno, (offset, self.bytes_written - offset));
+        for field in [page.pgno.into(), offset, self.bytes_written - offset] {
+            write_uvarint(&mut self.index, field);
+        }
         Ok(())
     }
 
@@ -286,12 +287,7 @@ impl<W: Write> Encoder<W> {
 
         self.write_hashed(&[0; PAGE_HEADER_SIZE])?;
         let index_offset = self.bytes_written;
-        let mut index_bytes = Vec::new();
-        for (&page_number, &(offset, size)) in &self.index {
-            write_uvarint(&mut index_bytes, page_number as u64);
-            write_uvarint(&mut index_bytes, offset);
-            write_uvarint(&mut index_bytes, size);
-        }
+        let mut index_bytes = std::mem::take(&mut self.index);
         write_uvarint(&mut index_bytes, 0);
         self.write_hashed(&index_bytes)?;
         self.write_hashed(&(self.bytes_written - index_offset).to_be_bytes())?;
