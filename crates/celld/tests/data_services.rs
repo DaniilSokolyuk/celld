@@ -1631,6 +1631,24 @@ async fn the_record_of_an_object_keeps_every_letter() {
     );
     let calls = fleet.s3.take_calls();
     assert!(calls.iter().all(|call| !call.key.starts_with("r2/")));
+
+    // A store that takes less says so itself, and that is the same error.
+    fleet
+        .s3
+        .misbehave(|call| match call.key.starts_with("r2/") {
+            true => s3::Fault::Deny("MetadataTooLarge"),
+            false => s3::Fault::None,
+        });
+    let small = put("celld-r2-options", metadata(3_000).as_bytes()).await;
+    assert_eq!(small.refusal(), refusal);
+    let large = node
+        .request(&fleet, Method::PUT, path)
+        .header("celld-r2-options", metadata(3_000))
+        .body(bytes(9 << 20));
+    assert_eq!(reply(large).await.refusal(), refusal);
+    let upload = node.request(&fleet, Method::POST, "r2/files/uploads/o");
+    let upload = upload.header("celld-r2-options", metadata(3_000));
+    assert_eq!(reply(upload).await.refusal(), refusal);
 }
 
 /// A store that refuses, and one whose answer gets lost.

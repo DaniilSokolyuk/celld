@@ -48,6 +48,8 @@ pub enum Fault {
     Slow(Duration),
     /// Answer 503 and do nothing.
     Refuse,
+    /// Answer 400 with this code, and do nothing.
+    Deny(&'static str),
     /// Carry the request out, and answer 503.
     Lose,
     /// Do nothing, and answer 200 with this body.
@@ -214,6 +216,7 @@ async fn answer(
         let answered = match fault {
             Fault::Refuse => plain(StatusCode::SERVICE_UNAVAILABLE),
             Fault::Say(body) => xml(body.to_owned()),
+            Fault::Deny(code) => refuse(StatusCode::BAD_REQUEST, code),
             Fault::Lose => {
                 inner.carry_out(&request);
                 plain(StatusCode::SERVICE_UNAVAILABLE)

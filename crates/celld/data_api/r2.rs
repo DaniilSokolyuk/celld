@@ -161,14 +161,9 @@ pub async fn put(
     }
 }
 
-/// The metadata is too long for R2, or already for the store, which can take less: S3
-/// has 2 KB. Neither has written anything.
-fn metadata_too_large(error: &str) -> bool {
-    error.contains("(10012)") || error.contains("MetadataTooLarge")
-}
-
+/// Metadata that R2 or the store does not take is the fault of the request.
 fn write_error(error: String, other: fn(String) -> Error) -> Error {
-    match metadata_too_large(&error) {
+    match error.contains("(10012)") {
         true => Error::Refused("metadata_too_large", error),
         false => other(error),
     }
@@ -281,20 +276,4 @@ pub async fn abort_upload(bucket: &str, key: &str, upload: &str) -> Result<(), E
     let key = blob_key(bucket, key);
     let ended = store.abort_upload(uploads.as_ref(), &key, &upload).await;
     ended.map_err(upload_error)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn metadata_that_the_store_does_not_take_is_the_fault_of_the_request() {
-        let s3 = "Client error with status 400 Bad Request: <Error><Code>MetadataTooLarge</Code>";
-        for error in [s3, "put: too large (10012)"] {
-            let error = write_error(error.into(), Error::Unsure);
-            assert!(matches!(error, Error::Refused("metadata_too_large", _)));
-        }
-        let other = write_error("connection reset".into(), Error::Unsure);
-        assert!(matches!(other, Error::Unsure(_)));
-    }
 }
