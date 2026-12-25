@@ -160,6 +160,10 @@ The `tail` and `email` handlers are unavailable.
   long for each next part of its body. A body that goes on has no limit.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
+- celld closes an HTTP/2 connection whose host floods it with small frames, and every
+  `fetch()` on it fails. That takes about 10,000 unread DATA frames of 12 bytes on one
+  connection. Small frames that still arrive for an aborted `fetch()` count until larger
+  frames make up for them.
 - On Linux a `fetch()` fails with `Connection timed out` when the server takes no data
   of the request for 30 seconds (`CELLD_FETCH_WRITE_TIMEOUT_S`). Cloudflare documents
   the same time for the traffic that it proxies to an origin, and does not say whether
