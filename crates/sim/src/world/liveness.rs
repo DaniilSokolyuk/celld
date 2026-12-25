@@ -68,7 +68,7 @@ impl World {
             true => CLAIM_TTL_MS + 2 * self.member_grace_ms(),
             false => 0,
         };
-        PROBE_WINDOW_MS + recovery
+        PROBE_WINDOW_MS + recovery + self.longest_packing_ms()
     }
 
     fn audit_window(&self) -> u64 {

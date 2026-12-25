@@ -519,6 +519,30 @@ fn large_uploads() -> SimConfig {
     }
 }
 
+/// A fleet without a fault, in which one write in a hundred takes long to pack.
+fn packings() -> SimConfig {
+    SimConfig {
+        packings: 0.01,
+        fleet: true,
+        duration_ms: 90_000,
+        ..SimConfig::calm()
+    }
+}
+
+/// The log packs a large write beside its rounds, so the small writes of the other cells
+/// have their proofs in time.
+#[test]
+fn a_large_write_that_is_packed_holds_back_no_other_cell() {
+    let (mut beside, mut passed_over) = (0, 0);
+    for seed in 0..40 {
+        let outcome = run(seed, &packings());
+        assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
+        beside += outcome.stats.packed_beside;
+        passed_over += outcome.stats.passed_over;
+    }
+    assert!(beside > 100 && passed_over > 100, "{beside} {passed_over}");
+}
+
 /// A write waits for longer than one budget while its upload moves, and gives up when it
 /// does not. Nothing that was acknowledged is lost by either, also when nodes end.
 #[test]
@@ -612,6 +636,9 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::StopWaitsForTurn => &["evictions-held-by-a-turn"],
         Mutation::PlaceNotReturned | Mutation::IdleForgotten => &["idle-not-evicted"],
         Mutation::RepeatedPartMoves | Mutation::LaterWriteMoves => &["proof-without-progress"],
+        Mutation::RoundWaitsForTheLargest => &["refused-beside-a-packing"],
+        Mutation::LaterWritesCredited => &["fleet-proof-unbacked"],
+        Mutation::PassedOverCounts => &["bundle-credit-unheld"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -933,6 +960,9 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             ..sleeping()
         },
         Mutation::RepeatedPartMoves | Mutation::LaterWriteMoves => large_uploads(),
+        Mutation::RoundWaitsForTheLargest
+        | Mutation::LaterWritesCredited
+        | Mutation::PassedOverCounts => packings(),
         // Without the known failure, which is about alarms.
         Mutation::IdleClockAhead => SimConfig {
             alarm_probability: 0.0,

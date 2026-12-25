@@ -342,7 +342,7 @@ impl World {
         self.checker.log_opened(&who, &ensemble);
         self.pass_ended(node);
         for (cell, epoch) in self.open_epochs(node) {
-            self.ship(node, &cell, epoch);
+            self.pack_and_ship(node, &cell, epoch, false);
         }
     }
 
