@@ -1514,7 +1514,8 @@ pub struct FollowerStore {
     /// floor the 2026-08-25 gate decomposition landed on. A restart
     /// starts empty and conservatively re-syncs each chain once.
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
-    heard: last_copy::Heard,
+    /// The followers of this node that leave.
+    leaving: Arc<last_copy::Leaving>,
     /// The leaders whose files cannot be read, and since when.
     unreadable: Mutex<HashMap<(String, fragment::Part), u64>>,
     /// How long this node takes a failed read for a disk that will answer again.
@@ -1549,7 +1550,7 @@ impl FollowerStore {
             },
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
-            heard: Default::default(),
+            leaving: Default::default(),
             replaced: Default::default(),
             unreadable: Default::default(),
             disk_grace_ms: std::sync::atomic::AtomicU64::new(member_grace_ms(0)),
@@ -1969,7 +1970,6 @@ impl FollowerStore {
         }
         let frames = batch.frames;
         let leader = frames[0].leader.clone();
-        self.heard.note(&leader);
         let epoch = frames[0].epoch;
         let total_entries: usize = frames.iter().map(|frame| frame.entries.len()).sum();
         let handled = mono_us();
@@ -4169,6 +4169,10 @@ pub struct NodeLogManager {
     /// fragment, and loss key hangs off it.
     session: String,
     unanswered: last_copy::Unanswered,
+    leaving: Arc<last_copy::Leaving>,
+    /// When a blocked epoch went on, and when the bucket took a bundle last.
+    resumed_ms: std::sync::atomic::AtomicU64,
+    bundled_ms: std::sync::atomic::AtomicU64,
     /// What the recoveries of dead sessions learned about silent followers.
     follower_asks: Mutex<BTreeMap<String, FollowerAsks>>,
     /// Where the other nodes reach this process, until the lease record of
@@ -4742,6 +4746,9 @@ impl NodeLogManager {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
             unanswered: Default::default(),
+            leaving: Default::default(),
+            resumed_ms: Default::default(),
+            bundled_ms: Default::default(),
             follower_asks: Mutex::default(),
             boot_address: Mutex::default(),
             follower_asks_file: None,
@@ -6396,6 +6403,12 @@ impl NodeLogManager {
         self
     }
 
+    /// Hear of the followers that leave, which tell the store of this node.
+    pub fn with_followers_of(mut self, store: &FollowerStore) -> Self {
+        self.leaving = store.leaving.clone();
+        self
+    }
+
     /// Tell the other nodes during the boot that this one listens at `address`.
     pub fn with_boot_address(self, address: &str) -> Self {
         *self.boot_address.lock().unwrap() = Some(address.to_string());
@@ -6652,6 +6665,7 @@ impl NodeLogManager {
             );
             return;
         }
+        self.resumed_ms.store(mono_ms().max(1), Ordering::SeqCst);
         warn!(
             event = "log_ensemble_resumed",
             epoch = current.epoch,
@@ -6666,6 +6680,25 @@ impl NodeLogManager {
         inner.is_some_and(|shipper| {
             (shipper.members.iter()).any(|member| silent.contains(&member.node))
         })
+    }
+
+    /// Whether a follower of the current epoch leaves, so that the log has to go on
+    /// without it. Each try stops the fleet acks, so there is none while the bucket
+    /// still lacks the rows that ended the last one.
+    fn a_member_leaves(&self) -> bool {
+        if self.waits_for_a_bundle() && !self.ltx.all_fragment_rows_tiered() {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap().clone();
+        inner.is_some_and(|shipper| {
+            (shipper.members.iter()).any(|member| self.leaving.has(&member.node))
+        })
+    }
+
+    /// Whether a blocked epoch went on, and no bundle has landed since.
+    fn waits_for_a_bundle(&self) -> bool {
+        let resumed = self.resumed_ms.load(Ordering::SeqCst);
+        resumed != 0 && self.bundled_ms.load(Ordering::SeqCst) <= resumed
     }
 
     /// Take back that the epoch may have fleet acks. The caller is behind the
@@ -6757,6 +6790,7 @@ impl NodeLogManager {
         if self.healthy()
             && self.ensemble_width() >= RECRUIT_FOLLOWERS
             && !self.a_member_is_silent()
+            && !self.a_member_leaves()
         {
             return Ok(());
         }
@@ -6801,7 +6835,7 @@ impl NodeLogManager {
             .into_iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             // A node that leaves is gone before its lease is.
-            .filter(|peer| !peer.draining)
+            .filter(|peer| !peer.draining && !self.leaving.has(&peer.node))
             // Only a follower that cannot serve appends at all sits out a
             // term. A gray one is recruitable again at once, because the
             // latency rule can judge it again and the swap rate cap is what
@@ -6842,12 +6876,17 @@ impl NodeLogManager {
                     })
                 };
                 // Same strength available: nothing to improve.
-                if current.is_active() && !gone && members.len() <= current.members.len() {
+                if current.is_active()
+                    && !gone
+                    && !self.a_member_leaves()
+                    && members.len() <= current.members.len()
+                {
                     return Ok(());
                 }
                 // Deactivate first: acks fall to the bucket and pacing
                 // stops, so the drain below converges.
                 current.degraded.store(true, Ordering::SeqCst);
+                self.ltx.flush_soon.notify_one();
                 // The reconfiguration barrier is a core decision: a batch
                 // between capture and credit is invisible to the coverage
                 // counters, and every fleet-shipped frame must be
@@ -7793,7 +7832,7 @@ fn spawn_maintenance(
             // to the drain barrier, and E8's first light measured a 22 s
             // hole where nothing retried until the tick. The repair
             // latency line is the E8 recruit-repair metric.
-            if watcher.healthy() {
+            if watcher.healthy() && !watcher.a_member_leaves() {
                 if let Some(since) = repair_since.take() {
                     info!(
                         event = "posture_repair",
@@ -7925,6 +7964,7 @@ impl NodeLogManager {
         crate::memory::large_buffers_freed(2 * bytes);
         match put {
             Ok(()) => {
+                self.bundled_ms.store(mono_ms(), Ordering::SeqCst);
                 // The credit check: the PUT is unconditional, so by
                 // itself it proves nothing to the ack path — a healed
                 // zombie whose record a recoverer already sealed can

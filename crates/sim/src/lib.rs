@@ -362,6 +362,9 @@ pub enum Mutation {
     /// still needs the follower, as celld did before c66c772. Caught by
     /// `rollout-loss`.
     LeaveLastCopy,
+    /// A follower stops without the record of a leader that lives, which dies next, as
+    /// celld did before it told its leaders that it leaves. Caught by `rollout-loss`.
+    LeaveLiveLeader,
     /// The shell does not say which log state a lease write carried, so the
     /// core does not know its own record when the write lands late. Caught by
     /// `fenced-by-itself`.
@@ -425,7 +428,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 64] = [
+    pub const ALL: [Mutation; 65] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -471,6 +474,7 @@ impl Mutation {
         Mutation::CleanupRetriesUnreadable,
         Mutation::LostRelease,
         Mutation::LeaveLastCopy,
+        Mutation::LeaveLiveLeader,
         Mutation::ForgetLogStamp,
         Mutation::FlushWhileClosing,
         Mutation::RequestLostInEviction,

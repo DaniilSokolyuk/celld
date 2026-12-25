@@ -3324,13 +3324,8 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
             Ok(req) => follower.answer_tail(&req).await,
             Err(error) => Err(error.into()),
         },
-        celld::node_log::SESSION_PATH => match follower.session() {
-            Some(session) => {
-                let session = session.to_string();
-                serde_json::to_vec(&celld::node_log::SessionResp { session }).map_err(Into::into)
-            }
-            None => Err(anyhow::anyhow!("this node runs no session")),
-        },
+        celld::node_log::SESSION_PATH => (follower.answer_session(&body))
+            .and_then(|answer| serde_json::to_vec(&answer).map_err(Into::into)),
         _ => Err(anyhow::anyhow!("unknown log endpoint")),
     };
     match result {
@@ -5138,7 +5133,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 .with_follower_asks_in(&data_dir)
                 .with_boot_address(&advertise)
                 .with_own_address(&advertise);
-            let manager = Arc::new(manager);
+            let manager = Arc::new(match &follower {
+                Some(store) => manager.with_followers_of(store),
+                None => manager,
+            });
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             log_manager = Some(manager.clone());
             if let Some(follower) = &follower {

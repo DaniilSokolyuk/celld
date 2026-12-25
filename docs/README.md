@@ -604,13 +604,25 @@ disks of its followers. Where a disk goes away with its pod, two rules keep
 the last copy. A new process also stays unready while the log of a dead node
 is open and another live node follows it, usually for one lease lifetime; at
 `CELLD_READY_FLEET_GATE_MS` this reason ends with the error
-`ready_with_an_open_log`. And a node that stops first recovers the logs of
+`ready_with_an_open_log`. And a node that stops first waits until no log needs
+its disk. It tells each live leader that it follows that it leaves. The leader
+uploads what only its followers have, and goes on with another follower or with
+none. It does not choose the leaving node again. If the bucket takes nothing,
+the leader goes on with the leaving node after three seconds, so that writes
+are still answered, and the leaving node waits on. It recovers the logs of
 dead nodes that it follows, also when a request that hangs keeps it from
 handing off its cells, or when the stop comes while the node still starts on
 a disk that it used before. A node that starts with no such log on its disk
 exits at once. If `CELLD_SHUTDOWN_TOTAL_MS` ends the recovery, the node logs
 the error `shutdown_leaves_the_last_copy` with the sessions: keep the disk
 of that node until another node has recovered them.
+
+In a fleet of two nodes the leader has nobody else to follow it. From the
+moment its partner says that it leaves until the partner is back, each write
+waits for the bucket. With 20 writes a second and a bucket that adds 50 ms to
+each request, a write took 122 ms instead of 12 ms at the median, and the node
+sent about 21 PUTs and 27 reads a second instead of 1.5 and 2. A fleet of three
+or more nodes takes another follower instead.
 
 A cut handoff can leave the log of the stopped process for its
 replacement to recover. Another process can replace a recovery that does

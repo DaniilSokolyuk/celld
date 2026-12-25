@@ -98,11 +98,11 @@ impl World {
         }
         self.probe_followers(node);
         self.evict_gray_followers(node);
-        let t = self.t;
+        let (t, leaves) = (self.t, self.a_member_leaves(node));
         let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
             return;
         };
-        if log.posture == Posture::Shipping {
+        if log.posture == Posture::Shipping && !leaves {
             log.repair_ms = REPAIR_MS;
             return;
         }
@@ -119,12 +119,13 @@ impl World {
     /// `peers_read`.
     pub(super) fn maintain(&mut self, node: usize, from_watch: bool) {
         let p = self.machines[node].proc();
-        // A process shutting down repairs nothing (`task_stop`).
-        let Some(log) = p.log.as_ref().filter(|_| p.shutdown.is_none()) else {
+        // A log that closes repairs nothing (`task_stop`).
+        let Some(log) = p.log.as_ref().filter(|_| !self.closing(node)) else {
             return;
         };
         let ensemble = &self.session(&log.session).ensemble;
         let full = ensemble.len() >= FOLLOWERS && ensemble.iter().all(|m| !log.silent.contains(m));
+        let full = full && !self.a_member_leaves(node);
         if log.pass.is_some() || (log.posture == Posture::Shipping && full) {
             return;
         }
@@ -154,6 +155,7 @@ impl World {
         let now = self.wall(node);
         let mut members: Vec<usize> = (peers.into_iter())
             .filter(|&(peer, expires_ms)| peer != node && expires_ms > now)
+            .filter(|&(peer, _)| !self.leaves(node, peer))
             .map(|(peer, _)| peer)
             .collect();
         let suspects = &self.session(&log.session).ensemble;
@@ -175,7 +177,8 @@ impl World {
         }
         let log = (self.machines[node].proc().log.as_ref()).expect("checked");
         let ensemble = &self.session(&log.session).ensemble;
-        let gone = (ensemble.iter()).any(|m| log.silent.contains(m) && !members.contains(m));
+        let gone = self.a_member_leaves(node)
+            || (ensemble.iter()).any(|m| log.silent.contains(m) && !members.contains(m));
         members.sort_by_key(|member| !ensemble.contains(member));
         members.truncate(FOLLOWERS);
         if log.posture == Posture::Shipping {
@@ -187,7 +190,7 @@ impl World {
         let untiered = self.config.mutation == Some(Mutation::ReopenUntiered);
         let barrier = !self.outstanding(node) && (untiered || self.all_shipped_tiered(node));
         // The write needs a running log (`transition.is_running()`).
-        let stopping = self.machines[node].proc().shutdown.is_some();
+        let stopping = self.closing(node);
         if members.is_empty() && !stopping {
             let untiered = self.config.mutation == Some(Mutation::UnmarkUntiered);
             return self.unmark(node, barrier || untiered);

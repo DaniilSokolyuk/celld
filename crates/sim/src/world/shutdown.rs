@@ -158,12 +158,16 @@ impl World {
     }
 
     fn shutdown_poll(&mut self, node: usize) {
-        let p = self.machines[node].proc();
-        let Shutdown { phase, deadline } = p.shutdown.expect("shutting down");
-        let s = &p.state;
+        let shutdown = self.machines[node].proc().shutdown;
+        let Shutdown { phase, deadline } = shutdown.expect("shutting down");
         if self.t >= deadline {
             return self.exit(node, None);
         }
+        // From the signal on (`keep_last_copies`).
+        let drains = matches!(phase, Phase::HoldingAlarms | Phase::Draining);
+        let kept = drains && self.last_copies_kept(node);
+        let p = self.machines[node].proc();
+        let s = &p.state;
         match phase {
             Phase::HoldingAlarms => {
                 let began = deadline - SHUTDOWN_DEADLINE_MS;
@@ -188,11 +192,7 @@ impl World {
                     && s.evicting() == 0
                     && s.releasing() == 0
                     && s.adopting() == 0;
-                if drained
-                    && self.token_decided(node)
-                    && self.last_copies_kept(node)
-                    && self.close_log(node)
-                {
+                if drained && self.token_decided(node) && kept && self.close_log(node) {
                     return self.exit(node, None);
                 }
             }

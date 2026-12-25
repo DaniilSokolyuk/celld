@@ -457,7 +457,7 @@ fn every_fault_at_once_breaks_nothing_but_the_known_core_bugs() {
 /// are pinned: if a change of the core moves them, look for others.
 #[test]
 fn a_replacement_in_place_loses_writes_when_a_clock_is_wrong() {
-    for (seed, ttl_ms) in [(17, 3_000), (328, 5_000), (1_121, 5_000)] {
+    for (seed, ttl_ms) in [(328, 5_000), (1_121, 5_000), (1_620, 5_000)] {
         let config = SimConfig {
             fleet: true,
             ttl_ms,
@@ -596,6 +596,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::CleanupRetriesUnreadable => &["liveness"],
         Mutation::LostRelease => &["release-not-written"],
         Mutation::LeaveLastCopy => &["loss-after-kill"],
+        Mutation::LeaveLiveLeader => &["rollout-loss"],
         Mutation::ForgetLogStamp => &["fenced-by-itself"],
         Mutation::FlushWhileClosing => &["sealed-over-bundle"],
         Mutation::RequestLostInEviction => &["evicted-while-waiting", "request-lost"],
@@ -850,6 +851,25 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
                     killed: 0.5,
                     pod_start_ms: (500, 3_000),
                     ..rollout.operator.clone()
+                },
+                ..rollout
+            }
+        }
+        // The leader of a pair has rows that only its follower holds while the
+        // bucket is slow, and a slow bucket ends its lease as well.
+        Mutation::LeaveLiveLeader => {
+            let rollout = SimConfig::rollout(0).slow_store();
+            SimConfig {
+                nodes: 2,
+                ttl_ms: 10_000,
+                operator: Operator {
+                    pod_start_ms: (500, 3_000),
+                    ..rollout.operator.clone()
+                },
+                faults: Faults {
+                    store_spike_probability: 0.15,
+                    store_spike_ms: 12_000,
+                    ..rollout.faults.clone()
                 },
                 ..rollout
             }
