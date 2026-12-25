@@ -272,23 +272,33 @@ fn a_time_has_the_last_point_that_is_not_later() {
     });
 }
 
-/// Who only reads leaves no point, so "five minutes ago" means the last write before it.
+/// Each opening leaves a snapshot when it ends, and so a point. The state of each time is
+/// still the one that it was, and the last write is not hidden behind them.
 #[test]
-fn a_hundred_openings_without_a_write_add_no_point() {
+fn a_hundred_openings_without_a_write_change_no_state() {
     RUNTIME.block_on(async {
         for paged in [false, true] {
             let fleet = Fleet::new();
             let node = fleet.node("node", paged);
             visit(&node, 1, &["a", "b"]).await;
-            let before = history(&fleet.bucket, CELL, None).await.unwrap();
+            let before = history(&fleet.bucket, CELL, None).await.unwrap().point;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (mut times, written) = (Vec::new(), now_ms());
             for epoch in 2..=101 {
                 let active = open(&node, epoch).await;
                 assert_eq!(rows(&active.db), "a b");
                 active.evict(&node).await;
+                times.push(now_ms());
             }
-            let after = history(&fleet.bucket, CELL, None).await.unwrap();
-            assert_eq!(after.point, before.point, "paged: {paged}");
-            assert_eq!(after.history_bytes, before.history_bytes);
+            let then = history(&fleet.bucket, CELL, Some(written)).await.unwrap();
+            assert_eq!(then.point, before, "paged: {paged}");
+            for at in [written, times[0], times[49], times[99]] {
+                let file = fleet.root.path().join("point.sqlite3");
+                let written = cell_file::write(&fleet.bucket, CELL, At::Time(at), &file);
+                written.await.unwrap();
+                assert_eq!(rows(&Connection::open(&file).unwrap()), "a b");
+                std::fs::remove_file(&file).unwrap();
+            }
         }
     });
 }

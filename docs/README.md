@@ -784,6 +784,9 @@ other upload the writes of all their cells in bundles, every
 they become one object, and only its end is left as a point. The `at` of the point
 says how far it is from the time that you asked for.
 
+A cell that leaves its node writes a snapshot, which is a point as well, also when nobody
+wrote to the cell. Its data is that of the point before it.
+
 A point that only a bundle has is gone once the cell has left its node, so
 `celld cell restore` cannot go back to it. A
 [restore through the node](data-api.md#put-a-cell-back-to-a-point) can. Writes that
