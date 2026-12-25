@@ -172,6 +172,9 @@ export class Room extends DurableObject {
 }
 "#;
 
+/// The record of a loss beside a log, and a case of one for the operator.
+const ANY_LOSS: &str = "%loss%.json";
+
 /// The local bucket, whose objects are the rows of one SQLite table.
 struct Store(PathBuf);
 
@@ -564,6 +567,8 @@ fn a_donor_that_cannot_evict_does_not_release_its_cells() {
         for cell in 0..CELLS {
             third.assert_rows(cell, "a,b").await;
         }
+        // The log said that a stop did not finish, and nothing is lost.
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -712,7 +717,7 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
             first.assert_rows(cell, "a").await;
             second.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -812,7 +817,7 @@ impl KilledPair {
             "lost {} of {promised}: {lost:?}",
             lost.len()
         );
-        assert_eq!(self.store.count("%.loss.json"), 0);
+        assert_eq!(self.store.count(ANY_LOSS), 0);
     }
 }
 
@@ -938,7 +943,7 @@ fn a_node_that_was_killed_needs_only_its_own_disk() {
         for cell in &pair.promised {
             first.assert_rows(*cell, "a").await;
         }
-        assert_eq!(pair.store.count("%.loss.json"), 0);
+        assert_eq!(pair.store.count(ANY_LOSS), 0);
     });
 }
 
@@ -1067,6 +1072,62 @@ fn a_node_that_lost_its_disk_waits_and_records_the_loss() {
         second.wait_for("copied lost rows to the bucket").await;
         assert!(pair.store.count("%log/first/%.late-second-%.ltxb") > 0);
         assert!(second.logged("this follower came back after a loss was recorded"));
+
+        // It had every row of the first node, so no case of that log is only possible any
+        // more. Its own log was given up too, and its disk cannot prove that it is complete.
+        let bucket = celld::dev::open_local_bucket(&pair.store.0).unwrap();
+        let started = Instant::now();
+        loop {
+            let cases = celld::losses::page(&bucket, None, 1000, false).await;
+            let mut cases = cases.unwrap().losses;
+            cases.retain(|case| case.source.starts_with("first/"));
+            let proven = Some(celld::losses::Certainty::Proven);
+            if !cases.is_empty() && cases.iter().all(|case| case.row.certainty == proven) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{cases:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
+
+/// Nobody has the last writes of the pair. The next node says of each cell that it can
+/// have lost some, before it opens one.
+#[test]
+fn a_pair_that_lost_both_disks_names_the_cells_that_lost_writes() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = short_lease();
+        let pair = KilledPair::new(root.path(), &env).await;
+        for name in ["first", "second"] {
+            std::fs::remove_dir_all(root.path().join(name)).unwrap();
+        }
+        let owned = pair.store.owned_by("first") + pair.store.owned_by("second");
+        let third = Node::start_with(root.path(), "third", &env).await;
+        assert_eq!(third.rows(pair.promised[0]).await, "");
+        let started = Instant::now();
+        while pair.store.count("%.loss.json") < 2 {
+            assert!(started.elapsed() < Duration::from_secs(90));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for cell in &pair.promised {
+            assert_eq!(third.rows(*cell).await, "", "cell {cell}");
+        }
+        let bucket = celld::dev::open_local_bucket(&pair.store.0).unwrap();
+        let cases = celld::losses::page(&bucket, None, 1000, false)
+            .await
+            .unwrap();
+        let named: std::collections::BTreeSet<_> = cases
+            .losses
+            .iter()
+            .filter_map(|case| case.row.cell.as_ref())
+            .collect();
+        assert_eq!(named.len(), owned, "{cases:?}");
+        assert_eq!(cases.losses.len(), owned, "{cases:?}");
+        for case in &cases.losses {
+            assert_eq!(case.row.certainty, Some(celld::losses::Certainty::Possible));
+            assert_eq!(case.reason, celld::losses::Reason::LogEpochLost);
+        }
     });
 }
 
@@ -1128,7 +1189,7 @@ fn a_pair_killed_under_writes_keeps_every_one_of_them() {
         for (cell, rows) in kept.iter().enumerate() {
             first.assert_rows(cell, rows).await;
         }
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -1148,7 +1209,7 @@ fn a_node_that_comes_back_leaves_the_cells_of_another_one_alone() {
         for cell in &promised {
             first.assert_rows(*cell, "a,b").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -1195,7 +1256,7 @@ fn a_node_that_waited_through_a_second_outage_has_not_waited_for_its_follower() 
             tokio::time::sleep(Duration::from_secs(8)).await;
             start("second").await
         });
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
         for cell in promised {
             first.assert_rows(cell, "a").await;
             second.assert_rows(cell, "a").await;
@@ -1443,7 +1504,7 @@ fn a_stop_that_recovers_a_dead_log_refuses_requests() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -1832,7 +1893,7 @@ fn a_new_pod_is_not_ready_while_a_dead_log_needs_another_pod() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -1850,7 +1911,7 @@ fn a_pod_that_stops_recovers_the_dead_log_that_needs_it() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -1879,7 +1940,7 @@ fn a_pod_whose_request_hangs_still_recovers_the_dead_log() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -1912,7 +1973,7 @@ fn a_pod_whose_handoff_stalls_still_recovers_the_dead_log() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -1968,7 +2029,7 @@ fn a_pod_that_stops_waits_for_a_leader_that_restarts() {
         for cell in promised {
             first.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -2028,7 +2089,7 @@ fn a_pod_that_stops_during_its_start_recovers_the_dead_log() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -2050,7 +2111,7 @@ fn a_pod_that_stops_during_its_start_serves_a_leader_that_restarts() {
         for cell in promised {
             first.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -2344,7 +2405,7 @@ async fn stopped_behind_a_slow_store(holds: fn(&str, &str, &str) -> bool) {
     for cell in promised {
         third.assert_rows(cell, "a").await;
     }
-    assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
     assert!(took < Duration::from_secs(18), "{took:?}: {log}");
     assert!(answer.is_ok(), "{answer:?}: {log}");
@@ -2514,7 +2575,7 @@ fn a_pod_that_stops_waits_for_a_leader_that_answers_during_its_boot() {
         for cell in promised {
             first.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -3898,7 +3959,7 @@ fn a_follower_that_was_replaced_is_no_loss_when_the_bucket_has_its_rows() {
         // A stop would end the statement and close the log.
         first.kill().await;
         third.assert_rows(0, "a").await;
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 

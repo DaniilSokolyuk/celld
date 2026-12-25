@@ -43,6 +43,7 @@ use futures_util::FutureExt;
 use futures_util::StreamExt;
 
 use crate::bucket::Bucket;
+use crate::losses::{Certainty, Event, Reason};
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 use bundle_reader::Footer;
@@ -889,7 +890,12 @@ pub(crate) async fn write_dead_record(
 /// and no record says whether they were recovered. Each such generation gets
 /// a loss record, `log/<node>/<generation>.loss.json`, and keeps its objects.
 /// A conditional create keeps the time and author of the first declaration.
-async fn declare_absent_lease(bucket: &Bucket, node: &str, by: &str) -> anyhow::Result<()> {
+async fn declare_absent_lease(
+    ownership: &crate::ownership_store::BucketOwnership,
+    node: &str,
+    by: &str,
+) -> anyhow::Result<()> {
+    let bucket = ownership.bucket_ref();
     let prefix = format!("log/{node}/");
     let mut generations = BTreeSet::new();
     for meta in bucket.list(&prefix).await? {
@@ -908,8 +914,15 @@ async fn declare_absent_lease(bucket: &Bucket, node: &str, by: &str) -> anyhow::
     }
     for generation in generations {
         let key = absent_loss_key(node, &generation);
+        if bucket.get(&key).await?.is_some() {
+            continue;
+        }
+        let session = format!("{node}/{generation}");
+        // Before the record, which says that this is done.
+        let lost = Event::loss(Reason::LeaseRecordMissing, session.clone(), by);
+        lost.name_all(ownership).await?;
         let loss = serde_json::json!({
-            "leader": format!("{node}/{generation}"),
+            "leader": session,
             "declared_at_ms": crate::ownership_store::now_ms(),
             "declared_by": by,
             "note": "the lease record of this session is gone but its objects remain; \
@@ -4888,7 +4901,7 @@ impl NodeLogManager {
                 self.offer_own_disk(&session).await?;
             }
         } else if self.bucket.get(&lease_key(&self.node)).await?.is_none() {
-            declare_absent_lease(&self.bucket, &self.node, &self.node).await?;
+            declare_absent_lease(&self.ownership, &self.node, &self.node).await?;
         }
         // A node that got another name keeps its disk, and that disk can prove what
         // the session under the old name acknowledged. Only until this process
@@ -5370,6 +5383,13 @@ impl NodeLogManager {
         });
         self.create_loss_record(&format!("{name}.loss.json"), &loss)
             .await?;
+        if !facet {
+            let source = format!("{session}.e{epoch}");
+            let lost = Event::loss(Reason::RowsBehindAGap, source, &self.node);
+            let (at, kept) = ((cell.as_str(), *epoch), Some(key.clone()));
+            lost.lacks(&self.bucket, at, (*after, last), Certainty::Proven, kept)
+                .await?;
+        }
         tracing::error!(
             session,
             cell,
@@ -5943,6 +5963,7 @@ impl NodeLogManager {
                 }
             }
             let members_ms = mono_ms().saturating_sub(pass_started);
+            let mut lost = None;
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
             // credit, so this marker without a complete witness means that
             // acked frames can be missing. If any member's state remains
@@ -5987,6 +6008,7 @@ impl NodeLogManager {
                     let disk = own_disk.as_deref();
                     self.declare_epoch_loss(dead, &record, LossCause::Recovery, disk)
                         .await?;
+                    lost = Some(Event::log_epoch(dead, record.epoch, &self.node));
                 }
             }
             // The dead leader's un-drained bundles are bucket-durable
@@ -6202,6 +6224,13 @@ impl NodeLogManager {
                 fold.beat().await?;
             }
             let tails_ms = mono_ms().saturating_sub(tails_started);
+            // The rows that are left are in the bucket now, and no cell can open
+            // before the seal.
+            if let Some(lost) = lost {
+                let named = lost.name_all(&self.ownership);
+                self.under_claim(dead, &mut ClaimBeat::new(), named)
+                    .await??;
+            }
             if self.seal_claimed(dead, record.tiered).await? {
                 info!(
                     dead,
@@ -6258,7 +6287,7 @@ impl NodeLogManager {
         }
         let folded = folded?;
         if folded.is_none() {
-            declare_absent_lease(&self.bucket, prior, &self.node).await?;
+            declare_absent_lease(&self.ownership, prior, &self.node).await?;
         }
         let session = folded
             .as_ref()
@@ -7260,6 +7289,14 @@ impl NodeLogManager {
                      back; an acknowledged row it carried that the per-cell \
                      layout does not cover is unrecovered",
         });
+        // Before the record, which says that this is done: the next process does not read
+        // the bundles of this session again.
+        let cells = rows.iter().map(|row| row.cell.as_str());
+        let lost = Event::loss(Reason::BundleUnreadable, key.to_string(), &self.node);
+        if let Err(error) = lost.name_some(&self.bucket, cells).await {
+            self.declared_bundle_losses.lock().unwrap().remove(key);
+            return Err(error);
+        }
         if let Err(error) = self.bucket.put(&record, serde_json::to_vec(&body)?).await {
             // The scan must not answer until the record is durable, so a
             // failed declaration un-latches and the next pass retries it.
@@ -8370,6 +8407,7 @@ impl NodeLogManager {
         // epoch without fleet acknowledgements can credit a bundle PUT without
         // appending to any follower, so requiring a follower would strand a
         // bucket-only tail. Possible fleet acknowledgements need the proof.
+        let mut lost = None;
         match log_tier::fold_verdict(
             folded.may_have_fleet_acks,
             complete_witnesses > 0,
@@ -8417,6 +8455,11 @@ impl NodeLogManager {
                     }
                     shipper.retire("a fold declares the loss of the log epoch");
                 }
+                // Before the record: another try can find a new log epoch, and then nothing
+                // says any more that this cell has lost rows.
+                let loss = Event::log_epoch(&self.session, record.epoch, &self.node);
+                loss.name_some(&self.bucket, [cell].into_iter()).await?;
+                lost = Some(loss);
                 self.declare_epoch_loss(&self.session, &record, LossCause::Fold, None)
                     .await?;
             }
@@ -8428,6 +8471,11 @@ impl NodeLogManager {
         // empty, losing the acknowledged rows that enabled the transition.
         self.gather_bundles(cell, &mut fold).await?;
         let stranded = fold.finish().await?;
+        // Now with the rows that the followers still had. The other cells of this node
+        // have their rows on its disk, and one that stopped comes here itself.
+        if let Some(lost) = lost {
+            lost.name_some(&self.bucket, [cell].into_iter()).await?;
+        }
         if fold.gathered_bytes == 0 {
             return Ok(true);
         }

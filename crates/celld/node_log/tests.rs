@@ -228,6 +228,41 @@ impl Fleet {
         keys
     }
 
+    /// Give the cells to `node`.
+    async fn own(&self, node: &str, cells: &[&str]) {
+        for cell in cells {
+            let record = format!(r#"{{"node":"{node}","epoch":1}}"#);
+            let key = format!("cells/{cell}/own.json");
+            self.bucket.put(&key, record.into_bytes()).await.unwrap();
+        }
+    }
+
+    /// The open cases as cell, reason, certainty, and the transactions between which
+    /// the rows are missing.
+    async fn cases(&self) -> Vec<String> {
+        let page = crate::losses::page(&self.bucket, None, 1000, false)
+            .await
+            .unwrap();
+        let mut cases: Vec<String> = Vec::new();
+        for case in page.losses {
+            let txid = |point: Option<String>| {
+                let text = point.and_then(|point| Some(point.split_once('-')?.1.to_string()));
+                text.map_or("?".into(), |text| {
+                    u64::from_str_radix(&text, 16).unwrap().to_string()
+                })
+            };
+            let cell = case.row.cell.unwrap_or("-".into());
+            let certainty = case.row.certainty.unwrap();
+            let (from, to) = (txid(case.row.from), txid(case.row.to));
+            cases.push(format!(
+                "{cell} {:?} {certainty:?} {from}-{to}",
+                case.reason
+            ));
+        }
+        cases.sort();
+        cases
+    }
+
     /// The txids that a recovery of `session` kept aside for `cell`.
     async fn kept_aside(&self, session: &str, cell: &str) -> Vec<u64> {
         let mut txids = Vec::new();
@@ -323,11 +358,18 @@ fn a_replaced_follower_does_not_hold_back_the_bundles() {
         fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
         fleet.dead_lease("n1/g1", "n1:1", &[]).await;
         fleet.bundle("n0/g1", "c", &[1, 2]).await;
+        fleet.own("n0", &["c", "silent"]).await;
+        fleet.own("n2", &["other"]).await;
         let stranger = fleet.manager("n2/g1");
 
         stranger.ensure_recovered(Some("n0")).await.unwrap();
 
         assert!(fleet.sealed("n0").await);
+        let named = [
+            "c LogEpochLost Possible 2-?",
+            "silent LogEpochLost Possible ?-?",
+        ];
+        assert_eq!(fleet.cases().await, named);
         assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
         assert_eq!(fleet.restorable("c").await, Ok(2));
     });
@@ -627,6 +669,7 @@ fn a_cell_stays_restorable_after_a_loss_inside_its_chain() {
         // The rows past the loss are kept, and a record names them.
         assert_eq!(fleet.kept_aside("n0/g1", "c").await, [5, 6]);
         assert!(fleet.hole_record("c").await.is_some());
+        assert_eq!(fleet.cases().await, ["c RowsBehindAGap Proven 2-6"]);
     });
 }
 
@@ -688,6 +731,7 @@ fn a_deleted_facet_holds_back_no_other_cell_of_a_dead_node() {
         assert!(fleet.sealed("n0").await);
         assert_eq!(fleet.restorable("root").await, Ok(2));
         assert_eq!(fleet.restorable("z").await, Ok(1));
+        assert_eq!(fleet.cases().await, [""; 0]);
         assert_eq!(fleet.keys(&format!("cells/{facet}/")).await, [""; 0]);
 
         let loss = fleet.hole_record(&facet).await.unwrap();
@@ -837,7 +881,10 @@ fn a_deleted_lease_with_surviving_objects_is_a_recorded_loss() {
         assert_eq!(fleet.losses().await, before);
 
         fleet.bundle("n0/g1", "c", &[1, 2]).await;
+        fleet.own("n0", &["c"]).await;
         stranger.ensure_recovered(Some("n0")).await.unwrap();
+        let missing = ["c LeaseRecordMissing Possible ?-?"];
+        assert_eq!(fleet.cases().await, missing);
         let first = fleet.bucket.get("log/n0/g1.loss.json").await.unwrap();
         let first = first.expect("the loss is recorded").0;
         stranger.ensure_recovered(Some("n0")).await.unwrap();
@@ -954,6 +1001,8 @@ impl Leader {
     async fn declares_and_restores(&self, txid: u64) {
         self.manager.fold_cell("c").await.unwrap();
         assert_eq!(self.fleet.losses().await, [FOLD_LOSS]);
+        let case = format!("c LogEpochLost Possible {txid}-?");
+        assert_eq!(self.fleet.cases().await, [case]);
         assert_eq!(self.fleet.restorable("c").await, Ok(txid));
         assert!(!self.shipper.is_active());
     }
@@ -1276,7 +1325,13 @@ fn lost_rows_of_a_late_follower_go_to_the_bucket() {
         acknowledge(&follower, &[1, 2, 3]).await;
         assert!(append_at(&follower, 1, 4).await);
         fleet.network.0.lock().unwrap().remove("f1:1");
+        fleet.own("n0", &["c", "whole"]).await;
         fleet.manager("n2/g1").recover("n0/g1").await.unwrap();
+        let possible = [
+            "c LogEpochLost Possible ?-?",
+            "whole LogEpochLost Possible ?-?",
+        ];
+        assert_eq!(fleet.cases().await, possible);
         let (loss, _) = fleet.bucket.get(FOLD_LOSS).await.unwrap().unwrap();
         let loss: serde_json::Value = serde_json::from_slice(&loss).unwrap();
         assert_eq!(loss["late_rows"], "log/n0/g1.e1.late-");
@@ -1291,10 +1346,14 @@ fn lost_rows_of_a_late_follower_go_to_the_bucket() {
         )
         .unwrap();
         assert!(follower.copy_lost_rows().await.is_err());
+        assert_eq!(fleet.cases().await, possible);
         assert_eq!(lost_and_served(&fleet, "f1"), (2, 0));
         sql.execute_batch("DROP TRIGGER refuse").unwrap();
 
+        // The follower had every row that was acknowledged, so it proves the loss of one
+        // cell, and that the other one lost nothing.
         follower.copy_lost_rows().await.unwrap();
+        assert_eq!(fleet.cases().await, ["c LogEpochLost Proven ?-4"]);
         assert_eq!(late_rows(&fleet).await, [vec![1, 2], vec![3, 4]]);
         assert_eq!(lost_and_served(&fleet, "f1"), (0, 0));
         assert_eq!(
@@ -4044,6 +4103,11 @@ fn the_own_disk_gives_its_rows_to_a_log_that_another_node_gave_up() {
             assert_eq!(loss["own_disk_rows"], 6);
             assert_eq!(loss["own_disk_left"][0]["cell"], "taken");
             assert_eq!(loss["own_disk_left"][0]["last_txid"], 3);
+            let cases = crashed.fleet.cases().await;
+            assert!(
+                cases.contains(&"taken LogEpochLost Possible ?-3".into()),
+                "{cases:?}"
+            );
         }
     });
 }
@@ -4058,6 +4122,8 @@ fn a_boot_that_ends_after_it_opened_the_log_again_loses_nothing() {
             let crashed = Crashed::new().await;
             let other = crashed.fleet.manager("n3/g1");
             other.ensure_recovered(Some("n2")).await.unwrap();
+            let possible = ["c LogEpochLost Possible 2-?"];
+            assert_eq!(crashed.fleet.cases().await, possible);
             let reopened = |age_ms: u64| {
                 let fleet = &crashed.fleet;
                 async move {
@@ -4096,6 +4162,7 @@ fn a_boot_that_ends_after_it_opened_the_log_again_loses_nothing() {
             assert!(crashed.fleet.sealed("n2").await);
             assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
             assert_eq!(crashed.fleet.losses().await, ["log/n2/g0.e1.loss.json"]);
+            assert_eq!(crashed.fleet.cases().await, [""; 0]);
             // A boot after that finds nothing to add, and takes nothing back.
             crashed.recovers("n2/g2", true).await.unwrap();
             assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
@@ -4471,5 +4538,73 @@ fn a_stop_does_not_seal_the_log_over_a_flush_that_has_begun() {
         successor.ensure_recovered(Some("n0")).await.unwrap();
         assert_eq!(leader.fleet.restorable("c").await, Ok(1));
         assert!(manager.begin_flush().is_none(), "the log closes");
+    });
+}
+
+/// A part of its own log in the bucket is damaged. It says no more what it held, so any
+/// cell can lack rows. When only one row lies outside of it, its cell is named.
+/// The record says that all is done, so nobody looks at the bundle again. A process that
+/// is killed before that must not leave a record without a case.
+#[test]
+fn the_case_of_a_bundle_is_there_before_its_record() {
+    run(async {
+        let s3 = crate::test_s3::S3::serve().await;
+        let fleet = Fleet {
+            bucket: Arc::new(s3.open()),
+            ..Fleet::new()
+        };
+        let manager = fleet.manager("n0/g1");
+        s3.misbehave(|call| match call.key.starts_with("losses/") {
+            true => crate::test_s3::Fault::Hold,
+            false => crate::test_s3::Fault::None,
+        });
+        let row = celld_ltx::bundle::BundleRow {
+            cell: "c".into(),
+            cell_epoch: 1,
+            txid: 3,
+            offset: 1 << 20,
+            len: 9,
+        };
+        let key = "log/n0/g1/bundle/e1-00000002.ltxb";
+        let killed = manager.declare_overrun(key, std::slice::from_ref(&row));
+        let time = std::time::Duration::from_secs(2);
+        assert!(crate::asyncrt::timeout(time, killed).await.is_err());
+        assert_eq!(s3.keys("log/"), [""; 0]);
+
+        s3.behave();
+        let next = fleet.manager("n0/g1");
+        next.declare_overrun(key, &[row]).await.unwrap();
+        assert_eq!(fleet.cases().await, ["c BundleUnreadable Possible ?-?"]);
+        assert_eq!(s3.keys("log/").len(), 1);
+    });
+}
+
+#[test]
+fn a_bundle_that_cannot_be_read_back_is_a_case() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await;
+        let (fleet, manager) = (&leader.fleet, &leader.manager);
+        let damaged = "log/n0/g1/bundle/e1-00000001.ltxb";
+        let bytes = b"damaged".to_vec();
+        fleet.bucket.put(damaged, bytes).await.unwrap();
+        for _ in 0..2 {
+            assert!(!manager.has_uncovered_bundle_rows().await.unwrap());
+            assert_eq!(fleet.cases().await, ["- BundleUnreadable Possible ?-?"]);
+        }
+        fleet.foreign("c", &[(1, 1), (2, 2)]).await;
+        let row = celld_ltx::bundle::BundleRow {
+            cell: "c".into(),
+            cell_epoch: 1,
+            txid: 3,
+            offset: 1 << 20,
+            len: 9,
+        };
+        let key = "log/n0/g1/bundle/e1-00000002.ltxb";
+        manager.declare_overrun(key, &[row]).await.unwrap();
+        let both = [
+            "- BundleUnreadable Possible ?-?",
+            "c BundleUnreadable Possible 2-?",
+        ];
+        assert_eq!(fleet.cases().await, both);
     });
 }

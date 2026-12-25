@@ -81,6 +81,15 @@ pub mod kv_blob;
 pub mod kv_cli;
 pub(crate) mod local_store;
 mod long_turn;
+pub mod losses;
+/// The bucket of the tests in `tests/`, for a test in here that counts requests or holds
+/// one back. It names this crate as they do.
+#[cfg(test)]
+extern crate self as celld;
+#[cfg(test)]
+#[allow(dead_code, clippy::disallowed_methods)]
+#[path = "tests/support/s3_of_database.rs"]
+mod test_s3;
 pub mod ltx_repl;
 pub mod ltx_replication;
 pub mod machine;

@@ -118,6 +118,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Limitations](limitations.md)
 - [Security](security.md)
 - [Data of cells for a control plane](data-api.md)
+- [Lost data, and databases that do not open](losses.md)
 - [Telemetry](telemetry.md)
 - [Testing](testing.md)
 - [Build celld](building.md)
@@ -498,6 +499,7 @@ cache, active or not, so a node can have headroom while `pressured` is true.
 | `owned_cells`, `occupied`, `shedding` | Ownership, residency, and pressure shedding |
 | `handed_off`, `rebalanced`, `rebalance_failed` | Cells given to peers, the part balancing moved, and the balancing moves no peer took |
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
+| `losses` | [Cases of lost data](losses.md) that this node has written since its start |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes`, `over_memory` |
@@ -853,6 +855,9 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_REBALANCE_INTERVAL_MS` | The fleet sample interval and maximum age (default: 5000; 0 disables balancing) |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the cgroup charge without file cache (default: 80% of the available memory; 0 disables the threshold and the absolute cap). File cache does not close a node: beside a database larger than its memory a pod of 256 MiB opens other objects, and large transactions at once can end it. A quarter of it is for the [messages of WebSockets](cloudflare-compat.md#websockets); 0 does not change this share |
 | `CELLD_FOLLOWER_GRACE_S` | How long the recovery of a dead node waits for a follower that does not answer before it gives up the writes that only that follower has and records the loss. The default is three times `CELLD_TTL_MS`, at least 20 seconds; a smaller value has no effect. Raise it when a follower can be away for longer and come back with its disk, for example while the kubelet holds back a container that crashed several times. The price: until this time is over, the cells of the dead node do not open, also when the follower is gone for good |
+| `CELLD_LOSS_NAMES_MS` | How long the cells of a dead node stay closed after a [loss](losses.md) until each one that can have lost writes has its case. Then the cells open, and the names go on. The default is 5000 |
+| `CELLD_LOSS_UNAVAILABLE_MS` | How long a cell has to fail to open before that is a [case](losses.md). The default is 120000 |
+| `CELLD_LOSS_KEEP_RESOLVED_DAYS` | How many days a resolved [case](losses.md) stays in the bucket. The default is 7 |
 | `CELLD_RECOVERY_RETRY_MS` | The wait before a cell tries again to [recover the log of its dead owner](guarantees.md#the-takeover-recovery-gate) (default: 1000) |
 | `CELLD_RECOVERY_RETRIES` | The attempts after which the requests that wait for this recovery fail (default: 240) |
 | `CELLD_WAKER_TICK_MS` | How often one node of the fleet looks for due alarms whose owner is gone, and cleans up old wake entries (default: 60000). A smaller value finds such an alarm earlier and costs more lists of the bucket |

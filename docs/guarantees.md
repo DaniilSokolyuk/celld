@@ -319,6 +319,7 @@ Recovery has these limits:
   records a bounded loss (`log/<session>.e<epoch>.loss.json`), and recovers what
   the bucket holds. A follower whose lease record cannot be read is never given
   up.
+  Each cell of the dead node then gets a [case](losses.md) before it can open.
 - Unless the disk of the dead node itself gives the rows, as described above, a
   recorded loss is final: the cells go on from what recovery found, and new
   writes can get the same transaction numbers, row ids, or counters of the
@@ -412,9 +413,9 @@ given up, a missing row will not come back. The recovery restores the cell up to
 that row and keeps the rows after it. It writes them to
 `log/<session>.hole-<id>.ltxb`, records the loss in
 `log/<session>.hole-<id>.loss.json`, logs one error, and goes on with the other
-cells of the node. celld never deletes these two objects. Until then, for example
-while the lease record of a follower cannot be read, the recovery fails and is
-tried again.
+cells of the node. A cell that is no facet also gets a [case](losses.md). celld never
+deletes these two objects. Until then, for example while the lease record of a
+follower cannot be read, the recovery fails and is tried again.
 
 Read the loss record first. `cell` and `cell_epoch` name the stream,
 `chain_ends_at_txid` is the last transaction that a restore applies, and

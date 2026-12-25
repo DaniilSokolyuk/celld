@@ -1104,6 +1104,21 @@ impl Bucket {
         }
     }
 
+    /// Body, and when it was written, in milliseconds since 1970.
+    pub(crate) async fn get_dated(&self, key: &str) -> anyhow::Result<Option<(Bytes, u64)>> {
+        let key = self.key(key);
+        let read = || format!("read {}://{}/{key}", self.scheme(), self.name);
+        match self.store.get(&Path::from(key.as_str())).await {
+            Ok(result) => {
+                let written = result.meta.last_modified.timestamp_millis();
+                let bytes = result.bytes().await.with_context(read)?;
+                Ok(Some((bytes, u64::try_from(written).unwrap_or(0))))
+            }
+            Err(Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error).with_context(read),
+        }
+    }
+
     /// Size and CAS token, or `None` when the key does not exist.
     pub async fn head(&self, key: &str) -> anyhow::Result<Option<(u64, String)>> {
         let key = self.key(key);
