@@ -966,19 +966,12 @@ impl Checker {
         self.violation(t, "work-cut-by-sleep", detail);
     }
 
-    /// **Code whose instance is gone reaches nobody.** Its database has gone on without
-    /// it, so what it says of it is over.
-    ///
-    /// Watched, a known defect, when the cell started again at the same epoch, after a
-    /// swap or a stop that was taken back: the epoch does not tell the two apart.
+    /// **Code whose instance is gone reaches nobody**, also when its cell has started again
+    /// at the same epoch, after a swap or a stop that was taken back.
     pub fn dead_call(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch, runs: Option<Epoch>) {
         let detail = format!(
             "{who} released a call of a stopped instance of {cell} epoch {epoch}, while {runs:?} runs"
         );
-        if runs == Some(epoch) {
-            let subject = format!("{who} {cell} {epoch}");
-            return self.watch(t, "dead-call-in-place", subject, detail);
-        }
         self.violation(t, "dead-call", detail);
     }
 
