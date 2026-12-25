@@ -141,6 +141,9 @@ const BROKEN_AGAIN_MS: u64 = 5_000;
 /// How long a drain waits for the last handlers of a cell whose new requests wait for
 /// its successor.
 const LAST_HANDLERS_MS: u64 = 10_000;
+/// How long the cells of a heap are not evicted after one of them has found it in a long
+/// turn: until about the next load sample.
+const BUSY_HEAP_MS: u64 = 1_000;
 
 /// Why a resident cell gets another runtime at the same epoch, in the order in
 /// which cells go. A cell can have all of these reasons at once.
@@ -513,6 +516,8 @@ struct Cell {
     /// Source order survives queued notifications and same-time re-arms.
     /// It also suppresses repeated retirement work for unrelated cell writes.
     alarm_source: Option<wake::PublicationId>,
+    /// What was last asked of the shell about the wake entry of the alarm, and when.
+    entry_asked: Option<(wake::AlarmSnapshot, u64)>,
     alarm_wake: bool,
     /// How often the due alarm has claimed the cell since it last ran here.
     alarm_wakes: u8,
@@ -743,6 +748,7 @@ impl Default for Cell {
             handoff: false,
             alarm: None,
             alarm_source: None,
+            entry_asked: None,
             alarm_wake: false,
             alarm_wakes: 0,
             unrecorded_alarm: None,
@@ -987,6 +993,9 @@ pub struct State {
     swap_eager_classes: BTreeSet<String>,
     /// The heaps of `Event::HeapsCondemned` that a cell still lives in.
     condemned_heaps: BTreeSet<isolate::HeapId>,
+    /// The heaps in a long turn, as an eviction has found them, and until when none of
+    /// their cells is tried again.
+    busy_heaps: BTreeMap<isolate::HeapId, u64>,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
@@ -1031,6 +1040,7 @@ impl State {
             swap_max_age_ms: 0,
             swap_eager_classes: BTreeSet::new(),
             condemned_heaps: BTreeSet::new(),
+            busy_heaps: BTreeMap::new(),
             resuming: false,
             resuming_cells: BTreeSet::new(),
             confirming: false,
@@ -1375,6 +1385,23 @@ impl State {
 
     pub fn waiting(&self) -> Vec<CellId> {
         self.capacity_waiters.iter().cloned().collect()
+    }
+
+    /// The time of the alarm of the cell, if the core knows of no wake entry for it.
+    pub fn uncovered_alarm(&self, cell: &str) -> Option<i64> {
+        match self.cells.get(cell)?.alarm {
+            Some(AlarmState::Armed {
+                at_ms,
+                covered: false,
+                ..
+            })
+            | Some(AlarmState::Firing {
+                at_ms,
+                covered: false,
+                ..
+            }) => Some(at_ms),
+            _ => None,
+        }
     }
 
     pub fn activation_waiting(&self) -> Vec<CellId> {
@@ -3484,6 +3511,17 @@ impl State {
             self.cells.insert(id.to_string(), cell);
             return;
         }
+        // A runtime that starts does not know which entries this node has written, and
+        // tells of its alarm uncovered. The entry of one write of the alarm stays in the
+        // bucket until a later write retires it, so what is known of it stays true.
+        let covered = covered
+            || (source.is_some()
+                && source == cell.alarm_source
+                && matches!(
+                    cell.alarm,
+                    Some(AlarmState::Armed { at_ms: armed, covered: true, .. })
+                        if at_ms == Some(armed)
+                ));
         // A failed output proof has already chosen the durable recovery
         // state and is stopping the unproven runtime. Its alarm cache can
         // still report the locally consumed row while the stop is in flight.
@@ -3626,6 +3664,7 @@ impl State {
                 cell: id.to_string(),
                 alarm,
             });
+            cell.entry_asked = Some((alarm, now_mono_ms));
         }
         if source.is_some() {
             cell.alarm_source = source;
@@ -3889,6 +3928,8 @@ impl State {
         let Some(mut cell) = self.cells.remove(&id) else {
             return;
         };
+        // An alarm is an event like a request: the idle time begins again after it.
+        cell.last_used_mono_ms = cell.last_used_mono_ms.max(now_mono_ms);
         let Some(AlarmState::Firing {
             at_ms,
             generation,
@@ -5738,6 +5779,50 @@ impl State {
         self.evict_idle(self.now_mono_ms, effects);
     }
 
+    /// An eviction found the isolate in a long turn and has changed nothing. The
+    /// cell stays, and serves whoever has asked for it meanwhile. Its neighbours are left
+    /// alone for a while: each of them would hold a place for evictions for nothing.
+    fn isolate_busy(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+        let Some(id) = self.take_cell_op(op, |cell| {
+            matches!(
+                cell.phase,
+                Phase::EnsuringDurability { op: current, .. }
+                | Phase::Cleaning { op: current, cause: StopCause::Evict { .. }, .. } if current == op
+            )
+        }) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let (Phase::EnsuringDurability { epoch, .. } | Phase::Cleaning { epoch, .. }) = cell.phase
+        else {
+            unreachable!()
+        };
+        match cell.isolate {
+            Some(heap) => {
+                let until = self.now_mono_ms.saturating_add(BUSY_HEAP_MS);
+                self.busy_heaps.insert(heap, until);
+            }
+            None => cell.eviction_refused_mono_ms = Some(self.now_mono_ms),
+        }
+        let error = EvictError::Failed(EvictFailure::IsolateBusy);
+        self.finish_eviction(op, Err(error), effects);
+        cell.evict_rebalance = false;
+        cell.handoff = false;
+        self.eviction_permits.remove(&id);
+        set_phase(&mut self.occupied, &mut cell, Phase::Resident { epoch });
+        self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
+        self.cells.insert(id, cell);
+        // The place goes to a cell of another isolate now, as after a stop that completed.
+        self.pump_capacity(effects);
+        self.shed_toward_floor(effects);
+        self.evict_idle(self.now_mono_ms, effects);
+    }
+
+    fn in_busy_heap(&self, cell: &Cell) -> bool {
+        let until = cell.isolate.and_then(|heap| self.busy_heaps.get(&heap));
+        until.is_some_and(|until| *until > self.now_mono_ms)
+    }
+
     /// A bounded stop gave up. The host dropped the runtime and kept the
     /// database open, which is the state a generation swap leaves between
     /// its halves, so the cell restarts on the open handle at the same
@@ -6953,6 +7038,7 @@ impl State {
     ) -> impl Iterator<Item = (usize, Option<u64>, u64, CellId)> + 'a {
         let evictable = move |id: &CellId, cell: &Cell| {
             self.is_hibernatable(id)
+                && !self.in_busy_heap(cell)
                 && keep(cell)
                 && cell
                     .alarm
@@ -7055,6 +7141,39 @@ impl State {
         }
     }
 
+    /// Without a wake entry for its alarm a cell never leaves memory, and nobody finds the
+    /// alarm if the node dies. The shell writes the entry when the alarm changes, and that
+    /// can fail, or its answer can get lost with the runtime. So a cell that still has no
+    /// entry after the longest time that one attempt can take is asked about again.
+    fn ask_again_for_wake_entries(&mut self, now_mono_ms: u64, effects: &mut Vec<Effect>) {
+        // A bucket that was away can leave many of them.
+        const AT_ONCE: usize = 64;
+        if self.draining || !self.node_authoritative() {
+            return;
+        }
+        let attempt_ms = self.config.operation_deadline_ms.unwrap_or(10_000);
+        let without = self.cells.iter_mut().filter_map(|(id, cell)| {
+            let armed = match cell.alarm {
+                Some(AlarmState::Armed {
+                    at_ms,
+                    covered: false,
+                    ..
+                }) if matches!(cell.phase, Phase::Resident { .. }) => at_ms,
+                _ => return None,
+            };
+            let (alarm, asked) = cell.entry_asked.as_mut()?;
+            if alarm.at_ms() != Some(armed) || now_mono_ms.saturating_sub(*asked) <= attempt_ms {
+                return None;
+            }
+            *asked = now_mono_ms;
+            Some(Effect::ReconcileWakeEntry {
+                cell: id.clone(),
+                alarm: *alarm,
+            })
+        });
+        effects.extend(without.take(AT_ONCE));
+    }
+
     /// Fold a resource sample into the shedding latch, then act on it.
     ///
     /// The latch is the whole point. Shedding on the instantaneous crossing
@@ -7063,10 +7182,12 @@ impl State {
     /// until every configured low watermark clears, so the node walks down to
     /// its target instead of oscillating around its ceiling.
     fn load_sampled(&mut self, load: pressure::Load, now_mono_ms: u64, effects: &mut Vec<Effect>) {
+        self.busy_heaps.retain(|_, until| *until > now_mono_ms);
         self.memory_headroom = self.config.pressure.has_headroom(load);
         let load = load.since(self.last_load);
         self.last_load = Some(load);
         self.unseen_cells = self.unweighed_cells();
+        self.ask_again_for_wake_entries(now_mono_ms, effects);
         // Both latches are folded, and the reason names the more serious of the
         // two. The latches are state of their own: derived from the reason
         // instead, one crossing holds the node against the other's watermark.
@@ -7460,7 +7581,15 @@ impl State {
         // cell pinned that way waited out the whole handoff window on the
         // fleet, until the successor took it after the lease expired.
         let leaving = self.cells.get(id).is_some_and(|cell| cell.quiescing);
-        if kind == WebSocketKind::Outbound && leaving {
+        // The actor can read of a socket after it has reset the cell. The instance that
+        // took the socket is gone, and the next one never sees it.
+        let gone = self.cells.get(id).is_some_and(|cell| {
+            !matches!(
+                cell.phase,
+                Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+            )
+        });
+        if gone || kind == WebSocketKind::Outbound && leaving {
             effects.push(Effect::CloseWebSocket {
                 cell: id.to_string(),
                 websocket,
@@ -7506,8 +7635,14 @@ impl State {
     }
 
     fn websocket_closed(&mut self, id: &str, websocket: WebSocketId, effects: &mut Vec<Effect>) {
+        let now = self.now_mono_ms;
         if let Some(cell) = self.cells.get_mut(id) {
-            cell.websockets.remove(&websocket);
+            // The close of a socket that lived in the memory of the object is an event
+            // of the object. That of a hibernatable one comes as a request.
+            let kind = cell.websockets.remove(&websocket);
+            if kind.is_some_and(|kind| kind != WebSocketKind::Hibernatable) {
+                cell.last_used_mono_ms = now;
+            }
         }
         self.shed_one(effects);
     }
@@ -7904,6 +8039,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             EvictError::Failed(EvictFailure::RuntimeStop),
             &mut effects,
         ),
+        Event::IsolateBusy { op } => state.isolate_busy(op, &mut effects),
         Event::RuntimeStopCancelled { op } => state.runtime_stop_failed(
             op,
             EvictError::Cancelled(EvictCancellation::Activity),

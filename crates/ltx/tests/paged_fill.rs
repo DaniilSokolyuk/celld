@@ -12,7 +12,7 @@ use std::sync::Arc;
 use celld_ltx::client::file::FileReplicaClient;
 use celld_ltx::ltx::FileInfo;
 use celld_ltx::paged::{build_page_map, FileRangeReader, PageSource, RangeReader};
-use celld_ltx::paged_vfs::{self, Hydrator};
+use celld_ltx::paged_vfs::{self, Cut, Hydrator};
 use celld_ltx::{replica, Db, Error, ReplicaClient, TXID};
 use rusqlite::{Connection, OpenFlags};
 
@@ -85,7 +85,7 @@ async fn fill(fails: fn(usize) -> bool) -> (usize, usize) {
         paged_vfs::next_registration_name(),
         root.path().join("cell"),
     );
-    paged_vfs::register_paged_vfs(&name, None, &path, Arc::new(source)).unwrap();
+    paged_vfs::register_paged_vfs(&name, None, &path, Cut::new(Arc::new(source))).unwrap();
     let cell = Connection::open_with_flags_and_vfs(&path, OpenFlags::default(), &*name).unwrap();
     // A request knows the tree by now, so the leaves have been named.
     let top = "SELECT count(*) FROM t WHERE id IN (1, 3000, 9000)";
@@ -147,7 +147,7 @@ async fn reads_of(client: &FileReplicaClient, root: &Path, sql: &str) -> usize {
     );
     let name = paged_vfs::next_registration_name();
     let path = root.join(&name);
-    paged_vfs::register_paged_vfs(&name, None, &path, Arc::new(source)).unwrap();
+    paged_vfs::register_paged_vfs(&name, None, &path, Cut::new(Arc::new(source))).unwrap();
     let cell = Connection::open_with_flags_and_vfs(&path, OpenFlags::default(), &*name).unwrap();
     // The schema, whose pages a request finds in memory.
     let tables = "SELECT count(*) FROM sqlite_schema";

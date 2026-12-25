@@ -866,6 +866,13 @@ pub enum Event {
     RuntimeStopCancelled {
         op: OpId,
     },
+    /// An eviction ends because the isolate of the cell is in a long turn. This answers its
+    /// proof, which has then not been asked for, or its stop, which has not begun. The
+    /// runtime is as it was, and the cell stays with it. The place of the eviction goes to
+    /// a cell of another isolate.
+    IsolateBusy {
+        op: OpId,
+    },
     /// Attempt a policy eviction without a caller result. Deterministic
     /// policy drivers use this input; the Actor uses `EvictRequested` so a
     /// refusal or an interrupted operation cannot look like success.
@@ -1013,6 +1020,8 @@ pub enum EvictCancellation {
 pub enum EvictFailure {
     Durability,
     DurabilityTimeout,
+    /// Another object runs a long turn in the isolate of the cell.
+    IsolateBusy,
     RuntimeStop,
     ActorUnavailable,
     ReplyLost,
@@ -1051,6 +1060,7 @@ impl EvictError {
             Self::Cancelled(EvictCancellation::NodeFenced) => "node_fenced",
             Self::Failed(EvictFailure::Durability) => "durability_failed",
             Self::Failed(EvictFailure::DurabilityTimeout) => "durability_timeout",
+            Self::Failed(EvictFailure::IsolateBusy) => "isolate_busy",
             Self::Failed(EvictFailure::RuntimeStop) => "runtime_stop_failed",
             Self::Failed(EvictFailure::ActorUnavailable) => "actor_unavailable",
             Self::Failed(EvictFailure::ReplyLost) => "reply_lost",

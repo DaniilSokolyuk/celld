@@ -37,8 +37,12 @@ pub(super) struct Watch {
     pub(super) generations: BTreeMap<String, u64>,
     /// When anything last used each cell here.
     pub(super) touched: BTreeMap<String, Time>,
+    /// Cells whose alarm has no wake entry that the core knows: its time, and since when.
+    pub(super) without_entry: BTreeMap<String, (i64, Time)>,
     /// Since when the core has been shedding without a break.
     pub(super) shedding_since: Option<Time>,
+    /// When a sample last found the core shedding.
+    pub(super) shed_at: Option<Time>,
     /// Since when the process's log could have reopened without a break.
     pub(super) reopen_due_since: Option<Time>,
     /// Since when the process could have become ready without a break.
@@ -63,11 +67,11 @@ impl World {
 
     /// The core is evicting `cell`: what it leaves behind must be safe to
     /// leave. No transport pins it, and its alarm has a wake entry.
-    pub(super) fn judge_eviction(&mut self, node: usize, cell: &str) {
+    pub(super) fn judge_eviction(&mut self, node: usize, cell: &str, epoch: Epoch) {
         let who = self.who(node);
         let pinned = self.pinned(node, cell);
         self.checker.evicting(self.t, &who, cell, pinned);
-        self.judge_wanted(node, cell);
+        self.judge_wanted(node, cell, epoch);
     }
 
     /// The eviction of `cell` closes its database now. Until here the core
@@ -149,7 +153,7 @@ impl World {
             if self.checker.answered(&cell, last) {
                 self.checker.died_uncovered(self.t, &who, &cell, last);
             } else if self.checker.handler_proved(&cell, last) {
-                let at_ms = self.alarm_writes[&last].expect("armed");
+                let at_ms = self.alarm_writes.get(&last).flatten().expect("armed");
                 (self.checker).rearm_undiscoverable(self.t, Some(&who), &cell, last, at_ms);
             }
         }
@@ -276,7 +280,8 @@ impl World {
         }));
         let who = self.who(node);
         for (what, at) in open {
-            if t.saturating_sub(at.max(from)) > OPERATION_DEADLINE_MS + RESOLVE_SLACK_MS {
+            let slack = RESOLVE_SLACK_MS + self.slow_ms();
+            if t.saturating_sub(at.max(from)) > OPERATION_DEADLINE_MS + slack {
                 self.checker.unresolved(t, &who, what, t - at);
             }
         }
@@ -337,12 +342,43 @@ impl World {
         }
     }
 
-    /// Watched: in a quiet fleet, a cell nothing has used for well over
+    /// In a quiet fleet the core soon knows of a wake entry for the alarm of each cell
+    /// that it runs, whatever became of the first write and of its answer.
+    pub(super) fn judge_wake_entries(&mut self, node: usize) {
+        let (now, who) = (self.t, self.who(node));
+        // One attempt that was lost, the next sample, and one that ends.
+        let bound = 2 * OPERATION_DEADLINE_MS + 2 * LOAD_SAMPLE_MS + 2_000 + self.busy_ms();
+        let quiet = now.saturating_sub(self.settled_from());
+        let p = self.machines[node].proc_mut();
+        let cells: Vec<String> = p.published.keys().cloned().collect();
+        let mut without = std::collections::BTreeMap::new();
+        for cell in cells {
+            if let Some(at_ms) = p.state.uncovered_alarm(&cell) {
+                let since = match p.watch.without_entry.get(&cell) {
+                    Some(&(before, since)) if before == at_ms => since,
+                    _ => now,
+                };
+                without.insert(cell, (at_ms, since));
+            }
+        }
+        p.watch.without_entry = without.clone();
+        if p.shutdown.is_some() {
+            return;
+        }
+        for (cell, (at_ms, since)) in without {
+            let waited = (now - since).min(quiet);
+            if waited > bound {
+                (self.checker).without_entry(now, &who, &cell, at_ms, waited);
+            }
+        }
+    }
+
+    /// In a quiet fleet, a cell nothing has used for well over
     /// `idle_evict_ms` has been given back. The allowance covers a refused
     /// eviction, which waits out another idle period, and the sampling
     /// period. A cell with work in flight here is not idle: a request
     /// routed to it, or an output of its handler held at the gate. A cell
-    /// with a socket open or an armed alarm is excused: the core may keep
+    /// with a socket open or an alarm soon is excused: the core may keep
     /// either resident.
     pub(super) fn judge_idle(&mut self, node: usize) {
         let Some(idle_ms) = self.config.idle_evict_ms else {
@@ -350,16 +386,33 @@ impl World {
         };
         // The whole allowance must have passed in a quiet fleet: a process
         // that just woke from a pause has had no chance to evict.
-        let allowance = 2 * idle_ms + 2 * LOAD_SAMPLE_MS + 2_000;
+        let allowance = 2 * idle_ms + 2 * LOAD_SAMPLE_MS + 2_000 + self.busy_ms();
+        // Over its memory ceiling a node walks down at its own pace, which
+        // `memory_kept` judges.
+        let now = self.t;
+        let p = self.machines[node].proc_mut();
+        if p.state.shedding() {
+            p.watch.shed_at = Some(now);
+        }
         let p = self.machines[node].proc();
-        if self.t < self.settled_from() + allowance || p.shutdown.is_some() {
+        let relieved = p.watch.shed_at.unwrap_or(0);
+        let held = self.places_held(node);
+        // What the stops of one isolate do is no excuse for the cells of the others.
+        let allowance = match held {
+            true => allowance - self.long_turn_ms(),
+            false => allowance,
+        };
+        if self.t < self.settled_from().max(relieved) + allowance || p.shutdown.is_some() {
             return;
         }
+        // The core weighs an alarm when it samples, up to an allowance ago.
+        let far = self.wall(node) as i64 + (self.config.alarm_resident_ms + allowance) as i64;
         let kept: Vec<(String, u64)> = p
             .published
             .iter()
             .filter(|(cell, _)| !p.sockets.values().any(|s| s.cell == **cell))
-            .filter(|(cell, _)| !p.tasks.values().any(|(of, _)| of == *cell))
+            .filter(|(cell, _)| !p.bodies.values().any(|(of, _)| of == *cell))
+            .filter(|(cell, _)| !p.turns.tasks.values().any(|task| task.cell == **cell))
             .filter(|(cell, _)| {
                 !p.pending.values().any(|pending| match pending {
                     Pending::Client(req) => req.cell == **cell && req.epoch.is_some(),
@@ -368,17 +421,29 @@ impl World {
                 })
             })
             .filter(|(cell, epoch)| {
-                self.seen(node, cell, **epoch)
-                    .is_some_and(|content| self.alarm_of(content, **epoch).at_ms().is_none())
+                self.seen(node, cell, **epoch).is_some_and(|content| {
+                    match self.alarm_of(content, **epoch).at_ms() {
+                        Some(at_ms) => at_ms > far,
+                        None => true,
+                    }
+                })
             })
             .filter_map(|(cell, _)| {
-                let idle = self.t - p.watch.touched.get(cell).copied().unwrap_or(0);
+                let touched = p.watch.touched.get(cell).copied().unwrap_or(0);
+                let since = match held {
+                    true => touched.max(self.turn_until(node, cell)),
+                    false => touched,
+                };
+                let idle = self.t.saturating_sub(since);
                 (idle > allowance).then(|| (cell.clone(), idle))
             })
             .collect();
         let who = self.who(node);
         for (cell, idle) in kept {
-            self.checker.idle_kept(self.t, &who, &cell, idle);
+            match held {
+                true => self.checker.evictions_held(self.t, &who, &cell, idle),
+                false => self.checker.idle_kept(self.t, &who, &cell, idle),
+            }
         }
     }
 

@@ -907,6 +907,7 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   const id = __ws_alloc();
   const socket = __makeSocket(id);
   socket._outbound = true;
+  socket._fromUpgrade = true;
   socket._polled = !scope;
   // The host pushes the events of a cell's socket, and the peer can speak and
   // leave before the caller accepts. A polled socket waits in its host queue.
@@ -946,7 +947,7 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
     return response;
   }
   socket.protocol = raw.protocol ?? "";
-  const response = new Response(null, { status: 101 });
+  const response = new Response(null, { status: 101, headers: raw.headers });
   response.webSocket = socket;
   response.url = req.url;
   return response;
@@ -12006,6 +12007,34 @@ const __bridgeResponseStream = (body, requestControllers) => {
   __registerWaitUntil(pump);
   return streamId;
 };
+// The socket that a `fetch()` upgrade gave, returned before anybody accepted it.
+// Its connection belongs to this event, so it goes on as one end of a pair, whose
+// other end every way out of this isolate already knows. No event of the socket
+// fires: the application gave it away.
+const __relayUpgrade = (upstream) => {
+  const { 0: client, 1: server } = new WebSocketPair();
+  const early = upstream._beforeAccept;
+  upstream._beforeAccept = null;
+  const carry = (from, to) => {
+    from._dispatchMessage = (data) => {
+      if (to.readyState === WebSocket.READY_STATE_OPEN) to.send(data);
+    };
+    from._dispatchClose = (code, reason) => {
+      from.readyState = WebSocket.READY_STATE_CLOSED;
+      __sockets.delete(from._id);
+      if (to.readyState !== WebSocket.READY_STATE_OPEN) return;
+      // No Close frame carries these.
+      to.close(code === 1005 ? 1000 : [1006, 1015].includes(code) ? 1011 : code, reason);
+    };
+  };
+  carry(upstream, server);
+  carry(server, upstream);
+  server.accept();
+  upstream.accept();
+  for (const data of early?.messages ?? []) upstream._dispatchMessage(data);
+  if (early?.close) upstream._dispatchClose(...early.close);
+  return client;
+};
 __celld.__readResponse = (r) => {
   if (!(r instanceof Response)) {
     return {
@@ -12022,6 +12051,8 @@ __celld.__readResponse = (r) => {
   // only a generic invalid status instead of the Worker contract failure.
   if (r.type === "error" || r.status === 0)
     return { error: __ERROR_RESPONSE_MESSAGE };
+  if (r.status === 101 && r.webSocket?._fromUpgrade && !r.webSocket._accepted)
+    r.webSocket = __relayUpgrade(r.webSocket);
   let workerSocketId = 0;
   let wsTarget = r._wsTarget || (r.webSocket && r.webSocket._target) || null;
   if (r.status === 101 && r.webSocket && wsTarget === null) {

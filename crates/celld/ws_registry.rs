@@ -53,6 +53,8 @@ pub struct DeclinedUpgrade {
 /// What an outbound handshake produced.
 pub struct OutboundWsOpen {
     pub protocol: Option<String>,
+    /// The headers of the 101, for the response that `fetch()` gives.
+    pub headers: Vec<(String, String)>,
     pub declined: Option<DeclinedUpgrade>,
 }
 
@@ -887,6 +889,30 @@ pub fn ws_unregister(id: u64) {
     }
 }
 
+pub fn ws_is_registered(id: u64) -> bool {
+    ws_registry().lock().unwrap().metadata.contains_key(&id)
+}
+
+/// End the sockets of the instance of `scope`, but those that hibernate: it is over, and no
+/// later one knows them. Without a sender the task of a socket drops the connection. As in
+/// workerd, whose sockets go with their context, no Close frame says so, and the other end
+/// hears 1006. A socket that got a close before still sends that.
+pub(crate) fn ws_drop_regular(scope: &str) {
+    let ids: Vec<u64> = {
+        let registry = ws_registry();
+        let registry = registry.lock().unwrap();
+        let of_scope = |meta: &WsMeta| !meta.hibernatable && meta.scope == scope;
+        let sockets = registry.metadata.iter();
+        sockets
+            .filter(|(_, meta)| of_scope(meta))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    for id in ids {
+        ws_unregister(id);
+    }
+}
+
 /// Which channel a frame on this socket leaves by.
 ///
 /// A hibernatable transport is `WsHibernatable`: the host pushes its messages
@@ -1424,6 +1450,7 @@ pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
 /// would accept frames that no handler can receive. 1001 is the code for an
 /// endpoint that is going away.
 pub(crate) fn ws_close_facet(scope: &str, reason: &str) {
+    ws_drop_regular(scope);
     ws_auto_responses().lock().unwrap().remove(scope);
     let registry = ws_registry();
     let mut registry = registry.lock().unwrap();

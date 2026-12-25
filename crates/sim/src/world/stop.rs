@@ -15,8 +15,10 @@ use celld_logic::{Epoch, Event, OpId, StopCause};
 use super::{AgendaKey, Work, World, OPERATION_DEADLINE_MS};
 use crate::Mutation;
 
-/// `CELL_RELEASE_RETRY_BASE_MS`: the pause before a failed stop tries again.
+/// `CELL_RELEASE_RETRY_BASE_MS` and `_MAX_MS`: the pause before a failed stop tries
+/// again, which doubles up to the second.
 const RELEASE_RETRY_MS: u64 = 50;
+const RELEASE_RETRY_MAX_MS: u64 = 5_000;
 /// How long one attempt of a clean stop waits for its final upload: an
 /// eviction's `CELLD_LTX_DURABILITY_TIMEOUT_SECS`, and a cleanup's
 /// `final_durability_barrier`, 10 s each.
@@ -43,6 +45,10 @@ pub(super) struct Stop {
     /// A request reached the cell (`AbandonEvictionStop`).
     abandon: bool,
     phase: Phase,
+    /// A long turn ran in the isolate as the stop began.
+    behind_turn: bool,
+    /// The pause after the next failed attempt.
+    pause_ms: u64,
     /// When the attempt under way runs out of time, on the agenda: its
     /// budget covers the capture and the publish (`evict` starts its
     /// deadline before `prepare_handoff_snapshot`).
@@ -57,6 +63,8 @@ enum Phase {
     Capturing,
     /// Publishing: the final upload, past the point of abandoning.
     Publishing,
+    /// Before the first attempt: the isolate runs another turn, or the container is slow.
+    Waiting,
     /// The pause after a failed attempt.
     Retrying,
 }
@@ -80,7 +88,24 @@ pub(super) enum StopWork {
 }
 
 impl World {
+    /// Whether stops that wait for a turn hold every place that the core has for evictions.
+    pub(super) fn places_held(&self, node: usize) -> bool {
+        let stops = self.machines[node].proc().replicas.values();
+        let waiting = stops.filter_map(|replica| replica.stop.as_ref());
+        let waiting =
+            waiting.filter(|stop| stop.evict && stop.behind_turn && stop.phase == Phase::Waiting);
+        waiting.count() >= self.core.max_evictions
+    }
+
+    /// The stop of `cell` waits for a long turn, if it has not been done at once.
+    pub(super) fn stop_is_behind_a_turn(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        if let Some(stop) = self.stop_mut(node, cell, epoch) {
+            stop.behind_turn = true;
+        }
+    }
+
     /// `StopRuntime` for an eviction or a cleanup of an open database.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_stop(
         &mut self,
         node: usize,
@@ -89,6 +114,7 @@ impl World {
         epoch: Epoch,
         cause: StopCause,
         bounded: bool,
+        wait: u64,
     ) {
         let deadline_mono = bounded.then(|| self.mono(node) + OPERATION_DEADLINE_MS);
         let evict = matches!(cause, StopCause::Evict { .. });
@@ -103,20 +129,45 @@ impl World {
             abandonable: evict && bounded,
             deadline_mono,
             abandon: false,
-            phase: Phase::Retrying,
+            phase: Phase::Waiting,
+            behind_turn: false,
+            pause_ms: RELEASE_RETRY_MS,
             attempt_until: 0,
             step: None,
         });
-        self.attempt_stop(node, cell, epoch);
+        if wait == 0 {
+            return self.attempt_stop(node, cell, epoch);
+        }
+        // Until then nothing takes the stop back, and its deadline runs.
+        let cell = cell.to_string();
+        let work = StopWork::Retry {
+            cell: cell.clone(),
+            epoch,
+        };
+        self.stop_step(node, &cell, epoch, wait, work);
     }
 
     /// `AbandonEvictionStop`: it only sets the bit. The stop reads it where
     /// it can still act on it.
     pub(super) fn abandon_stop(&mut self, node: usize, op: OpId) {
-        let stop = (self.machines[node].proc_mut().replicas.values_mut())
-            .find_map(|replica| replica.stop.as_mut().filter(|stop| stop.op == op));
-        if let Some(stop) = stop.filter(|stop| stop.abandonable) {
-            stop.abandon = true;
+        let stops = self.machines[node].proc_mut().replicas.iter_mut();
+        let of = stops.filter_map(|(key, replica)| Some((key, replica.stop.as_mut()?)));
+        let Some((key, stop)) = of.into_iter().find(|(_, stop)| stop.op == op) else {
+            return;
+        };
+        if !stop.abandonable {
+            return;
+        }
+        stop.abandon = true;
+        // It ends the pause between two attempts (`pause_release`).
+        if stop.phase == Phase::Retrying {
+            stop.pause_ms = RELEASE_RETRY_MS;
+            let (cell, epoch) = key.clone();
+            let work = StopWork::Retry {
+                cell: cell.clone(),
+                epoch,
+            };
+            self.stop_step(node, &cell, epoch, 0, work);
         }
     }
 
@@ -188,6 +239,10 @@ impl World {
             epoch,
         };
         self.stop_step(node, cell, epoch, delay, work);
+        let fails = self.config.failing_stops;
+        if self.t < self.config.duration_ms && self.turn_rng.chance(fails) {
+            return self.stop_attempt_failed(node, cell, epoch);
+        }
         // The final capture reads the database, even with nothing new to
         // upload. A cleanup that cannot says so at once, and the core
         // discards the database (dc827af).
@@ -223,12 +278,21 @@ impl World {
             return self.stop_failed(node, cell, epoch);
         }
         stop.phase = Phase::Retrying;
+        let left = (stop.deadline_mono).map_or(u64::MAX, |deadline| deadline - mono);
+        let pause = stop.pause_ms.min(left);
+        stop.pause_ms = (2 * stop.pause_ms).min(RELEASE_RETRY_MAX_MS);
         self.stats.stop_retries += 1;
+        self.stats.longest_stop_pause_ms = self.stats.longest_stop_pause_ms.max(pause);
+        if pause >= 1_000 && self.config.mutation == Some(Mutation::StopGivesUp) {
+            // Not even a request brings it back.
+            self.stop_mut(node, cell, epoch).expect("a stop").phase = Phase::Waiting;
+            return;
+        }
         let work = StopWork::Retry {
             cell: cell.to_string(),
             epoch,
         };
-        self.stop_step(node, cell, epoch, RELEASE_RETRY_MS, work);
+        self.stop_step(node, cell, epoch, pause, work);
     }
 
     /// The stop ends without letting the cell go: `RuntimeStopFailed`.

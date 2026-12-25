@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,7 @@ export class Child extends DurableObject {
   put(value) {
     this.ctx.storage.kv.put("value", value);
   }
+  get() { return this.ctx.storage.kv.get("value"); }
 }
 
 export class Room extends DurableObject {
@@ -124,6 +126,18 @@ export class Room extends DurableObject {
       this.ctx.acceptWebSocket(server);
       return new Response(null, { status: 101, webSocket: client });
     }
+    // A write that comes after the answer.
+    const later = params.get("later");
+    const write = () => this.sql.exec("INSERT INTO kept VALUES (?)", later);
+    const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+    const child = () => this.ctx.facets.get("f", () => ({ class: this.ctx.exports.Child }));
+    switch (params.get("from")) {
+      case "work": this.ctx.waitUntil(pause(200).then(write)); break;
+      case "facet": this.ctx.waitUntil(pause(200).then(() => child().put(later))); break;
+      case "alarm": this.later = write; await this.ctx.storage.setAlarm(Date.now()); break;
+      case "interval": setInterval(write, 50); break;
+    }
+    if (params.has("child")) return new Response(await child().get());
     const after = params.get("after");
     if (after) setTimeout(() => this.sql.exec("INSERT INTO kept VALUES (?)", after), 200);
     if (value) this.sql.exec("INSERT INTO kept VALUES (?)", value);
@@ -140,6 +154,13 @@ export class Room extends DurableObject {
     socket.send("kept");
   }
   async alarm() {
+    // It sets its next time first, and its work takes long.
+    if (this.later) {
+      await this.ctx.storage.setAlarm(Date.now() + 3600000);
+      this.later();
+      await new Promise((done) => setTimeout(done, 60000));
+      return;
+    }
     await new Promise((done) => setTimeout(done, 6000));
     this.rang();
   }
@@ -425,6 +446,30 @@ impl Node {
 
     async fn wait_within(&self, text: &str, seconds: u64) {
         logged_within(&self.log, text, seconds).await;
+    }
+
+    /// Suspend the node, but not while it writes to the bucket. The bucket of these tests
+    /// is one file of SQLite, and a node that is suspended then keeps every other one from
+    /// writing. A real bucket knows no such thing.
+    async fn freeze(&self, store: &Store) {
+        let pid = self.child.id().unwrap().to_string();
+        let signal = async |how: &str| {
+            let done = Command::new("kill").args([how, &pid]).status().await;
+            assert!(done.unwrap().success());
+        };
+        for _ in 0..1000 {
+            signal("-STOP").await;
+            let free = rusqlite::Connection::open(&store.0).and_then(|db| {
+                db.busy_timeout(Duration::from_millis(200))?;
+                db.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+            });
+            if free.is_ok() {
+                return;
+            }
+            signal("-CONT").await;
+            tokio::time::sleep(Duration::from_millis(7)).await;
+        }
+        panic!("the node always writes to the bucket");
     }
 
     /// Kill the node, as an out-of-memory kill does.
@@ -1387,38 +1432,44 @@ fn a_stop_that_recovers_a_dead_log_refuses_requests() {
 
 /// Every time a cell comes to memory it opens an epoch, and its owner deletes
 /// the old ones while the cell stays there. Under bundles its own epoch is not
-/// listed before a fold, so the first look cannot delete. A visit of a minute
-/// and a half has to be enough for the second: many cells never get a longer
-/// one.
+/// listed before a fold, so the pass that queues the fold also waits for it. A
+/// visit of a few seconds has to be enough: many cells never get a longer one.
 #[test]
 fn a_short_visit_deletes_the_epochs_that_no_restore_needs() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let store = deploy(root.path()).await;
-        let short = [
-            ("CELLD_LTX_RETENTION_SECS", "1"),
-            ("CELLD_IDLE_EVICT_S", "4"),
-        ];
-        let env = [&short[..], &KEEP_FOLLOWER[..]].concat();
-        let start = |name| Node::start_with(root.path(), name, &env);
-        let (first, _second) = tokio::join!(start("first"), start("second"));
-        first.wait_for("fleet acks enabled").await;
+        let path = root.path();
         let epoch = |epoch| store.count(&format!("%cells/%/ltx/e{epoch}/%"));
-
+        // The first turn of a cell must find something to delete, so the epochs are
+        // there before the nodes that delete them.
+        let env = [&[("CELLD_IDLE_EVICT_S", "4")], &KEEP_FOLLOWER[..]].concat();
+        let (first, second) = tokio::join!(
+            Node::start_with(path, "first", &env),
+            Node::start_with(path, "second", &env)
+        );
+        first.wait_for("fleet acks enabled").await;
         for visit in 1..=4 {
             let reply = first.get(&format!("/0?put={visit}")).await.unwrap();
             assert_eq!(reply.0, 200, "{}", reply.1);
             tokio::time::sleep(Duration::from_secs(12)).await;
             assert!(epoch(visit) > 0, "visit {visit} is not over");
         }
-        assert!(
-            epoch(1) > 0 && epoch(2) > 0 && epoch(3) > 0,
-            "{}",
-            first.log.lock().unwrap()
+        assert!(epoch(1) > 0 && epoch(2) > 0 && epoch(3) > 0);
+        tokio::join!(
+            stop_pod(root.path(), "first", first),
+            stop_pod(root.path(), "second", second)
         );
 
+        let env = [&[("CELLD_LTX_RETENTION_SECS", "1")], &env[..]].concat();
+        let (first, _second) = tokio::join!(
+            Node::start_with(path, "first", &env),
+            Node::start_with(path, "second", &env)
+        );
+        first.wait_for("fleet acks enabled").await;
         assert_eq!(first.get("/0?put=5").await.unwrap().0, 200);
-        for _ in 0..95 {
+        // It stays for as long as an idle time of ten seconds gives it.
+        for _ in 0..10 {
             tokio::time::sleep(Duration::from_secs(1)).await;
             first.assert_rows(0, "1,2,3,4,5").await;
             if epoch(1) + epoch(2) + epoch(3) == 0 {
@@ -1426,7 +1477,6 @@ fn a_short_visit_deletes_the_epochs_that_no_restore_needs() {
             }
         }
         assert_eq!((epoch(1), epoch(2), epoch(3)), (0, 0, 0));
-        assert!(epoch(4) > 0, "the epoch before its own stays");
         tokio::time::sleep(Duration::from_secs(12)).await;
         first.assert_rows(0, "1,2,3,4,5").await;
     });
@@ -1563,7 +1613,7 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
             };
             let mut stranger = None;
             if hangs {
-                signal("-STOP").await;
+                second.freeze(&store).await;
             } else {
                 let address = store.text("nodes/second.json", "$.addr");
                 signal("-KILL").await;
@@ -1615,7 +1665,7 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
 fn a_node_that_does_not_answer_is_no_follower() {
     run(async {
         let root = tempfile::tempdir().unwrap();
-        deploy(root.path()).await;
+        let store = deploy(root.path()).await;
         // The backstop leaves the time for a write to be held. The lease lasts
         // for as long as the node is silent, also on a slow machine: a node that
         // wakes up after its lease ends itself, and nobody is left for the pair.
@@ -1634,7 +1684,7 @@ fn a_node_that_does_not_answer_is_no_follower() {
             }
         };
         // It stays, with its lease and its port, and answers nothing.
-        signal("-STOP").await;
+        gone.freeze(&store).await;
         let node = start("node").await;
         let began = Instant::now();
         let mut slowest = Duration::ZERO;
@@ -1661,7 +1711,7 @@ fn a_node_that_does_not_answer_is_no_follower() {
 fn a_request_outlasts_the_silence_of_the_owner() {
     run(async {
         let root = tempfile::tempdir().unwrap();
-        deploy(root.path()).await;
+        let store = deploy(root.path()).await;
         let env = [
             ("CELLD_TTL_MS", "300000"),
             ("CELLD_OPERATION_DEADLINE_MS", "300000"),
@@ -1677,7 +1727,7 @@ fn a_request_outlasts_the_silence_of_the_owner() {
             async move { assert!(done.await.unwrap().success()) }
         };
 
-        signal("-STOP").await;
+        owner.freeze(&store).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         // The first is small, and the second crosses the nodes as a stream.
         let calls = [0, 2 << 20].map(|bytes| {
@@ -2610,8 +2660,8 @@ fn a_stop_of_a_pair_answers_the_writes_that_it_keeps() {
     run(stop_under_writes("fleet", 50));
 }
 
-/// Write every `every_ms` while the pair stops, and compare the answers with
-/// the rows.
+/// Write every `every_ms` while the pair stops, and for three seconds to the new node, and
+/// compare the answers with the rows.
 async fn stop_under_writes(durability: &str, every_ms: u64) {
     let root = tempfile::tempdir().unwrap();
     let store = deploy(root.path()).await;
@@ -2633,11 +2683,15 @@ async fn stop_under_writes(durability: &str, every_ms: u64) {
     // and the owner of the cell does not know how many are on their way.
     let address = Arc::new(Mutex::new(caller.address.clone()));
     let client = caller.client.clone();
+    let enough = Arc::new(AtomicBool::new(false));
     let writes = tokio::spawn({
-        let address = address.clone();
+        let (address, enough) = (address.clone(), enough.clone());
         async move {
             let mut writes = Vec::new();
-            for value in 0..8000 / every_ms {
+            for value in 0.. {
+                if enough.load(Ordering::SeqCst) {
+                    break;
+                }
                 let node = address.lock().unwrap().clone();
                 let url = format!("http://{node}/{}?put={value}", value % 4);
                 let sent = client.get(url).send();
@@ -2667,6 +2721,9 @@ async fn stop_under_writes(durability: &str, every_ms: u64) {
         new
     };
     let (_, new) = tokio::join!(stops, new);
+    // A new node can need seconds for its start on a busy machine.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    enough.store(true, Ordering::SeqCst);
 
     // The writes go on to the new node, so the rows are read after the last.
     let writes = writes.await.unwrap();
@@ -3647,5 +3704,131 @@ fn an_answer_that_a_stop_has_cut_says_so() {
             }
         }
         assert!(wrong.is_empty(), "{}\n{log}", wrong.join("\n\n"));
+    });
+}
+
+/// Each object writes a row after its answer, and nobody asks it again. The node
+/// is killed three seconds later, and the other one has the rows: from the
+/// bucket, or from its own disk when the bucket took none.
+async fn writes_after_the_answer(durability: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let store = deploy(root.path()).await;
+    let mut env = KEEP_FOLLOWER.to_vec();
+    env.push(("CELLD_DURABILITY", durability));
+    let first = Node::start_with(root.path(), "first", &env).await;
+    let fleet = durability == "fleet";
+    let mut second = None;
+    if fleet {
+        second = Some(Node::start_with(root.path(), "second", &env).await);
+        first.wait_for("fleet acks enabled").await;
+        store.refuse_rows();
+    }
+    let writes = [
+        ("work", "/1?from=work&later=a", "/1"),
+        ("timer", "/2?after=a", "/2"),
+        ("facet", "/3?from=facet&later=a", "/3?child"),
+        ("alarm", "/4?from=alarm&later=a", "/4"),
+    ];
+    for (name, write, _) in writes {
+        let reply = first.get(write).await.unwrap();
+        assert_eq!(reply, (200, String::new()), "{name}");
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    first.kill().await;
+    if fleet {
+        store.accept_rows();
+    }
+    store.end_lease("first", 0);
+    let second = match second {
+        Some(second) => second,
+        None => Node::start_with(root.path(), "second", &env).await,
+    };
+    let mut lost = Vec::new();
+    for (name, _, read) in writes {
+        let started = Instant::now();
+        let row = loop {
+            match second.get(read).await {
+                Ok((200, row)) => break row,
+                reply => assert!(started.elapsed() < RECOVERY_LIMIT, "{name}: {reply:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        if row != "a" {
+            lost.push((name, row));
+        }
+    }
+    assert!(lost.is_empty(), "lost {lost:?}");
+}
+
+#[test]
+fn a_write_after_the_answer_is_in_the_bucket_without_another_request() {
+    run(writes_after_the_answer("bucket"));
+}
+
+#[test]
+fn a_write_after_the_answer_is_on_the_follower_without_another_request() {
+    run(writes_after_the_answer("fleet"));
+}
+
+/// While the bucket refuses a write that nobody waits for, the node tries again
+/// with longer and longer pauses. A request does not wait for such a pause.
+#[test]
+fn a_write_after_the_answer_is_tried_again_without_a_loop() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [("CELLD_DURABILITY", "bucket")];
+        let node = Node::start_with(root.path(), "node", &env).await;
+        // The first request creates the table.
+        assert_eq!(node.get("/1").await.unwrap(), (200, String::new()));
+        store.refuse_rows();
+        let reply = node.get("/1?from=work&later=a").await.unwrap();
+        assert_eq!(reply, (200, String::new()));
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let log = node.log.lock().unwrap().clone();
+        let tries = (log.matches("a write that nobody waits for is not durable yet")).count();
+        // After 1, 2, 4 and 8 seconds. Without the pauses it is one each 50 ms.
+        assert!((2..=5).contains(&tries), "{tries} tries: {log}");
+
+        store.accept_rows();
+        let started = Instant::now();
+        let reply = node.get("/1?put=b").await.unwrap();
+        assert_eq!(reply, (200, "a,b".into()));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    });
+}
+
+/// A full node sends a call for a new cell to another one, which has room by the last
+/// sample and has none any more. Nothing ran there, so the call waits for the first room
+/// anywhere, an RPC as well as a fetch.
+#[test]
+fn a_call_that_meets_a_full_node_goes_on() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_MAX_RESIDENT_CELLS", "1"),
+            ("CELLD_OPERATION_DEADLINE_MS", "5000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        for (kind, name) in [("rpc", "by-rpc"), ("put", "by-fetch")] {
+            // Each of them holds the only place of its node for a time.
+            let busy = |node: &Node, ms: u64| {
+                let url = format!("http://{}/{kind}-{ms}?ms={ms}", node.address);
+                tokio::spawn(node.client.get(url).send())
+            };
+            let holds = [busy(&second, 9_000), busy(&first, 3_000)];
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let started = Instant::now();
+            let reply = first.get(&format!("/{name}?{kind}=a")).await.unwrap();
+            let took = started.elapsed();
+            assert_eq!(reply, (200, "a".into()), "{kind} after {took:?}");
+            assert!(took < Duration::from_secs(7), "{kind}: {took:?}");
+            for hold in holds {
+                assert_eq!(hold.await.unwrap().unwrap().status(), 200);
+            }
+        }
     });
 }

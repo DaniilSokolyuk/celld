@@ -100,7 +100,12 @@ export class Cell extends DurableObject {
   }
   // The transaction starts in the turn of `block`, and queues for its gate.
   async parked() { await new Promise((resolve) => { this.release = resolve; }); await this.add("p"); }
-  block(ms) { this.ctx.blockConcurrencyWhile(() => sleep(ms)); this.release(); }
+  async block(ms) {
+    // The event that parks can come later than this one, on a node that has just started.
+    while (!this.release) await sleep(10);
+    this.ctx.blockConcurrencyWhile(() => sleep(ms));
+    this.release();
+  }
   outcome(name) { return outcomes[name] ?? "none"; }
 
   // Without the public request's id, an event ends as soon as it is idle.

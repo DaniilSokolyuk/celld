@@ -139,6 +139,14 @@ impl CellHost {
         }
     }
 
+    pub(crate) fn in_long_turn(&self, cell: &str, epoch: u64) -> bool {
+        match self {
+            Self::Engine(runtime) => runtime.in_long_turn(cell, epoch),
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(_) => false,
+        }
+    }
+
     pub(crate) async fn stop_cell(
         &self,
         cell: &str,
@@ -187,6 +195,17 @@ impl CellHost {
             Self::Scripted(runtime) => runtime
                 .observes_activity_alarms()
                 .then(|| self.with_alarm(cell, |alarm, covered| (alarm, covered))),
+        }
+    }
+
+    /// Whether the wake entry of this very alarm is in the bucket. The runtime that set
+    /// it can be gone by now: the entry counts for the next one too.
+    pub(crate) fn entry_known(&self, cell: &str, alarm: celld_logic::wake::AlarmSnapshot) -> bool {
+        match self {
+            Self::Engine(runtime) => runtime.alarm_covered(cell, alarm),
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(_) => (self.alarm_observation(cell))
+                .is_some_and(|(current, covered)| covered && current.same_installation(alarm)),
         }
     }
 

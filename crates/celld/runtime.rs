@@ -1403,6 +1403,8 @@ impl RuntimeManager {
                     replicated_wake: self.wake.is_some(),
                     vfs: paged_vfs.as_deref(),
                     unproven,
+                    commits: (self.replication.as_ref())
+                        .and_then(|replication| replication.ltx().commit_signal(&cell, epoch)),
                 },
             )
             .await;
@@ -1485,6 +1487,12 @@ impl RuntimeManager {
         epoch: u64,
         mode: StopMode,
     ) -> anyhow::Result<()> {
+        if let StopMode::Evict {
+            abandon: Some(_), ..
+        } = &mode
+        {
+            self.give_back_unless_busy(cell, epoch).await?;
+        }
         // No facet opens once the stop begins; the facet loop below stops
         // the streams this answers again, with any that opened before.
         self.facets.stopping(cell, epoch);
@@ -1553,6 +1561,46 @@ impl RuntimeManager {
         Self::stop_streams(replication, &self.facets, cell, epoch, &mode).await
     }
 
+    fn slot_of(&self, cell: &str, epoch: u64) -> Option<Arc<crate::pool::Slot>> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let handle = cells.published.get(cell);
+        let handle = handle.filter(|handle| handle.epoch == epoch);
+        handle.map(|handle| handle.residency.slot().clone())
+    }
+
+    /// Whether an eviction of `cell` would meet a long turn of its isolate.
+    pub(crate) fn in_long_turn(&self, cell: &str, epoch: u64) -> bool {
+        self.slot_of(cell, epoch)
+            .is_some_and(|slot| slot.in_long_turn())
+    }
+
+    /// The first step of an eviction that can still be refused: take the cell out of its
+    /// isolate. While a neighbour runs a long turn there, the eviction would hold one of the
+    /// few places for evictions of the node, so it ends before it has changed anything.
+    async fn give_back_unless_busy(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        // A stop that is tried again has done this before.
+        let Some(slot) = self.slot_of(cell, epoch) else {
+            return Ok(());
+        };
+        // Out of the registry and out of the isolate in one turn: until then the cell is a
+        // resident one, which reports its alarm and serves its events.
+        let left = slot.turn_unless_busy(cell, |worker| {
+            let mut cells = self.cells.lock().expect("cell registry poisoned");
+            let of = |handle: &CellHandle| handle.epoch == epoch;
+            let leaves = cells.published.get(cell).is_some_and(of);
+            let handle = leaves.then(|| cells.published.remove(cell)).flatten();
+            drop(cells);
+            let _ = worker.own_cell(cell, None);
+            handle
+        });
+        match left.await {
+            // The residency goes with the handle, after the turn.
+            Some(handle) => drop(handle),
+            None => return Err(crate::replication::IsolateBusy.into()),
+        }
+        Ok(())
+    }
+
     /// Stop the streams of a root and its facets.
     pub(crate) async fn stop_streams(
         replication: &Replication,
@@ -1605,13 +1653,12 @@ impl RuntimeManager {
                     return Ok(());
                 }
                 match mode {
-                    // A facet keeps no local file past an eviction: its handler
-                    // writes through a connection of its own, which can outlive
-                    // the root's stop, and a preserved file would become the
-                    // next activation's baseline. The root is gone by now, so
-                    // the eviction is not abandoned.
-                    StopMode::Evict { .. } => replication
-                        .evict(&facet, epoch, false, None)
+                    // The handler of a facet writes through a connection of its
+                    // own. When the turn that closes it fails, it outlives the
+                    // root's stop, and then the close keeps no file. The root is
+                    // gone by now, so the eviction is not abandoned.
+                    StopMode::Evict { preserve_local, .. } => replication
+                        .evict(&facet, epoch, *preserve_local, None)
                         .await
                         .map(|_| ()),
                     StopMode::Rebase => replication.release(&facet, epoch).await,
@@ -2513,6 +2560,14 @@ async fn wake_with_cross_entry_gate(
         .await
     {
         js::input_gate_lifecycle::WaitOutcome::StateChanged => Wake::CrossEntryGateChanged,
+        // The operation and the end of the instance came together. No code of an instance
+        // that has ended runs, or it would hear of the end of its own sockets.
+        js::input_gate_lifecycle::WaitOutcome::Ordinary(Wake::Op(op, result)) => {
+            match entry.take_instance_end() {
+                Some(reason) => Wake::InstanceEnded(reason),
+                None => Wake::Op(op, result),
+            }
+        }
         js::input_gate_lifecycle::WaitOutcome::Ordinary(wake) => wake,
     }
 }
@@ -3679,8 +3734,12 @@ async fn drive_cell_inner(
                 (Vec::new(), Vec::new())
             }
             Wake::InstanceEnded(reason) => {
-                // No turn: the database can be closed or be the one of the next instance.
+                // No code of the event runs: the database can be closed or be the one of
+                // the next instance. An event that ended its instance itself can hold the
+                // gate, with a transaction open, and nobody else ends the two.
                 entry.end_with_instance(reason);
+                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                    .await;
                 abort_ops(&mut ops, &mut entry);
                 (Vec::new(), Vec::new())
             }

@@ -4048,34 +4048,50 @@ impl FleetShipper {
 pub(crate) const EPOCH_GC_RETRY_MS: u64 = 5 * 60 * 1000;
 
 /// The passes over one activation that may decide nothing and still be
-/// followed by another at the next tick. The first pass finds that the epoch
+/// followed by another after [`EPOCH_GC_EARLY_RETRY_MS`]. The first pass finds that the epoch
 /// of the activation is not listed and queues the fold that lists it, so only
 /// a later pass can delete. A cell that every visit wakes for a minute or two
 /// was gone before [`EPOCH_GC_RETRY_MS`] was over, and kept each epoch it ever
 /// had.
 const EPOCH_GC_EARLY_PASSES: u32 = 2;
+const EPOCH_GC_EARLY_RETRY_MS: u64 = 30 * 1000;
 
-/// The period of the node-log maintenance loop, which runs epoch GC.
+/// How long a pass waits for the folds that it has queued, all together. A cell
+/// that sleeps after seconds is gone at the next pass, and the pass after its
+/// next wake would find another epoch that is not listed.
+const EPOCH_GC_OPENERS_WITHIN_MS: u64 = 2_000;
+
+/// The period of the node-log maintenance loop.
 pub(crate) const LOG_MAINTENANCE_TICK_MS: u64 = 30 * 1000;
+
+/// The pause between two passes of epoch GC. A pass sees only the cells that are
+/// awake, and looking for them costs no request. An object that sleeps after ten
+/// seconds, the least that is of use, is awake at one pass at least each time. At an
+/// even 30 seconds one that an alarm wakes every minute was awake at every pass or at
+/// none.
+const EPOCH_GC_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The wait before epoch GC looks again at a cell whose last pass deleted
 /// everything it could.
 const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 
-/// The most cells one maintenance pass examines for epoch GC. Each costs a
-/// few bucket listings, and on a fleet node the pass shares the 30 s tick
-/// with the lease and log maintenance, so a node holding thousands of cells
-/// spreads them over several ticks instead of stalling the others behind
-/// one pass. A bucket node runs the pass alone on the tick, and the bound
-/// still keeps one tick from listing the bucket thousands of times.
-pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
+/// The most cells one pass of epoch GC examines, some 70 in a minute. Each costs a
+/// few bucket listings, so the bound keeps a node with thousands of cells from
+/// listing the bucket thousands of times at once.
+pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 6;
 
 /// When epoch GC looks at an activation again.
 #[derive(Clone, Copy)]
 struct EpochGcDue {
     at_ms: u64,
+    /// The same for a later activation, which can have left more to delete.
+    next_epoch_at_ms: u64,
     /// The passes in a row that decided nothing.
     undecided: u32,
+    /// The activation that the last pass looked at.
+    epoch: u64,
+    /// When a pass last found the cell awake.
+    awake_ms: u64,
 }
 
 /// Everything node-log recovery needs from the node: the bucket, the signed
@@ -4144,14 +4160,14 @@ pub struct NodeLogManager {
     /// such record per start, for good, and a sweep that read them all cost
     /// a GET each on every tick of every node.
     over: Mutex<HashMap<String, String>>,
-    /// When each resident (cell, epoch) pair is next due for an epoch-GC
+    /// When each cell is next due for an epoch-GC
     /// attempt, in monotonic milliseconds. A pair enters at the time a pass
     /// first sees it, so it waits behind the overdue pairs. A
     /// pass that decides nothing (an idle cell whose opener is not listed
     /// yet, a paged cell still filling, an epoch inside the grace) waits
     /// [`EPOCH_GC_RETRY_MS`] instead of listing the bucket every tick, but
     /// for the first [`EPOCH_GC_EARLY_PASSES`].
-    epoch_gc_due: Mutex<BTreeMap<(String, u64), EpochGcDue>>,
+    epoch_gc_due: Mutex<BTreeMap<String, EpochGcDue>>,
     /// Retained bundles this process has already declared unreadable. The
     /// record is the durable one; this only keeps one process from
     /// rewriting the same declaration on every scan.
@@ -7134,19 +7150,22 @@ impl NodeLogManager {
     /// reads it only after the owner's own opener is listed; see
     /// [`crate::ltx_repl::LtxRepl::gc_superseded_epochs`] for why that order
     /// is the fence.
+    ///
+    /// A facet has no record of its own. It runs only inside its root and at the
+    /// epoch of that, so whoever opens it next has changed the record of the root.
     async fn owns_epoch(&self, cell: &str, epoch: u64) -> anyhow::Result<bool> {
+        let root = cell.split_once("/facets/").map_or(cell, |(root, _)| root);
         Ok(matches!(
-            self.ownership.read_owner(cell).await?,
+            self.ownership.read_owner(root).await?,
             Some(record)
                 if record.node.as_deref() == Some(self.node.as_str()) && record.epoch == epoch
         ))
     }
 
-    /// The maintenance pass of epoch GC (denoland/celld#240): for each root
-    /// cell this node holds, delete the epochs below its restore chain's
-    /// base. Off unless `CELLD_LTX_RETENTION_SECS` is positive. A facet stream is
-    /// skipped: it has no ownership record, its epochs are a sparse subset of
-    /// its root's, and its own chain base is usually far below the root's.
+    /// The maintenance pass of epoch GC (denoland/celld#240): for each cell this
+    /// node holds, and each facet that is open, delete the epochs that no restore
+    /// reads. Off unless `CELLD_LTX_RETENTION_SECS` is positive. A facet has a
+    /// chain and a turn of its own, so an object without facets costs nothing more.
     /// A per-cell failure does not stop the pass.
     pub async fn gc_superseded_epochs(&self) -> anyhow::Result<()> {
         let Some(grace_ms) = self.ltx.epoch_gc_grace_ms() else {
@@ -7161,29 +7180,66 @@ impl NodeLogManager {
         // tick ahead of every overdue cell for as long as the arrivals lasted.
         // Stamping `now` without recording it would restart the
         // wait of an unexamined cell on every pass, so the stamp is kept.
-        let first = EpochGcDue {
-            at_ms: now,
-            undecided: 0,
-        };
+        //
+        // A cell keeps its place and its wait while it sleeps. Many cells sleep
+        // between two passes, and each would else be new every time: the wait
+        // would never apply, and of more than a pass takes the first by name
+        // would always win.
         let due: Vec<((String, u64), u32)> = {
             let mut schedule = self.epoch_gc_due.lock().unwrap();
-            schedule.retain(|key, _| resident.contains(key));
             let mut due: Vec<(u64, (String, u64), u32)> = resident
                 .into_iter()
-                .filter(|(cell, _)| !crate::engine_api::is_facet_cell(cell))
-                .map(|key| {
-                    let due = *schedule.entry(key.clone()).or_insert(first);
-                    (due.at_ms, key, due.undecided)
+                .map(|(cell, epoch)| {
+                    let due = schedule.entry(cell.clone()).or_insert(EpochGcDue {
+                        at_ms: now,
+                        next_epoch_at_ms: now,
+                        undecided: 0,
+                        epoch,
+                        awake_ms: now,
+                    });
+                    due.awake_ms = now;
+                    if due.epoch != epoch {
+                        due.at_ms = due.at_ms.min(due.next_epoch_at_ms);
+                    }
+                    // After the long wait a new activation has its early passes again.
+                    let again = due.epoch != epoch && due.undecided > EPOCH_GC_EARLY_PASSES;
+                    let undecided = if again { 0 } else { due.undecided };
+                    (due.at_ms, (cell, epoch), undecided)
                 })
                 .filter(|(at, ..)| *at <= now)
                 .collect();
+            // No wait is longer, so a cell that slept for all of it is due anyway.
+            schedule.retain(|_, due| now - due.awake_ms < EPOCH_GC_SETTLED_RETRY_MS);
             due.sort();
             due.into_iter()
                 .take(EPOCH_GC_CELLS_PER_PASS)
                 .map(|(_, key, undecided)| (key, undecided))
                 .collect()
         };
-        for ((cell, epoch), before) in due {
+        // The cells whose fold was queued get a second look at the end of the pass.
+        let mut due: std::collections::VecDeque<_> = due.into();
+        let mut folding = Vec::new();
+        let mut folds_end_ms = None;
+        loop {
+            let Some(((cell, epoch), before)) = due.pop_front() else {
+                let end_ms = *folds_end_ms
+                    .get_or_insert_with(|| mono_ms().saturating_add(EPOCH_GC_OPENERS_WITHIN_MS));
+                // One that went to sleep meanwhile is not looked at.
+                let resident = self.ltx.resident_epochs();
+                folding.retain(|(key, _)| resident.contains(key));
+                let (waiting, folded): (Vec<_>, Vec<_>) = folding
+                    .into_iter()
+                    .partition(|((cell, epoch), _)| self.ltx.waits_for_opener(cell, *epoch));
+                due.extend(folded);
+                folding = waiting;
+                if due.is_empty() {
+                    if folding.is_empty() || mono_ms() >= end_ms {
+                        break;
+                    }
+                    crate::asyncrt::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                continue;
+            };
             let mut undecided = 0;
             let wait_ms = match self
                 .ltx
@@ -7211,9 +7267,12 @@ impl NodeLogManager {
                     }
                 }
                 Ok(None) => {
+                    if folds_end_ms.is_none() && self.ltx.waits_for_opener(&cell, epoch) {
+                        folding.push(((cell.clone(), epoch), before));
+                    }
                     undecided = before + 1;
                     if undecided <= EPOCH_GC_EARLY_PASSES {
-                        0
+                        EPOCH_GC_EARLY_RETRY_MS
                     } else {
                         EPOCH_GC_RETRY_MS
                     }
@@ -7229,11 +7288,15 @@ impl NodeLogManager {
                     EPOCH_GC_RETRY_MS
                 }
             };
+            let looked_ms = mono_ms();
             let due = EpochGcDue {
-                at_ms: mono_ms().saturating_add(wait_ms),
+                at_ms: looked_ms.saturating_add(wait_ms),
+                next_epoch_at_ms: looked_ms.saturating_add(wait_ms.min(EPOCH_GC_RETRY_MS)),
                 undecided,
+                epoch,
+                awake_ms: now,
             };
-            self.epoch_gc_due.lock().unwrap().insert((cell, epoch), due);
+            self.epoch_gc_due.lock().unwrap().insert(cell, due);
         }
         Ok(())
     }
@@ -7470,14 +7533,46 @@ impl NodeLogManager {
     }
 }
 
+/// The watchdog for #490: on the 2026-08-28 fleet the maintenance loop's
+/// heartbeat stopped mid-pass and never returned — no error, no
+/// panic, no recovery line — and the silence cost the diagnosis.
+/// Every phase must end; a phase that outlives the warning
+/// budget names itself while it is still stuck, so the next
+/// occurrence is a one-line diagnosis plus a stack, not an
+/// archaeology session. The pass still runs to completion —
+/// this observes, it does not cancel: an aborted maintenance
+/// phase could orphan a half-installed ensemble.
+async fn run_phase(
+    phase: &'static str,
+    mut work: futures_util::future::BoxFuture<'_, anyhow::Result<()>>,
+) {
+    let started = mono_ms();
+    loop {
+        match crate::asyncrt::timeout(std::time::Duration::from_secs(60), &mut work).await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => {
+                warn!(%error, phase, "log maintenance phase failed");
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    phase,
+                    stuck_ms = mono_ms().saturating_sub(started),
+                    "log maintenance phase has not returned; \
+                     its loop is blocked behind it (#490)"
+                );
+            }
+        }
+    }
+}
+
 /// The maintenance cadence: recruit at startup, repair forever after, and
 /// sweep for dead leaders' open logs. Beside it, the fast eviction watch:
 /// gray-follower detection cannot wait thirty seconds when one slow fsync
 /// tail is every ack's tail, so verdicts poll at a sub-second cadence and
 /// an eviction repairs the ensemble immediately.
 ///
-/// Without `fleet`, the tick runs only epoch GC, and no eviction watch
-/// starts. A bucket node installs no registration, so it has no ensemble
+/// Epoch GC has a loop of its own. Without `fleet` it is the only one. A bucket node installs no registration, so it has no ensemble
 /// to recruit or repair, no bundles to collect, and no posture to watch.
 /// Its acks wait for per-cell uploads, so its restore chain base already
 /// holds every acknowledged row when epoch GC deletes below it. A fleet
@@ -7495,8 +7590,26 @@ fn spawn_maintenance(
     let maintenance_manager = Arc::downgrade(&manager);
     let watcher = Arc::downgrade(&manager);
     let asker = Arc::downgrade(&manager);
+    let collector = Arc::downgrade(&manager);
     let maintenance_stop = stop.clone();
+    let collector_stop = stop.clone();
     let asker_stop = stop.clone();
+    roots.spawn_owned("epoch_gc", async move {
+        loop {
+            crate::asyncrt::select_biased! {
+                "a stop signal that ties the pause prevents another epoch-GC pass";
+                _ = collector_stop.stopped() => break,
+                _ = crate::asyncrt::sleep(EPOCH_GC_PAUSE) => {},
+            }
+            let Some(manager) = collector.upgrade() else {
+                break;
+            };
+            run_phase("epoch GC", manager.gc_superseded_epochs().boxed()).await;
+        }
+    });
+    if !fleet {
+        return;
+    }
     roots.spawn_owned("node_log_maintenance", async move {
         let mut tick =
             crate::asyncrt::interval(std::time::Duration::from_millis(LOG_MAINTENANCE_TICK_MS));
@@ -7510,50 +7623,11 @@ fn spawn_maintenance(
             let Some(manager) = maintenance_manager.upgrade() else {
                 break;
             };
-            // The watchdog for #490: on the 2026-08-28 fleet this loop's
-            // heartbeat stopped mid-pass and never returned — no error, no
-            // panic, no recovery line — and the silence cost the diagnosis.
-            // Every phase must end; a phase that outlives the warning
-            // budget names itself while it is still stuck, so the next
-            // occurrence is a one-line diagnosis plus a stack, not an
-            // archaeology session. The pass still runs to completion —
-            // this observes, it does not cancel: an aborted maintenance
-            // phase could orphan a half-installed ensemble.
-            let mut phases = Vec::with_capacity(4);
-            if fleet {
-                phases.push(("maintain", manager.maintain().boxed()));
-                phases.push(("dead-leader sweep", manager.sweep_dead_leaders().boxed()));
-                phases.push(("bundle GC", manager.gc_bundles().boxed()));
-            }
-            phases.push(("epoch GC", manager.gc_superseded_epochs().boxed()));
-            for (phase, work) in phases {
-                let started = mono_ms();
-                let mut work = work;
-                loop {
-                    match crate::asyncrt::timeout(std::time::Duration::from_secs(60), &mut work)
-                        .await
-                    {
-                        Ok(Ok(())) => break,
-                        Ok(Err(error)) => {
-                            warn!(%error, phase, "log maintenance phase failed");
-                            break;
-                        }
-                        Err(_) => {
-                            warn!(
-                                phase,
-                                stuck_ms = mono_ms().saturating_sub(started),
-                                "log maintenance phase has not returned; \
-                                 the ticker is blocked behind it (#490)"
-                            );
-                        }
-                    }
-                }
-            }
+            run_phase("maintain", manager.maintain().boxed()).await;
+            run_phase("dead-leader sweep", manager.sweep_dead_leaders().boxed()).await;
+            run_phase("bundle GC", manager.gc_bundles().boxed()).await;
         }
     });
-    if !fleet {
-        return;
-    }
     roots.spawn_owned("node_log_follower_asks", async move {
         loop {
             crate::asyncrt::select_biased! {

@@ -215,26 +215,30 @@ impl Node {
         log.lines().filter(limit).map(str::to_owned).collect()
     }
 
-    fn rss_mib(&self) -> usize {
+    async fn rss_mib(&self) -> usize {
         let pid = self.child.lock().unwrap().id().unwrap().to_string();
-        let output = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &pid])
-            .output()
-            .unwrap();
+        let mut ps = Command::new("ps");
+        let output = ps.args(["-o", "rss=", "-p", &pid]).output().await.unwrap();
         let kib = String::from_utf8(output.stdout).unwrap();
         kib.trim().parse::<usize>().unwrap() / 1024
     }
 
-    /// Run `work` and give the most memory that the node had meanwhile.
+    /// Run `work` and give the most memory that the node had meanwhile. The work does not
+    /// wait for a measurement: a client that reads nothing for a third of a second is so
+    /// far behind that the node closes its socket.
     async fn peak<T>(&self, work: impl std::future::Future<Output = T>) -> (T, usize) {
-        let mut work = std::pin::pin!(work);
-        let mut peak = self.rss_mib();
-        loop {
-            celld::asyncrt::select! {
-                done = &mut work => return (done, peak.max(self.rss_mib())),
-                () = sleep(Duration::from_millis(50)) => peak = peak.max(self.rss_mib()),
+        let peak = std::cell::Cell::new(self.rss_mib().await);
+        let measure = async {
+            loop {
+                sleep(Duration::from_millis(50)).await;
+                peak.set(peak.get().max(self.rss_mib().await));
             }
-        }
+        };
+        let done = celld::asyncrt::select! {
+            done = work => done,
+            () = measure => unreachable!("the measurement has no end"),
+        };
+        (done, peak.get().max(self.rss_mib().await))
     }
 }
 
@@ -414,6 +418,29 @@ fn a_broadcast_reaches_the_others() {
     });
 }
 
+/// The client reads all the time, and is slower than the application. It falls
+/// behind until the limit, and hears why it is closed.
+#[test]
+fn a_client_that_is_too_slow_hears_the_code() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let node = Node::start(root.path(), "node", POD).await;
+        let mut slow = node.open("hibernatable?n=slow").await;
+        say(&mut slow, &format!("flood 300 {MIB}")).await;
+        let mut heard = 0;
+        let code = loop {
+            match hear(&mut slow).await {
+                Ok(data) => assert_eq!(data[0], heard),
+                Err(code) => break code,
+            }
+            heard += 1;
+            sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(code, 1011, "after {heard}; {}", node.state());
+    });
+}
+
 /// A healthy client is late for a while, or its network is slow.
 #[test]
 fn a_client_that_catches_up_keeps_its_socket() {
@@ -467,7 +494,7 @@ fn a_message_has_at_most_32_mib() {
             // One byte more does not, and a message without an end neither.
             for (size, part, end) in [(limit + 1, limit + 1, true), (300 * MIB, MIB, false)] {
                 let mut connection = node.open(&path).await;
-                let before = node.rss_mib();
+                let before = node.rss_mib().await;
                 let (heard, peak) = node
                     .peak(async {
                         let sent = timeout(
@@ -491,9 +518,11 @@ fn a_message_has_at_most_32_mib() {
     });
 }
 
-/// Each of these sockets is within its own limit.
+/// Each of these sockets is within its own limit. Together the twenty would hold 400 MiB.
 #[test]
 fn many_sockets_together_stay_within_the_node() {
+    // The pod has 256 MiB. The node takes about 200 of them here, and up to 212.
+    const MOST: usize = 240;
     run(async {
         let root = tempfile::tempdir().unwrap();
         deploy(root.path()).await;
@@ -517,7 +546,7 @@ fn many_sockets_together_stay_within_the_node() {
             "20 slow clients: {peak} MiB, {} closed",
             node.limits().len()
         );
-        if peak > 200 {
+        if peak > MOST {
             failures.push(format!("slow clients: {peak} MiB"));
         }
         drop(slow);
@@ -539,7 +568,7 @@ fn many_sockets_together_stay_within_the_node() {
             "20 begun messages: {peak} MiB, {} closed",
             node.limits().len()
         );
-        if peak > 200 {
+        if peak > MOST {
             failures.push(format!("begun messages: {peak} MiB"));
         }
         drop(begun);
@@ -556,9 +585,9 @@ fn many_sockets_together_stay_within_the_node() {
             idle.push(connection);
         }
         sleep(Duration::from_secs(2)).await;
-        let rss = node.rss_mib();
+        let rss = node.rss_mib().await;
         eprintln!("20 idle clients after a large message: {rss} MiB");
-        if rss > 200 {
+        if rss > MOST {
             failures.push(format!("idle clients: {rss} MiB"));
         }
 

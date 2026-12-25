@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use celld::deploy;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -409,6 +409,15 @@ async fn stop_inside(
         ("CELLD_WAKER_TICK_MS", "1000"),
         ("CELLD_SHUTDOWN_TOTAL_MS", total_ms),
     ];
+    if matches!(work, Work::Cron) {
+        // The cron rings with the minute. If it rang while the second node starts, the
+        // stop would come late in the handler, or after it.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let second = now.as_secs() % 60;
+        if second > 25 {
+            tokio::time::sleep(Duration::from_secs(60 - second)).await;
+        }
+    }
     let first = Node::start(root.path(), "first", &env).await;
     let second = match work {
         // The first node to arm the schedule keeps it.

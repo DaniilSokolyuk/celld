@@ -504,9 +504,15 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::RequestLostInEviction => &["evicted-while-waiting", "request-lost"],
         Mutation::KeepWakeEntries => &["wake-loop"],
         Mutation::SleepingAlarmLost => &["alarm-late"],
+        Mutation::EntryUnconfirmed => &["alarm-without-entry"],
         Mutation::IdleClockAhead => &["slept-early"],
         Mutation::SleepClosesSockets => &["socket-forgotten"],
         Mutation::DrainWindowOver => &["cut-in-window"],
+        Mutation::BackgroundUnreported => &["work-cut-by-sleep"],
+        Mutation::DeadCodeCalls | Mutation::DeadCallWithoutEpoch => &["dead-call"],
+        Mutation::MailboxLost => &["request-lost"],
+        Mutation::StopGivesUp => &["request-lost"],
+        Mutation::StopWaitsForTurn => &["evictions-held-by-a-turn"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -743,19 +749,54 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::RequestLostInEviction
         | Mutation::KeepWakeEntries
         | Mutation::SleepClosesSockets => sleeping(),
-        // Only work that lasts is still there when the handoff begins.
+        // Only a handler that lasts is still there when the handoff begins.
         Mutation::DrainWindowOver => SimConfig {
-            long_tasks: 0.5,
-            max_task_ms: 10_000,
+            long_handlers: 0.5,
+            max_handler_ms: 10_000,
             operator: Operator {
                 drains: 4.0,
                 ..Operator::default()
             },
             ..sleeping()
         },
+        // Only a swap starts a cell again at the same epoch.
+        Mutation::DeadCodeCalls => SimConfig {
+            long_tasks: 0.3,
+            max_task_ms: 15_000,
+            operator: Operator {
+                deploys: 6.0,
+                ..Operator::default()
+            },
+            ..sleeping()
+        },
+        Mutation::BackgroundUnreported | Mutation::DeadCallWithoutEpoch => SimConfig {
+            long_tasks: 0.3,
+            max_task_ms: 15_000,
+            // Its instance ends before the work.
+            pending_hold_ms: match mutation {
+                Mutation::DeadCallWithoutEpoch => 2_000,
+                _ => 900_000,
+            },
+            ..sleeping()
+        },
+        Mutation::MailboxLost => SimConfig {
+            stalls: 20.0,
+            max_stall_ms: 2_000,
+            ..sleeping()
+        },
+        Mutation::StopWaitsForTurn => beside_a_long_turn(),
+        Mutation::StopGivesUp => SimConfig {
+            failing_stops: 0.8,
+            ..sleeping()
+        },
         // Without the known failure, which is about alarms.
         Mutation::IdleClockAhead => SimConfig {
             alarm_probability: 0.0,
+            ..sleeping()
+        },
+        // Its alarms ring after the wait for an entry has ended.
+        Mutation::EntryUnconfirmed => SimConfig {
+            alarm_ahead_ms: (60_000, 90_000),
             ..sleeping()
         },
         // The next request would bring the alarm back.
@@ -920,12 +961,14 @@ fn sleep_runs(
                 if let Err(new) = excused(&config, &outcome) {
                     all.0.push(format!("seed {seed}: {new}"));
                 }
-                // An object that never sleeps costs memory, and loses nothing.
-                let awake = (outcome.watched.iter()).find(|hit| hit.kind == "idle-not-evicted");
-                all.0
-                    .extend(awake.map(|hit| format!("seed {seed}: {}", hit.detail)));
                 all.1.sleep.add(&outcome.stats.sleep);
                 all.1.long_tasks += outcome.stats.long_tasks;
+                all.1.dead_calls += outcome.stats.dead_calls;
+                all.1.long_turns += outcome.stats.long_turns;
+                all.1.stops_behind_a_turn += outcome.stats.stops_behind_a_turn;
+                all.1.mailbox_waits += outcome.stats.mailbox_waits;
+                let pause = &mut all.1.longest_stop_pause_ms;
+                *pause = (*pause).max(outcome.stats.longest_stop_pause_ms);
                 all.1.alarms_fired += outcome.stats.alarms_fired;
                 all.1.answered += outcome.stats.answered;
             });
@@ -954,6 +997,19 @@ fn objects_that_sleep_after_seconds_lose_nothing() {
     assert!(back.deaths > 50, "{sleep:?}");
     assert!(stats.long_tasks > 3_000, "{}", stats.long_tasks);
     assert!(stats.alarms_fired > 2_000, "{}", stats.alarms_fired);
+    assert!(stats.dead_calls > 300, "{}", stats.dead_calls);
+    assert!(stats.long_turns > 300, "{}", stats.long_turns);
+    assert!(
+        stats.stops_behind_a_turn > 30,
+        "{}",
+        stats.stops_behind_a_turn
+    );
+    assert!(stats.mailbox_waits > 5_000, "{}", stats.mailbox_waits);
+    let pause = stats.longest_stop_pause_ms;
+    assert!(
+        pause >= 5_000,
+        "the pause of a stop grew to {pause} ms only"
+    );
 }
 
 /// Ten seconds and every other setting as it is by default, with an alarm that keeps
@@ -984,25 +1040,76 @@ fn objects_that_sleep_after_ten_seconds_lose_nothing() {
     }
 }
 
-/// The known defect of a cell that sleeps right after its alarm ends no run and hides
-/// no other failure of it.
+/// Objects that are asked once in a while and have an alarm far ahead, so that no request
+/// and no alarm soon repairs what the core believes. Deployments and requests start them
+/// in place, and for a time the bucket fails.
 #[test]
-fn a_known_early_sleep_hides_no_other_failure() {
-    let config = SimConfig {
-        mutation: Some(Mutation::RequestLostInEviction),
+fn an_alarm_far_ahead_keeps_no_object() {
+    let (new, stats) = sleep_runs(0..60, |seed| SimConfig {
+        duration_ms: 240_000,
+        chaos_ms: 90_000,
+        cells: 12,
+        alarm_probability: 0.6,
+        alarm_ahead_ms: (300_000, 600_000),
+        request_gap_ms: (2, 10_000),
+        operator: Operator {
+            deploys: 2.0,
+            ..Operator::default()
+        },
+        faults: Faults {
+            store_definite: if seed % 2 == 0 { 0.2 } else { 0.0 },
+            ..Faults::default()
+        },
         ..sleeping()
-    };
-    let both = (0..40).find(|&seed| {
-        let outcome = run(seed, &config);
-        let known = (outcome.watched.iter()).find(|hit| hit.kind == "slept-after-alarm");
-        let planted = outcome.violations.first();
-        known.zip(planted).is_some_and(|(known, planted)| {
-            assert!(excused(&config, &outcome).is_err(), "seed {seed}");
-            known.at_ms < planted.at_ms
-        })
     });
-    assert!(
-        both.is_some(),
-        "no run met the planted bug after the known one"
-    );
+    assert!(new.is_empty(), "{new:#?}");
+    assert!(stats.sleep.idle_sleeps > 500, "{:?}", stats.sleep);
+}
+
+/// Isolates of four objects, one of which can run a turn of many seconds.
+fn beside_a_long_turn() -> SimConfig {
+    SimConfig {
+        cells: 10,
+        cells_per_heap: 4,
+        long_turns: 0.05,
+        max_turn_ms: 20_000,
+        // Either can keep an idle cell in memory.
+        alarm_probability: 0.0,
+        websocket_probability: 0.0,
+        ..sleeping()
+    }
+}
+
+/// A stop does not keep its place for evictions while it waits for a long turn of its
+/// isolate, so the idle cells of the others leave memory.
+#[test]
+fn stops_behind_a_long_turn_give_their_places_up() {
+    let config = beside_a_long_turn();
+    let mut refused = 0;
+    for seed in 0..40 {
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+        refused += outcome.stats.stops_refused;
+    }
+    assert!(refused > 30, "only {refused} stops met a long turn");
+}
+
+/// A busy actor reads that a socket has opened when it has reset the cell already. Few
+/// seeds come to that: in these three the core held the socket, until it refused it.
+/// `crates/logic/tests/late_socket.rs` shows the same in one step.
+#[test]
+fn a_socket_that_opens_beside_a_reset_is_refused() {
+    std::thread::scope(|scope| {
+        for (stalls, seed) in [(30.0, 50), (60.0, 55), (60.0, 58)] {
+            scope.spawn(move || {
+                let config = SimConfig {
+                    stalls,
+                    websocket_probability: 0.5,
+                    ..SimConfig::short_sleep(736)
+                };
+                let outcome = run(seed, &config);
+                assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+            });
+        }
+    });
 }

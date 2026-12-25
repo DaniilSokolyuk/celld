@@ -32,6 +32,8 @@ pub struct FacetFile {
     /// The VFS that every connection to it must use: see
     /// `LtxRepl::activation_vfs`.
     pub vfs: Option<String>,
+    /// Where its connection tells the replicator of commits.
+    pub(crate) commits: Option<std::sync::Arc<crate::commit_signal::CommitSignal>>,
 }
 
 /// A resident root object's facets.
@@ -82,6 +84,7 @@ impl FacetStreams {
     ) -> anyhow::Result<FacetFile> {
         let facet = crate::engine_api::facet_cell(root, names);
         let path = db_path(&facet, epoch);
+        let commits = || replication?.ltx().commit_signal(&facet, epoch);
         let opened = || {
             let vfs = match replication {
                 Some(replication) => replication.ltx().activation_vfs(&facet, epoch)?,
@@ -91,6 +94,7 @@ impl FacetStreams {
                 path: path.clone(),
                 restored: false,
                 vfs,
+                commits: commits(),
             })
         };
         let resident = |roots: &HashMap<String, FacetRoot>| {
@@ -167,6 +171,7 @@ impl FacetStreams {
             }
         }
         Ok(FacetFile {
+            commits: commits(),
             path,
             restored,
             vfs,
@@ -209,6 +214,10 @@ impl FacetStreams {
                 for stream in &doomed {
                     replication.ltx().delete_local(stream, epoch);
                 }
+                // Also of those that are not open in this epoch, and before the
+                // first request: a facet that gets the name again must not begin
+                // with the old rows.
+                replication.ltx().forget_copies(&facet, None);
                 replication.ltx().delete_streams(&facet).await
             }
             None => {

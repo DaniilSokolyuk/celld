@@ -693,7 +693,15 @@ pub(crate) const WAL_INDEX_REGION: usize = 32 * 1024;
 const INDEX_HEADER: usize = 48;
 
 impl WalIndex {
-    /// Read the index at `region`. `None` when its two headers differ, or it is empty.
+    /// Read the index at `region`. `None` when it is empty.
+    ///
+    /// SQLite writes the second header, takes a mutex that all databases of the process
+    /// share, and writes the first one. The mutex is there for the barrier, but another
+    /// thread can hold it to open or close the files of its database, which took 0.4 s
+    /// on a busy disk. The two differ for that long. So a difference is no reason to
+    /// wait: at every moment one of them is whole, and its checksum tells which. The
+    /// first one is what other readers go by. The second one has a commit whose writer
+    /// has not returned yet, and that no longer fails.
     ///
     /// # Safety
     /// `region` is the first region of a wal-index, mapped for the whole call.
@@ -705,14 +713,25 @@ impl WalIndex {
             unsafe { std::sync::atomic::AtomicU32::from_ptr(word.cast_mut().cast()) }
                 .load(std::sync::atomic::Ordering::SeqCst)
         };
-        // SQLite writes the second copy first, and reads the first one first.
-        let first: [u32; INDEX_HEADER / 4] = std::array::from_fn(|index| word(0, index));
-        let same = (0..first.len()).all(|index| word(1, index) == first[index]);
-        let initialized = first[3].to_ne_bytes()[0] != 0;
+        // A commit can come between the two reads, and the next one can write what is
+        // read second. Another round then finds one of them whole.
+        (0..100).find_map(|_| {
+            (0..2).find_map(|copy| Self::parse(std::array::from_fn(|index| word(copy, index))))
+        })
+    }
+
+    /// A header, if it is whole (`walIndexTryHdr`, `walChecksumBytes`).
+    fn parse(words: [u32; INDEX_HEADER / 4]) -> Option<Self> {
+        let (fields, checksum) = words.split_at(words.len() - 2);
+        let sums = fields.chunks_exact(2).fold((0_u32, 0_u32), |(a, b), pair| {
+            let a = a.wrapping_add(pair[0]).wrapping_add(b);
+            (a, b.wrapping_add(pair[1]).wrapping_add(a))
+        });
+        let initialized = words[3].to_ne_bytes()[0] != 0;
         // The salts have the bytes of the WAL header, and the rest those of the machine.
-        (same && initialized).then(|| Self {
-            frames: first[4],
-            salts: (u32::from_be(first[8]), u32::from_be(first[9])),
+        (initialized && [sums.0, sums.1] == checksum).then(|| Self {
+            frames: words[4],
+            salts: (u32::from_be(words[8]), u32::from_be(words[9])),
         })
     }
 }

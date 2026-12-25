@@ -184,11 +184,16 @@ impl World {
                 cause,
                 bounded,
             } => {
-                self.alarm_gates_closed(node, &cell, epoch);
                 let evict = matches!(cause, StopCause::Evict { .. });
                 if evict {
-                    self.judge_eviction(node, &cell);
+                    self.judge_eviction(node, &cell, epoch);
                 }
+                if evict && bounded && self.refuse_stop(node, op, &cell, epoch) {
+                    return;
+                }
+                self.alarm_gates_closed(node, &cell, epoch);
+                let behind_turn = self.turn_wait(node, &cell) > 0;
+                let wait = self.stop_wait(node, &cell, evict);
                 // Production drops the runtime from its registry in the
                 // same step. The planted bug leaves an evicted one there.
                 if !(evict && self.config.mutation == Some(Mutation::StaleRegistry)) {
@@ -212,11 +217,15 @@ impl World {
                     }));
                 }
                 if cause != StopCause::Swap {
-                    self.end_tasks(node, &cell);
+                    self.end_bodies(node, &cell);
                 }
+                self.orphan_tasks(node, &cell);
                 // The realm leaves its heap as the runtime closes.
                 self.machines[node].proc_mut().isolates.unplace(&cell);
-                self.stop_runtime(node, op, cell, epoch, cause, bounded);
+                self.stop_runtime(node, op, cell.clone(), epoch, cause, bounded, wait);
+                if behind_turn {
+                    self.stop_is_behind_a_turn(node, &cell, epoch);
+                }
             }
             Effect::StartRuntime { op, cell, epoch } => {
                 let (name, who) = (self.machines[node].name.clone(), self.who(node));
@@ -252,7 +261,7 @@ impl World {
                     delay += self.chances.slow_start.rng.range(1, max);
                     self.disturbed_until(self.t + delay);
                 }
-                delay += self.slow_wake_ms().unwrap_or(0);
+                delay += self.slow_wake_ms().unwrap_or(0) + self.turn_wait(node, &cell);
                 // The registry reports the alarm of each runtime that it takes, also
                 // that there is none (`alarm_observer` in `start_cell`): the core
                 // retires what is left of an alarm that is gone.
@@ -306,8 +315,17 @@ impl World {
                 self.await_durable(node, op, &cell, epoch, position)
             }
             Effect::EnsureDurable {
-                op, cell, epoch, ..
-            } => self.ensure_durable(node, op, &cell, epoch),
+                op,
+                cell,
+                epoch,
+                revocable,
+            } => match revocable && self.in_long_turn(node, &cell) {
+                true => {
+                    self.stats.stops_refused += 1;
+                    immediate.push_back(Event::IsolateBusy { op });
+                }
+                false => self.ensure_durable(node, op, &cell, epoch),
+            },
             Effect::AbandonEvictionStop { op, .. } => self.abandon_stop(node, op),
             Effect::ReleaseOwner { op, cell, epoch } => {
                 self.judge_release(node, &cell);
@@ -520,6 +538,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::RuntimeStopped { .. }
         | Event::RuntimeStopFailed { .. }
         | Event::RuntimeStopCancelled { .. }
+        | Event::IsolateBusy { .. }
         | Event::Evict { .. }
         | Event::InvalidateRemote { .. }
         | Event::NodeFenced

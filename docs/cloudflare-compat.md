@@ -92,6 +92,10 @@ An unsupported feature that does not cause an error is a defect.
   value is `worker` when the application failed, and `stopped` when the stop of a node
   cut the request. A proxy can send a request that only reads again after `stopped`.
   celld removes this header from an answer of the application.
+- A Worker can answer without reading the body of its request. celld then reads on
+  for a second (`CELLD_UPLOAD_GRACE_MS`) before it closes the connection, so that
+  the client gets the answer. workerd has the same time, and stops at 64 KiB as
+  well. celld has no such limit, because a larger upload would lose its answer.
 
 ### [Bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/)
 
@@ -136,13 +140,28 @@ The `tail` and `email` handlers are unavailable.
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
 
+### [Lifecycle of a Durable Object](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)
+
+- An idle object leaves memory only with `CELLD_IDLE_EVICT_S`, under memory pressure, or
+  at the residency cap. A request, an alarm, and the close of an ordinary WebSocket
+  begin the idle time again.
+- An alarm within the next hour keeps the object in memory, because its next start costs
+  requests to the bucket. `CELLD_ALARM_RESIDENT_MS=0` lets it sleep, as on Cloudflare.
+
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
 - An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the
   object in memory without a limit, because its end would close the socket. Cloudflare
   evicts the object after 70 to 140 idle seconds, and after 15 minutes.
 - An outbound Worker socket closes when its event and `waitUntil` work end. A
-  socket returned in the response stays open.
+  socket returned in the response stays open, and until it closes the other
+  sockets of its event stay open too, as in workerd.
+- A Worker or a Durable Object can return the response of a `fetch()` upgrade,
+  and the client then talks to that server. celld carries the frames through the
+  isolate, so the limits of `send()` below hold for them, and an object that
+  does so stays in memory while the socket is open. An end without a code
+  reaches the other side as 1000, and a lost connection as 1011; workerd passes
+  on 1005 and 1006.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A
   message larger than 1 MiB uses the complete budget.
 - If the isolate stops polling, celld discards unread frames during cleanup. A
@@ -165,6 +184,10 @@ The `tail` and `email` handlers are unavailable.
   Beyond it celld closes the socket that waits for its peer for ten seconds, or
   else the one that holds the most, with 1013. A larger single message than this
   does not pass either.
+- After one of these limits the peer has five seconds to take the frame on its way
+  and the close, if that frame has at most 1 MiB. The frame counts for the node
+  meanwhile. If the sockets need its room, it goes first, and the peer sees the
+  connection end without a close.
 - The object or the Worker gets these codes in an unclean close. The log has one
   line, `closed a WebSocket at a memory limit`, with the code and the cell.
 - `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,

@@ -803,7 +803,12 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_DEPLOY_MAX_AGE_S` | Seconds before celld forces a resident Durable Object onto a new deployment (default: 60; 0 forces at once) |
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for an operation other than a restore or a running alarm (default: 15000) |
 | `CELLD_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
+| `CELLD_MAX_REQUESTS` | The events (fetch, RPC calls and Queue batches) that one Worker script may have in progress on the node outside Durable Objects (default: no limit). An event counts until its `waitUntil()` work ends too. The next one waits for `CELLD_ADMISSION_WAIT_MS` and is then refused, a public request with `503`. For a Durable Object see `CELLD_MAX_CELL_REQUESTS` |
+| `CELLD_ADMISSION_WAIT_MS` | How long an event for a Worker outside a Durable Object waits for a place when its script has `CELLD_MAX_REQUESTS` of them in progress on the node, in milliseconds (default: 1000; 0 refuses at once). Without a place in that time a public request gets `503`, and a Queue batch comes again without a spent attempt. A node that sheds load refuses at once. The setting does nothing without `CELLD_MAX_REQUESTS`, which has no default |
+| `CELLD_MAX_STATELESS_ISOLATES` | The isolates that one Worker script may have for its events outside Durable Objects (default: the CPU count). The node starts with one and adds more under load. At the limit the events share the isolates; none is refused for it. Each isolate has its own heap of up to `CELLD_V8_HEAP_LIMIT_MB`, so a smaller value saves memory and a larger one lets more events run JavaScript at once. Durable Objects have their own isolates, which this does not limit |
+| `CELLD_MAX_OUTBOUND_WEBSOCKETS` | Open outbound WebSockets for one Durable Object, with those of its facets (default: 32). celld refuses the next one. Each such socket keeps its object in memory, so with `CELLD_MAX_RESIDENT_CELLS` the objects that have one can also be at most half of that number; this setting does not change the share. The sockets of a Worker outside a Durable Object are not counted |
 | `CELLD_REQUEST_BODY_BUDGET_MB` | What the bodies of public requests may hold together while they go through the node (default: about 1/64 of its memory, 4 MB in a container of 256 MiB; 0 for no limit). Each body is copied several times until its write is safe. A request without room waits its turn before its body is read; it is not refused. One without a body, or with one of at most 4 KiB, never waits. A request gives its room back with its answer, and after 5 seconds at the latest. A node that stops still serves the requests that wait; those without a turn when the time for its handlers ends get a 503. A body that is read as a stream, from 1 MiB on or without a length, counts 64 KiB, so a Worker that collects such bodies whole can still use more |
+| `CELLD_UPLOAD_GRACE_MS` | How long the node goes on reading, and throws away, what a client still sends after the last answer on its connection (default: 1000, as workerd; 0 closes at once). A client whose upload nobody reads gets its answer that way, and not a connection reset |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
@@ -819,6 +824,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_LOG_HEDGE_MS` | The wait before a second copy of a slow log append. The default is adaptive: 4 times the slowest recent append, at least 250 ms. `0` disables the copy |
 | `CELLD_LTX_TRUNCATE_PAGES` | The WAL size, in pages, at which celld copies the WAL into the database and starts it over (default: 128, 512 KiB). While a long read prevents that, the WAL grows; once it is larger than 4 MiB and than the database, celld truncates it, which uploads an image of the whole database. `0` uses 1000 pages and never truncates |
 | `CELLD_LTX_RETENTION_SECS` | Unset or `0` (default): celld deletes no epoch prefix. A positive value enables [epoch GC](guarantees.md#epoch-gc): the owner deletes the prefixes below the restore base, but keeps its own epoch, the one before it, and each epoch that was written or superseded within this many seconds. A pass runs at most every 5 minutes. With `CELLD_LTX_HYDRATE_MBPS=0`, a paged cell never qualifies. Epoch GC skips facet streams and needs [list-after-write consistency](guarantees.md#what-the-bucket-must-provide) |
+| `CELLD_LTX_BACKGROUND_SYNC_MS` | How long a write that no answer waits for, for example from `waitUntil()` or a timer, may be on the disk of its node alone (default: 1000). It then goes to the other nodes or to the bucket by itself, together with all that the object wrote meanwhile. An object without other nodes that writes all the time costs one upload for each such time |
 | `CELLD_LTX_COMPACTION` | `1` (default) creates additive L1 objects, so a takeover reads tens of objects instead of thousands. Set `0` on every node of a mixed fleet until all nodes read v0.5.2 block objects |
 | `CELLD_LTX_COMPACTION_MIN_TXIDS` | The TXID distance that queues an L1 compaction (default: 256) |
 | `CELLD_LTX_COMPACTION_MIN_MB` | The L0 MiB that queue an L1 compaction (default: 32, at most 64) |
@@ -838,7 +844,7 @@ A larger source object spills to temporary files in the cell's local LTX
 directory, so the node needs free disk for the source and the output.
 
 These settings are removed. Remove them from the environment, including an
-empty value or the former default:
+empty value or the former default, unless the table says otherwise:
 
 | removed setting | current behavior |
 | --- | --- |
@@ -856,3 +862,5 @@ empty value or the former default:
 | `CELLD_QUEUE_PRODUCER_GROUP_MS` | A Queue owner groups producer calls with a 4 ms timer |
 | `CELLD_LOG_GROUP_COMMIT_MS` | A node waits 1 ms before a fleet log capture when Queue writes are pending |
 | `CELLD_PACED_HANDOFF` | A node always attempts the handoff within `CELLD_SHUTDOWN_TOTAL_MS` |
+| `CELLD_WORKER_LOADER` | Declare [`worker_loaders`](services/dynamic-workers.md) in the Wrangler configuration. An empty value is permitted |
+| `CELLD_VARS_FILE`, `CELLD_VAR_<NAME>` | Set `vars` in the Wrangler configuration, or use `.dev.vars` for `celld dev` |

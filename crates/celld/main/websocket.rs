@@ -67,6 +67,10 @@ async fn dispatch_ws_message(
     data: celld::js::WsIn,
 ) -> anyhow::Result<()> {
     let scope = socket.scope();
+    anyhow::ensure!(
+        celld::js::ws_is_registered(ws_id),
+        "the instance that had the WebSocket has ended"
+    );
     // The auto-response short circuit: a matched text frame is answered here
     // in the shell and never becomes a `webSocketMessage`. No routing, no
     // activity, no wake — a hibernated cell stays hibernated, which is the
@@ -194,6 +198,10 @@ async fn dispatch_ws_closed(
     reason: String,
     was_clean: bool,
 ) -> anyhow::Result<()> {
+    // The next instance has never heard of a socket that ended with the one before it.
+    if !celld::js::ws_is_registered(ws_id) {
+        return Ok(());
+    }
     let scope = socket.scope();
     let Routed { request, route } = app
         .websocket_request(socket.cell().to_string(), ws_id)
@@ -468,7 +476,7 @@ impl OutboundWebSocketSink {
 /// The end of a socket pair that is not the caller's.
 enum FarEnd {
     Cell {
-        app: AppHandle,
+        app: Box<AppHandle>,
         route: SocketRoute,
         id: u64,
     },
@@ -554,7 +562,7 @@ async fn local_websocket_pipe(
     let far = match joined {
         Some(worker) => FarEnd::Worker(worker),
         None => FarEnd::Cell {
-            app,
+            app: Box::new(app),
             route: SocketRoute::of(&target),
             id: target.id,
         },
@@ -574,20 +582,25 @@ async fn local_websocket_pipe(
     celld::js::ws_register(far.id(), cell_tx);
     let _ = reply.send(Ok(celld::js::OutboundWsOpen {
         protocol: None,
+        headers: Vec::new(),
         declined: None,
     }));
     // Set only by a close the caller sent. A close from the cell needs no
     // entry here: the isolate that sent it has already told the cell's own
     // handler, and telling it again would be a second `webSocketClose`.
     let mut caller_close: Option<(u16, String)> = None;
+    let mut caller_gone = false;
     let mut far_close: Option<(u16, String)> = None;
     let carry = async {
         loop {
             celld::asyncrt::select! {
                 frame = from_caller.recv() => {
                     let data = match frame {
-                        // The caller's request retired and took its socket with it.
-                        None => break,
+                        // The instance of the caller ended and took its socket with it.
+                        None => {
+                            caller_gone = true;
+                            break;
+                        }
                         Some(celld::js::WsOut::Close(code, reason)) => {
                             caller_close = Some((code, reason));
                             break;
@@ -633,6 +646,8 @@ async fn local_websocket_pipe(
         // The caller hears its own close, as from a socket over the network.
         let _ = pull.send_close(code, reason.clone(), true);
         far.closed(code, reason, true).await;
+    } else if caller_gone {
+        far.closed(1006, String::new(), false).await;
     }
     // A pipe that ended without a close. The first close of a queue is the
     // only one, so this changes nothing after one.
@@ -684,6 +699,7 @@ async fn remote_websocket_pipe(
     celld::js::ws_register(id, outbound);
     let _ = reply.send(Ok(celld::js::OutboundWsOpen {
         protocol: None,
+        headers: Vec::new(),
         declined: None,
     }));
     let (close, _writer) = {
@@ -776,6 +792,7 @@ pub(crate) async fn outbound_websocket_task(
             };
             let _ = reply.send(Ok(celld::js::OutboundWsOpen {
                 protocol: None,
+                headers: Vec::new(),
                 declined: Some(declined),
             }));
             return Ok(());
@@ -808,6 +825,10 @@ pub(crate) async fn outbound_websocket_task(
         return Ok(());
     }
 
+    // The event that opened it has ended meanwhile, perhaps with its instance.
+    if reply.is_closed() {
+        return Ok(());
+    }
     let (outbound, mut outputs) = celld::js::ws_queue(id, sink.scope());
     sink.register(id);
     celld::js::ws_register(id, outbound);
@@ -822,6 +843,7 @@ pub(crate) async fn outbound_websocket_task(
     if reply
         .send(Ok(celld::js::OutboundWsOpen {
             protocol,
+            headers: super::header_pairs(&connection.headers).collect(),
             declined: None,
         }))
         .is_err()
@@ -1157,6 +1179,11 @@ pub(super) async fn websocket_task<S>(
     let route = SocketRoute::of(&target);
     let (outbound, mut outputs) = celld::js::ws_queue(target.id, &target.scope);
     celld::js::ws_register(target.id, outbound);
+    // Its instance ended while the 101 was on its way. What is left is a close, if it got
+    // one, and then the connection drops.
+    if !celld::js::ws_is_registered(target.id) {
+        celld::js::ws_unregister(target.id);
+    }
     // A close the cell sends does not become the close state here: the echo
     // below decides what the peer observes, so the pump must not claim the
     // close was clean.
@@ -1269,7 +1296,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     };
     let runtime = app.runtime.as_ref().expect("WebSocket runtime checked");
     let body_started = Instant::now();
-    let (url, method, body, headers) = match request_payload(
+    let (url, method, body, headers) = match ingress_payload(
         request,
         app.trust_forwarded_headers,
         app.max_request_body_bytes,
@@ -1282,7 +1309,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     let body_read_us = body_started.elapsed().as_micros() as u64;
     let worker_started = Instant::now();
     let mut worker_response = match runtime
-        .fetch_worker_pool(url, method, body.into(), headers, cancellation)
+        .fetch_worker_pool(url, method, body, headers, cancellation)
         .await
     {
         Ok(response) => response,

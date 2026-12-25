@@ -148,7 +148,7 @@ impl World {
     pub(super) fn alarm_of(&self, content: &[WriteId], epoch: Epoch) -> AlarmSnapshot {
         let writes: Vec<Option<i64>> = content
             .iter()
-            .filter_map(|w| self.alarm_writes.get(w).copied())
+            .filter_map(|w| self.alarm_writes.get(w))
             .collect();
         let source = AlarmSource {
             id: PublicationId {
@@ -269,7 +269,6 @@ impl World {
     /// An activity on the cell is over: report its alarm, then finish it.
     pub(super) fn activity_done(&mut self, node: usize, request: RequestId, cell: &str) {
         self.touch(node, cell);
-        self.used(node, cell, "a request");
         if let Some((alarm, covered)) = self.observation(node, cell) {
             self.drive(node, observed(cell, alarm, covered));
         }
@@ -341,7 +340,8 @@ impl World {
     /// The core hears of an entry that was not known before
     /// (`schedule_wake_maintenance`), or it would keep the cell in memory.
     pub(super) fn reconcile_wake(&mut self, node: usize, cell: &str, alarm: AlarmSnapshot) {
-        let report = alarm.at_ms().is_some() && !self.known_covered(node, cell, alarm);
+        let uncovered = self.machines[node].proc().state.uncovered_alarm(cell);
+        let report = alarm.at_ms().is_some() && uncovered.is_some();
         let req = StoreReq::Wake {
             cell: cell.to_string(),
             alarm,
@@ -390,14 +390,17 @@ impl World {
         alarm: AlarmSnapshot,
         report: bool,
     ) {
+        if self.config.mutation == Some(Mutation::EntryUnconfirmed) {
+            return;
+        }
         if let (Some(_), Some(source)) = (alarm.at_ms(), alarm.source()) {
             let p = self.machines[node].proc_mut();
             p.alarms.covered.insert((cell.clone(), source.id));
         }
+        // The entry counts also when the runtime that set the alarm is gone.
         if report {
-            if let Some((alarm, covered)) = self.observation(node, &cell) {
-                self.drive(node, observed(&cell, alarm, covered));
-            }
+            let covered = self.known_covered(node, &cell, alarm);
+            self.drive(node, observed(&cell, alarm, covered));
         }
     }
 
@@ -453,9 +456,17 @@ impl World {
     /// The alarm handler ran. If the alarm was due, it consumed it, or
     /// re-armed it, with one write.
     pub(super) fn alarm_run(&mut self, node: usize, op: OpId) {
+        // Its turn comes after a long one of a neighbour.
+        let cell = (self.machines[node].proc().alarms.firing.get(&op)).map(|(cell, _)| cell);
+        let wait = cell.map_or(0, |cell| self.turn_wait(node, cell));
+        if wait > 0 {
+            self.work(node, wait, Work::Alarm(AlarmWork::Run { op }));
+            return;
+        }
         let Some((cell, epoch)) = self.machines[node].proc_mut().alarms.firing.remove(&op) else {
             return;
         };
+        self.leave_task(node, &cell, epoch);
         self.touch(node, &cell);
         self.used(node, &cell, AN_ALARM);
         let now = self.wall(node) as i64;

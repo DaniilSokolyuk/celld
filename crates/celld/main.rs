@@ -1795,6 +1795,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     name.as_deref(),
                     &method,
                     &args,
+                    epoch == 0,
                 )
                 .await;
                 // Classify failures before response decoding. An explicit stale
@@ -1813,6 +1814,13 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     Ok(_) => None,
                 };
                 if let Some(attempt) = attempt {
+                    // As for a fetch: a node that only had room by the last sample
+                    // is no owner, and the core now leaves it out.
+                    if epoch == 0 && attempt == celld_logic::routing::Attempt::NotOwner {
+                        app.invalidate_remote(scope.clone(), node, epoch).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        continue;
+                    }
                     match dispatcher
                         .retry(&app, &scope, attempt, None, Some("rpc"))
                         .await
@@ -1874,24 +1882,6 @@ fn header_pairs(headers: &hyper::HeaderMap) -> impl Iterator<Item = (String, Str
         let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
         (name.to_string(), value)
     })
-}
-
-async fn request_payload(
-    request: Request<Incoming>,
-    trust_forwarded_headers: bool,
-    max_body_bytes: usize,
-) -> Result<(String, String, Vec<u8>, Vec<(String, String)>), Box<HttpReply>> {
-    let (parts, body) = request.into_parts();
-    let body = collect_limited_body(body, max_body_bytes)
-        .await
-        .map_err(|error| Box::new(body_read_error("request", error)))?;
-    let headers = header_pairs(&parts.headers).collect();
-    Ok((
-        request_url(&parts, trust_forwarded_headers),
-        parts.method.to_string(),
-        body.to_vec(),
-        headers,
-    ))
 }
 
 /// A body at or above this many bytes reaches the Worker as a stream.
@@ -2135,11 +2125,11 @@ fn ingress_payload_parts(
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    // A method that carries no body does not stream. There is nothing to
-    // pull, and a stream costs the handler one operation to learn this.
-    let bodyless =
-        matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD) || declared == Some(0);
-    if bodyless || declared.is_some_and(|length| length < INGRESS_STREAM_THRESHOLD) {
+    // A request without a body does not stream. There is nothing to
+    // pull, and a stream costs the handler one operation to learn this. The
+    // headers tell, and not the method: a GET can have a body (RFC 9112, 6.3),
+    // and workerd gives it to the Worker as well.
+    if body.is_end_stream() || declared.is_some_and(|length| length < INGRESS_STREAM_THRESHOLD) {
         return Ok((
             url,
             method,
@@ -2633,8 +2623,14 @@ pub(crate) async fn dispatch_forwarded_rpc(
     name: Option<String>,
     rpc_method: String,
     args: celld::js::RpcData,
+    capacity_handoff: bool,
 ) -> HttpReply {
-    let result = match app.request(scope.clone()).await {
+    let routed = if capacity_handoff {
+        app.capacity_request(scope.clone()).await
+    } else {
+        app.request(scope.clone()).await
+    };
+    let result = match routed {
         Ok(Routed {
             request,
             route: Route::Local,
@@ -2659,7 +2655,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
             route: Route::Remote { .. },
             ..
         })
-        | Err(RequestError::NoPeer) => {
+        | Err(RequestError::CapacityExhausted | RequestError::NoPeer) => {
             let mut stale = response(StatusCode::CONFLICT, "stale route");
             stale.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
@@ -2723,6 +2719,7 @@ async fn handle_ingress(
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> HttpReply {
+    let upgrade = fastwebsockets::upgrade::is_upgrade_request(&request);
     let bytes = match request.body().size_hint().exact() {
         Some(length) if length < INGRESS_STREAM_THRESHOLD => length,
         _ => celld::body_budget::STREAM_BYTES,
@@ -2731,7 +2728,13 @@ async fn handle_ingress(
     let Ok(room) = bodies.room(bytes).await else {
         return draining_response();
     };
-    let answer = answer_ingress(request, app, connection);
+    let answer = async {
+        if upgrade {
+            handle_websocket(request, app).await
+        } else {
+            answer_ingress(request, app, connection).await
+        }
+    };
     if room.is_none() {
         return answer.await;
     }
@@ -3343,7 +3346,7 @@ async fn answer_public(
         && app.runtime.is_some()
         && fastwebsockets::upgrade::is_upgrade_request(&request)
     {
-        return Ok(handle_websocket(request, app).await);
+        return Ok(handle_ingress(request, app, connection).await);
     }
     let mut result = match path.as_str() {
         "/.well-known/celld/health"
@@ -3617,7 +3620,9 @@ fn eviction_response(result: Result<EvictSuccess, EvictError>) -> HttpReply {
     };
     let status = match error {
         EvictError::Refused(EvictRefusal::NodeUnavailable | EvictRefusal::ConcurrencyLimit)
-        | EvictError::Failed(EvictFailure::ActorUnavailable) => StatusCode::SERVICE_UNAVAILABLE,
+        | EvictError::Failed(EvictFailure::ActorUnavailable | EvictFailure::IsolateBusy) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         EvictError::Refused(_) | EvictError::Cancelled(_) => StatusCode::CONFLICT,
         EvictError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -3830,6 +3835,99 @@ fn spawn_shutdown_acceptor(
     })
 }
 
+/// How long the node reads on after its last answer on a connection. The default is the
+/// one of workerd (`canceledUploadGracePeriod` of its HTTP server).
+static UPLOAD_GRACE: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+    let ms = celld::env_vars::optional::<u64>("CELLD_UPLOAD_GRACE_MS")
+        .expect("validated CELLD_UPLOAD_GRACE_MS");
+    std::time::Duration::from_millis(ms.unwrap_or(1000))
+});
+
+/// The connection of a client, which can still send a body that nobody reads.
+///
+/// A close with bytes that were not read is a reset in TCP, and it can take the answer
+/// from the client. So the node says that it is done, and then throws away what still
+/// comes until the client closes as well, for a bounded time.
+struct ClientStream {
+    stream: tokio::net::TcpStream,
+    /// Not for a node: it reads the answers of its calls, and a tunnel has less time in
+    /// a stop.
+    public: bool,
+    /// Set when the write side is closed.
+    grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl tokio::io::AsyncRead for ClientStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buffer)
+    }
+}
+
+impl tokio::io::AsyncWrite for ClientStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        parts: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, parts)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::{ready, Poll};
+        use tokio::io::AsyncRead;
+
+        let this = &mut *self;
+        if this.grace.is_none() {
+            ready!(std::pin::Pin::new(&mut this.stream).poll_shutdown(cx))?;
+        }
+        if !this.public {
+            return Poll::Ready(Ok(()));
+        }
+        let grace = this
+            .grace
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(*UPLOAD_GRACE)));
+        let mut unread = [std::mem::MaybeUninit::uninit(); 16 << 10];
+        loop {
+            // The time first: a fast client could keep this loop busy.
+            if grace.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            let mut buffer = tokio::io::ReadBuf::uninit(&mut unread);
+            let read = std::pin::Pin::new(&mut this.stream).poll_read(cx, &mut buffer);
+            if ready!(read).is_err() || buffer.filled().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+
 fn serve_http_connection(
     stream: tokio::net::TcpStream,
     surface: HttpSurface,
@@ -3876,7 +3974,13 @@ fn serve_http_connection(
                 }
             });
             let mut builder = http1::Builder::new();
-            if matches!(surface, HttpSurface::Public) {
+            let public = matches!(surface, HttpSurface::Public);
+            let stream = ClientStream {
+                stream,
+                public,
+                grace: None,
+            };
+            if public {
                 builder.max_buf_size(CLIENT_BUFFER_BYTES);
             }
             let connection = builder

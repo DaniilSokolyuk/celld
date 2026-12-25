@@ -250,6 +250,26 @@ impl Req {
 
 impl World {
     pub(super) fn client_work(&mut self, node: usize, work: ClientWork) {
+        // A handler gets no turn while a neighbour runs a long one.
+        if let ClientWork::Commit { request }
+        | ClientWork::Effect { request }
+        | ClientWork::End { request } = &work
+        {
+            let cell = self.machines[node]
+                .proc()
+                .client(*request)
+                .map(|req| &req.cell);
+            let wait = cell.map_or(0, |cell| self.turn_wait(node, cell));
+            // The commit of this handler may have waited longer than its end.
+            let client = self.machines[node].proc().client(*request);
+            let early = matches!(work, ClientWork::End { .. })
+                && client.is_some_and(|req| req.write && req.committed.is_none());
+            let wait = wait.max(u64::from(early));
+            if wait > 0 {
+                self.work(node, wait, Work::Client(work));
+                return;
+            }
+        }
         match work {
             ClientWork::Commit { request } => self.handler_commit(node, request),
             ClientWork::Effect { request } => self.handler_effect(node, request),
@@ -634,7 +654,7 @@ impl World {
     pub(super) fn abort_requests(&mut self, node: usize, requests: Vec<RequestId>) {
         for request in requests {
             let p = self.machines[node].proc_mut();
-            if let Some((cell, _)) = p.tasks.remove(&request) {
+            if let Some((cell, _)) = p.bodies.remove(&request) {
                 let delay = self.net_rng.range(0, 3);
                 self.work(node, delay, Work::ActivityDone { request, cell });
                 continue;
@@ -710,8 +730,16 @@ impl World {
         self.worked(node, &cell);
         let req = self.machines[node].proc_mut().client_mut(request).unwrap();
         (req.epoch, req.admitted) = (Some(epoch), t);
-        let commit = self.work_rng.range(0, 10);
-        let end = commit + self.work_rng.range(1, 30);
+        let mut commit = self.work_rng.range(0, 10);
+        let mut end = commit + self.work_rng.range(1, 30);
+        if self.turn_wait(node, &cell) == 0 {
+            let turn = self.long_turn(node, &cell).unwrap_or(0);
+            (commit, end) = (commit + turn, end + turn);
+        }
+        let long = self.config.long_handlers;
+        if self.t < self.config.duration_ms && self.turn_rng.chance(long) {
+            end += self.turn_rng.range(100, self.config.max_handler_ms);
+        }
         if write {
             // Liveness goals leave the alarm alone.
             if self.ops.get(&op).is_some_and(|o| o.goal.is_none()) {
@@ -786,7 +814,8 @@ impl World {
         };
         let cell = req.cell.clone();
         let wrote = req.committed.is_some();
-        let Some(egress) = self.egress(node, &cell, req.epoch.unwrap(), wrote) else {
+        let epoch = req.epoch.unwrap();
+        let Some(egress) = self.egress(node, &cell, epoch, wrote) else {
             return self.handler_failed(node, request);
         };
         let req = self.machines[node].proc_mut().client_mut(request).unwrap();
@@ -812,49 +841,42 @@ impl World {
                 now_mono_ms: 0,
             },
         );
-        self.leave_task(node, request, &cell);
+        self.answer_leaves(node, request, &cell, epoch);
     }
 
-    /// The answer is on its way. The activity ends with the handler, or with the work
-    /// that it left behind (`SimConfig::long_tasks`).
-    fn leave_task(&mut self, node: usize, request: RequestId, cell: &str) {
-        let chance = self.config.long_tasks;
-        // The answer can have ended the process.
-        let up = self.machines[node].up();
-        if !up || self.t >= self.config.duration_ms || !self.task_rng.chance(chance) {
-            return self.activity_done(node, request, cell);
-        }
-        self.stats.long_tasks += 1;
-        let run = self.task_rng.range(100, self.config.max_task_ms);
-        let p = self.machines[node].proc_mut();
-        let admitted = p.client(request).map_or(self.t, |req| req.admitted);
-        p.tasks.insert(request, (cell.to_string(), admitted));
-        self.work(node, run, Work::TaskDone { request });
-    }
-
-    /// The work that `request` left behind ends, with a last write if its database is
-    /// still open. A handoff can have ended it before.
-    pub(super) fn task_done(&mut self, node: usize, request: RequestId) {
-        let Some((cell, _)) = self.machines[node].proc_mut().tasks.remove(&request) else {
+    /// The answer is on its way. The activity ends with the handler, or with the body that
+    /// it streams.
+    fn answer_leaves(&mut self, node: usize, request: RequestId, cell: &str, epoch: Epoch) {
+        if !self.machines[node].up() {
             return;
-        };
-        if let Some(epoch) = self.machines[node].proc().published.get(&cell).copied() {
-            self.commit_write(node, &cell, epoch);
         }
-        self.activity_done(node, request, &cell);
-        self.used(node, &cell, "work after an answer");
+        // Before the end of the activity, which can end the runtime at once.
+        self.leave_task(node, cell, epoch);
+        let long = self.config.long_handlers;
+        if self.t < self.config.duration_ms && self.turn_rng.chance(long) {
+            let run = self.turn_rng.range(100, self.config.max_handler_ms);
+            let p = self.machines[node].proc_mut();
+            let admitted = p.client(request).map_or(self.t, |req| req.admitted);
+            p.bodies.insert(request, (cell.to_string(), admitted));
+            self.work(node, run, Work::BodyDone { request });
+        } else {
+            self.activity_done(node, request, cell);
+            if self.machines[node].up() {
+                self.used(node, cell, "a request");
+            }
+        }
     }
 
-    /// The runtime of `cell` ends, and with it the work that its requests left behind.
-    pub(super) fn end_tasks(&mut self, node: usize, cell: &str) {
-        let tasks = &mut self.machines[node].proc_mut().tasks;
-        let ended: Vec<RequestId> = (tasks.iter())
+    /// The runtime of `cell` ends, and with it the bodies that it streams.
+    pub(super) fn end_bodies(&mut self, node: usize, cell: &str) {
+        let bodies = &mut self.machines[node].proc_mut().bodies;
+        let ended: Vec<RequestId> = (bodies.iter())
             .filter(|(_, (of, _))| of == cell)
             .map(|(request, _)| *request)
             .collect();
         for request in ended {
             let p = self.machines[node].proc_mut();
-            let (cell, _) = p.tasks.remove(&request).expect("listed above");
+            let (cell, _) = p.bodies.remove(&request).expect("listed above");
             self.work(node, 1, Work::ActivityDone { request, cell });
         }
     }

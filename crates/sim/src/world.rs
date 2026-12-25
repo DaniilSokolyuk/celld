@@ -23,6 +23,8 @@
 //! - `handoff`: draining and rebalancing, which hand cells to peers.
 //! - `sleep`: cells that leave memory and come back, and their judges.
 //! - `sockets`: WebSockets the workload opens, and the messages on them.
+//! - `turns`: the mailbox of the actor, long turns of an isolate, and work that outlives
+//!   its event or its instance.
 //! - `workers`: top-level Worker requests, which can borrow a resident.
 //! - `alarms`: alarms in each database, their wake entries and the scan.
 //! - `node_log`: the fleet log: followers, fleet proofs and recovery.
@@ -56,6 +58,7 @@ mod shutdown;
 pub mod sleep;
 mod sockets;
 mod stop;
+mod turns;
 mod waker;
 mod workers;
 
@@ -136,6 +139,8 @@ enum Item {
     Gray,
     /// A process's memory surges.
     Surge,
+    /// The actor of a process is busy.
+    Stall,
     /// The next fault of this kind.
     Fault(Fault),
     /// The next act of this kind.
@@ -194,8 +199,14 @@ enum Work {
     },
     /// The work that a request left behind ends.
     TaskDone {
+        task: u64,
+    },
+    /// The streamed answer of a request ends.
+    BodyDone {
         request: RequestId,
     },
+    /// The actor is free again.
+    Mailbox,
     /// A slow step of an activation begins now (`Faults::slow_wakes`).
     SlowStep(Box<Effect>),
     /// A top-level Worker request reaches the node.
@@ -337,9 +348,9 @@ struct Process {
     waker: ProcWaker,
     /// The heaps its cells' realms live in.
     isolates: isolates::Pool,
-    /// Requests that were answered and whose work goes on: the cell of each, and when
-    /// the request was routed.
-    tasks: BTreeMap<RequestId, (String, Time)>,
+    /// Requests that stream their answer: the cell of each, and when it was routed.
+    bodies: BTreeMap<RequestId, (String, Time)>,
+    turns: turns::Turns,
     /// Where each cell is on its way into memory or out of it.
     sleep: BTreeMap<String, sleep::Spell>,
     /// What the judges remember of this process.
@@ -378,7 +389,8 @@ impl Process {
             alarms: ProcAlarms::default(),
             waker: ProcWaker::default(),
             isolates: isolates::Pool::default(),
-            tasks: BTreeMap::new(),
+            bodies: BTreeMap::new(),
+            turns: turns::Turns::default(),
             sleep: BTreeMap::new(),
             watch: Watch::default(),
             log: None,
@@ -479,6 +491,29 @@ impl Process {
     }
 }
 
+/// The alarm that each write set or cleared. Every look at an alarm goes through all
+/// writes of its cell, so this is a table by their ids, which are dense.
+#[derive(Default)]
+struct AlarmWrites(Vec<Option<Option<i64>>>);
+
+impl AlarmWrites {
+    fn insert(&mut self, write: WriteId, alarm: Option<i64>) {
+        let at = write as usize;
+        if self.0.len() <= at {
+            self.0.resize(at + 1, None);
+        }
+        self.0[at] = Some(alarm);
+    }
+
+    fn get(&self, write: &WriteId) -> Option<Option<i64>> {
+        self.0.get(*write as usize).copied().flatten()
+    }
+
+    fn contains_key(&self, write: &WriteId) -> bool {
+        self.get(write).is_some()
+    }
+}
+
 pub struct World {
     seed: u64,
     config: SimConfig,
@@ -497,7 +532,7 @@ pub struct World {
     next_socket: WebSocketId,
     /// What each alarm write did: when it makes the alarm due, or `None`
     /// when it clears it.
-    alarm_writes: BTreeMap<WriteId, Option<i64>>,
+    alarm_writes: AlarmWrites,
     net_rng: Rng,
     work_rng: Rng,
     fault_rng: Rng,
@@ -533,6 +568,9 @@ pub struct World {
     slow_rng: Rng,
     /// Which requests leave work behind, and how long it runs.
     task_rng: Rng,
+    next_task: u64,
+    /// Which turns are long, when an actor is busy, and which containers are slow.
+    turn_rng: Rng,
     /// How often each cell slept in a row without having done anything.
     naps: BTreeMap<String, u32>,
     /// When the judges of forgotten requests and alarms look next.
@@ -604,7 +642,7 @@ impl World {
             next_request: 1,
             next_write: 1,
             next_socket: 1,
-            alarm_writes: BTreeMap::new(),
+            alarm_writes: AlarmWrites::default(),
             net_rng,
             work_rng,
             fault_rng,
@@ -626,6 +664,8 @@ impl World {
             // Streams that `master` does not know, so that the others stay.
             slow_rng: Rng::new(seed ^ 0x534c_4f57_5741_4b45),
             task_rng: Rng::new(seed ^ 0x5441_534b_0000_0000),
+            next_task: 1,
+            turn_rng: Rng::new(seed ^ 0x5455_524e_0000_0000),
             naps: BTreeMap::new(),
             next_look: 0,
             checker: Checker::default(),
@@ -714,6 +754,7 @@ impl World {
         }
         self.start_clients();
         self.start_faults();
+        self.start_stalls();
         self.start_operator();
         self.start_liveness();
         while let Some(((t, _), item)) = self.agenda.pop_first() {
@@ -775,6 +816,7 @@ impl World {
             Item::Fault(fault) => self.fault(fault),
             Item::Gray => self.gray(),
             Item::Surge => self.surge(),
+            Item::Stall => self.stall(),
             Item::Operator(act) => self.operator(act),
             Item::Restart { node } => self.restart(node),
             Item::BootRecover {
@@ -804,7 +846,9 @@ impl World {
             Work::Timer { slot, ordinal } => self.timer(node, slot, ordinal),
             Work::LoadSample => self.sample_load(node),
             Work::ActivityDone { request, cell } => self.activity_done(node, request, &cell),
-            Work::TaskDone { request } => self.task_done(node, request),
+            Work::TaskDone { task } => self.task_done(node, task),
+            Work::BodyDone { request } => self.body_done(node, request),
+            Work::Mailbox => self.read_mailbox(node),
             Work::SlowStep(effect) => self.slow_step(node, *effect),
             Work::WorkerRequest => self.worker_request(node),
             Work::Nothing => {}
@@ -827,6 +871,20 @@ impl World {
     /// effects complete inside the same step, as they do in `Actor::drive`;
     /// their events queue behind the current one.
     fn drive(&mut self, node: usize, event: Event) {
+        let listens = self.machines[node]
+            .proc
+            .as_ref()
+            .is_some_and(|p| !p.halting);
+        if !listens {
+            return;
+        }
+        if let Some(event) = self.waits_in_mailbox(node, event) {
+            self.drive_now(node, event);
+        }
+    }
+
+    /// [`Self::drive`] for what the actor has taken from its mailbox.
+    fn drive_now(&mut self, node: usize, event: Event) {
         let mut queue = VecDeque::from([event]);
         while let Some(mut event) = queue.pop_front() {
             match &self.machines[node].proc {
@@ -860,9 +918,16 @@ impl World {
             let who = self.who(node);
             let asked = self.checker.core_asked(&who, &event);
             let told = sleep::Told::of(&event);
+            let refused = match &event {
+                Event::IsolateBusy { op } => Some(*op),
+                _ => None,
+            };
             let state = &mut self.machines[node].proc_mut().state;
             let effects = on_event(state, event);
             (self.checker).core_answered(self.t, &who, asked, &effects, &state.ledger());
+            if let Some(op) = refused {
+                self.stop_refused(node, op);
+            }
             let mut moved = false;
             for (cell, &from) in self.cell_names.iter().zip(&before) {
                 let to = coverage::name(self.machines[node].proc().state.phase(cell));

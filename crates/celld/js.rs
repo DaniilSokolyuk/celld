@@ -2336,6 +2336,7 @@ pub struct CellStorage<'a> {
     /// A runtime before this one left a commit in the database that no proof
     /// covers.
     pub unproven: bool,
+    pub(crate) commits: Option<Arc<crate::commit_signal::CommitSignal>>,
 }
 
 pub struct Worker {
@@ -3930,7 +3931,7 @@ impl InFlight {
                 }
             }
         }
-        if self.retired() {
+        if self.done_with_sockets() {
             self.context.close_sockets();
         }
     }
@@ -3957,6 +3958,13 @@ impl InFlight {
             // event's turn. Retain this event until that block releases its
             // claim, or retirement closes resources the callback still uses.
             && self.context.retire_without_cross_entry_gate()
+    }
+
+    /// Whether nothing of this event can use its sockets any more. A socket that its
+    /// response gave away keeps the others open for as long as it is: the event stands
+    /// between them, and in workerd a request lasts as long as its WebSocket.
+    fn done_with_sockets(&self) -> bool {
+        self.retired() && self.context.given_sockets.lock().unwrap().is_empty()
     }
 
     /// Why the event failed, when a sampled trace captured it.
@@ -4092,7 +4100,7 @@ impl InFlight {
 
     /// Complete the resource-retirement edge that a claim release woke.
     pub(crate) fn finish_cross_entry_gates(&self) {
-        if self.retired() {
+        if self.done_with_sockets() {
             self.context.close_sockets();
         }
     }
@@ -4865,7 +4873,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     ws_capture_flush_touched(tc, &entry.runtime_state);
     let ops = adopt(entry);
     // 7. **close the request's sockets** — see above.
-    if entry.retired() {
+    if entry.done_with_sockets() {
         entry.context.close_sockets();
     }
     ops
@@ -7408,6 +7416,10 @@ ops! { OP_NAMES, install_op_functions,
         "__crypto_operation" => crypto::op_crypto_operation,
         "$$randomValues" => crypto::op_webcrypto_random,
         "$$digest" => crypto::op_webcrypto_digest,
+        "$$digestNew" => crypto::op_digest_new,
+        "$$digestUpdate" => crypto::op_digest_update,
+        "$$digestFinish" => crypto::op_digest_finish,
+        "$$digestFree" => crypto::op_digest_free,
         "$$hmacSign" => crypto::op_webcrypto_hmac_sign,
         "$$hmacVerify" => crypto::op_webcrypto_hmac_verify,
         "$$aesEncrypt" => crypto::op_webcrypto_aes_encrypt,
@@ -8515,6 +8527,7 @@ async fn open_facet_file(
             path: root.with_file_name(format!("{file}.{facet}.sqlite")),
             restored: false,
             vfs: None,
+            commits: None,
         });
     };
     let (reply, receive) = tokio::sync::oneshot::channel();
@@ -11844,6 +11857,9 @@ pub struct IoContext {
     /// them as an op of this event, so the queues go in [`IoContext::drop`],
     /// when no op of the event can ask for another frame.
     socket_queues: Mutex<Vec<u64>>,
+    /// The sockets that this event gave away with its response, until it has
+    /// read their close.
+    given_sockets: Mutex<Vec<u64>>,
     /// Sockets in the answers to calls of this event, which Workers in other
     /// isolates made. `accept()` takes one, and so does an answer that passes
     /// it on. One that nobody takes closes with the event.
@@ -12093,6 +12109,7 @@ impl IoContext {
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
             socket_queues: Mutex::new(Vec::new()),
+            given_sockets: Mutex::new(Vec::new()),
             joined_sockets: Mutex::new(HashMap::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
@@ -12156,6 +12173,7 @@ impl IoContext {
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
             socket_queues: Mutex::new(Vec::new()),
+            given_sockets: Mutex::new(Vec::new()),
             joined_sockets: Mutex::new(HashMap::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),

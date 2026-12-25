@@ -10,6 +10,7 @@
 //!
 //! - `evicted-while-waiting`: a cell was stopped for an eviction while a request
 //!   waited for it here, or while work of it still ran.
+//! - `work-cut-by-sleep`: the idle time took a cell while work after an answer held it.
 //! - `request-lost`: a client that still waits got no answer within
 //!   [`World::answer_bound`].
 //! - `alarm-late`: a durable alarm was not consumed within
@@ -17,13 +18,12 @@
 //! - `wake-loop`: a cell came to memory and left it [`LOOP_ROUNDS`] times in a row
 //!   and did nothing in between.
 //! - `slept-early`: a load sample evicted a cell that was used within the idle time.
-//!   After an alarm it is `slept-after-alarm`, which is only watched: a known defect.
 //! - `socket-forgotten`: a cell sleeps, and its core no longer knows a socket that
 //!   its client holds.
 
 use std::collections::BTreeSet;
 
-use celld_logic::{Event, Phase, Timer, WebSocketKind};
+use celld_logic::{Epoch, Event, Phase, Timer, WebSocketKind};
 
 use super::node_log::CLAIM_TTL_MS;
 use super::{Pending, Time, World, OPERATION_DEADLINE_MS, WALL_EPOCH_MS};
@@ -147,6 +147,8 @@ enum Where {
     Here,
     Leaving {
         idle: bool,
+        /// Only its idle time ends its stay.
+        asleep: bool,
     },
 }
 
@@ -163,12 +165,12 @@ pub(super) struct Spell {
 }
 
 /// Where the phase `to` puts a cell that was at `at`.
-fn place(at: Where, to: &str, t: Time, idle: bool) -> Where {
+fn place(at: Where, to: &str, t: Time, idle: bool, asleep: bool) -> Where {
     match to {
         "resident" | "swapping" => Where::Here,
         "ensuring_durability" => match at {
             Where::Leaving { .. } => at,
-            _ => Where::Leaving { idle },
+            _ => Where::Leaving { idle, asleep },
         },
         // A stop that is no eviction is no sleep.
         "cleaning" if matches!(at, Where::Leaving { .. }) => at,
@@ -221,14 +223,14 @@ impl World {
                 .entry(cell.clone())
                 .or_default();
             let was = spell.at;
-            spell.at = place(was, to, t, idle);
+            spell.at = place(was, to, t, idle, sampled);
             if spell.at == was {
                 continue;
             }
             spell.came.clear();
             let worked = spell.worked;
             match (was, spell.at) {
-                (Where::Leaving { idle }, Where::Away | Where::Coming(_)) => {
+                (Where::Leaving { idle, .. }, Where::Away | Where::Coming(_)) => {
                     self.slept(node, &cell, idle, worked)
                 }
                 // Taken back: a request or an alarm wants it.
@@ -350,7 +352,7 @@ impl World {
 
     /// The core stops the runtime of `cell` for an eviction. A drain keeps the
     /// requests for the successor, and cuts what still runs at its end.
-    pub(super) fn judge_wanted(&mut self, node: usize, cell: &str) {
+    pub(super) fn judge_wanted(&mut self, node: usize, cell: &str, epoch: Epoch) {
         let p = self.machines[node].proc();
         // Requests for a cell on an old generation can wait for the end of its runtime.
         // An eviction that makes room for another cell ends it as well, and the core
@@ -360,31 +362,60 @@ impl World {
             return;
         }
         let mut wants = (p.pending.iter()).filter_map(|(request, pending)| match pending {
-            Pending::Client(req) if req.cell == cell && req.epoch.is_none() => {
+            Pending::Client(req)
+                if req.cell == cell && req.epoch.is_none() && !self.unread(node, *request) =>
+            {
                 Some(format!("request {request} waited for it"))
             }
-            Pending::Client(req) if req.cell == cell && req.needs_cell() => {
+            // One of an earlier runtime has failed with it, and will hear so at its end.
+            Pending::Client(req)
+                if req.cell == cell && req.epoch == Some(epoch) && req.needs_cell() =>
+            {
                 Some(format!("request {request} ran on it"))
             }
             _ => None,
         });
-        let task = (p.tasks.iter())
+        let body = (p.bodies.iter())
             .find(|(_, (of, _))| of == cell)
-            .map(|(request, _)| format!("work of request {request} ran on it after the answer"));
-        let what = wants.next().or(task).or_else(|| p.alarms.runs_on(cell));
+            .map(|(request, _)| format!("request {request} streamed its answer from it"));
+        let what = wants.next().or(body).or_else(|| p.alarms.runs_on(cell));
+        let asleep = (p.sleep.get(cell))
+            .is_some_and(|spell| matches!(spell.at, Where::Leaving { asleep: true, .. }));
+        let cut = self.held_by_task(node, cell).filter(|_| asleep);
+        let who = self.who(node);
         if let Some(what) = what {
-            let who = self.who(node);
             (self.checker).evicted_while_waiting(self.t, &who, cell, &what);
+        }
+        if let Some(what) = cut {
+            (self.checker).work_cut_by_sleep(self.t, &who, cell, &what);
         }
     }
 
     /// The time that the slow steps of one activation can add
     /// (`Faults::slow_wakes`): the owner read, the restore and the start. The core
     /// ends the first and the last at the operation deadline.
-    fn slow_ms(&self) -> u64 {
-        let f = &self.config.faults;
-        match f.slow_wakes > 0.0 {
-            true => 3 * f.max_slow_wake_ms,
+    pub(super) fn slow_ms(&self) -> u64 {
+        let (c, f) = (&self.config, &self.config.faults);
+        let of = |chance: f64, ms: u64| if chance > 0.0 { ms } else { 0 };
+        // A cell can meet a long turn as it leaves, as it comes back and in its handler.
+        3 * (of(f.slow_wakes, f.max_slow_wake_ms) + of(c.long_turns, c.max_turn_ms))
+            + 2 * of(c.long_handlers, c.max_handler_ms)
+            + 2 * of(c.slow_containers, c.max_container_ms)
+            + 2 * of(c.stalls, c.max_stall_ms)
+            // A bounded stop ends one attempt after its deadline, at the latest.
+            + 2 * of(c.failing_stops, OPERATION_DEADLINE_MS)
+    }
+
+    /// How long an idle cell can wait for the actor, and for the turn of a neighbour.
+    pub(super) fn busy_ms(&self) -> u64 {
+        let c = &self.config;
+        let of = |chance: f64, ms: u64| if chance > 0.0 { ms } else { 0 };
+        2 * of(c.stalls, c.max_stall_ms) + self.long_turn_ms()
+    }
+
+    pub(super) fn long_turn_ms(&self) -> u64 {
+        match self.config.long_turns > 0.0 {
+            true => self.config.max_turn_ms,
             false => 0,
         }
     }

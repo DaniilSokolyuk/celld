@@ -211,14 +211,14 @@ async fn a_large_body_is_never_whole_in_memory() {
         tokio::pin!(call);
         let mut most = before;
         let answer = loop {
-            tokio::select! {
+            celld::asyncrt::select! {
                 answer = &mut call => break answer,
                 () = tokio::time::sleep(Duration::from_millis(30)) => {
                     most = most.max(dev.memory());
                 }
             }
         };
-        println!("300 MiB to {to}: node {before} -> {most} MiB");
+        eprintln!("300 MiB to {to}: node {before} -> {most} MiB");
         assert_eq!(answer, (200, "got 314572800".into()), "{to}");
         assert!(most < before + 150, "{to}: {before} -> {most} MiB");
     }

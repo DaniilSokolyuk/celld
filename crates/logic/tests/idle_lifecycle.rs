@@ -2,7 +2,7 @@
 //! last request or event of any kind, an alarm among them, and a near alarm does not keep
 //! it ("Lifecycle of a Durable Object" in the Cloudflare documentation).
 //!
-//! The ignored tests are where celld differs.
+//! The ignored test is where celld differs.
 
 // Each test binary uses its own part of the shell.
 #[allow(dead_code)]
@@ -94,6 +94,10 @@ fn observe(shell: &mut Shell, at_ms: Option<u64>) {
 
 /// Whether a load sample now evicts the cell.
 fn sampled(shell: &mut Shell) -> bool {
+    (sample(shell).iter()).any(|effect| matches!(effect, Effect::EnsureDurable { .. }))
+}
+
+fn sample(shell: &mut Shell) -> Vec<Effect> {
     let load = Load {
         resident_cells: 1,
         rss_bytes: 0,
@@ -105,8 +109,7 @@ fn sampled(shell: &mut Shell) -> bool {
         grown_bytes: 0,
     };
     let now_mono_ms = shell.now;
-    let effects = shell.send(Event::LoadSampled { load, now_mono_ms });
-    (effects.iter()).any(|effect| matches!(effect, Effect::EnsureDurable { .. }))
+    shell.send(Event::LoadSampled { load, now_mono_ms })
 }
 
 #[test]
@@ -119,7 +122,6 @@ fn a_cell_sleeps_again_after_its_alarm() {
 /// A cell that an alarm wakes every few seconds leaves memory after each one, and each
 /// time that is a claim of its record, a restore and perhaps an upload.
 #[test]
-#[ignore = "differs from Cloudflare: the core counts the idle time from the last request, and no alarm moves it"]
 fn a_cell_stays_for_the_idle_time_after_its_alarm() {
     let mut shell = cell_after_its_alarm();
     shell.tick(1_000);
@@ -238,9 +240,151 @@ fn a_cell_sleeps_after_its_standard_socket_has_closed() {
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: the close of a socket is no event for the idle time"]
 fn a_cell_stays_for_the_idle_time_after_its_socket_has_closed() {
     let mut shell = cell_after_its_socket();
     shell.tick(1_000);
     assert!(!sampled(&mut shell), "evicted a second after the close");
+}
+
+/// What the runtime of `cell_with_an_alarm_tomorrow` tells of its alarm. The writer
+/// and the write that set it stay the same as long as the epoch does.
+fn tell(shell: &mut Shell, covered: bool) -> Vec<Effect> {
+    let now = shell.tick(1);
+    shell.send(Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: AlarmSnapshot::committed(
+            Some(100_000_000),
+            wake::AlarmSource {
+                id: wake::PublicationId {
+                    epoch: 1,
+                    sequence: 1,
+                },
+                position: 1,
+            },
+        ),
+        covered,
+        now_ms: now,
+        now_mono_ms: now,
+    })
+}
+
+fn asks_for_the_entry(effects: &[Effect]) -> bool {
+    (effects.iter()).any(|effect| matches!(effect, Effect::ReconcileWakeEntry { .. }))
+}
+
+/// An idle cell whose alarm is a day away, with an entry in the bucket if `covered`.
+fn cell_with_an_alarm_tomorrow(covered: bool) -> Shell {
+    let mut shell = Shell::new(Config {
+        idle_evict_ms: Some(IDLE_MS),
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        ..config()
+    });
+    let request = shell.request("a");
+    assert!(asks_for_the_entry(&tell(&mut shell, false)));
+    shell.finish(request);
+    if covered {
+        tell(&mut shell, true);
+    }
+    shell
+}
+
+/// The operation that stops the idle cell.
+fn begin_to_stop(shell: &mut Shell) -> OpId {
+    shell.tick(IDLE_MS + 1);
+    assert!(sampled(shell));
+    let proof = shell.expect("an eviction proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Ok(()),
+    });
+    shell.expect("the eviction stop", |effect| match effect {
+        Effect::StopRuntime { op, .. } => Some(*op),
+        _ => None,
+    })
+}
+
+/// A start in place opens the same database at the same epoch. Its runtime does not
+/// know which entries the node has written.
+fn start_in_place(shell: &mut Shell) {
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Starting { .. })
+    ));
+    tell(shell, false);
+    shell.settle();
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Resident { .. })
+    ));
+}
+
+/// Nothing asked again for the entry of an alarm that had not changed, and without an
+/// entry the core lets no cell go: it stayed until its next request.
+#[test]
+fn a_cell_sleeps_after_an_eviction_that_a_request_took_back() {
+    let mut shell = cell_with_an_alarm_tomorrow(true);
+    let stop = begin_to_stop(&mut shell);
+    let request = shell.request("a");
+    shell.send(Event::RuntimeStopCancelled { op: stop });
+    start_in_place(&mut shell);
+    shell.finish(request);
+    shell.tick(IDLE_MS + 1);
+    assert!(sampled(&mut shell));
+}
+
+fn deploy(shell: &mut Shell) {
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::GenerationChanged {
+        generation: 1,
+        now_mono_ms,
+        max_age_ms: 1_000,
+        eager_classes: Vec::new(),
+    });
+    let stop = shell.expect("the stop of the old version", |effect| match effect {
+        Effect::StopRuntime {
+            op,
+            cause: StopCause::Swap,
+            ..
+        } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::RuntimeStopped { op: stop });
+}
+
+#[test]
+fn a_cell_sleeps_after_a_deployment() {
+    let mut shell = cell_with_an_alarm_tomorrow(true);
+    deploy(&mut shell);
+    start_in_place(&mut shell);
+    shell.tick(IDLE_MS + 1);
+    assert!(sampled(&mut shell));
+}
+
+/// The entry could not be written, or the answer got lost with the runtime that a
+/// deployment replaced. Somebody has to ask for it again, though not before the first
+/// attempt has ended.
+#[test]
+fn a_cell_without_an_entry_is_asked_about_until_it_has_one() {
+    let attempt_ms = config().operation_deadline_ms.unwrap();
+    for deployed in [false, true] {
+        let mut shell = cell_with_an_alarm_tomorrow(false);
+        if deployed {
+            deploy(&mut shell);
+            start_in_place(&mut shell);
+        }
+        for _ in 0..3 {
+            let effects = sample(&mut shell);
+            assert!(!asks_for_the_entry(&effects), "an attempt still runs");
+            shell.tick(attempt_ms + 1);
+            assert!(asks_for_the_entry(&sample(&mut shell)), "{deployed}");
+        }
+        tell(&mut shell, true);
+        shell.tick(attempt_ms + 1);
+        let effects = sample(&mut shell);
+        assert!(!asks_for_the_entry(&effects), "the entry is there");
+        assert!((effects.iter()).any(|effect| matches!(effect, Effect::EnsureDurable { .. })));
+    }
 }

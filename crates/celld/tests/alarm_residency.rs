@@ -57,8 +57,13 @@ export default {
 "#;
 
 async fn deploy(root: &Path) {
+    deploy_version(root, 1).await;
+}
+
+async fn deploy_version(root: &Path, version: u32) {
     std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
-    std::fs::write(root.join("index.js"), WORKER).unwrap();
+    let worker = format!("{WORKER}\nconst version = {version};\n");
+    std::fs::write(root.join("index.js"), worker).unwrap();
     let bucket = celld::dev::open_local_bucket(&root.join("objects.sqlite3")).unwrap();
     let built = deploy::build(&deploy::Options {
         config: Some(root.to_owned()),
@@ -193,6 +198,19 @@ impl Node {
         }
     }
 
+    /// Wait until the node has logged `what` so often.
+    async fn logs(&self, what: &str, times: usize) {
+        let started = Instant::now();
+        while self.log.lock().unwrap().matches(what).count() < times {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{what}\n{}",
+                self.log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Stop the node as a rolling restart does.
     async fn stop(mut self) {
         let pid = self.child.id().unwrap().to_string();
@@ -265,5 +283,26 @@ fn a_cell_that_arms_itself_in_its_alarm_leaves_memory() {
     };
     RUNTIME
         .block_on(async { tokio::time::timeout(Duration::from_secs(240), test).await })
+        .expect("the alarm test timed out");
+}
+
+/// A deployment starts the objects again in place. The new runtime does not know the
+/// entry of the alarm, and nobody asked for it: an object stayed until its next request.
+#[test]
+fn a_cell_with_an_alarm_tomorrow_leaves_memory_after_a_deployment() {
+    const ROOMS: usize = 50;
+    let test = async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [("CELLD_IDLE_EVICT_S", "8"), ("CELLD_DEPLOY_POLL_S", "1")];
+        let node = Node::start(root.path(), "node", &env).await;
+        node.ask_all("/arm", ROOMS).await;
+        deploy_version(root.path(), 2).await;
+        // Each has started twice.
+        node.logs("cell runtime published", 2 * ROOMS).await;
+        node.all_leave("after a deployment").await;
+    };
+    RUNTIME
+        .block_on(async { tokio::time::timeout(Duration::from_secs(120), test).await })
         .expect("the alarm test timed out");
 }

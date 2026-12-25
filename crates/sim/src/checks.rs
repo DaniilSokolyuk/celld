@@ -427,15 +427,20 @@ impl Checker {
         );
     }
 
-    /// Watched: **an idle cell is given back.** celld removes a cell from
+    /// **An idle cell is given back.** celld removes a cell from
     /// memory after `CELLD_IDLE_EVICT_S` without use (README).
     pub fn idle_kept(&mut self, t: u64, who: &str, cell: &str, idle_ms: u64) {
-        self.watch(
-            t,
-            "idle-not-evicted",
-            format!("{who} {cell}"),
-            format!("{who} still holds {cell}, unused for {idle_ms} ms"),
-        );
+        self.fail_once(t, "idle-not-evicted", format!("{who} {cell}"), || {
+            format!("{who} still holds {cell}, unused for {idle_ms} ms")
+        });
+    }
+
+    /// **An alarm has its wake entry.** Without one the cell never leaves memory, and if
+    /// the node dies nobody finds the alarm.
+    pub fn without_entry(&mut self, t: u64, who: &str, cell: &str, at_ms: i64, waited: u64) {
+        self.fail_once(t, "alarm-without-entry", format!("{who} {cell}"), || {
+            format!("{who} runs {cell} with an alarm at {at_ms} and no entry for {waited} ms")
+        });
     }
 
     /// Watched: **memory pressure is relieved.** A node over its memory
@@ -958,6 +963,32 @@ impl Checker {
         self.violation(t, "evicted-while-waiting", detail);
     }
 
+    /// **Work after an answer is not cut by the idle time.** Each piece holds its cell
+    /// for a limited time from its start. Pressure, a deployment, a stop and an operator
+    /// do not wait for it.
+    pub fn work_cut_by_sleep(&mut self, t: u64, who: &str, cell: &str, what: &str) {
+        let detail = format!("{who} let {cell} fall asleep while {what}");
+        self.violation(t, "work-cut-by-sleep", detail);
+    }
+
+    /// **Code whose instance is gone reaches nobody**, also when its cell has started again
+    /// at the same epoch, after a swap or a stop that was taken back.
+    pub fn dead_call(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch, runs: Option<Epoch>) {
+        let detail = format!(
+            "{who} released a call of a stopped instance of {cell} epoch {epoch}, while {runs:?} runs"
+        );
+        self.violation(t, "dead-call", detail);
+    }
+
+    /// **The stops of one isolate do not hold back the others.**
+    /// Every place for an eviction is taken by a stop that waits for a long turn, and a
+    /// cell of another isolate that is idle stays in memory.
+    pub fn evictions_held(&mut self, t: u64, who: &str, cell: &str, idle_ms: u64) {
+        self.fail_once(t, "evictions-held-by-a-turn", who.to_string(), || {
+            format!("{who} keeps {cell}, idle for {idle_ms} ms, behind stops that wait for a turn")
+        });
+    }
+
     /// **Every request ends.** A client that waits hears something, if only an error.
     pub fn request_lost(&mut self, t: u64, op: u64, cell: &str, waited: u64, bound: u64) {
         self.fail_once(t, "request-lost", format!("{op}"), || {
@@ -980,11 +1011,8 @@ impl Checker {
         self.violation(t, "wake-loop", detail);
     }
 
-    /// **The idle time counts from the last use**, whether that was a request or work
-    /// after its answer.
-    ///
-    /// Watched after an alarm: the core does not count one as a use, a known defect
-    /// (`crates/logic/tests/idle_lifecycle.rs`).
+    /// **The idle time counts from the last use**, whether that was a request, an alarm
+    /// or work after an answer.
     pub fn slept_early(
         &mut self,
         t: u64,
@@ -997,10 +1025,7 @@ impl Checker {
         let detail =
             || format!("{who} evicted {cell} {quiet} ms after {what}, with an idle time of {idle}");
         let subject = format!("{who} {cell}");
-        match what {
-            AN_ALARM => self.hits(t).hit("slept-after-alarm", subject, detail),
-            _ => self.fail_once(t, "slept-early", subject, detail),
-        }
+        self.fail_once(t, "slept-early", subject, detail);
     }
 
     /// **A stop lets the handlers end that ran at the signal**, while there is time.
@@ -1091,12 +1116,19 @@ impl Checker {
         } = reveal;
         let (cell, epoch, committed, sent_at) = (cell.as_str(), *epoch, *committed, *sent_at);
         let saw = seen.len() as u64;
+        // Writes get their ids in the order of their commits, so only a planted bug can
+        // leave a database that is not sorted.
+        let sorted = seen.is_sorted();
+        let saw_write = |write: &WriteId| match sorted {
+            true => seen.binary_search(write).is_ok(),
+            false => seen.contains(write),
+        };
         let missed = self
             .acked_at
             .get(cell)
             .into_iter()
             .flatten()
-            .find(|(at, write)| *at < sent_at && !seen.contains(write))
+            .find(|(at, write)| *at < sent_at && !saw_write(write))
             .copied();
         if let Some((at, write)) = missed {
             self.violation(

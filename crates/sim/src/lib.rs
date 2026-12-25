@@ -87,6 +87,26 @@ pub struct SimConfig {
     /// that writes once at its end.
     pub long_tasks: f64,
     pub max_task_ms: u64,
+    /// How long such work keeps its cell from falling asleep, from its start
+    /// (`CELLD_PENDING_IO_HOLD_S`).
+    pub pending_hold_ms: u64,
+    /// Chance that a handler needs up to `max_handler_ms` before it answers, or streams
+    /// its answer for as long.
+    pub long_handlers: f64,
+    pub max_handler_ms: u64,
+    /// Chance that a handler is one long turn of its isolate, of up to `max_turn_ms`.
+    pub long_turns: f64,
+    pub max_turn_ms: u64,
+    /// Chance that an eviction waits up to `max_container_ms` for a container.
+    pub slow_containers: f64,
+    pub max_container_ms: u64,
+    /// Chance that one attempt of a clean stop fails, as when a file cannot be closed or
+    /// moved. The next one comes after a pause that doubles.
+    pub failing_stops: f64,
+    /// How often in a minute the actor of a node is busy for up to `max_stall_ms`, while
+    /// what it is told waits in its mailbox.
+    pub stalls: f64,
+    pub max_stall_ms: u64,
     /// Failed log recoveries in a row after which a cell's activation gives
     /// up (`CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`, 240 by default: four minutes
     /// at one second apart, longer than a run).
@@ -348,6 +368,9 @@ pub enum Mutation {
     /// The timers and the wake hints of a cell that sleeps here do not reach the
     /// core. Caught by `alarm-late`.
     SleepingAlarmLost,
+    /// The shell forgets that the wake entry of an alarm has landed. Caught by
+    /// `alarm-without-entry`.
+    EntryUnconfirmed,
     /// The shell stamps its load samples half an idle time ahead. Caught by
     /// `slept-early`.
     IdleClockAhead,
@@ -358,10 +381,26 @@ pub enum Mutation {
     /// so that it is over at once, as this simulator did until now. Caught by
     /// `cut-in-window`.
     DrainWindowOver,
+    /// The shell does not say that work goes on after an answer. Caught by
+    /// `work-cut-by-sleep`.
+    BackgroundUnreported,
+    /// The host lets the code of an instance that is gone call a third party. Its call
+    /// names its epoch, which can be that of the next instance. Caught by `dead-call`.
+    DeadCodeCalls,
+    /// The same, and the call does not name its epoch. Caught by `dead-call`.
+    DeadCallWithoutEpoch,
+    /// The actor loses what came while it was busy. Caught by `request-lost`.
+    MailboxLost,
+    /// A stop whose pause has grown to a second never tries again. Caught
+    /// by `request-lost`.
+    StopGivesUp,
+    /// The stop of an eviction waits for a long turn of its isolate, however long. Caught by
+    /// `evictions-held-by-a-turn`.
+    StopWaitsForTurn,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 51] = [
+    pub const ALL: [Mutation; 58] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -410,9 +449,16 @@ impl Mutation {
         Mutation::RequestLostInEviction,
         Mutation::KeepWakeEntries,
         Mutation::SleepingAlarmLost,
+        Mutation::EntryUnconfirmed,
         Mutation::IdleClockAhead,
         Mutation::SleepClosesSockets,
         Mutation::DrainWindowOver,
+        Mutation::BackgroundUnreported,
+        Mutation::DeadCodeCalls,
+        Mutation::DeadCallWithoutEpoch,
+        Mutation::MailboxLost,
+        Mutation::StopGivesUp,
+        Mutation::StopWaitsForTurn,
     ];
 }
 
@@ -579,6 +625,16 @@ impl SimConfig {
             alarm_ahead_ms: (50, 3_000),
             long_tasks: 0.0,
             max_task_ms: 0,
+            pending_hold_ms: 900_000,
+            long_handlers: 0.0,
+            max_handler_ms: 0,
+            long_turns: 0.0,
+            max_turn_ms: 0,
+            slow_containers: 0.0,
+            max_container_ms: 0,
+            failing_stops: 0.0,
+            stalls: 0.0,
+            max_stall_ms: 0,
             log_recovery_attempts: 240,
             background_alarms: 0.0,
             long_alarms: 0.0,
@@ -733,6 +789,17 @@ impl SimConfig {
             message_gap_ms: *r.pick(&[(20, 500), (1_000, 30_000)]).unwrap(),
             long_tasks: *r.pick(&[0.0, 0.1, 0.3]).unwrap(),
             max_task_ms: *r.pick(&[3_000, 15_000]).unwrap(),
+            pending_hold_ms: *r.pick(&[900_000, 4_000]).unwrap(),
+            long_handlers: *r.pick(&[0.0, 0.1]).unwrap(),
+            max_handler_ms: 8_000,
+            // A turn longer than the operation deadline is rare.
+            long_turns: *r.pick(&[0.0, 0.0, 0.03]).unwrap(),
+            max_turn_ms: *r.pick(&[2_000, 20_000]).unwrap(),
+            slow_containers: *r.pick(&[0.0, 0.2]).unwrap(),
+            max_container_ms: 5_000,
+            failing_stops: *r.pick(&[0.0, 0.0, 0.7]).unwrap(),
+            stalls: *r.pick(&[0.0, 10.0]).unwrap(),
+            max_stall_ms: 2_000,
             background_alarms: *r.pick(&[0.0, 0.05]).unwrap(),
             max_resident,
             max_activations: *r.pick(&[1, 4]).unwrap(),
@@ -1062,8 +1129,18 @@ pub struct Stats {
     pub shedding_samples: u64,
     /// Cells that slept and woke, with `SimConfig::idle_evict_ms`.
     pub sleep: SleepStats,
-    /// Requests that left long work behind.
+    /// Requests and alarms that left long work behind, and how often the host refused
+    /// what such work wanted when its instance was gone.
     pub long_tasks: u64,
+    pub dead_calls: u64,
+    /// Handlers that were one long turn, stops that waited for one, events that waited
+    /// in a mailbox, and the longest pause between two attempts of a stop.
+    pub long_turns: u64,
+    pub stops_behind_a_turn: u64,
+    /// Evictions that the shell refused because of such a turn.
+    pub stops_refused: u64,
+    pub mailbox_waits: u64,
+    pub longest_stop_pause_ms: u64,
 }
 
 /// What a run produced.

@@ -141,6 +141,11 @@ fn main() {
             halts += outcome.halts.len();
             sum.sleep.add(&s.sleep);
             sum.long_tasks += s.long_tasks;
+            sum.dead_calls += s.dead_calls;
+            sum.long_turns += s.long_turns;
+            sum.stops_behind_a_turn += s.stops_behind_a_turn;
+            sum.mailbox_waits += s.mailbox_waits;
+            sum.longest_stop_pause_ms = sum.longest_stop_pause_ms.max(s.longest_stop_pause_ms);
             slow_gates += u64::from(s.longest_gate_ms > 30_000);
             for (transition, times) in &outcome.coverage {
                 let entry = covered.entry(*transition).or_default();
@@ -210,7 +215,17 @@ fn main() {
             sum.longest_gate_ms
         );
         if sum.sleep.sleeps > 0 {
-            println!("sleep: {:?}, long tasks {}", sum.sleep, sum.long_tasks);
+            println!(
+                "sleep: {:?}, long tasks {}, dead calls {}, long turns {}, stops behind one {}, \
+                 waits in a mailbox {}, longest pause of a stop {} ms",
+                sum.sleep,
+                sum.long_tasks,
+                sum.dead_calls,
+                sum.long_turns,
+                sum.stops_behind_a_turn,
+                sum.mailbox_waits,
+                sum.longest_stop_pause_ms
+            );
         }
         println!("{failed} of {total} seeds failed");
         println!("{unexpected} of {total} seeds failed in a way that is not known");

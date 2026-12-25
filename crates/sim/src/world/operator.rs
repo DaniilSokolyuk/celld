@@ -229,7 +229,8 @@ impl World {
                 generation,
                 max_age_ms,
             };
-            self.work(node, max_age_ms + DEPLOY_SLACK_MS, Work::Operator(work));
+            let slack = DEPLOY_SLACK_MS + self.slow_ms();
+            self.work(node, max_age_ms + slack, Work::Operator(work));
         }
     }
 

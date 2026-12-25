@@ -1270,6 +1270,11 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
         }
+        // Nothing has been stopped, so there is nothing to restart either.
+        if error.is::<crate::replication::IsolateBusy>() {
+            tracing::info!(event = "eviction_isolate_busy", %cell, epoch, %error, "the cell stays");
+            return CompletedEffect::plain(Event::IsolateBusy { op });
+        }
         // Only a cleanup returns this. No attempt can prove the database, so
         // the core discards it.
         if error.is::<crate::replication::DatabaseUnreadable>() {
@@ -1800,9 +1805,9 @@ impl AppHandle {
             .context("core stopped while opening WebSocket")?;
         anyhow::ensure!(
             held,
-            "outbound WebSocket refused: the cell is leaving this node, or a cell \
+            "WebSocket refused: the cell is leaving this node or its memory, or a cell \
              may hold at most {} and a node may pin at most {}% of its residency \
-             ceiling",
+             ceiling for outbound ones",
             self.max_outbound_websockets,
             celld_logic::pressure::MAX_OUTBOUND_PIN_PERCENT,
         );
@@ -2071,7 +2076,7 @@ pub struct Actor {
     /// can be given back. The entry is removed when the stop reports either
     /// ending, so a late `AbandonEvictionStop` for a finished op finds
     /// nothing and does nothing.
-    eviction_abandons: BTreeMap<OpId, Arc<crate::replication::EvictionAbandon>>,
+    eviction_abandons: BTreeMap<OpId, (String, Arc<crate::replication::EvictionAbandon>)>,
     handoff_directory: Arc<Mutex<HandoffDirectory>>,
     host: Option<CellHost>,
     drain_pins: DrainPinRegistry,
@@ -2515,12 +2520,7 @@ impl Actor {
         let ownership = self.ownership.clone();
         let node = self.state.node().to_string();
         let deadline = std::time::Duration::from_millis(self.operation_deadline_ms);
-        // Whether the entry of this very alarm is known.
-        let covers = move |host: &CellHost, cell: &str| {
-            host.alarm_observation(cell)
-                .map(|(current, covered)| covered && current.same_installation(alarm))
-        };
-        let uncovered = alarm.at_ms().is_some() && covers(&host, &cell) == Some(false);
+        let uncovered = alarm.at_ms().is_some() && self.state.uncovered_alarm(&cell).is_some();
         let maintenance = async move {
             match crate::asyncrt::timeout(
                 deadline,
@@ -2545,7 +2545,7 @@ impl Actor {
             let (host, cell) = maintenance.await;
             // The core drops this if it knows a later alarm by now.
             CompletedEffect::plain(Event::AlarmObserved {
-                covered: covers(&host, &cell) == Some(true),
+                covered: host.entry_known(&cell, alarm),
                 cell,
                 alarm,
                 now_ms: now_ms(),
@@ -3259,10 +3259,13 @@ impl Actor {
                 // than acknowledging an open and closing the socket a moment
                 // later: an application that hit a ceiling deserves to be
                 // told which one, not left watching a socket disappear.
-                // Only an outbound socket can be declined, and only for a
-                // cell the core knows: an inbound transport is never refused,
-                // and reporting one as refused fails opens that succeeded.
-                let refused = kind == WebSocketKind::Outbound
+                // An inbound one is declined only when its cell has left
+                // memory. The refusal must reach the request then: the close
+                // that the reset queued for the client went with the socket,
+                // and an upgrade would leave the client on a silent one. A
+                // cell that the core does not know declines nothing inbound.
+                let known = self.state.phase(&cell).is_some();
+                let refused = (known || kind == WebSocketKind::Outbound)
                     && !self.state.holds_websocket(&cell, websocket);
                 let _ = reply.send(!refused);
             }
@@ -3491,13 +3494,25 @@ impl Actor {
         let mut events = VecDeque::from([first]);
         while let Some(event) = events.pop_front() {
             self.close_handoff_phase(&event);
+            let refused = match &event {
+                Event::IsolateBusy { op } => self.eviction_abandons.get(op),
+                _ => None,
+            };
+            let refused = refused.map(|(cell, _)| cell.clone());
             if let Event::RuntimeStopped { op }
             | Event::RuntimeStopFailed { op }
+            | Event::IsolateBusy { op }
             | Event::RuntimeStopCancelled { op } = &event
             {
                 self.eviction_abandons.remove(op);
             }
             let effects = apply_core_event(&mut self.state, event);
+            // A fence can have overtaken the stop, and then the cell does not stay.
+            if let Some(cell) = refused {
+                if matches!(self.state.phase(&cell), Some(Phase::Resident { .. })) {
+                    self.published.insert(cell);
+                }
+            }
             for effect in effects {
                 self.execute(effect, &mut events, out);
             }
@@ -4196,6 +4211,12 @@ impl Actor {
                 epoch,
                 revocable,
             } => {
+                // Before the proof, which lists the objects of the cell in the bucket.
+                let host = self.host.as_ref();
+                if revocable && host.is_some_and(|host| host.in_long_turn(&cell, epoch)) {
+                    immediate.push_back(Event::IsolateBusy { op });
+                    return;
+                }
                 if let Some(timing) = self.handoff_timings.get_mut(&cell) {
                     if timing.quiesce_us.is_none() {
                         timing.quiesce_us = Some(mono_elapsed_us(timing.nominated_mono_ms));
@@ -4405,7 +4426,8 @@ impl Actor {
                     // one for either.
                     let abandon = (evicting && bounded).then(|| {
                         let signal = Arc::new(crate::replication::EvictionAbandon::default());
-                        self.eviction_abandons.insert(op, signal.clone());
+                        let stop = (cell.clone(), signal.clone());
+                        self.eviction_abandons.insert(op, stop);
                         signal
                     });
                     let pause_abandon = abandon.clone();
@@ -4458,12 +4480,12 @@ impl Actor {
                 // stop, or may already have finished. Either way this only
                 // sets a bit that `LtxRepl::evict` reads at the points where
                 // it can still act on it, and ends a release backoff early.
-                if let Some(signal) = self.eviction_abandons.get(&op) {
+                if let Some((_, signal)) = self.eviction_abandons.get(&op) {
                     signal.request();
                     tracing::info!(
                         event = "eviction_abandon_requested",
                         %cell,
-                        "a request reached a cell whose eviction is stopping it"
+                        "a request or an alarm reached a cell whose eviction is stopping it"
                     );
                 }
             }
@@ -4570,8 +4592,8 @@ impl Actor {
                 // the core it is gone, so the cell is not left believing it
                 // has a socket the node already closed.
                 eprintln!(
-                    "celld refused an outbound WebSocket for {cell}: the cell is \
-                     leaving this node or the node's outbound pin budget is spent"
+                    "celld refused a WebSocket for {cell}: the cell is leaving this node \
+                     or its memory, or the node's outbound pin budget is spent"
                 );
                 crate::js::ws_unregister(websocket);
                 immediate.push_back(Event::WebSocketClosed { cell, websocket });

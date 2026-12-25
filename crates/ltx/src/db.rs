@@ -203,7 +203,6 @@ fn snapshot_reason_code(reason: &str) -> u8 {
         "last page does not exist in last ltx file, wal overwritten by another process" => 4,
         "full or restart checkpoint detected, snapshotting" => 5,
         "checkpoint boundary snapshot" => 6,
-        "WAL restarted before passive checkpoint barrier" => 8,
         _ => 7,
     }
 }
@@ -232,6 +231,15 @@ struct LastL0Header {
 struct WholeWal {
     txid: TXID,
     offset: i64,
+}
+
+/// What [`Db::scan_wal`] found.
+enum Scanned {
+    Wal(std::result::Result<WalPages, WalError>),
+    /// The WAL begins anew, and the last capture had all of the old one.
+    Nothing,
+    /// The WAL is not the one that the last capture read, and it can have missed some.
+    StartedOver,
 }
 
 /// Per-phase wall time of one `Db::sync` call, in microseconds.
@@ -274,8 +282,7 @@ pub struct SyncTiming {
     /// Which verify branch forced the snapshot: 0 none, 1 first sync,
     /// 2 wal truncated by another process, 3 salt reset, 4 last page
     /// missing from the last L0, 5 full or restart checkpoint detected,
-    /// 6 checkpoint boundary, 7 other, 8 WAL restarted before the passive
-    /// checkpoint barrier.
+    /// 6 checkpoint boundary, 7 other.
     pub snapshot_reason: u8,
     /// The cut file's fsync (zero under lazy capture).
     pub fsync_us: u64,
@@ -1458,8 +1465,10 @@ impl Db {
         ));
         #[cfg(test)]
         capture_tests::before_the_first_pass(self);
-        let Some(scanned) = self.scan_wal(resume, info.snapshotting)? else {
-            return Ok(None);
+        let scanned = match self.scan_wal(resume, info.snapshotting)? {
+            Scanned::Wal(scanned) => scanned,
+            Scanned::Nothing => return Ok(Some(false)),
+            Scanned::StartedOver => return Ok(None),
         };
         let started_over = match &scanned {
             Ok(wal) => resume.is_none() && wal.salts != (info.salt1, info.salt2),
@@ -1625,47 +1634,55 @@ impl Db {
         Ok(Some(true))
     }
 
-    /// Scan the WAL up to the last commit that SQLite knows ([`WalIndex`]). `None` when
-    /// what is there does not go on from `resume`, and the capture is no `image`.
-    #[allow(clippy::type_complexity)]
-    fn scan_wal(
-        &mut self,
-        resume: Option<(i64, u32, u32)>,
-        image: bool,
-    ) -> Result<Option<std::result::Result<WalPages, WalError>>> {
+    /// Scan the WAL up to the last commit that SQLite knows ([`WalIndex`]).
+    fn scan_wal(&mut self, resume: Option<(i64, u32, u32)>, image: bool) -> Result<Scanned> {
         let frame_size = u64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as u64;
         let end_of = |frames: u32| WAL_HEADER_SIZE as u64 + u64::from(frames) * frame_size;
+        let txid = self.pos()?.txid;
         let mut attempt = 0;
         loop {
             // First the index: a commit that comes after it waits for the next capture.
             let index = self.wal_index()?;
             let end = index.map(|index| end_of(index.frames));
-            if let (Some((from, salt1, salt2)), Some(index)) = (resume, index) {
-                if index.salts == (salt1, salt2) && from as u64 > end_of(index.frames) {
+            if let (Some((offset, salt1, salt2)), Some(index)) = (resume, index) {
+                if index.salts != (salt1, salt2) {
+                    // A commit begins the WAL anew, after `verify` or at this moment. If
+                    // the last capture had all of the old one, nothing is missing, and
+                    // that commit has a capture of its own.
+                    let proved = self.whole_wal == Some(WholeWal { txid, offset })
+                        && index.salts.0 == salt1.wrapping_add(1);
+                    return Ok(match proved {
+                        true => Scanned::Nothing,
+                        false => Scanned::StartedOver,
+                    });
+                }
+                if offset as u64 > end_of(index.frames) {
                     // The last capture has more than SQLite has.
-                    return Ok(None);
+                    return Ok(Scanned::StartedOver);
                 }
             }
             let scanned = self.with_wal_file(|file| WalPages::scan(file, resume, end))?;
             let other = match (&scanned, index) {
                 (Ok(wal), Some(index)) => wal.salts != index.salts,
+                (Err(WalError::PrevFrameMismatch), Some(_)) => true,
                 _ => false,
             };
             if !other {
-                return Ok(Some(scanned));
+                return Ok(Scanned::Wal(scanned));
             }
-            // A writer starts the WAL over: it changes the index first, and the header of
-            // the file in the same call. When that write failed, the two stay apart until
-            // the next one, and the database file has everything.
+            // The WAL started over during the scan, or a writer has changed the index and
+            // not the header of the file yet. In between it takes the same mutex as in
+            // `WalIndex::read`. When its write failed, the two stay apart until the next
+            // one. The database file has everything then.
             attempt += 1;
-            if attempt < 10 {
-                std::thread::sleep(Duration::from_millis(1));
+            if attempt < 100 {
+                std::thread::sleep(Duration::from_millis(attempt.min(10)));
             } else if image {
                 let nothing = Some(WAL_HEADER_SIZE as u64);
                 let scanned = self.with_wal_file(|file| WalPages::scan(file, None, nothing))?;
-                return Ok(Some(scanned));
+                return Ok(Scanned::Wal(scanned));
             } else {
-                return Ok(None);
+                return Ok(Scanned::StartedOver);
             }
         }
     }
@@ -1713,14 +1730,11 @@ impl Db {
         if region.is_null() {
             return Ok(None);
         }
-        for _ in 0..100 {
-            // SAFETY: the region is mapped, see above.
-            if let Some(index) = unsafe { WalIndex::read(region.cast()) } {
-                return Ok(Some(index));
-            }
-            std::thread::sleep(Duration::from_micros(100));
+        // SAFETY: the region is mapped, see above.
+        match unsafe { WalIndex::read(region.cast()) } {
+            Some(index) => Ok(Some(index)),
+            None => Err(std::io::Error::other("the wal-index has no whole header").into()),
         }
-        Err(std::io::Error::other("the wal-index does not come to rest").into())
     }
 
     /// Encodes `pgnos`, which ascend, one after the other: the newest version of each
@@ -1907,13 +1921,12 @@ impl Db {
             0
         };
 
-        self.whole_wal = None;
         // A passive checkpoint does not acquire SQLite's writer lock. Hold a
         // short write transaction on the dedicated read-lock connection, then
         // sync again to seal every commit before running the checkpoint on the
         // main connection. Keep the barrier until the checkpoint completes.
         let pragma = if mode == CheckpointMode::Passive {
-            self.exec_passive_checkpoint_with_barrier(hdr, passive_hook, passive_unlocked_hook)?
+            self.exec_passive_checkpoint_with_barrier(passive_hook, passive_unlocked_hook)?
         } else {
             self.exec_checkpoint(mode)?
         };
@@ -2011,7 +2024,6 @@ impl Db {
     /// SQLite does not permit it on the connection that owns the write transaction.
     fn exec_passive_checkpoint_with_barrier(
         &mut self,
-        pre_checkpoint_header: [u8; WAL_HEADER_SIZE],
         hook: Option<Box<dyn FnOnce() + Send>>,
         before_the_barrier: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<CheckpointPragma> {
@@ -2029,30 +2041,15 @@ impl Db {
                 .and_then(|mut statement| statement.execute([]))
                 .map_err(sql_err)?;
 
-            // The WAL can start over under a read lock that was taken when every frame
-            // was in the database. A complete image is right in every case, and this
-            // one is rare.
-            let barrier_header = self.wal_header_bytes()?;
-            if barrier_header != pre_checkpoint_header {
-                let info = SyncInfo {
-                    offset: WAL_HEADER_SIZE as i64,
-                    salt1: be_u32(&barrier_header[16..]),
-                    salt2: be_u32(&barrier_header[20..]),
-                    snapshotting: true,
-                    reason: "WAL restarted before passive checkpoint barrier".to_string(),
-                    ..Default::default()
-                };
-                self.sync_inner(info)?;
-            } else {
-                // Commits can land between the earlier sync and acquisition of
-                // the barrier. This second sync seals them before the
-                // checkpoint.
-                self.verify_and_sync(None)?;
-            }
+            // Commits can land between the earlier sync and the barrier. This second
+            // sync seals them before the checkpoint. The first of them can have begun
+            // the WAL anew, and `verify` knows whether the last capture had all of it.
+            self.verify_and_sync(None)?;
             if let Some(hook) = hook {
                 hook();
             }
             // Nobody commits until the barrier goes, and the read lock is back by then.
+            self.whole_wal = None;
             self.release_read_lock()?;
             let pragma = Self::checkpoint_pragma_on(&self.rtx_conn, CheckpointMode::Passive);
             let reacquired = self.acquire_read_lock();
@@ -2076,6 +2073,7 @@ impl Db {
     fn exec_checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointPragma> {
         // Ensure the read lock is removed before the checkpoint; defer the
         // re-acquire so it runs even on early return.
+        self.whole_wal = None;
         self.release_read_lock()?;
 
         let result = self.run_checkpoint_pragma(mode);
@@ -2152,10 +2150,10 @@ impl Db {
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
 
-        let scanned = self.scan_wal(None, true)?;
-        let wal = scanned
-            .expect("an image has no other way")
-            .map_err(Error::from)?;
+        let Scanned::Wal(scanned) = self.scan_wal(None, true)? else {
+            return Err(wal_changed().into());
+        };
+        let wal = scanned.map_err(Error::from)?;
         let mut wal_file = self.host.open(&self.wal_path())?;
         if wal.commit > 0 {
             commit = wal.commit;
