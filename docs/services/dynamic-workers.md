@@ -108,8 +108,8 @@ that the application kept, from `get()` or from `load()`. Its module scope start
 workerd [permits the same](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/worker-loader.c%2B%2B):
 an isolate can go while a stub exists, if no request runs on it.
 
-- Work is a call that runs, `waitUntil()`, a timer or a `fetch()` that goes on, an answer
-  that is still read, and an open WebSocket. When every Worker has work, a load throws
+- Work is a call that runs, `waitUntil()`, an answer that is still read, and an open
+  WebSocket. In a facet it is also a timer or a `fetch()` that goes on after the answer. When every Worker has work, a load throws
   `worker loader: too many loaded workers`, and the others go on.
 - A facet without work closes with its Worker. Its next call opens it again, with its
   database and without what it had in memory.

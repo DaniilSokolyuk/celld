@@ -50,7 +50,6 @@ export default { async fetch(request, env, ctx) {
   const kind = new URL(request.url).pathname.slice(1);
   if (kind === "slow") await wait(4000);
   if (kind === "after") ctx.waitUntil(wait(4000).then(() => console.log("after ended")));
-  if (kind === "timer") setTimeout(() => {}, 4000);
   if (kind === "stream") {
     let left = 8;
     return new Response(new ReadableStream({ async pull(to) {
@@ -61,12 +60,12 @@ export default { async fetch(request, env, ctx) {
   return Response.json(look());
 } };`;
 
-let asked = 0;
+let asked = 0, held;
 const code = (bytes = 0) => {
   asked++;
   return {
     compatibilityDate: "2026-01-01", mainModule: "child.js",
-    modules: { "child.js": child, "big.txt": { text: "x".repeat(bytes) } },
+    modules: { "child.js": child + "//" + "x".repeat(bytes) },
   };
 };
 const kept = new Map();
@@ -96,11 +95,17 @@ export default { async fetch(request, env) {
     return new Response(await call(kept.get(name), "look"));
   }
   if (what === "kept") return new Response(await call(kept.get(name), kind));
+  if (what === "hold") {
+    held = new Uint8Array(Number(kind) << 20).fill(1);
+    return Response.json(held.length);
+  }
   if (what === "asked") return Response.json(asked);
   if (what === "many") {
     const errors = [];
     for (let n = Number(kind); n < Number(name); n++) {
-      const answer = JSON.parse(await call(env.LOADER.get("many " + n, code), "look"));
+      // Held, or the garbage collector could release them before they are too many.
+      kept.set("many " + n, env.LOADER.get("many " + n, code));
+      const answer = JSON.parse(await call(kept.get("many " + n), "look"));
       if (answer.calls !== 1) errors.push(answer);
     }
     return Response.json(errors);
@@ -168,7 +173,7 @@ async fn a_worker_with_work_keeps_its_place() {
     let others = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         ask(&dev, "/get/after/b").await;
-        ask(&dev, "/get/timer/c").await;
+        ask(&dev, "/get/after/c").await;
         let stream = dev.get("/get/stream/d");
         let fifth = async {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -274,7 +279,7 @@ async fn the_code_of_unloaded_workers_has_a_bound() {
     ask(&dev, &format!("/keep/load/l?bytes={BYTES}")).await;
     // More than 1/16 of the memory of any machine, or 128 MiB.
     for n in 0..20 {
-        let answer = ask(&dev, &format!("/get/look/n{n}?bytes={BYTES}")).await;
+        let answer = ask(&dev, &format!("/keep/get/n{n}?bytes={BYTES}")).await;
         assert_eq!(answer["calls"], 1, "{answer}");
     }
     for name in ["g", "l"] {
@@ -290,25 +295,28 @@ async fn the_code_of_unloaded_workers_has_a_bound() {
     assert_eq!((&again["calls"], &again["rows"]), (&json!(1), &json!(2)));
 }
 
-/// The node is over its memory limit from the start.
+/// The application takes the node over its memory limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workers_without_work_leave_a_node_that_needs_memory() {
     let env = [
         ("CELLD_MAX_STATELESS_ISOLATES", "1"),
-        ("CELLD_MAX_RSS_MB", "1"),
+        ("CELLD_MAX_RSS_MB", "700"),
     ];
     let dev = Dev::start(CONFIG, WORKER, &env).await;
+    for n in 0..10 {
+        ask(&dev, &format!("/get/look/n{n}")).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(places(&dev).await["loaded"], 10, "there is memory enough");
+    ask(&dev, "/hold/900").await;
     let slow = async {
         let slow = ask(&dev, "/get/slow/busy").await;
         assert_eq!(slow["calls"], 1, "{slow}");
     };
     let others = async {
-        for n in 0..10 {
-            let answer = ask(&dev, &format!("/get/look/n{n}")).await;
-            assert_eq!(answer["calls"], 1, "{answer}");
-        }
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(places(&dev).await["loaded"], 1, "the one that works");
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        let loaded = places(&dev).await["loaded"].clone();
+        assert_eq!(loaded, 1, "the one that works\n{}", dev.log());
     };
     tokio::join!(slow, others);
     assert_eq!(ask(&dev, "/get/look/n0").await["calls"], 1);

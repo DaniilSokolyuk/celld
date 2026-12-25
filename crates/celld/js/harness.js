@@ -3770,7 +3770,10 @@ __celld.__makeLoader = () => {
     loadPromise.then(({ id }) => {
       held.id = id;
       if (ref !== undefined) ref.id = id;
-    }, () => {});
+    }, () => {
+      // The next `get()` tries again: the places can be free by then.
+      if (ref !== undefined && byName.get(name) === ref) byName.delete(name);
+    });
     return loadPromise;
   };
   const makeStub = (loadPromise, name, ref) => {
