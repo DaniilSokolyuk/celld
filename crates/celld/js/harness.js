@@ -12,6 +12,15 @@ function __bodyBytes(body) {
     return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
   return new TextEncoder().encode(String(body));
 }
+// The Content-Type of a body that has none of its own: text for what
+// `__bodyBytes` turns into a string, and nothing for bytes.
+function __textType(body) {
+  return typeof body === "string" ||
+      body != null && !(body instanceof ArrayBuffer) &&
+        !ArrayBuffer.isView(body) && body.__celldBodyBytes === undefined
+    ? "text/plain;charset=UTF-8"
+    : "";
+}
 // Bodies that carry their own Content-Type. A Blob's is its `type`, a
 // FormData serializes to multipart with a generated boundary, and a
 // URLSearchParams to urlencoded. Returns null for every other body so the
@@ -302,8 +311,12 @@ globalThis.Response = class Response {
     this.status = init.status === undefined ? 200 : Number(init.status);
     this.statusText = init.statusText === undefined ? "" : String(init.statusText);
     this.headers = new Headers(init.headers);
-    if (typed && typed.type && !this.headers.has("content-type"))
-      this.headers.set("content-type", typed.type);
+    // What the host received has the headers it came with, and no more. It
+    // hands bytes that are UTF-8 over as a string.
+    const type = typed ? typed.type
+      : stream === null && !init.__received ? __textType(body) : "";
+    if (type && !this.headers.has("content-type"))
+      this.headers.set("content-type", type);
     this.webSocket = init.webSocket ?? null;
     this._wsTarget = init.__wsTarget || init._wsTarget || null;
     this.ok = this.status >= 200 && this.status <= 299;
@@ -465,10 +478,12 @@ globalThis.Request = class Request {
       this._headersInit = init.headers;
     }
     this._headers = null;
-    // A typed body's default content-type must land now; only user-built
-    // typed bodies reach this, never the incoming request path.
-    if (typed && typed.type && !this.headers.has("content-type")) {
-      this.headers.set("content-type", typed.type);
+    // The default content-type of a body must land now. An incoming request
+    // has the headers that its client sent, and no more.
+    if (hasBody && init.__headersJson === undefined) {
+      const type = typed ? typed.type : stream === null ? __textType(body) : "";
+      if (type && !this.headers.has("content-type"))
+        this.headers.set("content-type", type);
     }
     this.bodyUsed = false;
     // The body stream and the signal stay eager, own properties: the RPC and
@@ -884,7 +899,7 @@ const __outboundFetch = async (input, init, keepHost) => {
     : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
   const response = new Response(
     responseBody,
-    { status: r.status, headers: r.headers },
+    { status: r.status, headers: r.headers, __received: true },
   );
   // The host follows a redirect that drops the body. One that needs it again
   // comes back here, because a stream cannot be read twice. The words are
@@ -966,7 +981,7 @@ __celld.__makeAssetsBinding = (script) => ({
       : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
     const response = new Response(
       responseBody,
-      { status: r.status, headers: r.headers },
+      { status: r.status, headers: r.headers, __received: true },
     );
     response.url = req.url;
     return response;
@@ -2543,6 +2558,7 @@ class DurableObjectFacets {
           status: response.status,
           headers: response.headers,
           __wsTarget: response.wsTarget,
+          __received: true,
         }), req.url);
       });
     };
@@ -3677,6 +3693,7 @@ __celld.__makeLoader = () => {
         return __wrapServiceResponse(
           new Response(responseBody, {
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+            __received: true,
           }),
           req.url);
       },
@@ -4012,6 +4029,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     return __finishServiceFetch(
       new Response(responseBody, {
         status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+        __received: true,
       }),
       req, redirectState);
   },
@@ -4781,7 +4799,7 @@ const __reviveRequest = (marker, url, revive) => {
 const __reviveResponse = (marker, revive) => {
   const bytes = marker.b instanceof Uint8Array;
   const res = new Response(
-    marker.b === null ? null : bytes ? "" : revive(marker.b), {
+    marker.b === null ? null : bytes ? new Uint8Array() : revive(marker.b), {
       status: marker["__celld$res"], statusText: marker.t,
       headers: marker.h, cf: marker.c });
   if (bytes) __adoptBody(res, marker.b);
@@ -5636,6 +5654,7 @@ class DurableObjectNamespace {
           status: r.status,
           headers: r.headers,
           __wsTarget: r.wsTarget,
+          __received: true,
           webSocket: r.status === 101 && r.wsTarget
             ? new WebSocket(undefined, [], r.wsTarget)
             : undefined,
