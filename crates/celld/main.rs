@@ -397,6 +397,7 @@ const STALE_ROUTE_VALUE: &str = "stale-owner";
 /// remote handler failure looks like an application 500 response.
 const HANDLER_FAILURE_HEADER: &str = "x-cells-handler-failure";
 const HANDLER_FAILURE_PREFIX: &str = "cell Worker failed: ";
+const RPC_FAILURE_PREFIX: &str = "RPC failed: ";
 
 /// A handler failure that the owner reported for a forwarded fetch. The owner
 /// ran the handler, so a retry would run it a second time.
@@ -1587,7 +1588,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         });
                     }
                     if let Some(how) = response.headers().get(HANDLER_FAILURE_HEADER) {
-                        let cut = how == STOPPED;
+                        let how = how.clone();
                         // The owner ran the handler, so the attempt is
                         // complete: the owner needs no abort, and the error
                         // must not reach the redispatch policy below.
@@ -1599,12 +1600,16 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .unwrap_or_default();
                         let body = String::from_utf8_lossy(&body);
                         let message = body.strip_prefix(HANDLER_FAILURE_PREFIX).unwrap_or(&body);
-                        if cut {
-                            return Err(celld::js::CutByStop(message.to_string()).into());
-                        }
-                        return Err(anyhow::Error::new(RemoteHandlerFailure(
-                            message.to_string(),
-                        )));
+                        let message = message.to_string();
+                        return Err(match how.as_bytes() {
+                            how if how == STOPPED.as_bytes() => {
+                                celld::js::CutByStop(message).into()
+                            }
+                            how if how == HEAP_FULL.as_bytes() => {
+                                celld::js::HeapFull(message).into()
+                            }
+                            _ => anyhow::Error::new(RemoteHandlerFailure(message)),
+                        });
                     }
                     // `connection` is about the tunnel, and no header of the object.
                     let response_headers = header_pairs(response.headers())
@@ -1648,7 +1653,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     break Ok(response);
                 }
                 Err(error)
-                    if error.is::<RemoteHandlerFailure>() || celld::js::cut_by_stop(&error) =>
+                    if error.is::<RemoteHandlerFailure>() || how_it_failed(&error) != FAILED =>
                 {
                     if let Some(timing) = websocket_timing.as_ref() {
                         timing.emit(&app, scope, request_id, "error", "remote", &node);
@@ -1845,15 +1850,20 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     return Err(anyhow::Error::new(celld::js::CellOverloaded));
                 }
                 let status = response.status();
-                let cut = (response.headers().get(HANDLER_FAILURE_HEADER))
-                    .is_some_and(|how| how == STOPPED);
+                let how = response.headers().get(HANDLER_FAILURE_HEADER).cloned();
+                let how_is = |what: &str| how.as_ref().is_some_and(|how| how == what);
                 let body = response.into_body().collect().await;
                 if !status.is_success() {
                     // The owner says why, and that is the only word the caller
                     // gets on whether its call ran.
                     let said = body.map(|body| body.to_bytes()).unwrap_or_default();
+                    if how_is(HEAP_FULL) {
+                        let said = String::from_utf8_lossy(&said);
+                        let said = said.strip_prefix(RPC_FAILURE_PREFIX).unwrap_or(&said);
+                        return Err(celld::js::HeapFull(said.to_string()).into());
+                    }
                     let failure = format!("remote RPC failed with {status}{}", refusal_text(&said));
-                    return Err(match cut {
+                    return Err(match how_is(STOPPED) {
                         true => celld::js::CutByStop(failure).into(),
                         false => anyhow::anyhow!(failure),
                     });
@@ -1975,6 +1985,17 @@ const FAILED: &str = "worker";
 /// The stop of a node cut the call, which can have run. A proxy can send a request
 /// that only reads once more, and must not do so after a failure of the application.
 const STOPPED: &str = "stopped";
+/// The heap of the isolate was full, and the call has run in part.
+const HEAP_FULL: &str = "memory";
+
+/// How a call failed, for a header that tells it.
+fn how_it_failed(error: &anyhow::Error) -> &'static str {
+    match (celld::js::cut_by_stop(error), celld::js::heap_full(error)) {
+        (true, _) => STOPPED,
+        (_, true) => HEAP_FULL,
+        _ => FAILED,
+    }
+}
 
 /// The answer for a Worker that failed. The application did not write it, and
 /// the header says so to a proxy, also in the answer to a HEAD request.
@@ -2008,8 +2029,20 @@ fn failed_fetch_response(error: anyhow::Error) -> HttpReply {
         ),
         // A build failure is a fault, not saturation.
         Some(celld::pool::AdmitError::Build(_)) | None => {
-            let cut = celld::js::cut_by_stop(&error);
-            failed_worker_response(error, if cut { STOPPED } else { FAILED })
+            let how = how_it_failed(&error);
+            let mut failed = failed_worker_response(error, how);
+            if how == HEAP_FULL {
+                // Cloudflare's error 1102, with its status and its words.
+                failed = response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Worker exceeded resource limits",
+                );
+                failed.headers_mut().insert(
+                    hyper::header::HeaderName::from_static(FAILED_WORKER_HEADER),
+                    hyper::header::HeaderValue::from_static(how),
+                );
+            }
+            failed
         }
     }
 }
@@ -2045,10 +2078,7 @@ fn internal_do_worker_error(error: anyhow::Error) -> HttpReply {
     );
     failed.headers_mut().insert(
         hyper::header::HeaderName::from_static(HANDLER_FAILURE_HEADER),
-        hyper::header::HeaderValue::from_static(match celld::js::cut_by_stop(&error) {
-            true => STOPPED,
-            false => "1",
-        }),
+        hyper::header::HeaderValue::from_static(how_it_failed(&error)),
     );
     failed
 }
@@ -2692,12 +2722,13 @@ pub(crate) async fn dispatch_forwarded_rpc(
         Err(error) => {
             let mut failed = response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("RPC failed: {error:#}"),
+                format!("{RPC_FAILURE_PREFIX}{error:#}"),
             );
-            if celld::js::cut_by_stop(&error) {
+            let how = how_it_failed(&error);
+            if how != FAILED {
                 failed.headers_mut().insert(
                     hyper::header::HeaderName::from_static(HANDLER_FAILURE_HEADER),
-                    hyper::header::HeaderValue::from_static(STOPPED),
+                    hyper::header::HeaderValue::from_static(how),
                 );
             }
             peer_response(failed)
@@ -5213,8 +5244,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 tick.tick().await;
                 checked += 1;
                 // The node opens no cell while it sheds, so what an isolate leaves
-                // behind goes at once, and the sample after it follows at once.
-                let freed = celld::ownership_store::node_is_shedding()
+                // behind goes at once, and the sample after it follows at once. So
+                // does the full heap of a condemned isolate.
+                let freed = (celld::pool::left_a_condemned_isolate()
+                    || celld::ownership_store::node_is_shedding())
                     && (cache_runtime.as_ref())
                         .is_some_and(|runtime| runtime.free_empty_cell_isolates());
                 if checked < checks && !freed {

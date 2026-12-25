@@ -2883,6 +2883,19 @@ impl Actor {
         );
     }
 
+    /// Tell the core of the condemned isolates that still have a cell.
+    fn leave_condemned_heaps(&mut self, out: &mut StepOutput) {
+        let now_mono_ms = crate::asyncrt::mono_ms();
+        let heaps = self
+            .host
+            .as_ref()
+            .map(CellHost::condemned_heaps)
+            .unwrap_or_default();
+        if !heaps.is_empty() {
+            self.drive(Event::HeapsCondemned { heaps, now_mono_ms }, out);
+        }
+    }
+
     /// Folds one load sample into the core and publishes it to the lease
     /// adapter. `start` calls it before the first lease; the periodic sampler
     /// message calls it afterwards. The caller supplies the sample, so the
@@ -2898,14 +2911,7 @@ impl Actor {
         let load = metrics.load(occupied);
         let now_mono_ms = crate::asyncrt::mono_ms();
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
-        let heaps = self
-            .host
-            .as_ref()
-            .map(CellHost::condemned_heaps)
-            .unwrap_or_default();
-        if !heaps.is_empty() {
-            self.drive(Event::HeapsCondemned { heaps, now_mono_ms }, out);
-        }
+        self.leave_condemned_heaps(out);
         // Report a change of shed reason once. `rss-hard` retains its
         // established name, but in a Linux cgroup it says
         // `memory.current` crossed the absolute cap.
@@ -2968,6 +2974,10 @@ impl Actor {
     /// Handles exactly one ready mailbox item, completion, or timer.
     pub fn step(&mut self, input: ActorInput, out: &mut StepOutput) {
         assert!(self.started, "Actor::step was called before Actor::start");
+        // Before the next request of an object there, which then waits for its new runtime.
+        if crate::pool::NEWLY_CONDEMNED.swap(false, Ordering::Relaxed) && !self.preserving {
+            self.leave_condemned_heaps(out);
+        }
         match input {
             ActorInput::Message(message) => self.handle_message(message, out),
             ActorInput::Completed(completed) => {

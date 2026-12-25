@@ -2489,7 +2489,12 @@ async fn drive_worker(
                 entry.time_out(budget);
                 Vec::new()
             }
-            Wake::InstanceEnded(_) => unreachable!("a stateless event has no instance"),
+            // The heap of the isolate is full.
+            Wake::InstanceEnded(reason) => {
+                entry.end_with_instance(reason);
+                abort_ops(&mut ops, &mut entry);
+                Vec::new()
+            }
             Wake::Idle => {
                 entry.stuck();
                 Vec::new()

@@ -282,6 +282,17 @@ pub enum WorkerJob {
     },
 }
 
+impl WorkerJob {
+    /// Fail this event without running it.
+    fn fail(self, error: anyhow::Error) {
+        match self {
+            Self::Fetch { reply, .. } => drop(reply.send(Err(error))),
+            Self::Rpc { reply, .. } => drop(reply.send(Err(error))),
+            Self::Queue { reply, .. } => drop(reply.send(Err(error))),
+        }
+    }
+}
+
 /// Temporary host seam required by the verbatim JS adapter. The runtime
 /// adapter will construct the real shared Worker queue; lifecycle policy does
 /// not move into this type.

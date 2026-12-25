@@ -75,7 +75,7 @@ pub use crate::engine_api::WorkflowBinding;
 pub use crate::engine_api::WsTarget;
 pub(crate) use crate::engine_api::BARE_NODE_BUILTINS;
 pub use crate::engine_api::CELL_OVERLOAD_ERROR_MARKER;
-pub use crate::engine_api::{cut_by_stop, CutByStop};
+pub use crate::engine_api::{cut_by_stop, heap_full, CutByStop, HeapFull};
 #[cfg(celld_internal_tests)]
 pub use crate::host_channels::install_outbound_ws_connector_for_test;
 pub(crate) use crate::host_channels::outbound_ws_tx;
@@ -1537,10 +1537,17 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
         }
         Err(e) => {
             let cut = crate::engine_api::text_of_a_cut(&e);
-            let s = v8::String::new(tc, cut.unwrap_or(&e)).unwrap();
+            let full = crate::engine_api::text_of_a_full_heap(&e);
+            let s = v8::String::new(tc, cut.or(full).unwrap_or(&e)).unwrap();
             let ex = v8::Exception::error(tc, s);
             if cut.is_some() {
                 mark_cut_by_stop(tc, ex);
+            }
+            match full {
+                // As workerd describes an overload, and one that resets an object.
+                Some(crate::engine_api::WORKER_HEAP_FULL) => set_true(tc, ex, &["overloaded"]),
+                Some(_) => set_true(tc, ex, &["overloaded", "durableObjectReset", "remote"]),
+                None => {}
             }
             r.reject(tc, ex);
         }
@@ -1556,16 +1563,23 @@ fn cut_by_stop_key<'s>(tc: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Priva
 /// the call can have run, and another one can succeed. The private mark is for celld,
 /// if the application lets the error through.
 fn mark_cut_by_stop(tc: &mut v8::PinScope, error: v8::Local<v8::Value>) {
+    set_true(tc, error, &["retryable", "durableObjectReset"]);
+    if let Some(error) = error.to_object(tc) {
+        let key = cut_by_stop_key(tc);
+        let yes = v8::Boolean::new(tc, true).into();
+        error.set_private(tc, key, yes);
+    }
+}
+
+fn set_true(tc: &mut v8::PinScope, error: v8::Local<v8::Value>, names: &[&str]) {
     let Some(error) = error.to_object(tc) else {
         return;
     };
     let yes = v8::Boolean::new(tc, true).into();
-    for name in ["retryable", "durableObjectReset"] {
+    for name in names {
         let name = v8::String::new(tc, name).unwrap();
         error.set(tc, name.into(), yes);
     }
-    let key = cut_by_stop_key(tc);
-    error.set_private(tc, key, yes);
 }
 
 /// `__mark_cut(error)`: the call of another isolate or a statement of D1 failed with a
@@ -2548,7 +2562,10 @@ impl std::ops::DerefMut for Worker {
 }
 
 const DEFAULT_V8_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
-const V8_HEAP_EMERGENCY_BYTES: usize = 16 * 1024 * 1024;
+
+/// More than V8's largest object, an array of 128 Mi elements or a string of 2^29 characters
+/// of two bytes, and what is allocated around it.
+const V8_LARGEST_OBJECT_BYTES: usize = 1040 * 1024 * 1024;
 
 /// Share of the heap limit past which an isolate takes on no more retained
 /// state. It sits below the near-limit callback on purpose: this refuses one
@@ -2595,6 +2612,8 @@ pub(crate) struct HeapLimitState {
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
     limit: usize,
+    isolate: v8::IsolateHandle,
+    runtime_state: Arc<ActorRuntimeState>,
     last_gc_nudge: Mutex<Option<Instant>>,
     /// The heap and the buffers outside of it were over the limit after a collection.
     over_memory: AtomicBool,
@@ -2608,6 +2627,35 @@ pub(crate) struct HeapLimitState {
 }
 
 impl HeapLimitState {
+    pub(crate) fn full(&self) -> bool {
+        self.runtime_state.heap_full.load(Ordering::Relaxed)
+    }
+
+    fn reserve(&self) -> usize {
+        self.limit.saturating_mul(2)
+    }
+
+    /// Take the room for the largest object back. V8 leaves a quarter above what is in use.
+    fn lower_the_limit(&self, isolate: &mut v8::Isolate) {
+        let data = self as *const Self as *mut std::ffi::c_void;
+        isolate.remove_near_heap_limit_callback(near_heap_limit, self.reserve());
+        isolate.add_near_heap_limit_callback(near_heap_limit, data);
+    }
+
+    /// A turn can end in the call that needed the room, with no JavaScript after it.
+    fn keep_no_more_than_the_reserve(&self, isolate: &mut v8::Isolate, held: &v8::HeapStatistics) {
+        if held.heap_size_limit() >= self.reserve() + V8_LARGEST_OBJECT_BYTES / 2 {
+            self.lower_the_limit(isolate);
+        }
+    }
+
+    /// The reserve is used up as well. The JavaScript that runs ends, and no other runs in
+    /// this isolate.
+    fn end(&self) {
+        self.runtime_state.heap_full.store(true, Ordering::Relaxed);
+        self.isolate.terminate_execution();
+    }
+
     /// Say when the isolate holds more than its limit, of the heap and the buffers outside
     /// of it together, as workerd counts (`SingleTenantIsolateLimitEnforcer`). It only
     /// reports: V8 limits the heap alone, and applications may hold more today. V8 does
@@ -2713,6 +2761,8 @@ enum EgressPolicy {
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
+    /// See [`HeapLimitState::end`].
+    heap_full: AtomicBool,
     pending_puts: std::sync::Mutex<PendingPuts>,
     /// When the interval began of each round that no event has taken yet, by the
     /// operation of the round.
@@ -3066,6 +3116,9 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
 fn roll_back_cut_transactions(scope: &mut v8::PinScope, context_id: u64) {
     for cell in storage::roll_back_cut_transactions(context_id) {
         tracing::warn!(scope = %cell, "rolled back the transaction of an event that was cut");
+        if heap_is_full(scope) {
+            continue;
+        }
         let Ok(function) = internal_function(scope, "__transactionCut") else {
             return;
         };
@@ -3076,6 +3129,9 @@ fn roll_back_cut_transactions(scope: &mut v8::PinScope, context_id: u64) {
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
+    if heap_is_full(scope) {
+        return;
+    }
     let Ok(function) = internal_function(scope, "__retireInputGateContext") else {
         return;
     };
@@ -3128,6 +3184,17 @@ fn take_execution_termination_in_context(
     if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
     }
+    if heap_is_full(scope) {
+        // End what runs here, as workerd does with an isolate that it has condemned: the
+        // event of this turn, whose caller asks, the others, and the instance of each object.
+        // The objects start again in another isolate, with their storage and hibernatable
+        // sockets. The next request goes there, so this comes before anyone hears of it.
+        if let Some(slot) = crate::pool::current_slot() {
+            slot.condemn("the heap is full");
+        }
+        instances::end_all(scope);
+        return Some(HeapFull::of(None));
+    }
     if let Some(termination) = termination {
         if termination.actor_scope.is_some() {
             if let Some(context_id) = termination.context_id {
@@ -3158,6 +3225,11 @@ fn take_execution_termination_in_context(
     is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
 }
 
+/// See [`HeapLimitState::end`].
+fn heap_is_full(scope: &mut v8::PinScope) -> bool {
+    actor_runtime_state(scope).heap_full.load(Ordering::Relaxed)
+}
+
 fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
     take_execution_termination_in_context(scope, None)
 }
@@ -3171,19 +3243,30 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
-    // V8 fatally aborts the process if a near-limit callback does not extend
-    // the limit. This reserve lets JS observe condemnation and unwind.
-    //
-    // The extension must also cover one allocation as large as the limit
-    // itself: flattening a 128 MiB cons string asks V8 for a single 128 MiB
-    // block, and V8 re-invokes this callback across last-resort GC rounds
-    // only unreliably (under parallel load it often stops after one round
-    // and aborts the process). Doubling the original limit makes the first
-    // invocation sufficient on its own; `recover_heap` and `Drop` still
-    // restore the original limit, so nothing else changes.
-    current_heap_limit
-        .saturating_add(V8_HEAP_EMERGENCY_BYTES)
-        .max(state.limit.saturating_mul(2))
+    // V8 aborts the process when the allocation that brought it here does not fit. It
+    // does not say how large that one is, and does not always ask again, so the limit
+    // makes room for the largest one there is. V8 gets to `look_at_reserve` as soon as
+    // the allocation is done, before a loop goes round once more.
+    match current_heap_limit < state.reserve() {
+        true => drop(state.isolate.request_interrupt(look_at_reserve, data)),
+        false => state.end(),
+    }
+    current_heap_limit.saturating_add(V8_LARGEST_OBJECT_BYTES)
+}
+
+/// Take back what [`near_heap_limit`] gave, down to twice the limit: a turn can end in this
+/// reserve, and its isolate then recovers. One that is over it already ends.
+unsafe extern "C" fn look_at_reserve(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: V8 passes the isolate of the turn, and `data` as in `near_heap_limit`.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    let state = unsafe { &*(data as *const HeapLimitState) };
+    if isolate.get_heap_statistics().used_heap_size() > state.reserve() {
+        return state.end();
+    }
+    state.lower_the_limit(isolate);
 }
 
 /// Live heap use, as a share of `limit`.
@@ -3821,6 +3904,10 @@ impl InFlight {
     /// it. A write a handler made before it ran out of budget is therefore
     /// still an unproven commit with no barrier of its own.
     fn fail(&mut self, error: anyhow::Error) {
+        let error = match heap_full(&error) {
+            true => error,
+            false => self.own_error(error),
+        };
         if let Some(report) = &mut self.tail_report {
             report.record_failure(format!("{error:#}"));
         }
@@ -3852,6 +3939,7 @@ impl InFlight {
     /// other way still owes that record, and `turn_finish_alarm` samples again
     /// after writing it.
     fn fail_in_turn(&mut self, error: anyhow::Error) {
+        let error = self.own_error(error);
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
             Err(sample) => sample,
@@ -4063,6 +4151,21 @@ impl InFlight {
             .as_ref()
             .is_some_and(|(_, answering)| !answering || answered);
         now.then(|| end.take()).flatten().map(|(reason, _)| reason)
+    }
+
+    /// End the event of an isolate whose heap is full.
+    fn end_with_full_heap(&mut self) {
+        self.fail_in_turn(HeapFull::of(self.scope.as_deref()));
+        self.end_with_instance(String::new());
+        self.abandon();
+    }
+
+    /// The error of the event, or the one of its isolate, whose heap is full.
+    fn own_error(&self, error: anyhow::Error) -> anyhow::Error {
+        match self.runtime_state.heap_full.load(Ordering::Relaxed) {
+            true => HeapFull::of(self.scope.as_deref()),
+            false => error,
+        }
     }
 
     /// End the event with its instance, as workerd ends the contexts of an actor.
@@ -4617,11 +4720,25 @@ impl Worker {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
+        if inner.heap.full() {
+            return;
+        }
         let mut isolate = inner.isolate.lock();
         let held = isolate.get_heap_statistics();
         let used = held.used_heap_size();
         inner.heap.used.store(used, Ordering::Relaxed);
+        inner
+            .heap
+            .keep_no_more_than_the_reserve(&mut isolate, &held);
         inner.heap.look_at_memory(&mut isolate, held);
+    }
+
+    /// The configured limit, and the one that V8 has now.
+    #[cfg(test)]
+    pub(crate) fn heap_limits(&self) -> (usize, usize) {
+        let inner = self.inner.as_ref().expect("live worker isolate");
+        let now = inner.isolate.lock().get_heap_statistics();
+        (inner.heap.limit, now.heap_size_limit())
     }
 
     /// The heap V8 reports for this isolate. Takes the isolate lock, so the
@@ -4651,6 +4768,10 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.heap.full() {
+            job.fail(HeapFull::of(None));
+            return (None, Vec::new());
+        }
         inner.recover_heap(&mut locker);
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
@@ -4695,6 +4816,10 @@ impl Worker {
                     mut entry,
                     cpu_error,
                 } = *failure;
+                if end_full_heap(tc, &mut entry) {
+                    restore_trace(tc, previous);
+                    return (None, Vec::new());
+                }
                 let error = take_execution_termination(tc)
                     .or_else(|| cpu_error.map(anyhow::Error::msg))
                     .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
@@ -4734,6 +4859,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.heap.full() {
+            entry.end_with_full_heap();
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -4805,6 +4934,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.heap.full() {
+            entry.end_with_full_heap();
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -4828,6 +4961,17 @@ impl Worker {
         restore_io_context(tc, previous_io_context);
         ops
     }
+}
+
+/// End the event of this turn if the heap of the isolate is full.
+fn end_full_heap(tc: &mut v8::PinScope, entry: &mut InFlight) -> bool {
+    if !entry.runtime_state.heap_full.load(Ordering::Relaxed) {
+        return false;
+    }
+    let _ = take_execution_termination_in_context(tc, Some(&entry.context));
+    entry.end_with_full_heap();
+    ws_capture_flush_touched(tc, &entry.runtime_state);
+    true
 }
 
 /// Close a turn, whatever the turn did.
@@ -4863,6 +5007,9 @@ impl Worker {
 /// turn, and the spawn and its classification drain together. Such an op
 /// does not defer retirement: see `retired`.
 fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
+    if end_full_heap(tc, entry) {
+        return Vec::new();
+    }
     if let Err(error) = finish_cpu_turn(tc, entry) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
             .unwrap_or_else(|| anyhow!(error));
@@ -4884,6 +5031,9 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         // the isolate by continually scheduling more foreground work.
         v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), tc, false);
         tc.perform_microtask_checkpoint();
+    }
+    if end_full_heap(tc, entry) {
+        return Vec::new();
     }
     if let Err(error) = finish_cpu_turn(tc, entry) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
@@ -4912,6 +5062,10 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     //    write rather than the turn owner, because the checkpoint can run a
     //    continuation from another event.
     ws_capture_flush_touched(tc, &entry.runtime_state);
+    // An answer that filled the heap after all has gone out.
+    if end_full_heap(tc, entry) {
+        return Vec::new();
+    }
     let ops = adopt(entry);
     // 7. **close the request's sockets** — see above.
     if entry.done_with_sockets() {
@@ -5674,6 +5828,10 @@ fn start_cell_event<'s>(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            let error = match heap_full(&error) {
+                true => HeapFull::of(Some(scope)),
+                false => error,
+            };
             // The handler ran synchronously before it threw, and a
             // synchronous storage call both commits and reads, so the error
             // carries the positions it reached like a rejection does.
@@ -6361,6 +6519,26 @@ impl Worker {
     }
 
     pub fn load_config(config: Arc<WorkerConfig>) -> Result<Worker> {
+        let runtime_state = Arc::new(ActorRuntimeState {
+            promises: std::sync::Mutex::new(PromiseMap::new()),
+            egress: config.egress.clone(),
+            resource_limits: config.resource_limits,
+            tail_reporting: config.tail_reporting,
+            script_name: config.script_name.clone(),
+            ..Default::default()
+        });
+        let worker = Self::load_into(config, runtime_state.clone());
+        // The words are Cloudflare's. What the load says of itself is that it was ended.
+        match runtime_state.heap_full.load(Ordering::Relaxed) {
+            true => Err(anyhow!("Script startup exceeded memory limits.")),
+            false => worker,
+        }
+    }
+
+    fn load_into(
+        config: Arc<WorkerConfig>,
+        runtime_state: Arc<ActorRuntimeState>,
+    ) -> Result<Worker> {
         let src = config.src.as_str();
         let script_name = config.script_name.as_str();
         let do_classes = config.do_classes.as_slice();
@@ -6375,20 +6553,14 @@ impl Worker {
             excessively_exceeded: AtomicBool::new(false),
             used: AtomicUsize::new(0),
             limit: original_heap_limit,
+            isolate: isolate.thread_safe_handle(),
+            runtime_state: runtime_state.clone(),
             last_gc_nudge: Mutex::new(None),
             over_memory: AtomicBool::new(false),
             next_memory_look: Mutex::new(None),
             script: script_name.to_string(),
             #[cfg(celld_internal_tests)]
             forced_admission_refusal: AtomicBool::new(false),
-        });
-        let runtime_state = Arc::new(ActorRuntimeState {
-            promises: std::sync::Mutex::new(PromiseMap::new()),
-            egress: config.egress.clone(),
-            resource_limits: config.resource_limits,
-            tail_reporting: config.tail_reporting,
-            script_name: script_name.to_string(),
-            ..Default::default()
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
@@ -6714,6 +6886,9 @@ impl Worker {
     ) -> Result<celld_logic::wake::AlarmSnapshot> {
         let compat = self.inner.as_ref().expect("live worker isolate").compat;
         let (mut locker, _cells) = self.lock();
+        if storage.is_some() && self.heap.full() {
+            return Err(HeapFull::of(Some(cell)));
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
         let context = realm.context;
@@ -6750,6 +6925,9 @@ impl Worker {
     ) -> Result<u64> {
         let compat = self.inner.as_ref().expect("live worker isolate").compat;
         let (mut locker, _cells) = self.lock();
+        if self.heap.full() {
+            return Err(HeapFull::of(Some(cell)));
+        }
         if let Some(opening) = storage::facet_opening(cell) {
             // The facet is already open, but this call carries a newer sample
             // of the root cell. Take it: the egress of this call must wait for
@@ -6860,6 +7038,11 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.heap.full() {
+            let error = HeapFull::of(Some(job.scope()));
+            job.fail(error);
+            return (None, Vec::new());
+        }
         inner.recover_heap(&mut locker);
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
@@ -6892,11 +7075,13 @@ impl Worker {
                     mut entry,
                     cpu_error,
                 } = *failure;
-                entry.fail(
-                    take_execution_termination(tc)
-                        .or_else(|| cpu_error.map(anyhow::Error::msg))
-                        .unwrap_or_else(|| anyhow!("cell event threw: {}", exc!(tc))),
-                );
+                if !end_full_heap(tc, &mut entry) {
+                    entry.fail(
+                        take_execution_termination(tc)
+                            .or_else(|| cpu_error.map(anyhow::Error::msg))
+                            .unwrap_or_else(|| anyhow!("cell event threw: {}", exc!(tc))),
+                    );
+                }
                 (None, Vec::new())
             }
             Begun::Nothing => (None, Vec::new()),
@@ -6917,6 +7102,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.heap.full() {
+            entry.end_with_full_heap();
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -6941,6 +7130,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.heap.full() {
+            entry.end_with_full_heap();
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;

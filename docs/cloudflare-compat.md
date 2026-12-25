@@ -96,8 +96,9 @@ An unsupported feature that does not cause an error is a defect.
 - An SQL statement that such a stop interrupts fails with the same two properties, also
   in D1. Its writes are undone. On Cloudflare the process ends with the statement.
 - An answer that the application did not write has the header `x-celld-error`. Its
-  value is `worker` when the application failed, and `stopped` when the stop of a node
-  cut the request. A proxy can send a request that only reads again after `stopped`.
+  value is `worker` when the application failed, `stopped` when the stop of a node
+  cut the request, and `memory` when the heap of its isolate was full. A proxy can send
+  a request that only reads again after `stopped`.
   celld removes this header from an answer of the application.
 - A Worker can answer without reading the body of its request. celld then reads on
   for a second (`CELLD_UPLOAD_GRACE_MS`) before it closes the connection, so that
@@ -165,6 +166,32 @@ The `tail` and `email` handlers are unavailable.
   begin the idle time again.
 - An alarm within the next hour keeps the object in memory, because its next start costs
   requests to the bucket. `CELLD_ALARM_RESIDENT_MS=0` lets it sleep, as on Cloudflare.
+
+### [Memory](https://developers.cloudflare.com/workers/platform/limits/#memory)
+
+JavaScript that takes the V8 heap of its isolate over twice `CELLD_V8_HEAP_LIMIT_MB` ends,
+and a `catch` does not see it. Everything else that runs in the isolate ends with it, and
+the next request gets a new isolate:
+
+- A Worker answers with status 503 and `Worker exceeded resource limits`, as Cloudflare's
+  error 1102 says. The caller of a service binding or a loaded Worker gets
+  `Worker has exceeded memory limit.` with `overloaded` set to `true`.
+- All objects of the isolate are reset, which can be up to 32. Their running calls fail
+  with `Durable Object's isolate exceeded its memory limit and was reset.`, and
+  `overloaded`, `durableObjectReset` and `remote` are `true`. `retryable` is not set. For
+  D1 the text begins with `D1 DB's isolate`. A call has run in part: what it committed
+  stays, and an open transaction is undone. An alarm runs again. Hibernatable WebSockets
+  stay open, and other ones end with code 1006.
+- A Worker that needs that much at its start does not load:
+  `Script startup exceeded memory limits.`
+
+Differences from Cloudflare:
+
+- Cloudflare's limit is 128 MB for the heap and all buffers together. celld limits the
+  heap alone. Between one and two times the limit a turn can still end well.
+- V8 cannot end a single call, such as one `JSON.parse()` or a very large array. Such a
+  call can take up to 1 GiB more before its isolate ends. The kernel kills a node in a
+  container that does not have this memory. A loop never comes near it.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
