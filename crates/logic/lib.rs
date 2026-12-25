@@ -6480,6 +6480,19 @@ impl State {
     ///
     /// A cell whose runtime has stopped goes the rest of the way like a balancing
     /// move, so the requests that wait for it read its record afterwards.
+    ///
+    /// Nothing that kept a cell waiting before the drain is lost:
+    ///
+    /// - the timer of an alarm that came due meanwhile fires again and again while the
+    ///   alarms are held, so it starts the handler now. The drain forgets only the
+    ///   alarms of cells without a runtime, and a wake scan finds those;
+    /// - the drain ended the nominations of a swap ([`Self::release_all`]), but a cell
+    ///   is still on its old generation, in its condemned heap or broken, and
+    ///   [`Self::pump_swap`] looks for that after this event. A drain that has not begun
+    ///   to release leaves them as they are;
+    /// - a balancing move takes only cells without a runtime, and goes to its end. The
+    ///   balancer asks again for others;
+    /// - an operator's eviction that waits for its proof ends as if a request had come.
     fn stay(&mut self, effects: &mut Vec<Effect>) {
         if self.fenced {
             return;
@@ -6493,6 +6506,8 @@ impl State {
         self.last_handlers.clear();
         for id in self.cells.keys().cloned().collect::<Vec<_>>() {
             let mut cell = self.cells.remove(&id).expect("cell listed above");
+            // The drain ended the replacement of a broken instance before it was done.
+            cell.replaced_mono_ms = None;
             match cell.phase {
                 Phase::Resident { .. } if cell.quiescing => {
                     cell.quiescing = false;

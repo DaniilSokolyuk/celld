@@ -181,6 +181,13 @@ impl World {
         if self.config.mutation != Some(Mutation::StayUntold) {
             self.drive(node, Event::Stay);
         }
+        if self.config.mutation == Some(Mutation::StayForgetsAlarms) {
+            let held = Event::HoldAlarms {
+                unwaited_classes: Vec::new(),
+                handlers_until_mono_ms: 0,
+            };
+            self.drive(node, held);
+        }
         if self.machines[node].up() {
             self.work(node, 0, Work::Operator(OperatorWork::Nudge));
         }

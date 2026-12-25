@@ -632,6 +632,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::LeaveLastCopy => &["loss-after-kill"],
         Mutation::LeaveLiveLeader => &["rollout-loss"],
         Mutation::StayUntold => &["evicted-while-waiting"],
+        Mutation::StayForgetsAlarms => &["alarm-not-fired"],
         Mutation::StayAfterClose => &["reopen-stuck"],
         Mutation::ForgetLogStamp => &["fenced-by-itself"],
         Mutation::FlushWhileClosing => &["sealed-over-bundle"],
@@ -910,7 +911,9 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
                 ..rollout
             }
         }
-        Mutation::StayUntold | Mutation::StayAfterClose => taken_back(0),
+        Mutation::StayUntold | Mutation::StayForgetsAlarms | Mutation::StayAfterClose => {
+            taken_back(0)
+        }
         // Only a slow store applies a renewal after its attempt has ended.
         Mutation::ForgetLogStamp => SimConfig {
             ttl_ms: 10_000,
