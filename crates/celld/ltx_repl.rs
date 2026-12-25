@@ -27,6 +27,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use crate::chain_end::{self, Below, Chain as BucketChain, ChainEnd, ChainSize};
+use crate::recent::Recent;
 use crate::replication::PART;
 use anyhow::anyhow;
 use celld_logic::epoch_gc::Mark;
@@ -1218,6 +1219,13 @@ fn parts_memory(memory_bytes: Option<u64>) -> u64 {
     memory_bytes.map_or(64 << 20, |memory| memory / 16)
 }
 
+/// For how many epochs the node remembers what the bucket has. An entry takes some 200
+/// bytes, so all of them take about a 64th of the memory.
+fn epochs_remembered(memory_bytes: Option<u64>) -> usize {
+    let most = memory_bytes.unwrap_or(4 << 30) / 64 / 200;
+    usize::try_from(most).unwrap_or(usize::MAX).max(4_096)
+}
+
 /// The default deadline for one durability proof, in seconds. A sustained
 /// write burst (a large upload landing in one cell) can legitimately need
 /// more than one capture+upload cycle to prove; on a slow or busy store a
@@ -1669,7 +1677,10 @@ pub struct LtxRepl {
     /// 2 s budget judged about one bundle against roughly one new bundle a
     /// second, and the retained backlog grew for the life of the process.
     /// On 2026-09-03 a dead session's recovery read 209 of them.
-    covered_by_cell: Mutex<BTreeMap<(String, u64), u64>>,
+    ///
+    /// Each sleep of a cell opens another epoch, so this keeps the epochs that
+    /// were used last. One that it forgot costs a listing when somebody asks.
+    covered_by_cell: Mutex<Recent<(String, u64), u64>>,
     /// Each stream's retired mark (`cells/<stream>/ltx/retired.json`) as
     /// last read or written, with the monotonic time of that read. A
     /// coverage question for a stream this node does not hold reads the mark
@@ -1677,7 +1688,7 @@ pub struct LtxRepl {
     /// for [`RETIRED_MARK_TTL_MS`], or [`RETIRED_MARK_ABSENT_TTL_MS`] when it
     /// found none; a mark only rises, so a stale one only under-reports and
     /// keeps a row.
-    retired_marks: Mutex<BTreeMap<String, (Option<Mark>, u64)>>,
+    retired_marks: Mutex<Recent<String, (Option<Mark>, u64)>>,
     /// How old the newest object of a superseded epoch must be before epoch
     /// GC deletes the epoch, or `None` when epoch GC is off
     /// (`CELLD_LTX_RETENTION_SECS`, unset or `0`). Deletion is off by default:
@@ -1981,8 +1992,8 @@ impl LtxRepl {
             fold_turn: Arc::new(Semaphore::new(1)),
             scratch_budget: Arc::new(scratch_budget),
             chain_folds: Arc::default(),
-            covered_by_cell: Mutex::new(BTreeMap::new()),
-            retired_marks: Mutex::new(BTreeMap::new()),
+            covered_by_cell: Mutex::new(Recent::new(epochs_remembered(config.memory_bytes))),
+            retired_marks: Mutex::new(Recent::new(epochs_remembered(config.memory_bytes))),
             epoch_gc_grace_ms: config.epoch_gc_grace_ms,
             truncate_pages: Some(config.truncate_pages),
         }
@@ -2363,7 +2374,7 @@ impl LtxRepl {
     /// Remember that the bucket holds this cell epoch through `txid`.
     fn note_covered(&self, cell: &str, epoch: u64, txid: u64) {
         let mut covered = self.covered_by_cell.lock().unwrap();
-        let entry = covered.entry((cell.to_string(), epoch)).or_insert(0);
+        let entry = covered.entry((cell.to_string(), epoch), || 0);
         *entry = (*entry).max(txid);
     }
 
@@ -2421,7 +2432,7 @@ impl LtxRepl {
     /// Returns the mark the cache now holds.
     fn remember_retired(&self, cell: &str, mark: Option<Mark>, at: u64) -> Option<Mark> {
         let mut marks = self.retired_marks.lock().unwrap();
-        let entry = marks.entry(cell.to_string()).or_insert((None, at));
+        let entry = marks.entry(cell.to_string(), || (None, at));
         if let Some(mark) = mark {
             let known = entry.0.unwrap_or_default();
             entry.0 = Some(Mark {
