@@ -790,7 +790,8 @@ wrote to the cell. Its data is that of the point before it.
 A point that only a bundle has is gone once the cell has left its node, so
 `celld cell restore` cannot go back to it. A
 [restore through the node](data-api.md#put-a-cell-back-to-a-point) can. Writes that
-are not in the bucket yet are no points for the command.
+are not in the bucket yet are no points for the command. If a node dies while it stops, its last
+points can be missing until another node has recovered its log.
 
 The command costs a few `LIST` requests, one or more for each 1000 objects, and
 about ten small `GET` requests. If a node has the cell, there is one `GET` more for
