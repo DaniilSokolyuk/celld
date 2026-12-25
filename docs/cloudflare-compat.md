@@ -90,6 +90,10 @@ An unsupported feature that does not cause an error is a defect.
   value is `worker` when the application failed, and `stopped` when the stop of a node
   cut the request. A proxy can send a request that only reads again after `stopped`.
   celld removes this header from an answer of the application.
+- A Worker can answer without reading the body of its request. celld then reads on
+  for a second (`CELLD_UPLOAD_GRACE_MS`) before it closes the connection, so that
+  the client gets the answer. workerd has the same time, and stops at 64 KiB as
+  well. celld has no such limit, because a larger upload would lose its answer.
 
 ### [Bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/)
 
