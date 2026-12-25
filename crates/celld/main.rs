@@ -3620,7 +3620,9 @@ fn eviction_response(result: Result<EvictSuccess, EvictError>) -> HttpReply {
     };
     let status = match error {
         EvictError::Refused(EvictRefusal::NodeUnavailable | EvictRefusal::ConcurrencyLimit)
-        | EvictError::Failed(EvictFailure::ActorUnavailable) => StatusCode::SERVICE_UNAVAILABLE,
+        | EvictError::Failed(EvictFailure::ActorUnavailable | EvictFailure::IsolateBusy) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         EvictError::Refused(_) | EvictError::Cancelled(_) => StatusCode::CONFLICT,
         EvictError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };

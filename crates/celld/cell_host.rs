@@ -139,6 +139,14 @@ impl CellHost {
         }
     }
 
+    pub(crate) fn in_long_turn(&self, cell: &str, epoch: u64) -> bool {
+        match self {
+            Self::Engine(runtime) => runtime.in_long_turn(cell, epoch),
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(_) => false,
+        }
+    }
+
     pub(crate) async fn stop_cell(
         &self,
         cell: &str,

@@ -343,6 +343,8 @@ pub struct Slot {
     turn_scheduler: TurnScheduler,
     queue_producers: Mutex<std::collections::HashMap<String, usize>>,
     turns: AtomicUsize,
+    /// When the turn that has the isolate began, or 0.
+    turn_began_ms: AtomicU64,
     requests: AtomicUsize,
     /// The pool's admission bell, cloned into every slot so an
     /// `Affiliation` drop can ring it without holding the pool.
@@ -426,6 +428,32 @@ impl Slot {
             .unwrap_or_else(|| self.entered_freed())
     }
 
+    /// Whether the turn that has the isolate has had it for a second.
+    pub fn in_long_turn(&self) -> bool {
+        const LONG_MS: u64 = 1_000;
+        let began_ms = self.turn_began_ms.load(Ordering::Relaxed);
+        began_ms > 0 && crate::asyncrt::mono_ms() >= began_ms + LONG_MS
+    }
+
+    /// [`Self::turn_cell`], or `None` when the isolate is in a long turn. `f` has not run
+    /// then. A turn that only waits behind short ones waits on.
+    pub async fn turn_unless_busy<T>(
+        &self,
+        scope: &str,
+        f: impl FnOnce(&mut js::Worker) -> T,
+    ) -> Option<T> {
+        const LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+        let mut turn = std::pin::pin!(self.turn_cell(scope, f));
+        loop {
+            if let Ok(done) = crate::asyncrt::timeout(LOOK, &mut turn).await {
+                return Some(done);
+            }
+            if self.in_long_turn() {
+                return None;
+            }
+        }
+    }
+
     fn entered_freed(&self) -> ! {
         panic!("entered isolate {} after it was freed", self.id)
     }
@@ -443,6 +471,16 @@ impl Slot {
         let _scheduled = self.turn_scheduler.acquire(lane.clone()).await;
         let mut worker = self.worker.lock().await;
         let worker = worker.as_mut()?;
+        struct Began<'a>(&'a AtomicU64);
+        impl Drop for Began<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+        }
+        // Also while it waits for a worker, which others can hold as long.
+        let began_ms = crate::asyncrt::mono_ms().max(1);
+        self.turn_began_ms.store(began_ms, Ordering::Relaxed);
+        let _began = Began(&self.turn_began_ms);
         #[cfg(celld_internal_tests)]
         self.turn_observations.lock().unwrap().push(match lane {
             TurnLane::Stateless => "stateless".to_string(),
@@ -519,6 +557,7 @@ impl Slot {
             turn_scheduler: TurnScheduler::default(),
             queue_producers: Mutex::new(std::collections::HashMap::new()),
             turns: AtomicUsize::new(0),
+            turn_began_ms: AtomicU64::new(0),
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: None,
@@ -553,6 +592,7 @@ impl Slot {
             turn_scheduler: TurnScheduler::default(),
             queue_producers: Mutex::new(std::collections::HashMap::new()),
             turns: AtomicUsize::new(0),
+            turn_began_ms: AtomicU64::new(0),
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: None,
@@ -827,6 +867,7 @@ impl Pool {
             turn_scheduler: TurnScheduler::default(),
             queue_producers: Mutex::new(std::collections::HashMap::new()),
             turns: AtomicUsize::new(0),
+            turn_began_ms: AtomicU64::new(0),
             requests: AtomicUsize::new(0),
             freed: self.freed.clone(),
             reclaim: Some(self.reclaim.clone()),

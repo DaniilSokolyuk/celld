@@ -391,10 +391,13 @@ pub enum Mutation {
     /// A stop whose pause has grown to a second never tries again. Caught
     /// by `request-lost`.
     StopGivesUp,
+    /// The stop of an eviction waits for a long turn of its isolate, however long. Caught by
+    /// `evictions-held-by-a-turn`.
+    StopWaitsForTurn,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 56] = [
+    pub const ALL: [Mutation; 57] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -451,6 +454,7 @@ impl Mutation {
         Mutation::DeadCallWithoutEpoch,
         Mutation::MailboxLost,
         Mutation::StopGivesUp,
+        Mutation::StopWaitsForTurn,
     ];
 }
 
@@ -1129,6 +1133,8 @@ pub struct Stats {
     /// in a mailbox, and the longest pause between two attempts of a stop.
     pub long_turns: u64,
     pub stops_behind_a_turn: u64,
+    /// Evictions that the shell refused because of such a turn.
+    pub stops_refused: u64,
     pub mailbox_waits: u64,
     pub longest_stop_pause_ms: u64,
 }

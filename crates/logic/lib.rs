@@ -141,6 +141,9 @@ const BROKEN_AGAIN_MS: u64 = 5_000;
 /// How long a drain waits for the last handlers of a cell whose new requests wait for
 /// its successor.
 const LAST_HANDLERS_MS: u64 = 10_000;
+/// How long the cells of a heap are not evicted after one of them has found it in a long
+/// turn: until about the next load sample.
+const BUSY_HEAP_MS: u64 = 1_000;
 
 /// Why a resident cell gets another runtime at the same epoch, in the order in
 /// which cells go. A cell can have all of these reasons at once.
@@ -987,6 +990,9 @@ pub struct State {
     swap_eager_classes: BTreeSet<String>,
     /// The heaps of `Event::HeapsCondemned` that a cell still lives in.
     condemned_heaps: BTreeSet<isolate::HeapId>,
+    /// The heaps in a long turn, as an eviction has found them, and until when none of
+    /// their cells is tried again.
+    busy_heaps: BTreeMap<isolate::HeapId, u64>,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
@@ -1031,6 +1037,7 @@ impl State {
             swap_max_age_ms: 0,
             swap_eager_classes: BTreeSet::new(),
             condemned_heaps: BTreeSet::new(),
+            busy_heaps: BTreeMap::new(),
             resuming: false,
             resuming_cells: BTreeSet::new(),
             confirming: false,
@@ -5740,6 +5747,50 @@ impl State {
         self.evict_idle(self.now_mono_ms, effects);
     }
 
+    /// An eviction found the isolate in a long turn and has changed nothing. The
+    /// cell stays, and serves whoever has asked for it meanwhile. Its neighbours are left
+    /// alone for a while: each of them would hold a place for evictions for nothing.
+    fn isolate_busy(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+        let Some(id) = self.take_cell_op(op, |cell| {
+            matches!(
+                cell.phase,
+                Phase::EnsuringDurability { op: current, .. }
+                | Phase::Cleaning { op: current, cause: StopCause::Evict { .. }, .. } if current == op
+            )
+        }) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let (Phase::EnsuringDurability { epoch, .. } | Phase::Cleaning { epoch, .. }) = cell.phase
+        else {
+            unreachable!()
+        };
+        match cell.isolate {
+            Some(heap) => {
+                let until = self.now_mono_ms.saturating_add(BUSY_HEAP_MS);
+                self.busy_heaps.insert(heap, until);
+            }
+            None => cell.eviction_refused_mono_ms = Some(self.now_mono_ms),
+        }
+        let error = EvictError::Failed(EvictFailure::IsolateBusy);
+        self.finish_eviction(op, Err(error), effects);
+        cell.evict_rebalance = false;
+        cell.handoff = false;
+        self.eviction_permits.remove(&id);
+        set_phase(&mut self.occupied, &mut cell, Phase::Resident { epoch });
+        self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
+        self.cells.insert(id, cell);
+        // The place goes to a cell of another isolate now, as after a stop that completed.
+        self.pump_capacity(effects);
+        self.shed_toward_floor(effects);
+        self.evict_idle(self.now_mono_ms, effects);
+    }
+
+    fn in_busy_heap(&self, cell: &Cell) -> bool {
+        let until = cell.isolate.and_then(|heap| self.busy_heaps.get(&heap));
+        until.is_some_and(|until| *until > self.now_mono_ms)
+    }
+
     /// A bounded stop gave up. The host dropped the runtime and kept the
     /// database open, which is the state a generation swap leaves between
     /// its halves, so the cell restarts on the open handle at the same
@@ -6955,6 +7006,7 @@ impl State {
     ) -> impl Iterator<Item = (usize, Option<u64>, u64, CellId)> + 'a {
         let evictable = move |id: &CellId, cell: &Cell| {
             self.is_hibernatable(id)
+                && !self.in_busy_heap(cell)
                 && keep(cell)
                 && cell
                     .alarm
@@ -7065,6 +7117,7 @@ impl State {
     /// until every configured low watermark clears, so the node walks down to
     /// its target instead of oscillating around its ceiling.
     fn load_sampled(&mut self, load: pressure::Load, now_mono_ms: u64, effects: &mut Vec<Effect>) {
+        self.busy_heaps.retain(|_, until| *until > now_mono_ms);
         self.memory_headroom = self.config.pressure.has_headroom(load);
         let load = load.since(self.last_load);
         self.last_load = Some(load);
@@ -7912,6 +7965,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             EvictError::Failed(EvictFailure::RuntimeStop),
             &mut effects,
         ),
+        Event::IsolateBusy { op } => state.isolate_busy(op, &mut effects),
         Event::RuntimeStopCancelled { op } => state.runtime_stop_failed(
             op,
             EvictError::Cancelled(EvictCancellation::Activity),

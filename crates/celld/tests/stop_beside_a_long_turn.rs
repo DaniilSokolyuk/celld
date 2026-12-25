@@ -79,9 +79,13 @@ async fn elsewhere(busy: bool) -> Vec<String> {
     // Long enough to start all of them before the first one leaves.
     let dev = Dev::start(CONFIG, WORKER, &[("CELLD_IDLE_EVICT_S", "6")]).await;
     let path = long_turn(&dev).await;
-    // The first isolate takes 32 objects.
+    // The first isolate takes 32 objects, and `/long` is one of them. The rest come when it
+    // is full: objects that start together are placed in any order.
     let names: Vec<String> = (0..40).map(|n| format!("/o{n}")).collect();
-    futures_util::future::join_all(names.iter().map(|name| dev.get(name))).await;
+    let (first, rest) = names.split_at(31);
+    for names in [first, rest] {
+        futures_util::future::join_all(names.iter().map(|name| dev.get(name))).await;
+    }
     let turn = async {
         if busy {
             assert_eq!(dev.get(&path).await.0, 200);
@@ -99,23 +103,21 @@ async fn elsewhere(busy: bool) -> Vec<String> {
 }
 
 /// The isolate is busy for both, so the eviction of an object costs a request that comes
-/// meanwhile no time.
+/// meanwhile no time. The object stays in memory: its eviction does not wait for the turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_waits_for_the_turn_and_not_for_the_eviction() {
     let idle = [("CELLD_IDLE_EVICT_S", IDLE)];
     let (evicted, resident) = tokio::join!(beside(&idle), beside(&[]));
-    // It was on its way out: the constructor has run again.
-    assert_eq!((&*evicted.1, &*resident.1), ("200 2", "200 1"));
+    assert_eq!((&*evicted.1, &*resident.1), ("200 1", "200 1"));
     let (more, less) = (evicted.0, resident.0);
     assert!(less > Duration::from_secs(10), "no long turn: {less:?}");
     assert!(more < less + Duration::from_secs(5), "{more:?}, {less:?}");
 }
 
-/// The stop of an object waits for a turn of its isolate, and holds one of the four
-/// places for evictions until then. Four neighbours of a long turn take them all, and then
-/// no object of the node leaves memory, whatever isolate it is in.
+/// The stop of an object needs a turn of its isolate, and an eviction holds one of the four
+/// places of the node. Neighbours of a long turn give theirs up instead of waiting for it,
+/// and the objects of other isolates leave memory.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "defect: stops that wait for a busy isolate hold every place for evictions"]
 async fn a_long_turn_does_not_keep_the_objects_of_other_isolates() {
     let (busy, free) = tokio::join!(elsewhere(true), elsewhere(false));
     assert_eq!(free, ["2"; 4], "without the turn they sleep");

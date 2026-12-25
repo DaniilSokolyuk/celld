@@ -51,9 +51,6 @@ has a planted bug (`Mutation`) that the suite requires it to catch.
 
 - A panic with "has a live transport while not resident": the core registers a socket that
   opened on a cell which it has reset since (`crates/logic/tests/late_socket.rs`).
-- `evictions-held-by-a-turn`, only watched: a stop that waits for a long turn of its
-  isolate holds a place for evictions, and idle cells of other isolates stay in memory
-  (`crates/celld/tests/stop_beside_a_long_turn.rs`).
 
 ## What it cannot see
 

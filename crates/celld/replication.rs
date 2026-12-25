@@ -96,6 +96,19 @@ impl std::fmt::Display for EvictionAbandoned {
 
 impl std::error::Error for EvictionAbandoned {}
 
+/// The eviction has not begun: the isolate of the cell runs a long turn, and the cell is as
+/// it was. An error for the same reason as [`EvictionAbandoned`].
+#[derive(Debug)]
+pub struct IsolateBusy;
+
+impl std::fmt::Display for IsolateBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("another object runs a long turn in the isolate")
+    }
+}
+
+impl std::error::Error for IsolateBusy {}
+
 /// The device failed the final capture of a cleanup on the cell's own files.
 /// Every attempt fails the same way, so the shell reports the stop as failed
 /// instead of retrying it, and the core discards the database.

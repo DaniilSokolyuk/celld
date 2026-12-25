@@ -918,9 +918,16 @@ impl World {
             let who = self.who(node);
             let asked = self.checker.core_asked(&who, &event);
             let told = sleep::Told::of(&event);
+            let refused = match &event {
+                Event::IsolateBusy { op } => Some(*op),
+                _ => None,
+            };
             let state = &mut self.machines[node].proc_mut().state;
             let effects = on_event(state, event);
             (self.checker).core_answered(self.t, &who, asked, &effects, &state.ledger());
+            if let Some(op) = refused {
+                self.stop_refused(node, op);
+            }
             let mut moved = false;
             for (cell, &from) in self.cell_names.iter().zip(&before) {
                 let to = coverage::name(self.machines[node].proc().state.phase(cell));
