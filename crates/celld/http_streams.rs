@@ -33,7 +33,6 @@ pub(crate) static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) const HTTP_STREAM_DONE: &str = "__celld_http_stream_end__";
 pub(crate) const HTTP_STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
 pub(crate) const HTTP_STREAM_REGISTRATION_CLOSED: &str = "the HTTP stream service is closed";
-pub(crate) const HTTP_TEE_BRANCH_CAPACITY: usize = 16;
 const RESPONSE_STREAM_CONSUMER_CANCELED: &str = "response stream consumer canceled";
 const RESPONSE_STREAM_CLOSE_IN_PROGRESS: &str = "response stream close is already in progress";
 pub(crate) enum HttpStreamSource {
@@ -1640,9 +1639,7 @@ impl HttpTransferredStream {
     }
 
     /// Poll the transferred source without committing a natural terminal
-    /// event. A direct consumer commits immediately in `poll_next`. The tee
-    /// pump keeps the lease live until it publishes an error to each live
-    /// branch, so cancellation can interrupt a backpressured terminal send.
+    /// event. `poll_next` commits it.
     fn poll_event(
         &mut self,
         context: &mut std::task::Context<'_>,
@@ -2082,128 +2079,208 @@ fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
     }
 }
 
-/// Host-native tee for an outbound response. Both branches are represented by
-/// stream IDs, so one can be returned through Axum while JS independently
-/// scans the other for observability or usage accounting.
-pub(crate) type HttpTeePump = Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+/// The words of workerd for a half that lags too far behind.
+const TEE_BUFFER_EXCEEDED: &str = "ReadableStream.tee() buffer limit exceeded. This error \
+    usually occurs when a Request or Response with a large body is cloned, then only one of \
+    the clones is read, forcing the Workers runtime to buffer the entire body in memory. To \
+    fix this issue, remove unnecessary calls to Request/Response.clone() and \
+    ReadableStream.tee(), and always read clones/tees in parallel.";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HttpTeeSendOutcome {
-    Sent,
-    BranchClosed,
-    SourceTerminated,
-}
+/// How long the faster half waits for the slower one when no more may wait in memory.
+const TEE_STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
-async fn reserve_http_tee_send(
-    sender: &tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-    item: Result<Vec<u8>, String>,
-    termination: &HttpStreamTermination,
-) -> HttpTeeSendOutcome {
-    // Sender::send enqueues before it resolves, so a select cannot retract a
-    // value after cancellation wins. Reserve capacity first, then recheck the
-    // committed source reason before the permit makes the value visible.
-    let reservation = asyncrt::select_biased! {
-        "a capacity reservation wins a tie because termination is rechecked before the send";
-        reservation = sender.reserve() => Some(reservation),
-        _ = futures_util::future::poll_fn(|context| termination.poll_reason(context)) => None,
-    };
-    if termination.reason() != HttpStreamTerminationReason::Live {
-        return HttpTeeSendOutcome::SourceTerminated;
-    }
-    match reservation {
-        Some(Ok(permit)) => {
-            permit.send(item);
-            HttpTeeSendOutcome::Sent
-        }
-        Some(Err(_)) => HttpTeeSendOutcome::BranchClosed,
-        None => HttpTeeSendOutcome::SourceTerminated,
-    }
-}
-
-async fn fan_out_http_tee_item(
-    tx1: &tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-    tx2: &tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-    item: Result<Vec<u8>, String>,
-    termination: &HttpStreamTermination,
-) -> Option<(bool, bool)> {
-    let first = reserve_http_tee_send(tx1, item.clone(), termination).await;
-    if first == HttpTeeSendOutcome::SourceTerminated {
-        return None;
-    }
-    let second = reserve_http_tee_send(tx2, item, termination).await;
-    if second == HttpTeeSendOutcome::SourceTerminated {
-        return None;
-    }
-    Some((
-        first == HttpTeeSendOutcome::Sent,
-        second == HttpTeeSendOutcome::Sent,
-    ))
-}
-
-async fn both_http_tee_receivers_closed(
-    tx1: &tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-    tx2: &tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-) {
-    tx1.closed().await;
-    tx2.closed().await;
-}
-
-pub(crate) fn prepare_http_stream_tee(
-    service: &Arc<HttpStreamService>,
-    mut source: HttpTransferredStream,
-) -> Result<((u64, u64), HttpTeePump), &'static str> {
-    let (tx1, rx1) = tokio::sync::mpsc::channel(HTTP_TEE_BRANCH_CAPACITY);
-    let (tx2, rx2) = tokio::sync::mpsc::channel(HTTP_TEE_BRANCH_CAPACITY);
-    let Some(id1) = service.register_source(HttpStreamSource::Receiver(rx1)) else {
-        return Err(HTTP_STREAM_REGISTRATION_CLOSED);
-    };
-    let Some(id2) = service.register_source(HttpStreamSource::Receiver(rx2)) else {
-        service.cancel_source(id1);
-        return Err(HTTP_STREAM_REGISTRATION_CLOSED);
-    };
-    let termination = source.termination_handle();
-    let pump = Box::pin(async move {
-        loop {
-            // A permanently pending source does not wake when its consumers
-            // disappear. Observe both receivers in the same poll, and prefer
-            // their committed closure when the source is also ready.
-            let event = asyncrt::select_biased! {
-                "closed tee consumers win a tie so the pump cannot read another source item";
-                _ = both_http_tee_receivers_closed(&tx1, &tx2) => None,
-                event = futures_util::future::poll_fn(|context| source.poll_event(context)) => Some(event),
-            };
-            let Some(event) = event else {
-                break;
-            };
-            match event {
-                HttpTransferredEvent::Chunk(bytes) => {
-                    let Some((first, second)) =
-                        fan_out_http_tee_item(&tx1, &tx2, Ok(bytes), &termination).await
-                    else {
-                        break;
-                    };
-                    if !first && !second {
-                        break;
-                    }
-                }
-                HttpTransferredEvent::Error(error) => {
-                    if fan_out_http_tee_item(&tx1, &tx2, Err(error), &termination)
-                        .await
-                        .is_some()
-                    {
-                        source.finish(HttpStreamTerminationReason::Finished);
-                    }
-                    break;
-                }
-                HttpTransferredEvent::End => {
-                    source.finish(HttpStreamTerminationReason::Finished);
-                    break;
-                }
-                HttpTransferredEvent::Terminated(_) => break,
-            }
-        }
+/// What may wait for the slower half of one divided body.
+fn tee_buffer_bytes() -> usize {
+    static BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let set = crate::env_vars::positive::<usize>("CELLD_TEE_BUFFER_MB");
+        let share = || crate::machine::total_memory_bytes().unwrap_or(4 << 30) / 16;
+        let default = || (share() >> 20).clamp(1, 128) as usize;
+        set.ok().flatten().unwrap_or_else(default) << 20
     });
-    Ok(((id1, id2), pump))
+    *BYTES
+}
+
+/// A body divided in two. The source is read when either half asks, as in workerd, and
+/// what the other half has not read waits in its queue. So a half can be read after the
+/// other, or never.
+struct HttpTee {
+    state: std::sync::Mutex<HttpTeeState>,
+    /// Outside the lock, because the source can wake while a poll of it holds that.
+    wakers: [futures_util::task::AtomicWaker; 2],
+    limit: usize,
+    stall: std::time::Duration,
+}
+
+struct HttpTeeState {
+    source: Option<HttpTransferredStream>,
+    /// The end of the source, and its error if it had one.
+    end: Option<Option<String>>,
+    halves: [HttpTeeQueue; 2],
+    stall: Option<asyncrt::Sleep>,
+}
+
+#[derive(Default)]
+struct HttpTeeQueue {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+    bytes: usize,
+    read: bool,
+    closed: bool,
+    cut: bool,
+}
+
+impl HttpTeeQueue {
+    fn close(&mut self) {
+        self.closed = true;
+        self.chunks = Default::default();
+        self.bytes = 0;
+    }
+}
+
+/// The source and the clock wake both halves: the one that polled last can be gone.
+impl std::task::Wake for HttpTee {
+    fn wake(self: Arc<Self>) {
+        self.wakers.iter().for_each(|waker| waker.wake());
+    }
+}
+
+impl HttpTee {
+    fn poll(
+        self: &Arc<Self>,
+        half: usize,
+        context: &std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Vec<u8>, String>>> {
+        use std::task::Poll;
+        self.wakers[half].register(context.waker());
+        let waker = std::task::Waker::from(self.clone());
+        let mut context = std::task::Context::from_waker(&waker);
+        // Its destructor can enter this module again, so it runs after the lock.
+        let mut ended_source = None;
+        let mut state = self.state.lock().unwrap();
+        let HttpTeeState {
+            source,
+            end,
+            halves,
+            stall,
+        } = &mut *state;
+        let [first, second] = halves;
+        let (mine, other) = if half == 0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        mine.read = true;
+        let answer = loop {
+            if mine.cut {
+                break Poll::Ready(Some(Err(TEE_BUFFER_EXCEEDED.into())));
+            }
+            if let Some(chunk) = mine.chunks.pop_front() {
+                mine.bytes -= chunk.len();
+                *stall = None;
+                break Poll::Ready(Some(Ok(chunk)));
+            }
+            if let Some(end) = end {
+                break Poll::Ready(end.clone().map(Err));
+            }
+            if other.bytes >= self.limit {
+                // A half that somebody reads holds this one back. One that nobody has
+                // touched, or not for a long time, is a copy that was forgotten.
+                if other.read {
+                    let stall = stall.get_or_insert_with(|| asyncrt::sleep(self.stall));
+                    if stall.as_mut().poll(&mut context).is_pending() {
+                        break Poll::Pending;
+                    }
+                }
+                *stall = None;
+                other.close();
+                other.cut = true;
+            }
+            let next = source.as_mut().expect("it has not ended");
+            match next.poll_next_unpin(&mut context) {
+                Poll::Pending => break Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if !other.closed {
+                        other.bytes += chunk.len();
+                        other.chunks.push_back(chunk.clone());
+                    }
+                    break Poll::Ready(Some(Ok(chunk)));
+                }
+                Poll::Ready(last) => {
+                    *end = Some(last.and_then(Result::err));
+                    ended_source = source.take();
+                }
+            }
+        };
+        drop(state);
+        drop(ended_source);
+        if answer.is_ready() {
+            self.wakers[1 - half].wake();
+        }
+        answer
+    }
+}
+
+struct HttpTeeHalf(Arc<HttpTee>, usize);
+
+impl futures_util::Stream for HttpTeeHalf {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll(self.1, context)
+    }
+}
+
+impl Drop for HttpTeeHalf {
+    fn drop(&mut self) {
+        let source = {
+            let mut state = self.0.state.lock().unwrap();
+            state.halves[self.1].close();
+            let last = state.halves.iter().all(|half| half.closed);
+            last.then(|| (state.source.take(), state.stall.take()))
+        };
+        // With the last half the source ends, and its connection. Both hold a waker,
+        // which holds the tee.
+        drop(source);
+        self.0.wakers[1 - self.1].wake();
+    }
+}
+
+pub(crate) fn tee_http_stream(
+    service: &Arc<HttpStreamService>,
+    source: HttpTransferredStream,
+) -> Result<(u64, u64), &'static str> {
+    tee_http_stream_within(service, source, tee_buffer_bytes(), TEE_STALL)
+}
+
+fn tee_http_stream_within(
+    service: &Arc<HttpStreamService>,
+    source: HttpTransferredStream,
+    limit: usize,
+    stall: std::time::Duration,
+) -> Result<(u64, u64), &'static str> {
+    let tee = Arc::new(HttpTee {
+        state: std::sync::Mutex::new(HttpTeeState {
+            source: Some(source),
+            end: None,
+            halves: Default::default(),
+            stall: None,
+        }),
+        wakers: Default::default(),
+        limit,
+        stall,
+    });
+    let half = |half| {
+        let half = HttpTeeHalf(tee.clone(), half);
+        service.register_source(HttpStreamSource::Stream(Box::pin(half)))
+    };
+    let first = half(0).ok_or(HTTP_STREAM_REGISTRATION_CLOSED)?;
+    let Some(second) = half(1) else {
+        service.cancel_source(first);
+        return Err(HTTP_STREAM_REGISTRATION_CLOSED);
+    };
+    Ok((first, second))
 }
 
 /// Hand a request body to the isolate as a stream rather than as bytes.
@@ -2213,4 +2290,109 @@ pub(crate) fn prepare_http_stream_tee(
 pub fn register_body_stream(stream: HttpChunkStream) -> Result<u64, String> {
     register_http_stream(HttpStreamSource::Stream(stream))
         .ok_or_else(|| HTTP_STREAM_REGISTRATION_CLOSED.to_string())
+}
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod tee_tests {
+    use super::*;
+    use std::time::Duration;
+
+    type Source = tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>;
+
+    /// Two halves of a source, with room for 100 bytes.
+    fn halves(stall: Duration) -> (Source, HttpTransferredStream, HttpTransferredStream) {
+        let service = http_stream_service();
+        let (source, receiver) = tokio::sync::mpsc::channel(100);
+        let id = service.register_source(HttpStreamSource::Receiver(receiver));
+        let whole = service.checkout_transfer(id.unwrap(), None).ok().unwrap();
+        let ids = tee_http_stream_within(&service, whole, 100, stall).unwrap();
+        let half = |id| service.checkout_transfer(id, None).ok().unwrap();
+        (source, half(ids.0), half(ids.1))
+    }
+
+    fn run(test: impl std::future::Future<Output = ()>) {
+        asyncrt::unit_test_runtime()
+            .block_on(async { asyncrt::timeout(Duration::from_secs(20), test).await })
+            .expect("it hangs");
+    }
+
+    async fn rest(half: &mut HttpTransferredStream) -> Result<usize, String> {
+        let mut size = 0;
+        while let Some(chunk) = half.next().await {
+            size += chunk?.len();
+        }
+        Ok(size)
+    }
+
+    async fn send(source: Source, chunks: usize) {
+        for _ in 0..chunks {
+            source.send(Ok(vec![7; 40])).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn the_faster_half_waits_for_one_that_somebody_reads() {
+        run(async {
+            let (source, mut fast, mut slow) = halves(Duration::from_secs(60));
+            send(source, 10).await;
+            slow.next().await.unwrap().unwrap();
+            let mut fast = asyncrt::spawn(async move { rest(&mut fast).await });
+            let early = asyncrt::timeout(Duration::from_millis(200), &mut fast).await;
+            assert!(early.is_err(), "more waits than there is room for");
+            assert_eq!(rest(&mut slow).await, Ok(360));
+            assert_eq!(fast.await.unwrap(), Ok(400));
+        });
+    }
+
+    #[test]
+    fn a_half_that_stops_is_cut_after_its_time() {
+        run(async {
+            let (source, mut fast, mut slow) = halves(Duration::from_millis(300));
+            send(source, 10).await;
+            slow.next().await.unwrap().unwrap();
+            assert_eq!(rest(&mut fast).await, Ok(400));
+            assert_eq!(rest(&mut slow).await, Err(TEE_BUFFER_EXCEEDED.into()));
+        });
+    }
+
+    #[test]
+    fn a_half_that_nobody_touched_is_cut_at_once() {
+        run(async {
+            let (source, mut fast, mut never) = halves(Duration::from_secs(60));
+            send(source, 10).await;
+            assert_eq!(rest(&mut fast).await, Ok(400));
+            assert_eq!(rest(&mut never).await, Err(TEE_BUFFER_EXCEEDED.into()));
+        });
+    }
+
+    #[test]
+    fn an_error_reaches_both_after_the_bytes_before_it() {
+        run(async {
+            let (source, mut one, mut two) = halves(Duration::from_secs(60));
+            source.send(Ok(vec![7; 40])).await.unwrap();
+            source.send(Err("cut".into())).await.unwrap();
+            for half in [&mut one, &mut two] {
+                assert_eq!(half.next().await.unwrap().unwrap().len(), 40);
+                assert_eq!(half.next().await, Some(Err("cut".into())));
+            }
+        });
+    }
+
+    #[test]
+    fn a_half_goes_on_without_the_other_and_the_last_ends_the_source() {
+        run(async {
+            let (source, mut one, mut two) = halves(Duration::from_secs(60));
+            // `two` asked last, so only its waker is new, and then it goes.
+            let first = asyncrt::spawn(async move { (one.next().await, one) });
+            asyncrt::sleep(Duration::from_millis(50)).await;
+            assert!(futures_util::poll!(two.next()).is_pending());
+            drop(two);
+            source.send(Ok(vec![7; 40])).await.unwrap();
+            let (chunk, one) = first.await.unwrap();
+            assert_eq!(chunk.unwrap().unwrap().len(), 40);
+            assert!(!source.is_closed());
+            drop(one);
+            source.closed().await;
+        });
+    }
 }

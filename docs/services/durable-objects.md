@@ -58,6 +58,12 @@ each stub call to the owner node.
 
 Inside the cell, one synchronous turn runs at a time. An event that awaits can
 overlap another event unless `blockConcurrencyWhile()` closes the input gate.
+
+Several cells of a script share one isolate, and only one of them runs at a time. A
+long SQL statement, or JavaScript that does not wait, therefore holds up the others in
+its isolate. A cell that starts meanwhile gets another isolate within about a second,
+which takes memory of its own.
+
 celld holds a response until a durability proof covers every write that the
 response can reveal, as the Cloudflare
 [output gate](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)
@@ -150,9 +156,8 @@ object does not wait for them.
 - `SqlStorage.Cursor.toArray()` gives a celld-specific error near the V8 heap
   limit.
 - `storage.sync()` waits for the object store or the fleet ensemble to hold all
-  earlier committed writes. The operation uses the shorter of the 10-second
-  `CELLD_LTX_DURABILITY_TIMEOUT_SECS` default and the 15-second
-  `CELLD_OPERATION_DEADLINE_MS` default.
+  earlier committed writes. It rejects when the proof stands still for 10 seconds
+  (`CELLD_LTX_DURABILITY_TIMEOUT_SECS`).
 - `storage.sync()` rejects during an open transaction and after an object abort.
   Without an object store, it resolves after the local commit.
 - A transaction and `blockConcurrencyWhile()` have a 30-second limit. A timeout

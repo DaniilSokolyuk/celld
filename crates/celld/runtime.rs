@@ -15,7 +15,7 @@ pub(crate) use crate::engine_api::StopMode;
 use crate::generation::{Generation, GenerationId};
 use crate::js::{self, CellJob, CellStorage, HttpResponse, Worker, WorkerConfig};
 
-pub use crate::clean_reload::take_clean_reload_generation;
+pub use crate::clean_reload::take_clean_reload;
 pub use crate::clean_reload::write_clean_reload_marker;
 pub use crate::engine_api::admission_wait;
 pub use crate::engine_api::AlarmObserver;
@@ -1185,11 +1185,12 @@ impl RuntimeManager {
 
     /// Detach every resident runtime, prove and retain its exact database path,
     /// and remove stale live-named epochs. The caller has already stopped
-    /// admission and drained request effects.
+    /// admission and drained request effects. Returns the databases that the next
+    /// process can open in place, and how many it removed.
     pub async fn prepare_clean_reload(
         &self,
         cells: &[celld_logic::PresenceCell],
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<(BTreeSet<(String, u64)>, usize)> {
         let replication = self
             .replication
             .as_ref()
@@ -1240,7 +1241,7 @@ impl RuntimeManager {
             keep.extend(kept?);
         }
         let pruned = replication.prune_stale_live(&keep)?;
-        Ok(pruned)
+        Ok((keep, pruned))
     }
 
     /// Take a cell out of its isolate for a generation swap.
@@ -1356,18 +1357,6 @@ impl RuntimeManager {
         let isolates = generation
             .cell_isolates(&config.script_name)
             .ok_or_else(|| anyhow!("no cell isolates for script {}", config.script_name))?;
-        // Building an isolate compiles the script, so it runs on a blocking
-        // thread: the pool builds before taking its lock, but the caller is a
-        // tokio worker either way.
-        let place = || {
-            let isolates = isolates.clone();
-            async {
-                tokio::task::spawn_blocking(move || isolates.place_cell())
-                    .await
-                    .context("cell placement panicked")
-            }
-        };
-        let mut placed = place().await?;
 
         // Everything the cell needs that the isolate must do: open its
         // SQLite — which the isolate owns, not the caller — and restore its
@@ -1397,7 +1386,18 @@ impl RuntimeManager {
         // A turn can become long after the placement, which cannot see that. Then the
         // cell is placed once more, and waits for what it gets.
         let mut wait = false;
+        const MOST_FULL: usize = 4;
+        let mut full = 0;
         let (residency, alarm, placed_in) = loop {
+            // Building an isolate compiles the script, so it runs on a blocking
+            // thread: the pool builds before taking its lock, but the caller is a
+            // tokio worker either way.
+            let placed = {
+                let isolates = isolates.clone();
+                tokio::task::spawn_blocking(move || isolates.place_cell())
+                    .await
+                    .context("cell placement panicked")?
+            };
             let residency = match placed {
                 Ok(residency) => residency,
                 Err(error) => {
@@ -1417,10 +1417,10 @@ impl RuntimeManager {
             };
             match residency.adopt(&cell, storage, wait).await {
                 Ok(Some((residency, alarm))) => break (residency, alarm, placed_in),
-                Ok(None) => {
-                    wait = true;
-                    placed = place().await?;
-                }
+                Ok(None) => wait = true,
+                // Another object filled the heap before this one had its turn. The isolate
+                // takes no cell any more, so the next place is in another one.
+                Err(error) if js::heap_full(&error) && full < MOST_FULL => full += 1,
                 Err(error) => {
                     startup_timing.emit("error", "storage_open");
                     return Err(error);
@@ -3709,7 +3709,13 @@ async fn drive_cell_inner(
         {
             Wake::Op(op, result) => {
                 slot.turn(|worker| {
-                    let started = worker.turn_deliver(&mut entry, op, result);
+                    // The turn before this one can have ended the instance while this event
+                    // waited for the isolate. Its code would run on without its object, and
+                    // an alarm would fail with an error of its own.
+                    let started = match entry.instance_has_ended() {
+                        true => Vec::new(),
+                        false => worker.turn_deliver(&mut entry, op, result),
+                    };
                     (started, worker.take_alarm_moves())
                 })
                 .await

@@ -38,7 +38,7 @@ pub use local_request::{LocalRequest, LocalRequestCompletion, LocalRequestFailur
 
 type EvictionReply = oneshot::Sender<Result<EvictSuccess, EvictError>>;
 
-const DEFAULT_OPERATION_DEADLINE_MS: u64 = 15_000;
+pub(crate) const DEFAULT_OPERATION_DEADLINE_MS: u64 = 15_000;
 /// How long a graceful handoff keeps refreshing an uncovered alarm's wake
 /// entry before it gives up and lets the drain deadline decide.
 const HANDOFF_ALARM_COVERAGE_MS: u64 = 5_000;

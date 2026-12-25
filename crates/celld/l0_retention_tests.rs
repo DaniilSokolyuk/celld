@@ -1238,7 +1238,7 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let capture = |max_bytes| {
             let work = vec![((node.cell.clone(), node.epoch), handle.clone())];
-            capture_bundle(work, max_bytes)
+            capture_bundle(work, max_bytes, &node.ltx.direct)
         };
         let first = capture(1);
         assert_eq!((first.entries.len(), first.credits[0].1), (1, None));
@@ -1250,6 +1250,55 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         assert!(all.full.is_none());
         assert_eq!(handle.capture_seq.load(Ordering::SeqCst), ticket);
     });
+}
+
+/// A write whose cell closes before its capture hears of it at once, and not after the
+/// minute that a queued write may wait while the node proves others.
+#[test]
+fn a_write_does_not_wait_for_a_cell_that_is_closed() {
+    run(async {
+        let node = Node::start(CELL).await;
+        node.write(1..=3);
+        let handle = node.handle();
+        // The background loop must not upload the cell first.
+        handle.syncing.store(true, Ordering::SeqCst);
+        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let wait = (node.ltx).wait_for_durability_ticket(&handle, CELL, node.epoch, ticket, false);
+        let close = async {
+            asyncrt::sleep(Duration::from_millis(50)).await;
+            close_replica(&handle).unwrap();
+        };
+        let waited = asyncrt::timeout(Duration::from_secs(5), async {
+            futures_util::future::join(wait, close).await.0
+        });
+        let error = waited.await.expect("it waits on").unwrap_err();
+        assert!(error.to_string().contains("closed"), "{error}");
+    });
+}
+
+/// Only an outage lets a large row go to a follower, and only one that fits.
+#[test]
+fn an_outage_moves_the_size_that_only_the_bucket_proves() {
+    let of = |megabytes: Option<&str>| {
+        let config = LtxConfig {
+            memory_bytes: Some(256 << 20),
+            ..LtxConfig::from_lookup(|name| {
+                Ok(megabytes
+                    .filter(|_| name == "CELLD_LOG_DIRECT_MB")
+                    .map(Into::into))
+            })
+        };
+        Direct::new(&config)
+    };
+    let direct = of(None);
+    let takes = |sizes: [u64; 4]| sizes.map(|bytes| direct.takes(bytes));
+    let sizes = [(4 << 20) - 1, 4 << 20, 16 << 20, (16 << 20) + 1];
+    assert_eq!(takes(sizes), [false, true, true, true]);
+    direct.note_upload(false);
+    assert_eq!(takes(sizes), [false, false, false, true]);
+    direct.note_upload(true);
+    assert_eq!(takes(sizes), [false, true, true, true]);
+    assert!(!of(Some("0")).takes(1 << 40));
 }
 
 /// Pages of zeros take little room in the bucket, and all of it in memory.

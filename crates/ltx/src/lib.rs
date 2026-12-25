@@ -29,23 +29,8 @@ pub mod point;
 pub mod replica;
 pub mod replica_compactor;
 pub mod replica_url;
+pub mod sql_stack;
 pub mod wal;
-
-extern "C" {
-    /// Only a SQLite with `sqlite/celld_fts5_guard.h` has this symbol.
-    static celld_fts5_guard_v1_see_docs_building_md: std::ffi::c_int;
-}
-
-/// Every place that opens the database of a cell calls this. Without the guard, SQL
-/// of an application can end the process, and a build that has lost the guard fails
-/// at the link. The value is read, because a linker says nothing of a symbol that is
-/// missing in code which it drops.
-pub fn require_fts5_guard() {
-    // SAFETY: the symbol is a `const int` of the header.
-    let guard =
-        unsafe { std::ptr::read_volatile(&raw const celld_fts5_guard_v1_see_docs_building_md) };
-    assert_eq!(guard, 1);
-}
 
 /// The unstable implementation API supports external verification tools.
 ///

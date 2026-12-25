@@ -3,7 +3,7 @@
 //! Routed local execution and the durability gate for outgoing effects.
 use crate::actor::{ActivityGuard, AppHandle, LocalRequestFailure, Routed};
 use crate::engine_api::{
-    HttpResponse, HttpResponseWebSocket, RequestBody, RequestId, RuntimeFetch,
+    HttpResponse, HttpResponseWebSocket, RequestBody, RequestId, RuntimeFetch, Unproven,
 };
 use crate::http_streams::RequestBodyGuard;
 use crate::js::{CallOrder, DoCallReq};
@@ -13,19 +13,19 @@ use celld_logic::{Epoch, NodeId, RequestError, Route, WebSocketKind};
 use futures_util::StreamExt as _;
 use tokio::sync::oneshot;
 
+/// The call found no way to its object, and has not run.
 #[derive(Debug)]
 pub struct RoutedRequestError(pub RequestError);
 
 /// The gate's verdict as the answer's error, with the handler's own failure
 /// kept below it when the answer was one: the client needs the verdict, and
-/// the operator reading the chain needs what the handler said too. The
-/// verdict stays on top, so the routed-error match still finds it.
+/// the operator reading the chain needs what the handler said too.
 pub fn local_request_error(failure: LocalRequestFailure) -> anyhow::Error {
     match failure {
         LocalRequestFailure::Handler(error) => error,
         LocalRequestFailure::OutputGate { verdict, handler } => match handler {
-            Some(handler) => handler.context(RoutedRequestError(verdict)),
-            None => anyhow::Error::new(RoutedRequestError(verdict)),
+            Some(handler) => handler.context(Unproven::new(verdict)),
+            None => anyhow::Error::new(Unproven::new(verdict)),
         },
     }
 }
@@ -37,7 +37,7 @@ impl std::fmt::Display for RoutedRequestError {
                 "this node stops, and there is no other node for the object yet; \
                  the call did not run",
             ),
-            error => write!(formatter, "route failed: {error:?}"),
+            error => write!(formatter, "route failed: {error:?}; the call did not run"),
         }
     }
 }
@@ -425,4 +425,34 @@ pub fn local_response_stream(
             }
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The caller learns from each error whether its call ran.
+    #[test]
+    fn a_failed_call_says_whether_it_ran() {
+        for error in [
+            RequestError::NodeUnavailable,
+            RequestError::NoPeer,
+            RequestError::RestoreFailed,
+            RequestError::RuntimeFailed,
+            RequestError::CapacityExhausted,
+        ] {
+            let text = RoutedRequestError(error).to_string();
+            assert!(text.ends_with("the call did not run"), "{text}");
+        }
+        for verdict in [RequestError::DurabilityUnproven, RequestError::NodeFenced] {
+            let handler = Some(anyhow::anyhow!("mine"));
+            for handler in [None, handler] {
+                let error =
+                    local_request_error(LocalRequestFailure::OutputGate { verdict, handler });
+                let text = error.to_string();
+                assert!(text.contains("the call ran"), "{text}");
+                assert!(error.downcast_ref::<RoutedRequestError>().is_none());
+            }
+        }
+    }
 }

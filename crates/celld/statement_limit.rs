@@ -107,6 +107,7 @@ pub(crate) fn start(statement: *mut sqlite3_stmt) -> Limited {
         last: now + last_statement(),
     }));
     ENDED.set(None);
+    celld_ltx::sql_stack::forget();
     Limited(())
 }
 
@@ -138,10 +139,14 @@ pub(crate) fn install(connection: &mut Connection) -> rusqlite::Result<()> {
 }
 
 /// What to say of a statement that failed with this result code, if the limit
-/// ended it. The text has the mark of a cut if the stop of the node did.
+/// ended it, or the guard against too many statements inside each other. The text has
+/// the mark of a cut if the stop of the node did.
 pub(crate) fn failure(result_code: i32) -> Option<String> {
     if result_code & 0xff != rusqlite::ffi::SQLITE_INTERRUPT {
         return None;
+    }
+    if let Some(too_deep) = celld_ltx::sql_stack::refused() {
+        return Some(too_deep.to_owned());
     }
     ENDED.get().map(|end| match end {
         End::Limit => format!(
