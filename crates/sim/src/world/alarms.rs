@@ -148,7 +148,7 @@ impl World {
     pub(super) fn alarm_of(&self, content: &[WriteId], epoch: Epoch) -> AlarmSnapshot {
         let writes: Vec<Option<i64>> = content
             .iter()
-            .filter_map(|w| self.alarm_writes.get(w).copied())
+            .filter_map(|w| self.alarm_writes.get(w))
             .collect();
         let source = AlarmSource {
             id: PublicationId {
@@ -269,7 +269,6 @@ impl World {
     /// An activity on the cell is over: report its alarm, then finish it.
     pub(super) fn activity_done(&mut self, node: usize, request: RequestId, cell: &str) {
         self.touch(node, cell);
-        self.used(node, cell, "a request");
         if let Some((alarm, covered)) = self.observation(node, cell) {
             self.drive(node, observed(cell, alarm, covered));
         }
@@ -453,9 +452,17 @@ impl World {
     /// The alarm handler ran. If the alarm was due, it consumed it, or
     /// re-armed it, with one write.
     pub(super) fn alarm_run(&mut self, node: usize, op: OpId) {
+        // Its turn comes after a long one of a neighbour.
+        let cell = (self.machines[node].proc().alarms.firing.get(&op)).map(|(cell, _)| cell);
+        let wait = cell.map_or(0, |cell| self.turn_wait(node, cell));
+        if wait > 0 {
+            self.work(node, wait, Work::Alarm(AlarmWork::Run { op }));
+            return;
+        }
         let Some((cell, epoch)) = self.machines[node].proc_mut().alarms.firing.remove(&op) else {
             return;
         };
+        self.leave_task(node, &cell, epoch);
         self.touch(node, &cell);
         self.used(node, &cell, AN_ALARM);
         let now = self.wall(node) as i64;

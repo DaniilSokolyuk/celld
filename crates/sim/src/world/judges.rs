@@ -63,11 +63,11 @@ impl World {
 
     /// The core is evicting `cell`: what it leaves behind must be safe to
     /// leave. No transport pins it, and its alarm has a wake entry.
-    pub(super) fn judge_eviction(&mut self, node: usize, cell: &str) {
+    pub(super) fn judge_eviction(&mut self, node: usize, cell: &str, epoch: Epoch) {
         let who = self.who(node);
         let pinned = self.pinned(node, cell);
         self.checker.evicting(self.t, &who, cell, pinned);
-        self.judge_wanted(node, cell);
+        self.judge_wanted(node, cell, epoch);
     }
 
     /// The eviction of `cell` closes its database now. Until here the core
@@ -149,7 +149,7 @@ impl World {
             if self.checker.answered(&cell, last) {
                 self.checker.died_uncovered(self.t, &who, &cell, last);
             } else if self.checker.handler_proved(&cell, last) {
-                let at_ms = self.alarm_writes[&last].expect("armed");
+                let at_ms = self.alarm_writes.get(&last).flatten().expect("armed");
                 (self.checker).rearm_undiscoverable(self.t, Some(&who), &cell, last, at_ms);
             }
         }
@@ -276,7 +276,8 @@ impl World {
         }));
         let who = self.who(node);
         for (what, at) in open {
-            if t.saturating_sub(at.max(from)) > OPERATION_DEADLINE_MS + RESOLVE_SLACK_MS {
+            let slack = RESOLVE_SLACK_MS + self.slow_ms();
+            if t.saturating_sub(at.max(from)) > OPERATION_DEADLINE_MS + slack {
                 self.checker.unresolved(t, &who, what, t - at);
             }
         }
@@ -350,8 +351,13 @@ impl World {
         };
         // The whole allowance must have passed in a quiet fleet: a process
         // that just woke from a pause has had no chance to evict.
-        let allowance = 2 * idle_ms + 2 * LOAD_SAMPLE_MS + 2_000;
+        let allowance = 2 * idle_ms + 2 * LOAD_SAMPLE_MS + 2_000 + self.busy_ms();
         let p = self.machines[node].proc();
+        let held = self.places_held(node);
+        let allowance = match held {
+            true => allowance - self.busy_ms(),
+            false => allowance,
+        };
         if self.t < self.settled_from() + allowance || p.shutdown.is_some() {
             return;
         }
@@ -359,7 +365,8 @@ impl World {
             .published
             .iter()
             .filter(|(cell, _)| !p.sockets.values().any(|s| s.cell == **cell))
-            .filter(|(cell, _)| !p.tasks.values().any(|(of, _)| of == *cell))
+            .filter(|(cell, _)| !p.bodies.values().any(|(of, _)| of == *cell))
+            .filter(|(cell, _)| !p.turns.tasks.values().any(|task| task.cell == **cell))
             .filter(|(cell, _)| {
                 !p.pending.values().any(|pending| match pending {
                     Pending::Client(req) => req.cell == **cell && req.epoch.is_some(),
@@ -378,7 +385,10 @@ impl World {
             .collect();
         let who = self.who(node);
         for (cell, idle) in kept {
-            self.checker.idle_kept(self.t, &who, &cell, idle);
+            match held {
+                true => self.checker.evictions_held(self.t, &who, &cell, idle),
+                false => self.checker.idle_kept(self.t, &who, &cell, idle),
+            }
         }
     }
 

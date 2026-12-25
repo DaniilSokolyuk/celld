@@ -36,6 +36,22 @@ pub(super) struct Gate {
     /// For an alarm handler's call: the write that set the alarm it
     /// consumed, which names the installation across epochs.
     consumed: Option<WriteId>,
+    /// The instance that raised it has stopped.
+    dead: bool,
+}
+
+impl Gate {
+    /// A call of code whose instance has stopped, which saw `observed` writes.
+    pub(super) fn of_dead_code(reveal: Reveal, observed: Option<u64>, opened: Time) -> Self {
+        Self {
+            reveal,
+            position: None,
+            observed,
+            opened,
+            consumed: None,
+            dead: true,
+        }
+    }
 }
 
 impl World {
@@ -100,6 +116,7 @@ impl World {
             observed: egress.observed,
             opened: self.t,
             consumed,
+            dead: false,
         };
         let gate = self.pend(node, Pending::Gate(held));
         let event = Event::GateRequestAt {
@@ -119,6 +136,7 @@ impl World {
         request: RequestId,
         result: &Result<Route, RequestError>,
     ) {
+        let nameless = self.config.mutation == Some(Mutation::DeadCallWithoutEpoch);
         let p = self.machines[node].proc_mut();
         let gate = p.gate(request).expect("a gate request");
         let delay = self.net_rng.range(0, 2);
@@ -129,7 +147,10 @@ impl World {
                     channel: Channel::Fetch,
                     position: gate.position,
                     observed: gate.observed,
-                    epoch: Some(gate.reveal.epoch),
+                    epoch: match gate.dead && nameless {
+                        true => None,
+                        false => Some(gate.reveal.epoch),
+                    },
                     now_mono_ms: 0,
                 };
                 self.deliver(node, delay, event);
@@ -159,6 +180,11 @@ impl World {
         if result.is_ok() {
             self.stats.effects += 1;
             let who = self.who(node);
+            let Reveal { cell, epoch, .. } = &gate.reveal;
+            let runs = self.machines[node].proc().published.get(cell).copied();
+            if gate.dead {
+                self.checker.dead_call(self.t, &who, cell, *epoch, runs);
+            }
             self.checker
                 .response_released(self.t, &self.store, &who, &gate.reveal);
             if let (Some(set_by), Some((write, _))) = (gate.consumed, gate.reveal.committed) {
