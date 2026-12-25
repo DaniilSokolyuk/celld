@@ -62,6 +62,8 @@ The operator API is an alpha interface. A release can change its paths or
 response formats. These routes do not authenticate the caller:
 
 - `/state` reports node state.
+- `/losses` reports [cases of lost data](losses.md): names of cells and nodes, and no
+  content.
 - `/cell/<SCOPE>` resolves or activates a cell.
 - `/evict/<SCOPE>` tries to evict a resident cell and reports the result. The
   ownership record keeps this node, so its next request here can start from the

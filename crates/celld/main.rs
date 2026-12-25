@@ -1280,6 +1280,44 @@ fn internal_rebalance_switch(paused: bool) -> HttpReply {
     response(StatusCode::OK, format!("{{\"rebalance_paused\":{paused}}}"))
 }
 
+/// The bucket with the cases of lost data. Empty on a node without a bucket.
+static LOSSES: std::sync::OnceLock<celld::bucket::Bucket> = std::sync::OnceLock::new();
+
+/// The cases of lost data, a page of them. The bucket has them, and not this node.
+async fn internal_losses(query: &str) -> HttpReply {
+    let error =
+        |status, error: String| response(status, serde_json::json!({ "error": error }).to_string());
+    let (mut after, mut limit, mut all) = (None, 100, false);
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let known = match (&*name, &*value) {
+            ("after", id) => {
+                after = Some(id.to_string());
+                id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            }
+            ("all", "0" | "1") => {
+                all = value == "1";
+                true
+            }
+            ("limit", number) => {
+                limit = number.parse().unwrap_or(0);
+                (1..=1000).contains(&limit)
+            }
+            _ => false,
+        };
+        if !known {
+            let text = format!("{name}={value} is not a parameter of this request");
+            return error(StatusCode::BAD_REQUEST, text);
+        }
+    }
+    let Some(bucket) = LOSSES.get() else {
+        return error(StatusCode::NOT_FOUND, "this node has no bucket".into());
+    };
+    match celld::losses::page(bucket, after.as_deref(), limit, all).await {
+        Ok(page) => response(StatusCode::OK, serde_json::json!(page).to_string()),
+        Err(cause) => error(StatusCode::SERVICE_UNAVAILABLE, format!("{cause:#}")),
+    }
+}
+
 async fn internal_reload(app: AppHandle) -> HttpReply {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let sent = app
@@ -3677,6 +3715,10 @@ async fn handle_internal(
                 }
             }
         }
+        "/losses" if request.method() != hyper::Method::GET => {
+            response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
+        "/losses" => internal_losses(request.uri().query().unwrap_or("")).await,
         _ if path.starts_with("/data/") => data_api::handle(request, app).await,
         "/idle" => data_api::idle::handle(request, app).await,
         "/leave" => data_api::leave::handle(request, app).await,
@@ -4303,7 +4345,17 @@ fn main() -> anyhow::Result<()> {
     let runtime = builder.build()?;
     // Dropped before the runtime, which waits for its workers.
     let _spare = celld::spare_worker::SpareWorker::start(runtime.handle())?;
-    runtime.block_on(async_main(telemetry_config))
+    runtime.block_on(boxed_main(telemetry_config))
+}
+
+/// The state of `async_main` in the heap. V8 begins on the same stack below it, and has
+/// less than 1 MiB there. A build without optimization puts more copies of the state on
+/// the stack of the function that makes it, so this one returns before V8 begins.
+#[inline(never)]
+fn boxed_main(
+    telemetry_config: Option<celld::telemetry::Config>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>>>> {
+    Box::pin(async_main(telemetry_config))
 }
 
 async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyhow::Result<()> {
@@ -4378,6 +4430,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         Action::Node(arguments) => return celld::node_cli::run(arguments).await,
         Action::D1(arguments) => return celld::d1_cli::run(arguments).await,
         Action::Kv(arguments) => return celld::kv_cli::run(arguments).await,
+        Action::Losses(arguments) => return celld::losses::run_command(arguments).await,
         Action::Queue(arguments) => return celld::queue_cli::run(arguments).await,
         Action::R2(arguments) => return celld::r2_cli::run(arguments).await,
         Action::Connect(arguments) => {
@@ -5137,6 +5190,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
 
     data_api::install(ready_ownership.clone())?;
     data_api::idle::watch(&app);
+    if let Some(ownership) = &ready_ownership {
+        let _ = LOSSES.set(ownership.bucket_client());
+        let runtime = app.runtime.clone();
+        let is_open = move |cell: &str| {
+            let runtime = runtime.as_ref();
+            runtime.is_some_and(|runtime| runtime.published_epoch(cell).is_some())
+        };
+        celld::asyncrt::spawn(celld::losses::watch(ownership.clone(), is_open)).detach();
+    }
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a

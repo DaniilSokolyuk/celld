@@ -434,6 +434,7 @@ pub struct BucketOwnership {
     /// Each cell whose record this node found lost, with the monotonic time
     /// at which its hold ends. See [`LOST_RECORD_RECHECK_MS`].
     lost_records: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    loss_watch: crate::losses::Watch,
 }
 
 /// What this node currently looks like, for peers deciding where to place a
@@ -543,6 +544,7 @@ impl BucketOwnership {
             own_log: std::sync::Mutex::new((0, None)),
             applied: tokio::sync::watch::channel((String::new(), 0)).0,
             lost_records: std::sync::Mutex::default(),
+            loss_watch: Default::default(),
         }
     }
 
@@ -588,6 +590,10 @@ impl BucketOwnership {
 
     pub fn node(&self) -> &str {
         &self.node
+    }
+
+    pub(crate) fn watch(&self) -> &crate::losses::Watch {
+        &self.loss_watch
     }
 
     /// The counters this node publishes to its peers.

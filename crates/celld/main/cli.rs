@@ -46,6 +46,7 @@ pub(crate) enum Action {
     Node(Vec<String>),
     D1(Vec<String>),
     Kv(Vec<String>),
+    Losses(Vec<String>),
     Queue(Vec<String>),
     R2(Vec<String>),
     Connect(Vec<String>),
@@ -85,6 +86,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             "cell" => return Ok(Action::Cell(arguments)),
             "node" => return Ok(Action::Node(arguments)),
             "d1" => return Ok(Action::D1(arguments)),
+            "losses" => return Ok(Action::Losses(arguments)),
             "kv" => return Ok(Action::Kv(arguments)),
             "queue" => return Ok(Action::Queue(arguments)),
             "r2" => return Ok(Action::R2(arguments)),
@@ -292,6 +294,7 @@ USAGE:
   celld d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 execute DATABASE --command SQL [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld kv get|put|delete|list|info NAMESPACE --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  celld losses [--all] [--json] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld queue info|peek|purge|pause|resume|redrive QUEUE --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld r2 get|head|put|delete|list BUCKET [KEY] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld diagnose --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
@@ -404,6 +407,11 @@ TUNING:
   CELLD_FOLLOWER_GRACE_S          Longer wait for a silent follower of a dead node
                                   before its writes are given up (default: three
                                   lease lifetimes, at least 20 s)
+  CELLD_LOSS_NAMES_MS             How long the cells of a dead node wait until each one
+                                  that can have lost rows has its case (default: 5000)
+  CELLD_LOSS_UNAVAILABLE_MS       How long a cell fails to open before that is a case
+                                  (default: 120000)
+  CELLD_LOSS_KEEP_RESOLVED_DAYS   When a resolved case is deleted (default: 7)
   CELLD_RECOVERY_SCRATCH_MB       Disk for the recoveries of dead nodes (default: 2048;
                                   0 uses none; 512 MiB always stay free)
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0: no limit)

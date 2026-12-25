@@ -211,6 +211,8 @@ impl NodeLogManager {
                     "a loss was recorded without the own disk; its rows are in the bucket now"
                 );
             }
+            // Also after a pass that gave the rows and ended before this.
+            self.settle_loss(dead, folded.record.epoch, &disk).await?;
             if self.seal_claimed(dead, folded.record.tiered).await? {
                 return Ok(());
             }
@@ -243,6 +245,26 @@ impl NodeLogManager {
             }
         }
         Ok(true)
+    }
+
+    /// Say for each cell what became of its rows. A cell that went on without them lacks
+    /// them, but the disk does not tell if each of them was acknowledged. When the disk
+    /// had every row, the others have lost nothing.
+    async fn settle_loss(&self, dead: &str, epoch: u64, disk: &OwnDisk) -> anyhow::Result<()> {
+        let lost = Event::log_epoch(dead, epoch, &self.node);
+        for rows in &disk.left {
+            let Some((last, _)) = rows.files.last() else {
+                continue;
+            };
+            let through = rows.files.first().map_or(0, |(first, _)| first - 1);
+            let ends = (through, *last);
+            let (at, possible) = ((&*rows.cell, rows.epoch), Certainty::Possible);
+            lost.lacks(&self.bucket, at, ends, possible, None).await?;
+        }
+        if disk.complete {
+            lost.resolve_the_rest(&self.bucket).await?;
+        }
+        Ok(())
     }
 
     /// The record of a loss stays, and says what came back.

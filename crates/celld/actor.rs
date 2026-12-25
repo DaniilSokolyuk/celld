@@ -269,6 +269,7 @@ impl Ownership {
             crate::ownership_store::LOST_RECORD_RECHECK_MS / 1_000
         );
         bucket.hold_lost_record(cell, crate::asyncrt::mono_ms());
+        bucket.watch().failed(cell);
         Err(Failure::Definite)
     }
 
@@ -1877,6 +1878,7 @@ impl AppHandle {
         }
         let (loaded, limit) = crate::js::loaded_workers();
         state["loaded_workers"] = serde_json::json!({ "loaded": loaded, "limit": limit });
+        state["losses"] = crate::losses::counters();
         // Which deployment this node serves, and which ones it is still
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.
@@ -3675,10 +3677,11 @@ impl Actor {
             Effect::RecoverNodeLog { op, cell, owner } => {
                 self.route_effect_started(&cell);
                 let interlock = self.node_log.lock().unwrap().clone();
+                let ownership = self.ownership.clone();
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let result = match interlock {
+                    let result: Result<(), Failure> = match interlock {
                         // No log tier on this node (no bucket): nothing to
                         // recover, and the claim proceeds as before.
                         None => Ok(()),
@@ -3692,6 +3695,9 @@ impl Actor {
                                 Failure::Ambiguous
                             }),
                     };
+                    if let (Err(_), Ownership::Bucket(bucket)) = (&result, &ownership) {
+                        bucket.watch().failed(&cell);
+                    }
                     CompletedEffect::timed(
                         Event::NodeLogRecovered { op, result },
                         timing_cell,
@@ -4112,6 +4118,7 @@ impl Actor {
                 self.route_effect_started(&cell);
                 if let Some(runtime) = self.host.clone() {
                     let timing_cell = cell.clone();
+                    let ownership = self.ownership.clone();
                     // A restore downloads, merges, and fsyncs a whole database.
                     // The drain runs it off the core, which owns the node lease timer.
                     // Choosing `spawn_detached` over `spawn_scoped` only keeps this
@@ -4122,6 +4129,12 @@ impl Actor {
                             eprintln!("celld restore failed for {cell}: {error:#}");
                             Failure::Definite
                         });
+                        if let Ownership::Bucket(bucket) = &ownership {
+                            match &result {
+                                Ok(_) => bucket.watch().opened(&cell),
+                                Err(_) => bucket.watch().failed(&cell),
+                            }
+                        }
                         CompletedEffect::timed(
                             Event::RestoreCompleted { op, result },
                             timing_cell,
