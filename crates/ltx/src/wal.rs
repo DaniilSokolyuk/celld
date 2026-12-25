@@ -723,10 +723,13 @@ impl WalIndex {
     /// A header, if it is whole (`walIndexTryHdr`, `walChecksumBytes`).
     fn parse(words: [u32; INDEX_HEADER / 4]) -> Option<Self> {
         let (fields, checksum) = words.split_at(words.len() - 2);
-        let sums = fields.chunks_exact(2).fold((0_u32, 0_u32), |(a, b), pair| {
-            let a = a.wrapping_add(pair[0]).wrapping_add(b);
-            (a, b.wrapping_add(pair[1]).wrapping_add(a))
-        });
+        let (pairs, _) = fields.as_chunks::<2>();
+        let sums = pairs
+            .iter()
+            .fold((0_u32, 0_u32), |(a, b), [first, second]| {
+                let a = a.wrapping_add(*first).wrapping_add(b);
+                (a, b.wrapping_add(*second).wrapping_add(a))
+            });
         let initialized = words[3].to_ne_bytes()[0] != 0;
         // The salts have the bytes of the WAL header, and the rest those of the machine.
         (initialized && [sums.0, sums.1] == checksum).then(|| Self {
