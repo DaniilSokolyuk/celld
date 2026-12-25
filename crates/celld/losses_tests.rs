@@ -3,7 +3,7 @@
 //! Cases over a local bucket whose objects a test takes away and puts back.
 
 use super::history::Gap;
-use super::watch::{look_at_all, name_the_rest, sweep, FORGET_MS};
+use super::watch::{look_at_all, sweep, write_the_late, FORGET_MS};
 use super::*;
 use crate::test_s3::{Fault, S3};
 use celld_ltx::TXID;
@@ -373,7 +373,7 @@ fn a_lost_log_epoch_names_the_cells_of_its_node() {
         store.own("Room:other", "n2", 1).await;
         store.own("Room:free", "", 4).await;
         for _ in 0..2 {
-            lost().name_all(&store.ownership).await.unwrap();
+            lost().name_all(&store.ownership).await;
             let named = ["Room:empty Possible ? ?", "Room:one Possible 1.2 ?"];
             assert_eq!(store.lost().await, named);
         }
@@ -428,19 +428,19 @@ fn names_go_on_until_a_pass_comes_to_its_end() {
         let damaged = "cells/Room:b/own.json";
         store.bucket.put(damaged, b"{".to_vec()).await.unwrap();
         store.own("Room:c", "n0", 1).await;
-        lost().name_all(&store.ownership).await.unwrap();
+        lost().name_all(&store.ownership).await;
         let named = [
             "- Possible ? ?",
             "Room:a Possible ? ?",
             "Room:c Possible ? ?",
         ];
         assert_eq!(store.lost().await, named);
-        assert!(name_the_rest(&store.ownership).await);
+        assert!(write_the_late(&store.ownership).await);
 
         store.own("Room:b", "n0", 1).await;
         let later = now_ms() + 60_000;
-        store.ownership.watch().name_later(lost(), later);
-        assert!(name_the_rest(&store.ownership).await);
+        store.ownership.watch().later(lost(), Work::All, later);
+        assert!(write_the_late(&store.ownership).await);
         let named = ["Room:a", "Room:b", "Room:c"].map(|cell| format!("{cell} Possible ? ?"));
         assert_eq!(store.lost().await, named);
     });
@@ -459,11 +459,11 @@ fn no_cell_is_named_once_a_whole_follower_was_compared() {
         lost().set_unnamed(bucket, true).await.unwrap();
         lost().put(bucket, vec![lost().row(CELL)]).await.unwrap();
         let later = now_ms() + 60_000;
-        store.ownership.watch().name_later(lost(), later);
+        store.ownership.watch().later(lost(), Work::All, later);
         store.compare(&[(CELL, 1, 4)]).await;
         lost().resolve_the_rest(bucket).await.unwrap();
-        assert!(name_the_rest(&store.ownership).await);
-        lost().name_all(&store.ownership).await.unwrap();
+        assert!(write_the_late(&store.ownership).await);
+        lost().name_all(&store.ownership).await;
         assert_eq!(store.lost().await, ["Room:one Proven 1.2 1.4"]);
 
         // The pass has begun, and waits for the list of the cells.
@@ -491,6 +491,83 @@ fn no_cell_is_named_once_a_whole_follower_was_compared() {
         event.set_unnamed(&bucket, false).await.unwrap();
         let open = page(&bucket, None, 10, false).await.unwrap().losses;
         assert!(open.is_empty(), "{open:?}");
+    });
+}
+
+/// The rights of the bucket leave out these objects. The recovery of the node goes on, and
+/// the cases come when the store takes them.
+#[test]
+fn a_store_that_refuses_the_cases_keeps_no_cell_closed() {
+    run(async {
+        let s3 = S3::serve().await;
+        let bucket = s3.open();
+        let ownership = BucketOwnership::new(bucket.clone(), bucket, "n1".into(), String::new());
+        let bucket = ownership.bucket_ref();
+        let owner = br#"{"node":"n0","epoch":1}"#.to_vec();
+        bucket.put("cells/Room:one/own.json", owner).await.unwrap();
+        s3.misbehave(
+            |call| match call.is_class_a() && call.key.starts_with(PREFIX) {
+                true => Fault::Refuse,
+                false => Fault::None,
+            },
+        );
+        let lacking = Event::loss(Reason::RowsBehindAGap, "n0/g1.e2".into(), "n1");
+        let (gone, folded) = (lost(), Event::log_epoch("n0/g1", 3, "n1"));
+        let row = lacking.lacking(("Room:one", 1), (2, 5), Certainty::Proven, None);
+        // Each of them returns, and has no error to give.
+        tokio::join!(
+            gone.name_all(&ownership),
+            folded.name_some(&ownership, ["Room:two"].into_iter()),
+            lacking.lacks(&ownership, vec![row]),
+        );
+        assert_eq!(s3.keys(PREFIX), [""; 0]);
+        s3.behave();
+        // The record is older than the moment at which the cells could open.
+        for (_, _, opened_ms) in ownership.watch().late.lock().unwrap().iter_mut() {
+            *opened_ms += 60_000;
+        }
+        assert!(write_the_late(&ownership).await);
+        let cases = page(bucket, None, 10, false).await.unwrap().losses;
+        let mut cells: Vec<_> = cases.iter().map(|case| case.row.cell.as_deref()).collect();
+        cells.sort();
+        assert_eq!(
+            cells,
+            [Some("Room:one"), Some("Room:one"), Some("Room:two")]
+        );
+    });
+}
+
+/// A recovery writes a case for each cell with a gap, one after the other. A store that
+/// does not answer costs it one wait and not one for each of them.
+#[test]
+fn a_recovery_waits_once_for_a_store_that_does_not_answer() {
+    run(async {
+        let s3 = S3::serve().await;
+        let bucket = s3.open();
+        let ownership = BucketOwnership::new(bucket.clone(), bucket, "n1".into(), String::new());
+        s3.misbehave(|call| match call.key.starts_with(PREFIX) {
+            true => Fault::Hold,
+            false => Fault::None,
+        });
+        let event = Event::loss(Reason::RowsBehindAGap, "n0/g1.e2".into(), "n1");
+        let began = crate::asyncrt::mono_ms();
+        for cell in 0..20 {
+            let cell = format!("Room:{cell:02}");
+            let row = event.lacking((&cell, 1), (2, 5), Certainty::Proven, None);
+            event.lacks(&ownership, vec![row]).await;
+        }
+        event.end(&ownership).await;
+        let took = crate::asyncrt::mono_ms() - began;
+        assert!((4_000..9_000).contains(&took), "{took} ms");
+        let last = ownership.watch().late.lock().unwrap().last().cloned();
+        assert!(matches!(last, Some((_, Work::End, _))), "{last:?}");
+
+        s3.behave();
+        assert!(write_the_late(&ownership).await);
+        let bucket = ownership.bucket_ref();
+        let cases = page(bucket, None, 100, false).await.unwrap().losses;
+        assert_eq!(cases.len(), 20);
+        assert!(!ownership.watch().is_late());
     });
 }
 
@@ -539,7 +616,7 @@ fn a_case_learns_and_forgets_nothing() {
         let store = Store::new();
         store.own(CELL, "n0", 1).await;
         store.write(1, &[(1, 1), (2, 2)]).await;
-        lost().name_all(&store.ownership).await.unwrap();
+        lost().name_all(&store.ownership).await;
         // The bucket has what the follower has.
         store.compare(&[(CELL, 1, 2)]).await;
         assert_eq!(store.lost().await, ["Room:one Possible 1.2 ?"]);
@@ -547,7 +624,7 @@ fn a_case_learns_and_forgets_nothing() {
             store.compare(&[(CELL, 1, last)]).await;
         }
         lost().resolve_the_rest(&store.bucket).await.unwrap();
-        lost().name_all(&store.ownership).await.unwrap();
+        lost().name_all(&store.ownership).await;
         assert_eq!(store.lost().await, ["Room:one Proven 1.2 1.5"]);
         assert_eq!(store.cases().await[0].row.kept.as_deref(), Some("kept"));
     });
@@ -560,7 +637,7 @@ fn rows_of_an_epoch_that_is_gone_are_not_lost() {
         let store = Store::new();
         store.own(CELL, "n0", 2).await;
         store.write(2, &[(1, 9)]).await;
-        lost().name_all(&store.ownership).await.unwrap();
+        lost().name_all(&store.ownership).await;
         store
             .bucket
             .delete(&Store::object(0, 2, (1, 9)))
@@ -580,7 +657,7 @@ fn rows_of_a_cell_that_lost_nothing_prove_nothing() {
     run(async {
         let store = Store::new();
         let folded = ["Room:folded"].into_iter();
-        lost().name_some(&store.bucket, folded).await.unwrap();
+        lost().name_some(&store.ownership, folded).await;
         store.compare(&[(CELL, 1, 9)]).await;
         assert_eq!(store.lost().await, ["Room:folded Possible ? ?"]);
         lost().resolve_the_rest(&store.bucket).await.unwrap();

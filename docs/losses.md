@@ -85,7 +85,9 @@ A recovery first writes that the loss can concern any cell of the dead node. The
 looks through the records of all cells for those of that node, and gives each of them a
 case. Until that is done, and at most for `CELLD_LOSS_NAMES_MS`, the cells of the dead
 node stay closed. In a bucket with very many cells the names go on after that time,
-and the cells open.
+and the cells open. The cells also open after that time when the store refuses the cases
+or does not answer: the log has an error with `loss_case_late`, and the node writes the
+cases as soon as it can. If it ends before that, only the record beside the log is left.
 
 A case with `cell` null means that other cells can be affected too. It is gone as soon
 as all of them have a case. It stays when the naming node ended before that, when a cell
@@ -102,8 +104,7 @@ opened before it had its case, and when the record of an owner is damaged. For `
   read** (`cleanup_database_unreadable`). Every confirmed write is in the bucket or on a
   follower. If that follower is gone too, the recovery writes `log_epoch_lost`.
 - **The bucket is away.** A node cannot declare a loss without the bucket. The recovery
-  fails and is tried again, and the cells stay closed until the case is written. So no
-  case waits on a disk that can go.
+  fails and is tried again, and the cells stay closed until then.
 - **Rows of a facet behind a gap.** The usual cause is that the application deleted the
   facet. The record beside the log and the error in the log are there as before.
 - **The last object of a history is gone.** Nothing in the bucket shows that it was
@@ -119,6 +120,10 @@ open case never goes by itself. The cases of one loss are in one object, and wit
 than 2000 cells in the next ones. To close a loss that you have dealt with, delete
 `losses/<id>.json`, where `<id>` is without its last part: `losses/5f0c61d2a7b3e894-0000.json`.
 An object that is damaged is skipped, with a line in the log.
+
+The store has no delete with a condition here. If a case begins again in the moment
+between the read of its old object and the delete that follows, it goes with it. A cell
+that does not open gets its case again with the next failure.
 
 ## Requests to the bucket
 
