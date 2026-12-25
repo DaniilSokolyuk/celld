@@ -115,7 +115,6 @@ pub(crate) use crate::http_streams::http_stream_read_source_first_for_test;
 pub(crate) use crate::http_streams::http_stream_service;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::next_http_stream_chunk;
-pub(crate) use crate::http_streams::prepare_http_stream_tee;
 pub use crate::http_streams::register_body_stream;
 pub(crate) use crate::http_streams::response_stream_close;
 pub(crate) use crate::http_streams::response_stream_write;
@@ -123,6 +122,7 @@ pub(crate) use crate::http_streams::retain_first_http_cleanup_panic;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::settle_http_stream_read;
 pub use crate::http_streams::take_body_stream;
+pub(crate) use crate::http_streams::tee_http_stream;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::HttpStreamActivityError;
 #[cfg(all(test, celld_internal_tests))]
@@ -139,7 +139,6 @@ pub(crate) use crate::http_streams::HttpStreamTerminationReason;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::HttpSweeperExitGate;
 #[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HttpTeePump;
 pub(crate) use crate::http_streams::HttpTransferredStream;
 pub use crate::http_streams::RequestBodyGuard;
 pub(crate) use crate::http_streams::ResponseStreamWriter;
@@ -147,8 +146,6 @@ pub(crate) use crate::http_streams::HTTP_STREAM_DONE;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::HTTP_STREAM_IDLE_TIMEOUT_MS;
 pub(crate) use crate::http_streams::HTTP_STREAM_REGISTRATION_CLOSED;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HTTP_TEE_BRANCH_CAPACITY;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::NEXT_HTTP_STREAM_ID;
 pub use crate::wake_entry::forget_wake_entry;
@@ -10540,15 +10537,6 @@ fn op_asset_fetch(
     rv.set(promise_for(scope, id));
 }
 
-fn tee_http_stream(
-    service: &Arc<HttpStreamService>,
-    source: HttpTransferredStream,
-) -> Result<(u64, u64), &'static str> {
-    let (ids, pump) = prepare_http_stream_tee(service, source)?;
-    asyncrt::op_handle().spawn(pump);
-    Ok(ids)
-}
-
 fn op_http_stream_read(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -10589,7 +10577,7 @@ fn op_http_stream_tee(
             return;
         }
     };
-    event_context(scope).replace_body_stream(stream_id, &service, ids);
+    event_context(scope).own_tee(stream_id, &service, ids);
     let json = serde_json::to_string(&ids).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
 }
@@ -12933,37 +12921,17 @@ impl IoContext {
         Some(RequestBodyGuard::transferred(claim))
     }
 
-    /// Replace one request-owned source with the two sources created by a
-    /// native tee. Response streams are not request-owned, so they keep the
-    /// registry's ordinary unowned lifecycle.
-    fn replace_body_stream(
-        &self,
-        stream_id: u64,
-        service: &Arc<HttpStreamService>,
-        branches: (u64, u64),
-    ) {
-        let original = self.body_streams.lock().unwrap().remove(&stream_id);
-        let Some(original) = original else {
-            return;
-        };
-        debug_assert!(Arc::ptr_eq(&original.service, service));
-        let mut branch_claims = Vec::new();
-        for branch in [branches.0, branches.1] {
-            if let Some(claim) = service.claim(branch) {
-                branch_claims.push((branch, claim));
-            }
-        }
-        let replaced = {
-            let mut owned = self.body_streams.lock().unwrap();
-            branch_claims
-                .into_iter()
-                .filter_map(|(branch, claim)| owned.insert(branch, claim))
-                .collect::<Vec<_>>()
-        };
-        // The original entry was consumed by tee, so releasing this claim is
-        // a no-op. Replaced claims still release through their bound service.
+    /// Own the two halves of a source that was divided, in the place of that. So a
+    /// half that nobody reads goes with the event, and one that waits does not expire.
+    fn own_tee(&self, stream_id: u64, service: &Arc<HttpStreamService>, halves: (u64, u64)) {
+        let claims = [halves.0, halves.1].map(|half| Some((half, service.claim(half)?)));
+        let mut owned = self.body_streams.lock().unwrap();
+        let original = owned.remove(&stream_id);
+        owned.extend(claims.into_iter().flatten());
+        drop(owned);
+        // Releasing a claim can drop an arbitrary source. Keep that work out
+        // of the request-ownership lock.
         drop(original);
-        drop(replaced);
     }
 
     #[cfg(celld_internal_tests)]

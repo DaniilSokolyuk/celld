@@ -285,6 +285,22 @@ class CelldHttpBodyStream extends ReadableStream {
     ];
   }
 }
+// The body for the clone of a Request or Response. A stream is divided: the owner
+// keeps one half. A body that somebody has read from, or holds a reader of, has no
+// clone, and the words are workerd's.
+const __cloneBody = (owner) => {
+  const { body } = owner;
+  if (owner.bodyUsed || body?.locked || body?._disturbed === true)
+    throw new TypeError("This ReadableStream is currently locked to a reader,");
+  if (body === null) return null;
+  if (owner._bodyBytes !== null) return owner._bodyBytes;
+  const length = __remainingLength(body);
+  const halves = body.tee();
+  if (length !== undefined)
+    for (const half of halves) half._expectedLength = length;
+  owner.body = halves[0];
+  return halves[1];
+};
 // Body streams expose the standard constructor to consumers. In particular,
 // the Python Workers SDK validates JS body types by constructor.name.
 // Keep the internal prototypes and their specialized read/tee behavior.
@@ -405,22 +421,22 @@ globalThis.Response = class Response {
     this.bodyUsed = true;
     return (await this._consume()).slice().buffer;
   }
+  async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
     return new Blob([await this.arrayBuffer()],
       { type: this.headers.get("content-type") || "" });
   }
   clone() {
-    if (this.bodyUsed) throw new TypeError("Body has already been consumed");
-    if (this._bodyBytes === null)
-      throw new TypeError("Cannot clone a streaming response before consumption");
     const response = new Response(
-      this.body === null ? null : this._bodyBytes,
+      __cloneBody(this),
       {
         status: this.status, statusText: this.statusText, headers: this.headers,
         webSocket: this.webSocket, __wsTarget: this._wsTarget, cf: this.cf,
       },
     );
     response.type = this.type;
+    response.url = this.url;
+    response.redirected = this.redirected;
     return response;
   }
 };
@@ -573,19 +589,15 @@ globalThis.Request = class Request {
     this.bodyUsed = true;
     return (await this._consume()).slice().buffer;
   }
+  async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
     return new Blob([await this.arrayBuffer()],
       { type: this.headers.get("content-type") || "" });
   }
   clone() {
-    if (this.bodyUsed) throw new TypeError("Body has already been consumed");
-    if (this._bodyBytes === null) {
-      // Streaming body: tee, keep one branch, clone the other.
-      const [left, right] = this.body.tee();
-      this.body = left;
-      return new Request(this, { body: right });
-    }
-    return new Request(this);
+    const body = __cloneBody(this);
+    return body instanceof ReadableStream
+      ? new Request(this, { body }) : new Request(this);
   }
 };
 const __makeRequest = __celld.__makeRequest = (
