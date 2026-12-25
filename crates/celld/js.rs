@@ -805,6 +805,8 @@ fn fetch_error_cause<'a>(
 }
 
 #[cfg(test)]
+mod dropped_timer_tests;
+#[cfg(test)]
 mod fetch_error_tests;
 
 #[doc(hidden)]
