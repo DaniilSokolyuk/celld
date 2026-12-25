@@ -567,8 +567,23 @@ fn valid_sql_i32(value: &str) -> bool {
             .is_some_and(|number| number <= i32::MAX as u32)
 }
 
+/// The pragmas that application SQL can set. SQLite keeps each of them on the connection
+/// until it is set again, so D1 puts them back: see [`d1_run`].
+const SQL_SETTINGS: [&str; 7] = [
+    "case_sensitive_like",
+    "foreign_keys",
+    "defer_foreign_keys",
+    "ignore_check_constraints",
+    "legacy_alter_table",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+];
+
 fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
     let name = name.to_ascii_lowercase();
+    if SQL_SETTINGS.contains(&name.as_str()) {
+        return value.is_none_or(valid_sql_boolean);
+    }
     match name.as_str() {
         // `schema_version` (read-only) is a deliberate one-pragma divergence
         // from workerd's list: `write_position` reads the schema cookie on
@@ -580,13 +595,6 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
         "data_version" | "schema_version" => value.is_none(),
         // The table-valued form accepts a name; both forms only inspect the schema.
         "table_list" => true,
-        "case_sensitive_like"
-        | "foreign_keys"
-        | "defer_foreign_keys"
-        | "ignore_check_constraints"
-        | "legacy_alter_table"
-        | "recursive_triggers"
-        | "reverse_unordered_selects" => value.is_none_or(valid_sql_boolean),
         "table_info" | "table_xinfo" | "foreign_key_list" | "index_info" | "index_list"
         | "index_xinfo" => value.is_some_and(|name| !is_reserved_sql_name(name)),
         "foreign_key_check" => value.is_none_or(|name| !is_reserved_sql_name(name)),
@@ -754,6 +762,37 @@ mod pragma_tests {
             Ok::<_, rusqlite::Error>(rows)
         });
         assert_eq!(rows.unwrap(), vec![1]);
+    }
+
+    /// `tests/d1_pragmas.rs` has the ways of a Worker. This one is of `celld d1`.
+    #[test]
+    fn a_migration_leaves_the_connection_as_it_was() {
+        crate::asyncrt::unit_test_runtime();
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let directory = tempfile::tempdir().unwrap();
+        open("db", directory.path().join("db").to_str().unwrap()).unwrap();
+        let settings = || with("db", |c| sql_settings(c).unwrap()).unwrap();
+        let before = settings();
+        for (number, end) in [
+            "CREATE TABLE t (n CHECK (n > 0)); INSERT INTO t VALUES (-1)",
+            "x",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut sql = String::new();
+            for (name, on) in SQL_SETTINGS.iter().zip(before) {
+                sql += &format!("PRAGMA {name} = {};", !on);
+            }
+            let request = serde_json::json!({
+                "mode": "migrate", "name": number.to_string(), "table": "done", "sql": sql + end,
+            });
+            let reply = d1_run_json("db", &request.to_string());
+            assert_eq!(reply.starts_with(r#"{"ok""#), number == 0, "{reply}");
+            assert_eq!(settings(), before, "{reply}");
+        }
+        close("db");
     }
 }
 
@@ -3539,10 +3578,81 @@ pub fn set_d1_rollback_fault_for_test(result_code: i32) {
     D1_ROLLBACK_FAULT.with(|fault| fault.set(Some(result_code)));
 }
 
+/// What the connection has for each of [`SQL_SETTINGS`], in their order.
+fn sql_settings(connection: &Connection) -> rusqlite::Result<[bool; SQL_SETTINGS.len()]> {
+    let mut settings = [false; SQL_SETTINGS.len()];
+    for (name, setting) in SQL_SETTINGS.iter().zip(&mut settings) {
+        *setting = match *name {
+            // SQLite tells the value of this one only by what LIKE does.
+            "case_sensitive_like" => {
+                connection.query_row("SELECT 'a' NOT LIKE 'A'", [], |row| row.get(0))?
+            }
+            name => connection.pragma_query_value(None, name, |row| row.get(0))?,
+        };
+    }
+    Ok(settings)
+}
+
+impl D1Request {
+    /// Whether the request can hold a PRAGMA. SQL has no other way to write the word, and
+    /// one that is only text or a name costs no more than reading the settings.
+    fn names_a_pragma(&self) -> bool {
+        let named = |sql: &str| {
+            let mut words = sql.as_bytes().windows(6);
+            words.any(|word| word.eq_ignore_ascii_case(b"pragma"))
+        };
+        match self {
+            Self::Prepared { sql, .. } | Self::Exec { sql, .. } | Self::Migrate { sql, .. } => {
+                named(sql)
+            }
+            Self::Batch { statements } => statements.iter().any(|one| named(&one.sql)),
+        }
+    }
+}
+
 /// Run one D1 request against a cell's SQLite: the binding's single seam
-/// into the engine. Everything a statement's `meta` needs is read here,
-/// inside the same execution, on the same connection.
+/// into the engine.
+///
+/// All requests share one connection, and a PRAGMA of D1 applies to its own transaction
+/// only (developers.cloudflare.com/d1/sql-api/sql-statements/). So what the request sets
+/// is put back here, where each one ends, also one that failed: SQLite sets most of them
+/// while it prepares the statement. `foreign_keys` then never changes anything, as on
+/// Cloudflare: SQLite ignores it inside a transaction, and a statement alone has nothing
+/// after it.
 pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure> {
+    if !request.names_a_pragma() {
+        return d1_run_request(scope, request);
+    }
+    require_sql_healthy(scope).map_err(d1_error)?;
+    let settings = |connection: &mut Connection| {
+        without_sql_authorizer(connection, |connection| sql_settings(connection))
+    };
+    let before = with_mut(scope, settings)
+        .unwrap_or(Err(rusqlite::Error::InvalidQuery))
+        .map_err(|error| d1_error(format!("read the settings of the connection: {error}")))?;
+    let response = d1_run_request(scope, request);
+    let put_back = with_mut(scope, |connection| {
+        without_sql_authorizer(connection, |connection| {
+            let after = sql_settings(connection)?;
+            for (name, (before, after)) in SQL_SETTINGS.iter().zip(before.iter().zip(after)) {
+                if *before != after {
+                    connection.pragma_update(None, name, before)?;
+                }
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+    });
+    if let Some(Err(error)) = put_back {
+        // The next request must not run with them. The database starts again instead.
+        let error = format!("put back what a PRAGMA of D1 had set: {error}");
+        latch_critical_error(scope, &error);
+    }
+    response
+}
+
+/// Everything a statement's `meta` needs is read here, inside the same execution, on the
+/// same connection.
+fn d1_run_request(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure> {
     require_sql_healthy(scope).map_err(d1_error)?;
     let started = std::time::Instant::now();
     match request {
