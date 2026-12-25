@@ -163,7 +163,9 @@ impl World {
             }
             Effect::ReadNodeLease { op, cell, owner } => {
                 let (who, wall_ms) = (self.who(node), self.wall(node));
-                (self.checker).lease_asked(self.t, &who, &cell, op, wall_ms);
+                let of = self.machines.iter().position(|m| m.name == owner);
+                let owner_ms = of.map_or(wall_ms, |of| self.wall(of));
+                (self.checker).lease_asked(self.t, &who, &cell, op, wall_ms, owner_ms);
                 self.store_call(node, StoreReq::ReadLease { op, node: owner })
             }
             Effect::CasOwner {

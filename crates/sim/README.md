@@ -50,7 +50,8 @@ write. What it cannot explain is `NEW`.
 
 - `stale-read`: a read needs no look at the owner record, so an owner that lost a
   cell and does not know it answers from what it has. A peer takes the cell too
-  early when its clock is ahead of the owner's; a suspended owner answers too late.
+  early when its clock is ahead of the owner's, also because the owner's was set back
+  after it wrote the lease; a suspended owner answers too late.
   What ends it depends on the durability. With a fleet the takeover seals the log in
   the lease record of the owner, so the next renewal fails and the owner fences
   itself. With the bucket nothing tells the owner: it renews its lease and goes on
