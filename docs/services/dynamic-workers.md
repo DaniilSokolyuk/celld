@@ -116,8 +116,11 @@ an isolate can go while a stub exists, if no request runs on it.
 - The node keeps the code of unloaded Workers in up to 1/16 of its memory, at most
   128 MiB. Above that it forgets the one that was not called for the longest time. `get()`
   then calls `getCode` again, and a call through an older stub throws an error that says so.
-  An application that calls `get()` before each use does not see it. The code of a Worker
-  that had a facet is kept for as long as something refers to it.
+  An application that calls `get()` before each use does not see it. A facet starts again
+  from its callback then. The Worker that was called last keeps its code in any case.
+- A node that is [over its memory limit](../README.md) unloads the Workers without work
+  first, a few each second, before it evicts objects. A load meanwhile takes the place of an
+  idle one, also below the limit.
 
 ## Differences from Cloudflare
 

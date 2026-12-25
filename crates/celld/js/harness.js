@@ -2537,7 +2537,13 @@ class DurableObjectFacets {
       });
     const invoke = async (operation) => {
       if (record.aborted) throw record.error;
-      const loaded = await start();
+      let loaded = await start();
+      // The host has forgotten the code of the Worker that was unloaded with the facet. The
+      // facet starts again from its callback, which asks the loader for it.
+      if (loaded[0] !== 0 && !__loader_has(loaded[0])) {
+        if (record.loaded === loaded) record.started = record.loaded = null;
+        loaded = await start();
+      }
       // The operation opens the database. A run that was aborted while its
       // startup callback ran has none yet, and must not get one.
       if (record.aborted) throw record.error;

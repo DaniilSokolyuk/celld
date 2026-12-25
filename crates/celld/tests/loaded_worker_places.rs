@@ -77,7 +77,9 @@ const call = async (stub, kind) => {
 
 export class Room extends DurableObject {
   child(name) {
-    const start = () => ({ class: this.env.LOADER.get(name, code).getDurableObjectClass("Child") });
+    // As large as those that the test of the bound loads.
+    const large = () => code(name === "app" ? 1 << 20 : 0);
+    const start = () => ({ class: this.env.LOADER.get(name, large).getDurableObjectClass("Child") });
     return this.ctx.facets.get("child", start);
   }
   async add(name) { return await this.child(name).add(); }
@@ -267,6 +269,7 @@ async fn no_call_fails_while_workers_change_places() {
 async fn the_code_of_unloaded_workers_has_a_bound() {
     const BYTES: usize = 8 << 20;
     let dev = start(Some("3")).await;
+    assert_eq!(ask(&dev, "/room/one/app").await["rows"], 1);
     ask(&dev, &format!("/keep/get/g?bytes={BYTES}")).await;
     ask(&dev, &format!("/keep/load/l?bytes={BYTES}")).await;
     // More than 1/16 of the memory of any machine, or 128 MiB.
@@ -282,4 +285,31 @@ async fn the_code_of_unloaded_workers_has_a_bound() {
     let asked = ask(&dev, "/asked").await.as_u64().unwrap();
     assert_eq!(ask(&dev, "/get/look/g").await["calls"], 1);
     assert_eq!(ask(&dev, "/asked").await, asked + 1);
+    // A facet starts again from its callback.
+    let again = ask(&dev, "/room/one/app").await;
+    assert_eq!((&again["calls"], &again["rows"]), (&json!(1), &json!(2)));
+}
+
+/// The node is over its memory limit from the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workers_without_work_leave_a_node_that_needs_memory() {
+    let env = [
+        ("CELLD_MAX_STATELESS_ISOLATES", "1"),
+        ("CELLD_MAX_RSS_MB", "1"),
+    ];
+    let dev = Dev::start(CONFIG, WORKER, &env).await;
+    let slow = async {
+        let slow = ask(&dev, "/get/slow/busy").await;
+        assert_eq!(slow["calls"], 1, "{slow}");
+    };
+    let others = async {
+        for n in 0..10 {
+            let answer = ask(&dev, &format!("/get/look/n{n}")).await;
+            assert_eq!(answer["calls"], 1, "{answer}");
+        }
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(places(&dev).await["loaded"], 1, "the one that works");
+    };
+    tokio::join!(slow, others);
+    assert_eq!(ask(&dev, "/get/look/n0").await["calls"], 1);
 }

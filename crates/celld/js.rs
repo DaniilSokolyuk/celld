@@ -8344,7 +8344,9 @@ fn place_loaded_worker(registry: &mut LoaderRegistry, id: u64) -> Result<Option<
     let principal_full =
         placed().filter(|(_, entry)| of_principal(entry)).count() >= principal_limit;
     let mut leaving = None;
-    if principal_full || placed().count() >= limit {
+    // Over the limit of memory a new one takes the place of an old one too, if one is idle.
+    let full = principal_full || placed().count() >= limit;
+    if full || crate::ownership_store::node_is_shedding() {
         let mut oldest: Vec<(u64, u64)> = placed()
             .filter(|(_, entry)| !principal_full || of_principal(entry))
             .map(|(id, entry)| (entry.loaded.last_call.load(Ordering::Relaxed), *id))
@@ -8354,18 +8356,23 @@ fn place_loaded_worker(registry: &mut LoaderRegistry, id: u64) -> Result<Option<
             let loaded = &registry[&id].loaded;
             Some((id, loaded.clone(), loaded.leave_if_idle()?))
         });
-        let Some((idle, loaded, slot)) = left else {
-            return Err(if principal_full {
-                format!(
+        match left {
+            Some((idle, loaded, slot)) => {
+                registry.get_mut(&idle).unwrap().placed = false;
+                leaving = Some((loaded, slot));
+            }
+            None if !full => {}
+            None => {
+                return Err(if principal_full {
+                    format!(
                     "worker loader: too many loaded workers for script \"{}\" in generation {} (limit {principal_limit})",
                     principal.script, principal.generation
                 )
-            } else {
-                format!("worker loader: too many loaded workers (limit {limit})")
-            });
-        };
-        registry.get_mut(&idle).unwrap().placed = false;
-        leaving = Some((loaded, slot));
+                } else {
+                    format!("worker loader: too many loaded workers (limit {limit})")
+                })
+            }
+        }
     }
     registry.get_mut(&id).unwrap().placed = true;
     forget_unloaded_workers(registry);
@@ -8374,22 +8381,28 @@ fn place_loaded_worker(registry: &mut LoaderRegistry, id: u64) -> Result<Option<
 
 /// Forget the unloaded Workers that were not called for the longest time, until the code of
 /// the others fits. `get()` asks for the code of such a Worker again.
+///
+/// Two stay in any case: one that a call still holds, and the one that was called last, so
+/// that a `get()` and the call that follows it find the same Worker.
 fn forget_unloaded_workers(registry: &mut LoaderRegistry) {
-    let mut unloaded: Vec<(u64, u64, usize)> = registry
-        .iter()
-        // A facet names its Worker by id for as long as its root lives.
-        .filter(|(_, entry)| !entry.placed && !entry.loaded.had_facet.load(Ordering::Relaxed))
-        .map(|(id, entry)| {
-            let last_call = entry.loaded.last_call.load(Ordering::Relaxed);
-            (last_call, *id, entry.loaded.held_bytes)
-        })
-        .collect();
-    let mut held: usize = unloaded.iter().map(|(_, _, bytes)| bytes).sum();
-    if held <= unloaded_code_limit() {
-        return;
+    let last = registry
+        .values()
+        .map(|entry| entry.loaded.last_call.load(Ordering::Relaxed))
+        .max();
+    let mut held = 0;
+    let mut unloaded = Vec::new();
+    for (id, entry) in registry.iter().filter(|(_, entry)| !entry.placed) {
+        held += entry.loaded.held_bytes;
+        let last_call = entry.loaded.last_call.load(Ordering::Relaxed);
+        if Some(last_call) != last && Arc::strong_count(&entry.loaded) == 1 {
+            // A facet names its Worker by id. Its next call starts it again from its
+            // callback, which can cost more than a `get()`, so it goes after the others.
+            let had_facet = entry.loaded.had_facet.load(Ordering::Relaxed);
+            unloaded.push((had_facet, last_call, *id, entry.loaded.held_bytes));
+        }
     }
     unloaded.sort_unstable();
-    for (_, id, bytes) in unloaded {
+    for (_, _, id, bytes) in unloaded {
         if held <= unloaded_code_limit() {
             return;
         }
@@ -8397,6 +8410,55 @@ fn forget_unloaded_workers(registry: &mut LoaderRegistry) {
         // No isolate goes with it, so this is safe while another one is entered.
         registry.remove(&id);
     }
+}
+
+/// How many Workers without work leave with one look at the memory, and at most a tenth of
+/// those that are loaded: the next look sees what that gave back.
+const LEAVE_UNDER_PRESSURE: usize = 8;
+
+/// The node is over its limit of memory. Loaded Workers without work leave before objects
+/// do, because the next call brings one back with nothing but its code.
+pub(crate) fn unload_idle_workers() {
+    let mut leaving = Vec::new();
+    {
+        let mut registry = loader_registry().lock().unwrap();
+        let mut oldest: Vec<(u64, u64)> = registry
+            .iter()
+            .filter(|(_, entry)| entry.placed)
+            .map(|(id, entry)| (entry.loaded.last_call.load(Ordering::Relaxed), *id))
+            .collect();
+        oldest.sort_unstable();
+        let most = LEAVE_UNDER_PRESSURE.max(oldest.len() / 10);
+        for (_, id) in oldest {
+            if leaving.len() == most {
+                break;
+            }
+            let entry = registry.get_mut(&id).expect("listed above");
+            if let Some(slot) = entry.loaded.leave_if_idle() {
+                entry.placed = false;
+                leaving.push((entry.loaded.clone(), slot));
+            }
+        }
+    }
+    if leaving.is_empty() {
+        return;
+    }
+    tracing::info!(
+        event = "loaded_workers_unloaded",
+        count = leaving.len(),
+        "loaded Workers without work left, because the node is over its memory limit"
+    );
+    asyncrt::op_handle().spawn(async move {
+        for (loaded, slot) in leaving {
+            loaded
+                .left(
+                    slot,
+                    "the loaded Worker was unloaded, because the node needs memory",
+                )
+                .await;
+        }
+        forget_unloaded_workers(&mut loader_registry().lock().unwrap());
+    });
 }
 
 const WORKER_IS_GONE: &str = "worker loader: this Worker is gone: it was disposed, or it was \
@@ -8991,6 +9053,7 @@ fn op_loader_fetch(
         },
         None => RequestBodyGuard::of(&body),
     };
+    // Held from here on, so that its code stays while the call waits for the output gate.
     let loaded = loader_registry()
         .lock()
         .unwrap()
@@ -9096,6 +9159,7 @@ fn op_loader_rpc(
     // value is an unbounded per-call allocation in the host. The harness checks
     // nothing here: it runs in the calling worker's isolate beside the
     // application's code, so only this op can bound the value.
+    // Held from here on, so that its code stays while the call waits for the output gate.
     let loaded = loader_registry()
         .lock()
         .unwrap()
@@ -9991,7 +10055,18 @@ fn op_facet_abort(
     }
     let close = async move {
         // Kept until the last turn below.
-        let host = host?;
+        let host = match host {
+            Ok(host) => host,
+            // Its Worker was unloaded and forgotten, and the facet closed before that.
+            Err(_)
+                if root.as_ref().is_some_and(|(root, epoch, _)| {
+                    recorded_facet_slot(root, *epoch, &facet_scope).is_none()
+                }) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let recorded = host.is_loaded_worker();
         let claim = host.slot_to_close().await;
         // A facet below this one can run in another loaded Worker, which
