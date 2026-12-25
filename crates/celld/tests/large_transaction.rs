@@ -80,6 +80,27 @@ struct Node {
     client: reqwest::Client,
 }
 
+/// The resident memory of a process, from the system and without a run of `ps`: on a busy
+/// machine none had answered yet when a test took the size from before.
+#[cfg(target_os = "macos")]
+fn rss_kib(pid: u32) -> Option<u64> {
+    // SAFETY: the kernel writes at most `size` bytes into the plain integers of `info`.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    let into = std::ptr::from_mut(&mut info).cast();
+    let read = unsafe { libc::proc_pidinfo(pid as _, libc::PROC_PIDTASKINFO, 0, into, size) };
+    (read == size).then_some(info.pti_resident_size >> 10)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rss_kib(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    line.trim_end_matches("kB").trim().parse().ok()
+}
+
 impl Node {
     async fn start(root: &Path, s3: &S3, name: &str, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
@@ -101,16 +122,12 @@ impl Node {
         capture(child.stdout.take().unwrap(), log.clone());
         capture(child.stderr.take().unwrap(), log.clone());
         let peak_kib = Arc::new(AtomicU64::new(0));
-        let (pid, peak) = (child.id().unwrap().to_string(), peak_kib.clone());
-        std::thread::spawn(move || loop {
-            let mut ps = std::process::Command::new("ps");
-            let answer = ps.args(["-o", "rss=", "-p", &pid]).output().unwrap();
-            let kib = String::from_utf8(answer.stdout).unwrap();
-            let Ok(kib) = kib.trim().parse::<u64>() else {
-                return;
-            };
-            peak.fetch_max(kib, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(10));
+        let (pid, peak) = (child.id().unwrap(), peak_kib.clone());
+        std::thread::spawn(move || {
+            while let Some(kib) = rss_kib(pid) {
+                peak.fetch_max(kib, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+            }
         });
         let timeout = Duration::from_secs(60);
         let client = reqwest::Client::builder().no_proxy().timeout(timeout);
