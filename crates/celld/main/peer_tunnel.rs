@@ -1009,14 +1009,22 @@ fn cause_of(trailers: &hyper::HeaderMap) -> Option<String> {
     Some(cause.into_owned())
 }
 
-/// The announcement of the trailer is between the two nodes. One of the object stays.
+/// The announcement of the trailer is between the two nodes. One of the object stays, and
+/// hyper has joined the two into one line.
 fn drop_own_trailer(headers: &mut hyper::HeaderMap) {
-    use hyper::header::TRAILER;
+    use hyper::header::{HeaderValue, TRAILER};
     let announced: Vec<_> = headers.get_all(TRAILER).iter().cloned().collect();
     headers.remove(TRAILER);
     for value in announced {
-        if value != CAUSE_TRAILER {
+        let Ok(names) = value.to_str() else {
             headers.append(TRAILER, value);
+            continue;
+        };
+        let names = names.split(',').map(str::trim);
+        let names: Vec<_> = names.filter(|name| *name != CAUSE_TRAILER).collect();
+        if !names.is_empty() {
+            let names = HeaderValue::from_str(&names.join(", ")).expect("parts of a value");
+            headers.append(TRAILER, names);
         }
     }
 }
@@ -1324,17 +1332,18 @@ fn stream_body(payload: HttpChunkStream) -> TunnelBody {
 /// speaks.
 pub(crate) fn response_stream(body: PooledResponseBody) -> HttpChunkStream {
     Box::pin(
-        http_body_util::BodyStream::new(body)
-            .map_err(|error| error.to_string())
-            .try_filter_map(|frame| async move {
-                match frame.into_data() {
-                    Ok(data) => Ok(Some(data.to_vec())),
-                    Err(frame) => match frame.trailers_ref().and_then(cause_of) {
-                        Some(cause) => Err(cause),
-                        None => Ok(None),
-                    },
-                }
-            }),
+        TryStreamExt::map_err(http_body_util::BodyStream::new(body), |error| {
+            error.to_string()
+        })
+        .try_filter_map(|frame| async move {
+            match frame.into_data() {
+                Ok(data) => Ok(Some(data.to_vec())),
+                Err(frame) => match frame.trailers_ref().and_then(cause_of) {
+                    Some(cause) => Err(cause),
+                    None => Ok(None),
+                },
+            }
+        }),
     )
 }
 
@@ -1426,7 +1435,7 @@ mod tests {
         let service = service_fn(move |mut request: Request<Incoming>| {
             assert!(wants_cause(request.headers_mut()));
             seen.send(text(request.headers(), "te")).unwrap();
-            async move { Ok::<_, Infallible>(tell_cause(reply())) }
+            std::future::ready(Ok::<_, Infallible>(tell_cause(reply())))
         });
         tokio::spawn(
             hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(far), service),
@@ -1449,8 +1458,13 @@ mod tests {
     }
 
     fn breaks(cause: &'static str) -> TunnelBody {
-        let chunks = [Ok(b"part".to_vec()), Err(cause.to_owned())];
-        stream_body(Box::pin(futures_util::stream::iter(chunks)))
+        // The pause lets the head go out before the end.
+        let end = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Err(cause.to_owned())
+        };
+        let part = futures_util::stream::iter([Ok(b"part".to_vec())]);
+        stream_body(Box::pin(part.chain(futures_util::stream::once(end))))
     }
 
     #[tokio::test]
