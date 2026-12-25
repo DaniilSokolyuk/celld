@@ -504,6 +504,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::RequestLostInEviction => &["evicted-while-waiting", "request-lost"],
         Mutation::KeepWakeEntries => &["wake-loop"],
         Mutation::SleepingAlarmLost => &["alarm-late"],
+        Mutation::EntryUnconfirmed => &["alarm-without-entry"],
         Mutation::IdleClockAhead => &["slept-early"],
         Mutation::SleepClosesSockets => &["socket-forgotten"],
         Mutation::DrainWindowOver => &["cut-in-window"],
@@ -793,6 +794,11 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             alarm_probability: 0.0,
             ..sleeping()
         },
+        // Its alarms ring after the wait for an entry has ended.
+        Mutation::EntryUnconfirmed => SimConfig {
+            alarm_ahead_ms: (60_000, 90_000),
+            ..sleeping()
+        },
         // The next request would bring the alarm back.
         Mutation::SleepingAlarmLost => SimConfig {
             request_gap_ms: (2, 20_000),
@@ -955,10 +961,6 @@ fn sleep_runs(
                 if let Err(new) = excused(&config, &outcome) {
                     all.0.push(format!("seed {seed}: {new}"));
                 }
-                // An object that never sleeps costs memory, and loses nothing.
-                let awake = (outcome.watched.iter()).find(|hit| hit.kind == "idle-not-evicted");
-                all.0
-                    .extend(awake.map(|hit| format!("seed {seed}: {}", hit.detail)));
                 all.1.sleep.add(&outcome.stats.sleep);
                 all.1.long_tasks += outcome.stats.long_tasks;
                 all.1.dead_calls += outcome.stats.dead_calls;
@@ -1036,6 +1038,32 @@ fn objects_that_sleep_after_ten_seconds_lose_nothing() {
         assert!(sleep.wakes_past_idle > 20, "{alarm_resident_ms}: {sleep:?}");
         assert!(stats.alarms_fired > 100, "{alarm_resident_ms}: {stats:?}");
     }
+}
+
+/// Objects that are asked once in a while and have an alarm far ahead, so that no request
+/// and no alarm soon repairs what the core believes. Deployments and requests start them
+/// in place, and for a time the bucket fails.
+#[test]
+fn an_alarm_far_ahead_keeps_no_object() {
+    let (new, stats) = sleep_runs(0..60, |seed| SimConfig {
+        duration_ms: 240_000,
+        chaos_ms: 90_000,
+        cells: 12,
+        alarm_probability: 0.6,
+        alarm_ahead_ms: (300_000, 600_000),
+        request_gap_ms: (2, 10_000),
+        operator: Operator {
+            deploys: 2.0,
+            ..Operator::default()
+        },
+        faults: Faults {
+            store_definite: if seed % 2 == 0 { 0.2 } else { 0.0 },
+            ..Faults::default()
+        },
+        ..sleeping()
+    });
+    assert!(new.is_empty(), "{new:#?}");
+    assert!(stats.sleep.idle_sleeps > 500, "{:?}", stats.sleep);
 }
 
 /// Isolates of four objects, one of which can run a turn of many seconds.

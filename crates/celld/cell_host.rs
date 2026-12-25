@@ -198,6 +198,17 @@ impl CellHost {
         }
     }
 
+    /// Whether the wake entry of this very alarm is in the bucket. The runtime that set
+    /// it can be gone by now: the entry counts for the next one too.
+    pub(crate) fn entry_known(&self, cell: &str, alarm: celld_logic::wake::AlarmSnapshot) -> bool {
+        match self {
+            Self::Engine(runtime) => runtime.alarm_covered(cell, alarm),
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(_) => (self.alarm_observation(cell))
+                .is_some_and(|(current, covered)| covered && current.same_installation(alarm)),
+        }
+    }
+
     /// Make an armed alarm discoverable before a graceful handoff continues.
     /// The runtime cache and the wake flusher share the reporter ordering, so
     /// re-reading after the awaited reconcile gives the core one observation

@@ -516,6 +516,8 @@ struct Cell {
     /// Source order survives queued notifications and same-time re-arms.
     /// It also suppresses repeated retirement work for unrelated cell writes.
     alarm_source: Option<wake::PublicationId>,
+    /// What was last asked of the shell about the wake entry of the alarm, and when.
+    entry_asked: Option<(wake::AlarmSnapshot, u64)>,
     alarm_wake: bool,
     /// How often the due alarm has claimed the cell since it last ran here.
     alarm_wakes: u8,
@@ -746,6 +748,7 @@ impl Default for Cell {
             handoff: false,
             alarm: None,
             alarm_source: None,
+            entry_asked: None,
             alarm_wake: false,
             alarm_wakes: 0,
             unrecorded_alarm: None,
@@ -1382,6 +1385,23 @@ impl State {
 
     pub fn waiting(&self) -> Vec<CellId> {
         self.capacity_waiters.iter().cloned().collect()
+    }
+
+    /// The time of the alarm of the cell, if the core knows of no wake entry for it.
+    pub fn uncovered_alarm(&self, cell: &str) -> Option<i64> {
+        match self.cells.get(cell)?.alarm {
+            Some(AlarmState::Armed {
+                at_ms,
+                covered: false,
+                ..
+            })
+            | Some(AlarmState::Firing {
+                at_ms,
+                covered: false,
+                ..
+            }) => Some(at_ms),
+            _ => None,
+        }
     }
 
     pub fn activation_waiting(&self) -> Vec<CellId> {
@@ -3491,6 +3511,17 @@ impl State {
             self.cells.insert(id.to_string(), cell);
             return;
         }
+        // A runtime that starts does not know which entries this node has written, and
+        // tells of its alarm uncovered. The entry of one write of the alarm stays in the
+        // bucket until a later write retires it, so what is known of it stays true.
+        let covered = covered
+            || (source.is_some()
+                && source == cell.alarm_source
+                && matches!(
+                    cell.alarm,
+                    Some(AlarmState::Armed { at_ms: armed, covered: true, .. })
+                        if at_ms == Some(armed)
+                ));
         // A failed output proof has already chosen the durable recovery
         // state and is stopping the unproven runtime. Its alarm cache can
         // still report the locally consumed row while the stop is in flight.
@@ -3633,6 +3664,7 @@ impl State {
                 cell: id.to_string(),
                 alarm,
             });
+            cell.entry_asked = Some((alarm, now_mono_ms));
         }
         if source.is_some() {
             cell.alarm_source = source;
@@ -7109,6 +7141,39 @@ impl State {
         }
     }
 
+    /// Without a wake entry for its alarm a cell never leaves memory, and nobody finds the
+    /// alarm if the node dies. The shell writes the entry when the alarm changes, and that
+    /// can fail, or its answer can get lost with the runtime. So a cell that still has no
+    /// entry after the longest time that one attempt can take is asked about again.
+    fn ask_again_for_wake_entries(&mut self, now_mono_ms: u64, effects: &mut Vec<Effect>) {
+        // A bucket that was away can leave many of them.
+        const AT_ONCE: usize = 64;
+        if self.draining || !self.node_authoritative() {
+            return;
+        }
+        let attempt_ms = self.config.operation_deadline_ms.unwrap_or(10_000);
+        let without = self.cells.iter_mut().filter_map(|(id, cell)| {
+            let armed = match cell.alarm {
+                Some(AlarmState::Armed {
+                    at_ms,
+                    covered: false,
+                    ..
+                }) if matches!(cell.phase, Phase::Resident { .. }) => at_ms,
+                _ => return None,
+            };
+            let (alarm, asked) = cell.entry_asked.as_mut()?;
+            if alarm.at_ms() != Some(armed) || now_mono_ms.saturating_sub(*asked) <= attempt_ms {
+                return None;
+            }
+            *asked = now_mono_ms;
+            Some(Effect::ReconcileWakeEntry {
+                cell: id.clone(),
+                alarm: *alarm,
+            })
+        });
+        effects.extend(without.take(AT_ONCE));
+    }
+
     /// Fold a resource sample into the shedding latch, then act on it.
     ///
     /// The latch is the whole point. Shedding on the instantaneous crossing
@@ -7122,6 +7187,7 @@ impl State {
         let load = load.since(self.last_load);
         self.last_load = Some(load);
         self.unseen_cells = self.unweighed_cells();
+        self.ask_again_for_wake_entries(now_mono_ms, effects);
         // Both latches are folded, and the reason names the more serious of the
         // two. The latches are state of their own: derived from the reason
         // instead, one crossing holds the node against the other's watermark.

@@ -340,7 +340,8 @@ impl World {
     /// The core hears of an entry that was not known before
     /// (`schedule_wake_maintenance`), or it would keep the cell in memory.
     pub(super) fn reconcile_wake(&mut self, node: usize, cell: &str, alarm: AlarmSnapshot) {
-        let report = alarm.at_ms().is_some() && !self.known_covered(node, cell, alarm);
+        let uncovered = self.machines[node].proc().state.uncovered_alarm(cell);
+        let report = alarm.at_ms().is_some() && uncovered.is_some();
         let req = StoreReq::Wake {
             cell: cell.to_string(),
             alarm,
@@ -389,14 +390,17 @@ impl World {
         alarm: AlarmSnapshot,
         report: bool,
     ) {
+        if self.config.mutation == Some(Mutation::EntryUnconfirmed) {
+            return;
+        }
         if let (Some(_), Some(source)) = (alarm.at_ms(), alarm.source()) {
             let p = self.machines[node].proc_mut();
             p.alarms.covered.insert((cell.clone(), source.id));
         }
+        // The entry counts also when the runtime that set the alarm is gone.
         if report {
-            if let Some((alarm, covered)) = self.observation(node, &cell) {
-                self.drive(node, observed(&cell, alarm, covered));
-            }
+            let covered = self.known_covered(node, &cell, alarm);
+            self.drive(node, observed(&cell, alarm, covered));
         }
     }
 

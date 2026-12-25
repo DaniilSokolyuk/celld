@@ -368,6 +368,9 @@ pub enum Mutation {
     /// The timers and the wake hints of a cell that sleeps here do not reach the
     /// core. Caught by `alarm-late`.
     SleepingAlarmLost,
+    /// The shell forgets that the wake entry of an alarm has landed. Caught by
+    /// `alarm-without-entry`.
+    EntryUnconfirmed,
     /// The shell stamps its load samples half an idle time ahead. Caught by
     /// `slept-early`.
     IdleClockAhead,
@@ -397,7 +400,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 57] = [
+    pub const ALL: [Mutation; 58] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -446,6 +449,7 @@ impl Mutation {
         Mutation::RequestLostInEviction,
         Mutation::KeepWakeEntries,
         Mutation::SleepingAlarmLost,
+        Mutation::EntryUnconfirmed,
         Mutation::IdleClockAhead,
         Mutation::SleepClosesSockets,
         Mutation::DrainWindowOver,

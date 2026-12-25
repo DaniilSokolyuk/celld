@@ -427,15 +427,20 @@ impl Checker {
         );
     }
 
-    /// Watched: **an idle cell is given back.** celld removes a cell from
+    /// **An idle cell is given back.** celld removes a cell from
     /// memory after `CELLD_IDLE_EVICT_S` without use (README).
     pub fn idle_kept(&mut self, t: u64, who: &str, cell: &str, idle_ms: u64) {
-        self.watch(
-            t,
-            "idle-not-evicted",
-            format!("{who} {cell}"),
-            format!("{who} still holds {cell}, unused for {idle_ms} ms"),
-        );
+        self.fail_once(t, "idle-not-evicted", format!("{who} {cell}"), || {
+            format!("{who} still holds {cell}, unused for {idle_ms} ms")
+        });
+    }
+
+    /// **An alarm has its wake entry.** Without one the cell never leaves memory, and if
+    /// the node dies nobody finds the alarm.
+    pub fn without_entry(&mut self, t: u64, who: &str, cell: &str, at_ms: i64, waited: u64) {
+        self.fail_once(t, "alarm-without-entry", format!("{who} {cell}"), || {
+            format!("{who} runs {cell} with an alarm at {at_ms} and no entry for {waited} ms")
+        });
     }
 
     /// Watched: **memory pressure is relieved.** A node over its memory
