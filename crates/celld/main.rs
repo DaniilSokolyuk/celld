@@ -5369,15 +5369,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // gate is one-shot: once open, fleet state never demotes readiness, and a
     // gated node still serves its owned cells through peers.
     let ready_gate_ms: u64 = celld::env_vars::with_default("CELLD_READY_FLEET_GATE_MS", 120_000)?;
-    match (&ready_ownership, ready_gate_ms) {
+    let ready_gate = match (&ready_ownership, ready_gate_ms) {
         (Some(ownership), gate_ms) if gate_ms > 0 => {
             let ownership = ownership.clone();
             let bucket = ownership.bucket_client();
             let gate_node = node.clone();
             let gate_flag = app.fleet_ready.clone();
-            let gate_logs = log_manager.clone();
+            let mut gate_logs = log_manager.clone().map(celld::node_log::GateLogs::new);
             let max_restoring = max_activations as u64;
-            tokio::spawn(async move {
+            Some(tokio::spawn(async move {
                 let started = std::time::Instant::now();
                 let mut deadline_reported = false;
                 let mut told = None;
@@ -5419,20 +5419,32 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     let waited_ms = started.elapsed().as_millis() as u64;
                     // Readiness is the signal to stop another pod, and that
                     // one can hold the last copy of a dead pod's writes.
-                    if let (true, Some(logs), Ok(peers)) = (status.is_ok(), &gate_logs, &peers) {
+                    if let (true, Some(logs), Ok(peers)) = (status.is_ok(), &mut gate_logs, &peers)
+                    {
                         let live = (peers.iter())
                             .filter(|peer| peer.expires_ms > now_ms)
                             .map(|peer| peer.node.clone())
                             .collect();
-                        let open = logs.log_on_a_live_follower(&live);
-                        let open = tokio::time::timeout(look, open).await.unwrap_or_else(|_| {
+                        // The look has a bound. A recovery that it begins goes on beside
+                        // the gate, and the gate stays closed until the first one ends.
+                        let open = logs.look(&live, look).await.unwrap_or_else(|_| {
                             in_time = false;
-                            Some(format!("nodes/ (no answer in {look_ms} ms)"))
+                            let what = format!("nodes/ (no answer in {look_ms} ms)");
+                            Some(celld::node_log::OpenLog::Open(what))
                         });
-                        if let Some(session) = open {
+                        match open {
+                            None => {}
+                            Some(celld::node_log::OpenLog::Recovering(session)) => {
+                                status =
+                                    Err(celld_logic::drain::FleetUnsettled::RecoversTheLogOf {
+                                        session,
+                                    });
+                            }
                             // A log that nobody can recover must not hold a
                             // rollout for ever.
-                            if waited_ms >= gate_ms {
+                            Some(celld::node_log::OpenLog::Open(session))
+                                if waited_ms >= gate_ms =>
+                            {
                                 tracing::error!(
                                     event = "ready_with_an_open_log",
                                     session,
@@ -5440,7 +5452,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                                     "the log of a dead session is still open; \
                                      a stop of its follower now can lose acknowledged writes"
                                 );
-                            } else {
+                            }
+                            Some(celld::node_log::OpenLog::Open(session)) => {
                                 status =
                                     Err(celld_logic::drain::FleetUnsettled::LastCopy { session });
                             }
@@ -5498,12 +5511,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         );
                     }
                 }
-            });
+            }))
         }
-        _ => app
-            .fleet_ready
-            .store(true, std::sync::atomic::Ordering::SeqCst),
-    }
+        _ => {
+            app.fleet_ready
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    };
 
     // Ownership balancing. Each node reads the shared fleet sample and, when it
     // is the densest node and a peer has room, hands a bounded batch of idle
@@ -6056,6 +6071,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         #[cfg(all(test, celld_internal_tests))]
         false,
     );
+    // Nobody asks for the readiness of a node that stops. Its recoveries end too: the
+    // keeper below goes on with those that need this disk, under the same claim.
+    if let Some(gate) = &ready_gate {
+        gate.abort();
+    }
     // The disk of this node goes with its pod, so a stop first recovers the
     // logs of dead sessions that need it. The listeners stay open meanwhile:
     // the recovery, here or on a peer, asks this node for the rows.

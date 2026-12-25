@@ -604,9 +604,11 @@ state does not remove readiness.
 A node that dies without a drain leaves its last acknowledged writes on the
 disks of its followers. Where a disk goes away with its pod, two rules keep
 the last copy. A new process also stays unready while the log of a dead node
-is open and another live node follows it, usually for one lease lifetime; at
-`CELLD_READY_FLEET_GATE_MS` this reason ends with the error
-`ready_with_an_open_log`. And a node that stops first recovers the logs of
+is open and another live node follows it, usually for one lease lifetime. It
+recovers that log itself, and stays unready until this first recovery ends,
+however long it takes (`RecoversTheLogOf` in `ready_gate_closed`). If the log
+is still open then, this reason ends at `CELLD_READY_FLEET_GATE_MS` with the
+error `ready_with_an_open_log`. And a node that stops first recovers the logs of
 dead nodes that it follows, also when a request that hangs keeps it from
 handing off its cells, or when the stop comes while the node still starts on
 a disk that it used before. A node that starts with no such log on its disk

@@ -8,8 +8,8 @@
 //!   ([`NodeLogManager::keep_last_copies`]), also when it is stopped before it
 //!   serves ([`NodeLogManager::last_copies_are_safe`]);
 //! - a node that starts is not ready while another node is needed for one
-//!   ([`NodeLogManager::log_on_a_live_follower`]), because its readiness is
-//!   the signal to stop that other node.
+//!   ([`super::GateLogs`]), because its readiness is the signal to stop that other
+//!   node.
 //!
 //! Both have a bound of the caller. A log that its live leader still ships
 //! needs nobody's help: the leader has the rows.
@@ -23,6 +23,7 @@ use futures_util::StreamExt;
 use tracing::info;
 use tracing::warn;
 
+use super::gate_logs::DeadLog;
 use super::read_record;
 use super::FoldedRead;
 use super::FollowerStore;
@@ -160,25 +161,29 @@ impl NodeLogManager {
         !self.recovered(session, &folded).await
     }
 
-    /// A session that is dead, or whose leader does not answer, with an open
+    /// The sessions that are dead, or whose leader does not answer, with an open
     /// log that a live node other than this one still follows.
-    pub async fn log_on_a_live_follower(&self, live: &BTreeSet<String>) -> Option<String> {
+    pub(super) async fn dead_logs(&self, live: &BTreeSet<String>) -> Vec<DeadLog> {
+        let unreadable = |what: &str, error: anyhow::Error| DeadLog {
+            session: format!("{what} (unreadable: {error})"),
+            recoverable: false,
+        };
         let nodes = match self.bucket.list("nodes/").await {
             Ok(nodes) => nodes,
-            Err(error) => return Some(format!("nodes/ (unreadable: {error})")),
+            Err(error) => return vec![unreadable("nodes/", error)],
         };
         let nodes = nodes.into_iter().filter_map(|meta| {
             let name = meta.location.as_ref().strip_prefix("nodes/")?;
             let name = name.strip_suffix(".json")?;
             (!name.contains('/') && name != self.node).then(|| name.to_string())
         });
-        let mut open = std::pin::pin!(futures_util::stream::iter(nodes)
+        futures_util::stream::iter(nodes)
             .map(|node| async move {
                 // A record that cannot be read can be the one of a dead log. The
                 // caller asks again, and its deadline bounds that.
                 let folded = match read_record(&self.bucket, &node).await {
                     Ok(folded) => folded?,
-                    Err(error) => return Some(format!("{node} (unreadable: {error})")),
+                    Err(error) => return Some(unreadable(&node, error)),
                 };
                 let followed = |member: &String| *member != self.node && live.contains(member);
                 if !needs_followers(&folded) || !folded.record.ensemble.iter().any(followed) {
@@ -191,11 +196,16 @@ impl NodeLogManager {
                 if self.leader_lives(&session, &folded, heard).await {
                     return None;
                 }
-                (!self.recovered(&session, &folded).await).then_some(session)
+                let recoverable = folded.wire.expires_ms <= crate::ownership_store::now_ms();
+                Some(DeadLog {
+                    session,
+                    recoverable,
+                })
             })
             .buffer_unordered(READ_CONCURRENCY)
-            .filter_map(|session| async move { session }));
-        open.next().await
+            .filter_map(|log| async move { log })
+            .collect()
+            .await
     }
 
     /// Whether the leader of `session` lives now.
@@ -275,9 +285,13 @@ impl NodeLogManager {
     /// Recover the log if the lease of its node is over. Returns whether the
     /// log is sealed.
     async fn recovered(&self, session: &str, folded: &FoldedRead) -> bool {
-        if folded.wire.expires_ms > crate::ownership_store::now_ms() {
-            return false;
-        }
+        folded.wire.expires_ms <= crate::ownership_store::now_ms()
+            && self.recover_dead_log(session).await
+    }
+
+    /// Recover the log of a session whose lease is over. Returns whether the log is
+    /// sealed.
+    pub(super) async fn recover_dead_log(&self, session: &str) -> bool {
         info!(session, "a dead session's log is open; recovering it now");
         if let Err(error) = self.recover(session).await {
             warn!(session, %error, "the log of a dead session is still open");

@@ -51,6 +51,7 @@ use tail_reader::TailReader;
 
 mod bundle_reader;
 mod fragment;
+mod gate_logs;
 mod last_copy;
 mod lost_rows;
 mod own_disk;
@@ -62,6 +63,7 @@ mod tail_reader;
 #[cfg(test)]
 mod tests;
 
+pub use gate_logs::{GateLogs, OpenLog};
 pub use last_copy::{LastCopies, SessionResp, SESSION_PATH};
 
 /// The one peer-POST boundary used by the node log.
@@ -5440,6 +5442,13 @@ impl NodeLogManager {
         // The log is sealed, or another node recovers it.
         self.forget_tail_copy(dead);
         Ok(())
+    }
+
+    /// Whether a task of this node recovers the log of `dead` now.
+    fn recovers(&self, dead: &str) -> bool {
+        let lock = self.recovery_locks.lock().unwrap().get(dead).cloned();
+        let lock = lock.as_ref().and_then(std::sync::Weak::upgrade);
+        lock.is_some_and(|lock| lock.try_lock().is_err())
     }
 
     fn forget_tail_copy(&self, dead: &str) {

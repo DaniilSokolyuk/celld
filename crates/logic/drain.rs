@@ -124,6 +124,10 @@ pub enum FleetUnsettled {
     LastCopy {
         session: String,
     },
+    /// The same, and the joining node recovers it now.
+    RecoversTheLogOf {
+        session: String,
+    },
 }
 
 /// Whether the joining node can receive ownership during the next paced
