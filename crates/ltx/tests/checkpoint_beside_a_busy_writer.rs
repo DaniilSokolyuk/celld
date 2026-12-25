@@ -226,6 +226,34 @@ fn a_forced_checkpoint_beside_a_rollback_loses_no_page() {
     }
 }
 
+/// The WAL has outgrown the database, so the capture asks for a forced checkpoint, and a
+/// long transaction has the write lock. The rows are captured all the same.
+#[test]
+fn a_checkpoint_that_has_to_wait_does_not_fail_the_capture() {
+    let mut fixture = Fixture::new();
+    let object = object(&fixture.path());
+    // A cursor, so that no passive checkpoint can begin the WAL anew.
+    let reader = Connection::open(fixture.path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM kept;")
+        .unwrap();
+    for _ in 0..2 {
+        let rows = "UPDATE kept SET value = randomblob(4000);";
+        object.execute_batch(rows).unwrap();
+    }
+    object
+        .execute_batch("BEGIN IMMEDIATE; UPDATE kept SET value = randomblob(4000) WHERE id = 1;")
+        .unwrap();
+    for _ in 0..2 {
+        fixture.db.sync().unwrap();
+    }
+    assert_eq!(fixture.db.last_sync_timing().checkpoint_busy_errors, 1);
+    assert!(fixture.db.captured_to_the_end().unwrap().is_some());
+    object.execute_batch("COMMIT").unwrap();
+    drop((object, reader));
+    fixture.check();
+}
+
 /// A disk error can end a checkpoint without the read lock. The next sync takes it again,
 /// and does not go on from a WAL that began meanwhile.
 #[test]
