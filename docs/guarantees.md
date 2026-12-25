@@ -172,6 +172,18 @@ An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
 `storage.sync()`; celld rejects output while a write cursor is unfinished.
 
+A write that no answer waits for, from `waitUntil()`, a timer or an alarm that
+still runs, becomes durable by itself: `CELLD_LTX_BACKGROUND_SYNC_MS`, one second by
+default, after the first such write, the object proves all that it wrote
+meanwhile. A node that dies before that loses them, and no client has seen them.
+Without a follower this costs one PUT, so an object that writes once a minute in
+the background costs 1440 a day, and one that never stops writing at most one a
+second. With a follower the rows go to the other node, and to the bucket in the
+bundle of the node, one PUT and one GET for each flush of all its objects
+together. If the bucket refuses the upload, the node tries again after one second,
+then after twice as long each time, up to a minute. It does not keep the object in
+memory; an eviction and a stop prove its writes in any case.
+
 A full disk, an I/O error or a lack of memory can make SQLite discard a
 transaction. The call fails, and so does every later one on this instance of the
 object, whose memory can disagree with its database. celld never acknowledges what

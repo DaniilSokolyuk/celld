@@ -51,6 +51,7 @@ mod chain_end;
 pub mod clean_reload;
 pub mod cli_options;
 pub mod cli_output;
+mod commit_signal;
 pub mod console;
 pub mod container;
 pub mod control_plane;

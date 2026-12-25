@@ -51,6 +51,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::asyncrt;
+use crate::commit_signal::CommitSignal;
 use crate::replication::sqlite_snapshot;
 use crate::replication::ActivationOptions;
 use crate::replication::ActivationResult;
@@ -668,6 +669,9 @@ pub(crate) struct LtxConfig {
     /// The checkpoint threshold of a non-Queue cell, 0 for the one of `Db` and no
     /// truncation (`CELLD_LTX_TRUNCATE_PAGES`).
     pub(crate) truncate_pages: u32,
+    /// How long a commit that nobody waits for may be on this disk alone
+    /// (`CELLD_LTX_BACKGROUND_SYNC_MS`).
+    pub(crate) background_sync_ms: u64,
     /// The memory that the process may use, if it is known.
     memory_bytes: Option<u64>,
 }
@@ -696,6 +700,10 @@ impl LtxConfig {
             lookup(name).and_then(|value| crate::env_vars::parse_optional::<u64>(name, value))
         };
         Self {
+            background_sync_ms: optional_u64("CELLD_LTX_BACKGROUND_SYNC_MS")
+                .ok()
+                .flatten()
+                .unwrap_or(1_000),
             epoch_gc_grace_ms: optional_u64("CELLD_LTX_RETENTION_SECS")
                 .unwrap_or(None)
                 .filter(|secs| *secs > 0)
@@ -927,6 +935,14 @@ struct Cell {
     /// off the replica mutex.
     client: SharedObjectStoreClient,
     req_seq: AtomicU64,
+    /// The highest ticket that somebody waits for. The others are for commits that
+    /// nobody asked about.
+    awaited_seq: AtomicU64,
+    commits: Arc<CommitSignal>,
+    /// When a failed upload that nobody waits for is tried again, on the monotonic
+    /// clock, and the pause before that.
+    background_retry_ms: AtomicU64,
+    background_pause_ms: AtomicU64,
     synced_seq: AtomicU64,
     /// Highest ticket whose write is fsync'd on every ensemble member —
     /// the log tier's proof. The gate accepts either proof, so this stays 0
@@ -1002,6 +1018,55 @@ struct Cell {
     fleet_capture_receipts: Mutex<Vec<LtxFleetCaptureReceiptForWorld>>,
 }
 type CellHandle = Arc<Cell>;
+
+impl Cell {
+    /// A ticket for a caller that waits for its proof.
+    fn take_ticket(&self) -> u64 {
+        self.commits.asked();
+        let ticket = self.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.awaited_seq.fetch_max(ticket, Ordering::SeqCst);
+        ticket
+    }
+
+    /// Take a ticket for the commits that nobody asked about, once the first of
+    /// them is `limit_ms` old. The next ones wait as long again, so an object that
+    /// never stops writing uploads once in that time.
+    fn ask_for_commits(&self, now_ms: u64, limit_ms: u64) {
+        if self.commits.is_due(now_ms, limit_ms) {
+            self.commits.asked();
+            self.req_seq.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn is_awaited(&self) -> bool {
+        let proven =
+            (self.synced_seq.load(Ordering::SeqCst)).max(self.shipped_seq.load(Ordering::SeqCst));
+        self.awaited_seq.load(Ordering::SeqCst) > proven
+    }
+
+    /// The last upload failed, and nobody waits for the next one yet.
+    fn pauses(&self, now_ms: u64) -> bool {
+        now_ms < self.background_retry_ms.load(Ordering::SeqCst) && !self.is_awaited()
+    }
+
+    /// Set the pause after an upload that nobody waits for, and return it.
+    fn note_background_upload(&self, ok: bool) -> u64 {
+        let pause = match self.background_pause_ms.load(Ordering::SeqCst) {
+            _ if ok => 0,
+            0 => BACKGROUND_PAUSE_MS,
+            pause => (pause * 2).min(BACKGROUND_PAUSE_MAX_MS),
+        };
+        self.background_pause_ms.store(pause, Ordering::SeqCst);
+        let retry = if ok { 0 } else { asyncrt::mono_ms() + pause };
+        self.background_retry_ms.store(retry, Ordering::SeqCst);
+        pause
+    }
+}
+
+/// The pause after a failed upload that nobody waits for. It doubles with each
+/// failure, because a node can hold many such objects through an outage.
+const BACKGROUND_PAUSE_MS: u64 = 1_000;
+const BACKGROUND_PAUSE_MAX_MS: u64 = 60_000;
 
 /// The successor still needs a per-cell fold, but epoch replacement needs
 /// only bucket coverage. Keep the ending bound and both live proofs together:
@@ -1793,6 +1858,7 @@ impl LtxRepl {
                 stop.clone(),
                 tasks.clone(),
                 flush_ms,
+                config.background_sync_ms,
             ),
         );
         tasks.spawn_owned(
@@ -3138,6 +3204,10 @@ impl LtxRepl {
             replica: Mutex::new(Some(replica)),
             client: client.clone(),
             req_seq: AtomicU64::new(0),
+            awaited_seq: AtomicU64::new(0),
+            commits: Arc::default(),
+            background_retry_ms: AtomicU64::new(0),
+            background_pause_ms: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
             shipped_seq: AtomicU64::new(0),
             submitted_seq: AtomicU64::new(0),
@@ -3460,6 +3530,12 @@ impl LtxRepl {
         }
     }
 
+    /// Where a connection to this stream tells of its commits.
+    pub(crate) fn commit_signal(&self, cell: &str, epoch: u64) -> Option<Arc<CommitSignal>> {
+        self.handle(cell, epoch)
+            .map(|handle| handle.commits.clone())
+    }
+
     pub fn paged_vfs_name(&self, cell: &str, epoch: u64) -> Option<String> {
         self.cells
             .lock()
@@ -3535,7 +3611,7 @@ impl LtxRepl {
         else {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
-        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let ticket = handle.take_ticket();
         #[cfg(all(test, celld_internal_tests))]
         handle.record_durability_ticket_for_world(position, ticket);
         self.dirty.notify_one();
@@ -3566,7 +3642,7 @@ impl LtxRepl {
         else {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
-        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let ticket = handle.take_ticket();
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         self.wait_for_durability_ticket(&handle, cell, epoch, ticket)
@@ -5723,6 +5799,7 @@ fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
 /// never stalls the others (a cell keeps its own cadence up to the concurrency
 /// bound). A cell's writes reported between its syncs still clear on one upload:
 /// the batching win, without the cross-cell head-of-line blocking.
+#[allow(clippy::too_many_arguments)]
 async fn sync_loop(
     cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     dirty: Arc<Notify>,
@@ -5731,6 +5808,7 @@ async fn sync_loop(
     stop: StopToken,
     sync_tasks: TaskGroup,
     flush_ms: u64,
+    background_sync_ms: u64,
 ) {
     loop {
         asyncrt::select_biased! {
@@ -5768,12 +5846,17 @@ async fn sync_loop(
                 .as_ref()
                 .is_some_and(|targets| targets.manager.bundle_active());
         let now = asyncrt::wall_ms().max(0) as u64;
+        let mono = asyncrt::mono_ms();
         let work: Vec<CellHandle> = {
             let map = cells.lock().unwrap();
             map.values()
                 .filter(|c| {
+                    // Also for the ship loop and the bundles, which look at the
+                    // tickets by themselves.
+                    c.ask_for_commits(mono, background_sync_ms);
                     c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
                         && !bundling
+                        && !c.pauses(mono)
                         && (!paced
                             || now.saturating_sub(c.last_sync_ms.load(Ordering::SeqCst))
                                 >= flush_ms)
@@ -5812,7 +5895,17 @@ async fn sync_loop(
                     // Registry removal closes the replica while this owned
                     // task can still own the Cell. A closed slot cannot become
                     // dirty again, so stop instead of retrying it forever.
-                    if ok.is_none() {
+                    let Some(result) = &ok else {
+                        break;
+                    };
+                    if result.is_ok() || !cell.is_awaited() {
+                        let pause_ms = cell.note_background_upload(result.is_ok());
+                        if let Err(error) = result {
+                            let error = format!("{error:#}");
+                            warn!(%error, pause_ms, "a write that nobody waits for is not durable yet");
+                        }
+                    }
+                    if cell.pauses(asyncrt::mono_ms()) {
                         break;
                     }
                     if cell.req_seq.load(Ordering::SeqCst) <= cell.synced_seq.load(Ordering::SeqCst)
@@ -5836,6 +5929,7 @@ async fn sync_loop(
                 // A write landing in the clear window is picked up next tick;
                 // nudge the loop so it does not wait the full interval.
                 if !worker_stop.is_stopped()
+                    && !cell.pauses(asyncrt::mono_ms())
                     && cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst)
                 {
                     dirty.notify_one();

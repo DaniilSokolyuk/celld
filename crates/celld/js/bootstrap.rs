@@ -935,6 +935,7 @@ pub(super) fn adopt_cell(
             compat.sqlite_vec,
         )
         .context("cell storage open failed")?;
+        storage::tell_commits(cell, cell_storage.commits);
         if cell_storage.unproven {
             storage::reopened_unproven(cell);
         }
@@ -958,6 +959,7 @@ pub(super) fn adopt_embedded_cell(
 ) -> Result<Option<i64>> {
     storage::open_embedded(cell, parent, name, &startup.file, compat.sqlite_vec)
         .context("facet storage open failed")?;
+    storage::tell_commits(cell, startup.file.commits);
     let alarm = finish_cell_adoption(tc, cell, true)?;
     let depth = parent.facet_path.len() + 1;
     // Decode in the loaded isolate and install the value directly. A JSON

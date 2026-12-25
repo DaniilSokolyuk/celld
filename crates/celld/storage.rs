@@ -22,6 +22,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::commit_signal::{self, CommitSignal};
 use crate::statement_limit;
 
 pub(crate) mod wake_record;
@@ -99,6 +100,10 @@ struct OpenCell {
     /// While one is open it is still the position: SQLite counts the rows of a
     /// transaction at once, and no proof can cover them before the commit.
     before_transaction: u64,
+    /// The replicator learns of commits here. It is below the connection, so that
+    /// it goes after it.
+    commits: Option<Arc<CommitSignal>>,
+    watched: bool,
     /// When the database was last used, on the monotonic clock.
     used_ms: std::cell::Cell<u64>,
 }
@@ -1233,6 +1238,8 @@ fn finish_open(
                 backing,
                 published_position: None,
                 before_transaction: 0,
+                commits: None,
+                watched: false,
                 used_ms: std::cell::Cell::new(crate::asyncrt::mono_ms()),
             },
         )
@@ -1734,6 +1741,15 @@ fn committed_position(scope: &str) -> Option<u64> {
     })
 }
 
+/// Tell the replicator of each commit from the first event on.
+pub(crate) fn tell_commits(scope: &str, commits: Option<Arc<CommitSignal>>) {
+    dbs(|d| {
+        if let Some(cell) = d.borrow_mut().get_mut(scope) {
+            cell.commits = commits;
+        }
+    });
+}
+
 /// Whether nothing was committed here but what celld itself wrote to activate the
 /// cell, which no reader waits for.
 pub(crate) fn is_untouched(scope: &str) -> bool {
@@ -1785,6 +1801,12 @@ pub fn event_start_position(scope: &str) -> Option<u64> {
     dbs(|d| {
         if let Some(cell) = d.borrow_mut().get_mut(scope) {
             cell.published_position.get_or_insert(position);
+            // From the first event on. What celld itself wrote before it can be
+            // written again, and an object that is only read uploads nothing.
+            if let Some(commits) = cell.commits.as_ref().filter(|_| !cell.watched) {
+                commit_signal::watch(&cell.connection, commits);
+                cell.watched = true;
+            }
         }
     });
     Some(position)
