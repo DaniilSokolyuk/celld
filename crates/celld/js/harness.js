@@ -3383,15 +3383,16 @@ __celld.__retireInputGateContext = (context) => {
   }
   __endActorEventsForContext(context);
 };
-__celld.__transactionCut = (scope) => {
+__celld.__transactionCut = (
+  scope, reason = "the Durable Object was reset during the transaction",
+) => {
   const instance = __cell.instances[scope];
   if (instance === undefined) return;
   instance.__celldState._aborted = true;
   instance.__celldState._transactionCut = true;
   __storage_cancel_pending_puts(scope);
   delete __cell.instances[scope];
-  __instance_end(scope, instance.__celldState._serial,
-    "the Durable Object was reset during the transaction");
+  __instance_end(scope, instance.__celldState._serial, reason);
 };
 // Race a pending dispatch against the caller's abort signal: on abort,
 // run `abandon` (which reaches the target's side) and reject with the

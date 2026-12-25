@@ -58,7 +58,12 @@ pub fn stop_at(at: Instant) {
     let _ = STOP.set(at);
 }
 
-fn last_statement() -> Duration {
+/// See [`stop_at`].
+pub(crate) fn stop() -> Option<Instant> {
+    STOP.get().copied()
+}
+
+pub(crate) fn last_statement() -> Duration {
     static LAST: OnceLock<Duration> = OnceLock::new();
     *LAST.get_or_init(|| {
         let ms = crate::env_vars::positive_or("CELLD_SQL_LAST_STATEMENT_MS", 1000)
@@ -96,7 +101,9 @@ pub(crate) fn start(statement: *mut sqlite3_stmt) -> Limited {
     let now = Instant::now();
     RUNNING.set(Some(Running {
         statement,
-        deadline: now + limit(),
+        // A statement is within a turn, which can have run for long.
+        deadline: crate::js::turn_limit::deadline()
+            .map_or(now + limit(), |turn| turn.min(now + limit())),
         last: now + last_statement(),
     }));
     ENDED.set(None);
@@ -115,7 +122,7 @@ impl Drop for Limited {
 fn check() -> bool {
     crate::long_turn::passes();
     let over = RUNNING.get().and_then(|running| {
-        let over = running.over(Instant::now(), STOP.get().copied())?;
+        let over = running.over(Instant::now(), stop())?;
         // SAFETY: the statement lives while its limit does, and this reads one
         // field of it.
         (unsafe { sqlite3_stmt_busy(running.statement) } != 0).then_some(over)

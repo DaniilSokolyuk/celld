@@ -2440,11 +2440,7 @@ struct Realm {
 }
 
 impl WorkerIsolate {
-    fn cpu_watchdog(
-        &self,
-        remaining: Option<Duration>,
-        declared_ms: Option<u32>,
-    ) -> Option<CpuWatchdog> {
+    fn cpu_watchdog(&self, remaining: Option<Duration>, declared_ms: Option<u32>) -> CpuWatchdog {
         CpuWatchdog::start(
             remaining,
             declared_ms,
@@ -2760,7 +2756,9 @@ enum EgressPolicy {
 #[derive(Default)]
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
-    termination: std::sync::Mutex<Option<ExecutionTermination>>,
+    termination: Arc<std::sync::Mutex<Option<ExecutionTermination>>>,
+    /// Set while the CPU limit counts, see [`turn_limit::look`].
+    running_turn: Arc<std::sync::Mutex<turn_limit::Running>>,
     /// See [`HeapLimitState::end`].
     heap_full: AtomicBool,
     pending_puts: std::sync::Mutex<PendingPuts>,
@@ -2872,6 +2870,8 @@ struct ExecutionTermination {
     error: String,
     actor_scope: Option<String>,
     context_id: Option<u64>,
+    /// The turn was over its time.
+    end: Option<turn_limit::End>,
 }
 
 #[cfg(all(test, celld_internal_tests))]
@@ -2913,6 +2913,7 @@ fn inject_cpu_finish_termination_for_test(
         error: error.clone(),
         actor_scope: None,
         context_id: None,
+        end: None,
     });
     tc.terminate_execution();
     Some(error)
@@ -2932,8 +2933,11 @@ fn finish_cpu_turn(_tc: &mut v8::PinScope, entry: &InFlight) -> Result<(), Strin
 /// that sample can run. One process-wide thread watches all isolates. A thread
 /// per turn consumed a PID under cgroup `pids.max` and paid an OS thread spawn
 /// and join for every JavaScript continuation.
+///
+/// The guard also says that JavaScript runs, for the limit of a turn.
 struct CpuWatchdog {
-    id: u64,
+    id: Option<u64>,
+    runtime_state: Arc<ActorRuntimeState>,
 }
 
 struct CpuWatch {
@@ -2976,9 +2980,23 @@ impl CpuWatchdog {
         declared_ms: Option<u32>,
         isolate: v8::IsolateHandle,
         runtime_state: Arc<ActorRuntimeState>,
-    ) -> Option<Self> {
-        let limit = limit?;
-        let declared_ms = declared_ms?;
+    ) -> Self {
+        *runtime_state
+            .running_turn
+            .lock()
+            .expect("running turn poisoned") = turn_limit::Running::now();
+        let id = (limit.zip(declared_ms)).map(|(limit, declared_ms)| {
+            Self::limit(limit, declared_ms, isolate, runtime_state.clone())
+        });
+        Self { id, runtime_state }
+    }
+
+    fn limit(
+        limit: Duration,
+        declared_ms: u32,
+        isolate: v8::IsolateHandle,
+        runtime_state: Arc<ActorRuntimeState>,
+    ) -> u64 {
         let service = cpu_watchdog_service();
         let target_clock = TargetThreadCpuClock::current();
         let watch = CpuWatch {
@@ -2997,7 +3015,7 @@ impl CpuWatchdog {
         state.watches.insert(id, watch);
         drop(state);
         wake.notify_one();
-        Some(Self { id })
+        id
     }
 
     #[cfg(all(test, celld_internal_tests))]
@@ -3008,14 +3026,22 @@ impl CpuWatchdog {
             .lock()
             .unwrap()
             .watches
-            .contains_key(&self.id)
+            .contains_key(&self.id.expect("a CPU limit"))
     }
 }
 
 impl Drop for CpuWatchdog {
     fn drop(&mut self) {
+        *self
+            .runtime_state
+            .running_turn
+            .lock()
+            .expect("running turn poisoned") = Default::default();
+        let Some(id) = self.id else {
+            return;
+        };
         let (state, wake) = &*cpu_watchdog_service().shared;
-        state.lock().unwrap().watches.remove(&self.id);
+        state.lock().unwrap().watches.remove(&id);
         wake.notify_one();
     }
 }
@@ -3078,6 +3104,7 @@ fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Co
                     error: format!("Worker exceeded CPU limit of {} ms", watch.declared_ms),
                     actor_scope: None,
                     context_id: None,
+                    end: None,
                 });
                 drop(termination);
                 watch.isolate.terminate_execution();
@@ -3086,7 +3113,7 @@ fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Co
     }
 }
 
-fn cpu_watchdog_for_context(scope: &mut v8::PinScope, context: &IoContext) -> Option<CpuWatchdog> {
+fn cpu_watchdog_for_context(scope: &mut v8::PinScope, context: &IoContext) -> CpuWatchdog {
     let runtime_state = actor_runtime_state(scope);
     let declared_ms = context
         .cpu_limit_nanos
@@ -3126,6 +3153,25 @@ fn roll_back_cut_transactions(scope: &mut v8::PinScope, context_id: u64) {
         let recv = v8::undefined(scope).into();
         let _ = function.call(scope, recv, &[cell.into()]);
     }
+}
+
+/// Reset the object of the event `context_id`. The event was ended in the middle of a turn,
+/// so the memory of the object can be half changed. Its storage stays, and so do the other
+/// objects of the isolate.
+fn reset_object_of(scope: &mut v8::PinScope, context_id: u64, reason: &str) {
+    let state = actor_runtime_state(scope);
+    let cell = state.instances.lock().unwrap().scope_of(context_id);
+    let Some(cell) = cell else {
+        return;
+    };
+    if let Ok(function) = internal_function(scope, "__transactionCut") {
+        let name = v8::String::new(scope, &cell).unwrap();
+        let reason = v8::String::new(scope, reason).unwrap();
+        let recv = v8::undefined(scope).into();
+        let _ = function.call(scope, recv, &[name.into(), reason.into()]);
+    }
+    // One whose constructor did not end is not known there.
+    instances::end(scope, &cell, None, Some(context_id), reason);
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
@@ -3219,6 +3265,13 @@ fn take_execution_termination_in_context(
             } else if let Some(context_id) = context.continuation_id() {
                 roll_back_cut_transactions(scope, context_id);
             }
+            if let Some(end) = termination.end {
+                turn_limit::begin_again();
+                if let Some(context_id) = context.continuation_id() {
+                    reset_object_of(scope, context_id, &end.reset());
+                }
+                return Some(end.error());
+            }
         }
         return Some(anyhow!(termination.error));
     }
@@ -3228,6 +3281,10 @@ fn take_execution_termination_in_context(
 /// See [`HeapLimitState::end`].
 fn heap_is_full(scope: &mut v8::PinScope) -> bool {
     actor_runtime_state(scope).heap_full.load(Ordering::Relaxed)
+}
+
+fn over_budget(budget: Duration) -> anyhow::Error {
+    anyhow!("handler exceeded {}s budget", budget.as_secs())
 }
 
 fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
@@ -4129,7 +4186,7 @@ impl InFlight {
     /// Give up on a handler that will not settle.
     pub fn time_out(&mut self, budget: Duration) {
         self.disconnected_cell_event = false;
-        self.fail(anyhow!("handler exceeded {}s budget", budget.as_secs()));
+        self.fail(over_budget(budget));
     }
 
     /// Nothing this request awaits can move it, so it will never settle on
@@ -4170,7 +4227,10 @@ impl InFlight {
 
     /// End the event with its instance, as workerd ends the contexts of an actor.
     pub(crate) fn end_with_instance(&mut self, reason: String) {
-        self.fail(anyhow!(reason));
+        self.fail(match reason == turn_limit::STOPPED {
+            true => turn_limit::End::Stop.error(),
+            false => anyhow!(reason),
+        });
         self.background = None;
         self.completed_cell_event = false;
         self.disconnected_cell_event = false;
@@ -6130,6 +6190,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                         error: "synchronous V8 termination sentinel".to_string(),
                         actor_scope: None,
                         context_id: None,
+                        end: None,
                     });
                 tc.terminate_execution();
                 Err(anyhow!("generic synchronous dispatch failure"))
@@ -6296,11 +6357,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     }
     drop(guard);
     entry.fail_cancelled(match shutdown {
-        true => anyhow::Error::new(crate::engine_api::CutByStop(
-            "the node stops the object; the call ran and did not finish, and what it wrote \
-             can be kept"
-                .into(),
-        )),
+        true => turn_limit::End::Stop.error(),
         false => anyhow!("The client has disconnected"),
     });
     if shutdown {
@@ -6527,7 +6584,16 @@ impl Worker {
             script_name: config.script_name.clone(),
             ..Default::default()
         });
+        let turn = turn_limit::begin();
         let worker = Self::load_into(config, runtime_state.clone());
+        drop(turn);
+        let worker = worker.map_err(|error| match turn_limit::is_over_budget(&error) {
+            true => anyhow!(
+                "Script startup exceeded its time limit of {}s.",
+                handler_budget().as_secs()
+            ),
+            false => error,
+        });
         // The words are Cloudflare's. What the load says of itself is that it was ended.
         match runtime_state.heap_full.load(Ordering::Relaxed) {
             true => Err(anyhow!("Script startup exceeded memory limits.")),
@@ -6548,6 +6614,7 @@ impl Worker {
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
+        turn_limit::watch(isolate.thread_safe_handle(), &runtime_state);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState {
             excessively_exceeded: AtomicBool::new(false),
@@ -6604,7 +6671,12 @@ impl Worker {
             module
                 .instantiate_module(scope, resolve_external)
                 .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
-            let ev = match module.evaluate(scope) {
+            let isolate = scope.thread_safe_handle();
+            let state = actor_runtime_state(scope);
+            let running = CpuWatchdog::start(None, None, isolate, state);
+            let evaluated = module.evaluate(scope);
+            drop(running);
+            let ev = match evaluated {
                 Some(value) => value,
                 None => {
                     if let Some(error) = take_execution_termination(scope) {
@@ -11125,6 +11197,7 @@ fn op_actor_abort(
         error: format!("__CELLD_ACTOR_ABORT__:{reason}"),
         actor_scope: Some(cell),
         context_id: context.continuation_id(),
+        end: None,
     });
     scope.terminate_execution();
 }
@@ -11163,6 +11236,7 @@ fn op_process_exit(
         error: format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
         actor_scope,
         context_id: context.continuation_id(),
+        end: None,
     });
     scope.terminate_execution();
 }
@@ -11573,6 +11647,7 @@ fn op_test_queue_rearm_bounded(
 // of the object record.
 pub(crate) mod r2_ops;
 mod storage_ops;
+pub(crate) mod turn_limit;
 use storage_ops::{actor_runtime_state, throw_storage_error};
 
 /// $$urlParse(input, base?) -> {protocol,username,password,host,port,pathname,search,hash,href}

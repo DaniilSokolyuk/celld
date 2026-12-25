@@ -490,6 +490,7 @@ impl Slot {
         // that runs.
         let running = RUNNING_TURNS.acquire().await;
         Some(running.run(worker.interrupt_handle(), || {
+            let _turn = js::turn_limit::begin();
             let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
             let result = f(worker);
             worker.record_heap_use();
