@@ -29,6 +29,10 @@ export default {
     const name = url.searchParams.get("n");
     if (url.pathname === "/heard") return told(env, name).fetch(request);
     if (url.pathname === "/greeted") return told(env, name).fetch(request);
+    // An object dials another one, and then its instance ends.
+    if (url.pathname === "/dial") return told(env, "dialler").fetch(request);
+    if (url.pathname === "/abort")
+      return told(env, "dialler").fetch(request).catch((error) => new Response(error.message));
     if (url.pathname === "/talk") {
       // The Worker keeps the client's end of an object's socket.
       const count = Number(url.searchParams.get("count"));
@@ -80,7 +84,7 @@ export default {
   },
 };
 export class Room {
-  constructor(state) { this.state = state; }
+  constructor(state, env) { this.state = state; this.env = env; }
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/greeted") {
@@ -97,6 +101,17 @@ export class Room {
         this.state.storage.put("told", [...heard, event.code].join()));
       // The event ends here, before anything is delivered.
       return new Response();
+    }
+    if (url.pathname === "/abort") this.state.abort("ended");
+    if (url.pathname === "/dial") {
+      const answer = await told(this.env, url.searchParams.get("n")).fetch("http://room/", {
+        headers: { Upgrade: "websocket" },
+      });
+      const heard = new Promise((resolve) =>
+        answer.webSocket.addEventListener("message", (event) => resolve(event.data)));
+      answer.webSocket.accept();
+      answer.webSocket.send("word");
+      return new Response(await heard);
     }
     if (request.headers.get("upgrade") === "websocket") {
       const [client, server] = Object.values(new WebSocketPair());
@@ -321,6 +336,22 @@ fn a_socket_that_no_worker_accepts_does_not_stay() {
         let url = format!("http://{caller}/left?n=left");
         assert_eq!(reqwest::get(url).await.unwrap().status(), 200);
         assert_eq!(heard(&owner, "left").await, "1006,");
+    });
+}
+
+/// An object that dialled one on another node ends its instance.
+#[test]
+fn a_socket_to_another_node_ends_with_the_instance_that_opened_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let [(_owner, owner), (_caller, caller)] = pair(root.path(), &["far"], "300").await;
+        let get = async |path: &str| {
+            let reply = reqwest::get(format!("http://{caller}{path}")).await;
+            reply.unwrap().text().await.unwrap()
+        };
+        assert_eq!(get("/dial?n=far").await, "word");
+        assert_eq!(get("/abort").await, "ended");
+        assert_eq!(heard(&owner, "far").await, "1006,");
     });
 }
 
