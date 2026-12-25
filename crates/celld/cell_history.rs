@@ -93,6 +93,34 @@ impl<'a> History<'a> {
         EpochChain::build_listed(epochs.collect(), TXID(last)).await
     }
 
+    /// The last transaction of the newest epoch.
+    pub(crate) async fn end(&self) -> anyhow::Result<Point> {
+        let whole = self.chain(u64::MAX, u64::MAX).await;
+        let whole = whole.context("read the cell's history")?;
+        Ok(Point {
+            epoch: whole.spans().last().map_or(0, |(epoch, _)| *epoch),
+            txid: whole.max_txid().0,
+        })
+    }
+
+    /// Whether the newest epoch goes on with the objects of `epoch`.
+    pub(crate) async fn goes_through(&self, epoch: u64) -> anyhow::Result<bool> {
+        let whole = self.chain(u64::MAX, u64::MAX).await?;
+        Ok(whole.spans().iter().any(|(span, _)| *span == epoch))
+    }
+
+    /// The last transaction of the epoch before this one.
+    pub(crate) fn last_before(&self, epoch: u64) -> Option<Point> {
+        let mut earlier = self.epochs.range(..epoch).rev();
+        earlier.find_map(|(epoch, levels)| {
+            let last = levels.iter().flatten().map(|file| file.max_txid.0).max()?;
+            Some(Point {
+                epoch: *epoch,
+                txid: last,
+            })
+        })
+    }
+
     /// The objects that end at the points of an epoch, the earliest first.
     fn ends(&self, epoch: u64) -> Vec<&FileInfo> {
         let Some(levels) = self.epochs.get(&epoch) else {
@@ -123,7 +151,7 @@ impl<'a> History<'a> {
     }
 
     /// The last point of the history, or the last one that is not later than `at_ms`.
-    async fn point(&self, at_ms: Option<i64>) -> anyhow::Result<Option<Found>> {
+    pub(crate) async fn point(&self, at_ms: Option<i64>) -> anyhow::Result<Option<Found>> {
         let epochs: Vec<_> = self.epochs.keys().copied().collect();
         let mut at = epochs.len();
         if let Some(at_ms) = at_ms {
@@ -365,14 +393,18 @@ struct Options {
     json: bool,
 }
 
-/// Milliseconds since 1970, or a time as RFC 3339 has it.
+/// A time as wrangler takes it for D1 Time Travel: with a date, or as a Unix time, where ten
+/// digits are seconds and other numbers milliseconds.
 fn parse_time(text: &str) -> anyhow::Result<i64> {
-    if let Ok(at_ms) = text.parse() {
-        return Ok(at_ms);
+    if let Ok(number) = text.parse::<i64>() {
+        let seconds = text.len() == 10;
+        return Ok(if seconds { number * 1000 } else { number });
     }
     let time = chrono::DateTime::parse_from_rfc3339(text);
     let time = time.with_context(|| {
-        format!("--at takes a time such as 2026-01-31T12:00:00Z, or milliseconds, not {text:?}")
+        format!(
+            "--timestamp takes a time such as 2026-01-31T12:00:00Z, or a Unix time, not {text:?}"
+        )
     })?;
     Ok(time.timestamp_millis())
 }
@@ -389,7 +421,7 @@ fn options(arguments: Vec<String>) -> anyhow::Result<Option<Options>> {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--json" => json = true,
-            "--at" => at_ms = Some(parse_time(&value("--at")?)?),
+            "--timestamp" => at_ms = Some(parse_time(&value("--timestamp")?)?),
             other if fleet.consume(other, &mut value)? => {}
             other if other.starts_with('-') || scope.is_some() => {
                 bail!("unknown cell history option: {other}")
@@ -417,14 +449,15 @@ pub(crate) async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             r#"Print a point that a cell can go back to, with `celld cell restore`.
 
 USAGE:
-  celld cell history SCOPE [--at TIME] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell history SCOPE [--timestamp TIME] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
 
-Without --at the point is the last one that the bucket has. The command reads the
+Without --timestamp the point is the last one that the bucket has. The command reads the
 bucket alone: no node has to run, and nothing is written.
 
 OPTIONS:
-  --at TIME           The last point that is not later: 2026-01-31T12:00:00Z,
-                      or milliseconds since 1970
+  --timestamp TIME    The last point that is not later: 2026-01-31T12:00:00Z,
+                      or a Unix time. Ten digits are seconds, other numbers
+                      milliseconds, as wrangler reads them
   --json              Print one JSON object
 {FLEET_HELP}
   -h, --help          Show this help"#
@@ -443,6 +476,21 @@ OPTIONS:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_is_read_as_wrangler_does() {
+        for (text, at_ms) in [
+            ("2023-07-09T17:31:11Z", 1_688_923_871_000),
+            ("2023-07-09T19:31:11.250+02:00", 1_688_923_871_250),
+            ("1688923871", 1_688_923_871_000),
+            ("1688923871250", 1_688_923_871_250),
+        ] {
+            assert_eq!(parse_time(text).unwrap(), at_ms, "{text}");
+        }
+        for text in ["", "yesterday", "2023-07-09"] {
+            assert!(parse_time(text).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn only_the_own_objects_of_an_epoch_say_where_it_went_on() {

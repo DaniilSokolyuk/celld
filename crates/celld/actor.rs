@@ -1510,6 +1510,14 @@ impl AppHandle {
         resident_work: Option<ResidentWork>,
     ) -> (u64, RequestPathOutcome) {
         let request = crate::asyncrt::next_core_request();
+        // What a handler of the cell still needs goes on, so that it can end.
+        if resident_work.is_none() {
+            let longest = std::time::Duration::from_millis(self.operation_deadline_ms);
+            if !crate::data_api::restore::open_again(&cell, longest).await {
+                let closed = Err(RequestError::NodeUnavailable);
+                return (request, RequestPathOutcome::Returned(closed));
+            }
+        }
         let (reply, receive) = oneshot::channel();
         if self
             .tx
@@ -3642,6 +3650,9 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
+                    // An alarm opens a cell too, and a claim during a restore would open
+                    // the old database.
+                    crate::data_api::restore::opened(&cell).await;
                     let result = ownership.read_owner_for_claim(&cell).await;
                     CompletedEffect::timed(
                         Event::OwnerRead {

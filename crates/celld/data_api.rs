@@ -28,6 +28,7 @@ use crate::runtime::RuntimeManager;
 
 pub mod export;
 pub mod import;
+pub mod restore;
 pub mod sql;
 pub mod statements;
 pub mod v8value;

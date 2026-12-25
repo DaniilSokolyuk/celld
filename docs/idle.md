@@ -21,16 +21,17 @@ right after it. It does not say that the disk of the node can go.
 
 | Field | What it counts |
 |---|---|
-| `requests` | Events that run now: requests, alarms, crons, batches of a queue, steps of a Workflow, and what `waitUntil` or an object still does after its answer. Also the calls of a control plane to [KV, Queues and R2](data-services.md), and [exports and imports](data-api.md) |
+| `requests` | Events that run now: requests, alarms, crons, batches of a queue, steps of a Workflow, and what `waitUntil` or an object still does after its answer. Also the calls of a control plane to [KV, Queues and R2](data-services.md), and [exports, imports, SQL and restores](data-api.md) |
 | `sockets` | WebSockets of Durable Objects that cannot hibernate, also those that the object opened itself. A hibernated one is no work |
 | `timers` | Timers that wait, such as `setInterval` in an object |
 | `since_ms` | Since when there has been work without a pause, or `null`. The node looks once a second, so it does not see a shorter pause |
 
 One thing can count twice: a request that waits for a timer is a request and a timer.
-An export and an import count on the node that was asked until the answer has gone out, and
-on the node that has the cell until the work has ended. An import goes on there when its
-caller has gone away after the end of the file. A look at a cell or at the state of an
-import is no work.
+An export, an import, SQL and a restore count on the node that was asked until the answer
+has gone out, and on the node that does the work until it has ended. An import goes on when
+its caller has gone away after the end of the file, and so do a restore and SQL that writes.
+The question how a restore goes counts too, because it can write how one ended. A look at a
+cell or at the state of an import is no work.
 How long to wait for work is a decision of the control plane.
 
 ## `next_wake_ms`: when to start again

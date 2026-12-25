@@ -1398,18 +1398,20 @@ pub(crate) async fn read_free_owner(bucket: &Bucket, cell: &str) -> anyhow::Resu
     })
 }
 
-/// Takes `epoch` for the caller and leaves the cell free, if the record is
-/// still the one that `etag` names. A claim never uses an epoch at or below the
+/// Takes `epoch` for the caller, if the record is still the one that `etag` names. The
+/// cell belongs to `node` then, or to nobody if that is
+/// empty. The answer is the etag of the new record. A claim never uses an epoch at or below the
 /// record's, so no owner writes in this one.
 pub(crate) async fn take_free_epoch(
     bucket: &Bucket,
     cell: &str,
+    node: &str,
     epoch: u64,
     etag: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<String>> {
     let key = format!("cells/{cell}/own.json");
-    let body = serde_json::to_vec(&OwnerWire { node: "", epoch })?;
-    Ok(bucket.put_cas(&key, body, Some(etag)).await?.is_some())
+    let body = serde_json::to_vec(&OwnerWire { node, epoch })?;
+    bucket.put_cas(&key, body, Some(etag)).await
 }
 
 async fn load_json<T: for<'de> Deserialize<'de>>(
