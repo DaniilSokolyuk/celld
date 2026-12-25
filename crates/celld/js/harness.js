@@ -11285,11 +11285,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       __ws_send(this._id, text);
     }
   }
-  close(code = 1000, reason = "") {
+  close(code, reason) {
     // As workerd: 1000-4999, but for the codes that no close frame may carry.
     // This is wider than WHATWG (1000 or 3000-4999), because a server says
     // 1001, 1011 or 1012 to its client.
-    const wanted = Number(code);
+    const wanted = code === undefined ? 1000 : Number(code);
     if (!(wanted >= 1000 && wanted <= 4999) || [1004, 1005, 1006, 1015].includes(wanted)) {
       throw new DOMException(
         `WebSocket close code ${code} is not permitted`,
@@ -11298,11 +11298,19 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // RFC 6455 5.5: the close frame body is at most 125 bytes, two of which
     // are the code. Measured in UTF-8, so a multibyte reason can exceed the
     // cap at well under 123 characters.
-    if (new TextEncoder().encode(String(reason)).length > 123) {
+    if (reason !== undefined && new TextEncoder().encode(String(reason)).length > 123) {
       throw new DOMException(
         "WebSocket close reason must not exceed 123 bytes",
         "SyntaxError");
     }
+    if (code === undefined && reason !== undefined) {
+      throw new DOMException(
+        "If you specify a WebSocket close reason, you must also specify a code.",
+        "InvalidAccessError");
+    }
+    // Without a code the close frame is empty, and the peer hears 1005.
+    code ??= 1005;
+    reason ??= "";
     // Outbound sockets follow the WebSocket spec: closing a closed socket is a
     // no-op. Inbound sockets must NOT take that shortcut -- a Durable Object
     // answers a peer-initiated close from inside `webSocketClose`, by which
