@@ -6,7 +6,7 @@
 //! `i64::MAX`, `parse_entry_key` rejected the year-10000 bucket
 //! `entry_key` writes, and `L-2W` matched twice in August 2026.
 
-use celld_logic::cron::{matches, next_after, parse};
+use celld_logic::cron::{matches, next_after, parse, plan};
 use celld_logic::wake::{
     entry_key, migration_seed_key, next_scan_ms, parse_entry_key, scan_horizon_ms, PublicationId,
 };
@@ -274,4 +274,72 @@ fn the_scans_of_the_default_tick_open_each_minute_once_and_ahead() {
         }
     }
     assert_eq!(next_scan_ms("a", start, 1_000), start + 1_000);
+}
+
+/// Expressions at a minute of the day, and what the plan arms after a run of the
+/// occurrence `fired` that ended at `now`, in seconds of the day.
+fn arms(crons: &[&str], fired: i64, now: i64, failed: bool) -> (i64, bool) {
+    // A Wednesday.
+    let day = 20_000 * 86_400_000;
+    let crons: Vec<_> = crons.iter().map(|text| parse(text).unwrap()).collect();
+    let plan = plan(
+        &crons,
+        Some(day + fired * 1_000),
+        day + now * 1_000,
+        1,
+        failed,
+    );
+    ((plan.arm_at.unwrap() - day) / 1_000, plan.arm_is_retry)
+}
+
+const MINUTE: i64 = 60;
+const HOUR: i64 = 60 * MINUTE;
+
+/// A run from 02:55 to 03:01 took the place of the one of 03:00.
+#[test]
+fn an_occurrence_that_comes_during_a_run_is_owed() {
+    let crons = ["*/5 * * * *", "0 3 * * *"];
+    let (fired, now) = (2 * HOUR + 55 * MINUTE, 3 * HOUR + MINUTE);
+    assert_eq!(arms(&crons, fired, now, false), (3 * HOUR, false));
+    // And then the next one to come.
+    assert_eq!(
+        arms(&crons, 3 * HOUR, now, false),
+        (3 * HOUR + 5 * MINUTE, false)
+    );
+}
+
+/// Each minute, for a handler that takes longer: it must not fall behind for good.
+#[test]
+fn an_owed_occurrence_is_at_most_a_quarter_of_an_hour_late() {
+    let crons = ["* * * * *"];
+    assert_eq!(arms(&crons, 0, 90, false), (MINUTE, false));
+    assert_eq!(arms(&crons, 0, 14 * MINUTE, false), (MINUTE, false));
+    assert_eq!(
+        arms(&crons, 0, 5 * HOUR, false),
+        (5 * HOUR - 15 * MINUTE, false)
+    );
+}
+
+/// A node that was down for hours, or a run that took them.
+#[test]
+fn the_last_occurrence_of_each_expression_is_owed_whatever_its_age() {
+    let crons = ["0 * * * *", "30 3 * * *"];
+    let now = 8 * HOUR + 40 * MINUTE;
+    assert_eq!(
+        arms(&crons, HOUR, now, false),
+        (3 * HOUR + 30 * MINUTE, false)
+    );
+    let after = 3 * HOUR + 30 * MINUTE;
+    assert_eq!(arms(&crons, after, now, false), (8 * HOUR, false));
+    assert_eq!(arms(&crons, 8 * HOUR, now, false), (9 * HOUR, false));
+}
+
+#[test]
+fn a_retry_waits_for_no_occurrence_that_is_late_already() {
+    let crons = ["* * * * *"];
+    // The next minute comes before the retry, four seconds after the failure.
+    assert_eq!(arms(&crons, 0, 58, true), (MINUTE, false));
+    assert_eq!(arms(&crons, 0, 10, true), (14, true));
+    // It came during the run.
+    assert_eq!(arms(&crons, 0, 70, true), (74, true));
 }

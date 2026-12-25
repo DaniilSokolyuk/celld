@@ -6368,9 +6368,10 @@ class CelldCronSchedule {
     // with no retry at all, which is a budget for the schedule and not for
     // the tick.
     this._retry = failed.length ? (retried ? this._retry + 1 : 1) : 0;
-    // A negative first argument means "arming only, nothing fired".
-    const plan = __cron_plan(crons, -1, Date.now(), this._retry, failed.length > 0);
-    // The next occurrence beats the backoff whenever it is sooner, and it then
+    // A negative first argument means "arming only, nothing fired". What came due
+    // during the run is owed, and its deadline is then in the past.
+    const plan = __cron_plan(crons, occurrence ?? -1, Date.now(), this._retry, failed.length > 0);
+    // An occurrence to come beats the backoff whenever it is sooner, and it then
     // cancels the retry rather than queueing behind it, so the record the
     // retry needed goes when the retry does. The record changes before the
     // deadline: a node that dies between the two runs the occurrence again.

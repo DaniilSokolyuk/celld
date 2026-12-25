@@ -346,6 +346,37 @@ fn a_cron_that_is_cut_three_times_gives_way_to_the_next_occurrence() {
     });
 }
 
+/// The occurrences of one expression that come during a long run of the other one
+/// run after it. They were lost, and nothing said so.
+#[test]
+fn a_cron_waits_for_a_long_run_of_another() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CONFIG.replace(r#""* * * * *""#, r#""*/2 * * * *", "1-59/2 * * * *""#);
+        deploy_with(root.path(), &config, 1, 65_000).await;
+        let node = Node::start(root.path(), "node", &[]).await;
+
+        let first = time(&node.lines(1, 90).await[0]);
+        let lines = node.lines(5, 150).await;
+        let runs: Vec<_> = (lines.iter())
+            .map(|line| {
+                (
+                    line.split(' ').next().unwrap(),
+                    (time(line) - first) / 1_000,
+                )
+            })
+            .collect();
+        let wanted = [
+            ("start", 0),
+            ("end", 0),
+            ("start", 60),
+            ("end", 60),
+            ("start", 120),
+        ];
+        assert_eq!(runs[..5], wanted);
+    });
+}
+
 /// What starts the handler in the tests of a stop: the schedule, or the alarm
 /// of an object.
 #[derive(Clone, Copy)]
