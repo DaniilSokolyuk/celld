@@ -4328,19 +4328,16 @@ const __newEntry = (target) => {
   __stubEntries.set(entry.id, entry);
   return entry;
 };
-// Actors broken in JS: scope -> reason. Workerd's DO ctx.abort
-// rejects in-flight and future calls; when the abort fires under a
+// An instance broken in JS. When a DO's ctx.abort fires under a
 // same-isolate stub caller, terminate_execution would unwind that
 // caller too (the routed dispatch re-enters the isolate), so the
-// breakage is recorded here instead: contexts hosting the actor's
-// exported stubs abort (in-flight ops reject with the reason,
-// later ops with the post-abort message) and RPC dispatch to the
-// scope rejects with the reason. Direct host-dispatched DO events
-// keep the uncatchable terminate_execution path.
-const __brokenActors = new Map();
+// contexts hosting the actor's exported stubs abort instead
+// (in-flight ops reject with the reason, later ops with the
+// post-abort message). The caller has removed the instance, so the
+// next call gets a new one, as on Cloudflare. Direct
+// host-dispatched DO events keep the uncatchable
+// terminate_execution path.
 const __actorBreak = (scope, reason) => {
-  if (__brokenActors.has(scope)) return;
-  __brokenActors.set(scope, reason);
   for (const entry of __stubEntries.values())
     if (entry.scope === scope)
       __ctxAbort(entry.ctx, new __ActorAbort(reason));
@@ -4356,7 +4353,6 @@ const __cellRelease = (scope) => {
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
-  __brokenActors.delete(scope);
   // An abandoned block can never run `__blockLeave`. A normal eviction
   // cannot abandon a block because its event keeps the cell in flight. A
   // stop that waits for nobody can, so the release drops every block record
@@ -4370,9 +4366,7 @@ const __cellRelease = (scope) => {
     if (entry.scope !== scope) continue;
     entry.released = true;
     __stubEntries.delete(entry.id);
-    // Break in-flight ops as an abort would, but not through
-    // `__actorBreak`: that records the scope broken for the life of the
-    // isolate, which is the state this function drops.
+    // Break in-flight ops as an abort would.
     __ctxAbort(entry.ctx, new __ActorAbort(__releasedStubError()));
   }
 };
@@ -5805,12 +5799,6 @@ __celld.__dispatchRpc = async (scope, method, args) => {
       const decoded = __rpcDesArgs(args);
       try {
         return await __rpcRun(async () => {
-          // A broken actor (JS-flavored ctx.abort) rejects every
-          // later call with the reason. One gated field read.
-          if (__brokenActors.size !== 0) {
-            const broken = __brokenActors.get(scope);
-            if (broken !== undefined) throw broken;
-          }
           const [inst, fn] = await __rpcTargetMethod(scope, method);
           return fn.apply(inst, decoded.args);
         }, true);

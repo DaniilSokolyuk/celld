@@ -108,6 +108,9 @@ The `tail` and `email` handlers are unavailable.
 
 ### [RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/)
 
+- A Durable Object stub outlives a reset of its object: its next call, over
+  `fetch()` or RPC, reaches a new instance. On Cloudflare that stub can go on
+  to throw the old error, and a new stub reaches the new instance.
 - An RPC stub cannot cross an isolate boundary.
 - An `AbortSignal` in a Durable Object RPC call does not cross a node boundary.
 - A remote RPC retries only when the failed peer attempt did not start the
