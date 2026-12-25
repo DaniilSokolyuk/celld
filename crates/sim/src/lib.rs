@@ -418,10 +418,14 @@ pub enum Mutation {
     /// already as progress, so the write behind it never gives up. Caught by
     /// `proof-without-progress`.
     RepeatedPartMoves,
+    /// The capture of a later write gives an earlier one of the same cell a new budget,
+    /// so a cell that goes on writing to a bucket that takes nothing never gives up.
+    /// Caught by `proof-without-progress`.
+    LaterWriteMoves,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 63] = [
+    pub const ALL: [Mutation; 64] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -485,6 +489,7 @@ impl Mutation {
         Mutation::PlaceNotReturned,
         Mutation::IdleForgotten,
         Mutation::RepeatedPartMoves,
+        Mutation::LaterWriteMoves,
     ];
 }
 

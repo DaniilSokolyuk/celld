@@ -62,7 +62,7 @@ use crate::replication::RestoredSnapshot;
 use crate::replication::StorageCredentials;
 use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
-use celld_logic::durability::{proof_deadline, Furthest, ProofProgress, ProofWait};
+use celld_logic::durability::{Furthest, ProofProgress, ProofWait};
 
 #[cfg(test)]
 #[path = "facet_tail_tests.rs"]
@@ -681,6 +681,8 @@ pub(crate) struct LtxConfig {
     /// The size of a transaction, in bytes, from which it goes to the bucket from the
     /// disk also beside a follower, 0 for never (`CELLD_LOG_DIRECT_MB`).
     pub(crate) direct_bytes: u64,
+    /// How long the core lets an operation take (`CELLD_OPERATION_DEADLINE_MS`).
+    pub(crate) operation_deadline_ms: u64,
     /// The memory that the process may use, if it is known.
     memory_bytes: Option<u64>,
 }
@@ -713,6 +715,9 @@ impl LtxConfig {
                 .ok()
                 .flatten()
                 .unwrap_or(1_000),
+            operation_deadline_ms: optional_u64("CELLD_OPERATION_DEADLINE_MS")
+                .unwrap_or(None)
+                .unwrap_or(crate::actor::DEFAULT_OPERATION_DEADLINE_MS),
             direct_bytes: optional_u64("CELLD_LOG_DIRECT_MB")
                 .unwrap_or(None)
                 .unwrap_or(DEFAULT_DIRECT_MB)
@@ -1256,11 +1261,28 @@ fn note_capture_at(handle: &Cell, captured: u64, began_ms: u64) {
     if handle.capture_seq.load(Ordering::SeqCst) < captured {
         handle.capture_started_ms.store(began_ms, Ordering::SeqCst);
         handle.capture_seq.fetch_max(captured, Ordering::SeqCst);
+        // The writes that it covers count from here, and not from a later capture.
+        handle.ready.notify_waiters();
     }
 }
 
 fn note_progress(furthest: &Mutex<Furthest>, txid: u64, amount: u64) {
     (furthest.lock().unwrap()).note(txid, amount, asyncrt::mono_ms());
+}
+
+/// Only a large transaction moves. Any other is packed at once, and the time that it waits
+/// is one of the things that a queue counts on.
+fn captures_of_large_ones(captures: Arc<Mutex<Furthest>>) -> celld_ltx::db::Progress {
+    let large = AtomicU64::new(0);
+    Arc::new(move |txid, amount| {
+        let bytes = amount & !celld_ltx::db::WRITTEN;
+        if amount != u64::MAX && bytes >= DRAIN_LARGE_BYTES as u64 {
+            large.store(txid, Ordering::Relaxed);
+        }
+        if large.load(Ordering::Relaxed) == txid {
+            note_progress(&captures, txid, amount);
+        }
+    })
 }
 
 /// The capture that covers the tickets up to `captured` ended with their transactions in
@@ -1878,6 +1900,7 @@ pub struct LtxRepl {
     /// The budget for one durability proof, in milliseconds. Fixed at
     /// construction, so the hot write path pays no environment lookup.
     durability_timeout_ms: u64,
+    operation_deadline_ms: u64,
     /// Monotonic ms of the last proof any cell on this node landed. Every
     /// cell handle shares it; see `Cell::node_proof_ms`.
     node_proof_ms: Arc<AtomicU64>,
@@ -2216,6 +2239,7 @@ impl LtxRepl {
             #[cfg(celld_internal_tests)]
             panic_next_release_close: AtomicBool::new(false),
             durability_timeout_ms,
+            operation_deadline_ms: config.operation_deadline_ms,
             node_proof_ms: Arc::new(AtomicU64::new(0)),
             snapshot_budget_bytes: AtomicU64::new(snapshot_budget(
                 durability_timeout_ms,
@@ -3495,9 +3519,7 @@ impl LtxRepl {
             let mut db = crate::fault::with_connection_role("celld_ltx_db", || open_db(ltx_host))?;
             #[cfg(not(celld_internal_tests))]
             let mut db = open_db(ltx_host)?;
-            db.on_progress(Arc::new(move |txid, amount| {
-                note_progress(&captures_, txid, amount)
-            }));
+            db.on_progress(captures_of_large_ones(captures_));
             if let Some(pages) = truncate_pages {
                 db.truncate_page_n = pages;
                 if pages > 0 {
@@ -4121,16 +4143,14 @@ impl LtxRepl {
         ticket: u64,
         fixed: bool,
     ) -> anyhow::Result<celld_logic::ProofSource> {
-        let wait = ProofWait {
-            started_ms: asyncrt::mono_ms(),
+        let mut wait = ProofWait::new(
+            asyncrt::mono_ms(),
             ticket,
-            budget_ms: self.durability_timeout_ms,
+            self.durability_timeout_ms,
+            self.operation_deadline_ms,
             fixed,
-        };
+        );
         let started = wait.started_ms;
-        // When the transaction of this ticket was packed. After that the capture of a later
-        // one is no progress of this one.
-        let mut packed_ms = None;
         loop {
             // Register the waiter before checking, so a sync that completes
             // between the check and the await is not missed. Either proof
@@ -4161,26 +4181,19 @@ impl LtxRepl {
             // push it out (`celld_logic::durability`). So a timer firing is
             // a cue to recompute, and only a deadline that is still in the
             // past fails the proof.
-            if handle.packed_seq.load(Ordering::SeqCst) >= ticket {
-                packed_ms.get_or_insert_with(asyncrt::mono_ms);
-            }
+            let packed_seq = handle.packed_seq.load(Ordering::SeqCst);
             // Nobody packs it any more. What is packed can still arrive.
-            if packed_ms.is_none() && handle.is_closed() {
+            if packed_seq < ticket && handle.is_closed() {
                 anyhow::bail!("{cell} epoch {epoch} closed before the capture of a write");
             }
-            let moved_ms = match packed_ms {
-                None => handle.captures.lock().unwrap().at_ms(),
-                Some(packed_ms) => packed_ms.max(handle.uploads.lock().unwrap().at_ms()),
-            };
-            let deadline = proof_deadline(
-                &wait,
-                &ProofProgress {
-                    node_proof_ms: handle.node_proof_ms.load(Ordering::SeqCst),
-                    capture_seq: handle.capture_seq.load(Ordering::SeqCst),
-                    capture_started_ms: handle.capture_started_ms.load(Ordering::SeqCst),
-                    moved_ms,
-                },
-            );
+            let deadline = wait.deadline(&ProofProgress {
+                node_proof_ms: handle.node_proof_ms.load(Ordering::SeqCst),
+                capture_seq: handle.capture_seq.load(Ordering::SeqCst),
+                capture_started_ms: handle.capture_started_ms.load(Ordering::SeqCst),
+                packed_seq,
+                captures_ms: handle.captures.lock().unwrap().at_ms(),
+                uploads_ms: handle.uploads.lock().unwrap().at_ms(),
+            });
             if asyncrt::mono_ms() >= deadline {
                 anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
             }
@@ -5605,7 +5618,6 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
             advance_uploaded(replica, last);
         }
         credit_percell_upload(&handle, last);
-        note_progress(&handle.uploads, last, u64::MAX);
         #[cfg(all(test, celld_internal_tests))]
         handle.pause_after_sync_credit_for_world().await;
         if last >= through {

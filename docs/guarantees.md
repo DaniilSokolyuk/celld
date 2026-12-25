@@ -180,11 +180,13 @@ upload that failed, a transaction that fits into a sixteenth of its memory goes 
 followers nevertheless. A node that wrote nothing since the outage began does not know
 it yet, so its first large transaction fails after ten seconds.
 
-A write waits for its proof while its transaction moves: while more of it is packed, or
-more of it is in the bucket than ever before. When it stands still for ten seconds
-(`CELLD_LTX_DURABILITY_TIMEOUT_SECS`), the write fails. A part that the bucket has to
-take again is no progress. A write whose turn has not come yet waits while the node
-proves other writes, for a minute at most.
+A write fails when its proof does not come within ten seconds of its capture
+(`CELLD_LTX_DURABILITY_TIMEOUT_SECS`), and in any case after fifteen
+(`CELLD_OPERATION_DEADLINE_MS`), also when its turn has not come by then. Only a
+transaction of 4 MiB and more has longer, while it moves: while more of it is packed, or
+more of it is in the bucket than ever before. It fails when it stands still for the ten
+seconds. A part that the bucket has to take again is no progress, and neither is a later
+write.
 
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or

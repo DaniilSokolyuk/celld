@@ -437,6 +437,39 @@ fn an_upload_that_stands_still_fails_in_time() {
     });
 }
 
+/// The bucket takes nothing, and the object goes on writing. Each of these writes has a
+/// capture of its own, and none of them gives the first one more time.
+#[test]
+fn later_writes_give_an_unproven_one_no_time() {
+    run(async {
+        let pair = Pair::start(&[SHORT[0], SHORT[1], BUCKET_ONLY]).await;
+        pair.s3.misbehave(|call| match is_row(call) {
+            true => Fault::Refuse,
+            false => Fault::None,
+        });
+        let started = Instant::now();
+        let first = pair.first.get("/room?put=b");
+        let later = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let write = pair
+                    .first
+                    .client
+                    .get(format!("http://{}/room?put=later", pair.first.address));
+                tokio::spawn(write.send());
+            }
+        };
+        let first = tokio::select! { first = first => first, () = later => unreachable!() };
+        assert_eq!(first, None);
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(8),
+            "{took:?}\n{}",
+            pair.first.log()
+        );
+    });
+}
+
 /// The node is told to stop while the upload runs. What it answered with a success is
 /// kept, it ends in time, and it leaves no upload that the store would bill for.
 #[test]
