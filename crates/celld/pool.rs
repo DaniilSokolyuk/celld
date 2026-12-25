@@ -1172,6 +1172,12 @@ impl Pool {
             .count()
     }
 
+    /// The requests that live in the isolates of this pool.
+    pub(crate) fn requests(&self) -> usize {
+        let slots = self.slots.read().expect("pool poisoned");
+        slots.iter().map(|slot| slot.observe().requests).sum()
+    }
+
     /// What the pool holds right now, for `/state`.
     ///
     /// The count an operator of a hibernation-heavy node needs and could
