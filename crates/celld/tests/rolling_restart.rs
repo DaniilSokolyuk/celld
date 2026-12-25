@@ -3760,3 +3760,38 @@ fn a_write_after_the_answer_is_tried_again_without_a_loop() {
         assert!(started.elapsed() < Duration::from_secs(3));
     });
 }
+
+/// A full node sends a call for a new cell to another one, which has room by the last
+/// sample and has none any more. Nothing ran there, so the call waits for the first room
+/// anywhere, an RPC as well as a fetch.
+#[test]
+fn a_call_that_meets_a_full_node_goes_on() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_MAX_RESIDENT_CELLS", "1"),
+            ("CELLD_OPERATION_DEADLINE_MS", "5000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        for (kind, name) in [("rpc", "by-rpc"), ("put", "by-fetch")] {
+            // Each of them holds the only place of its node for a time.
+            let busy = |node: &Node, ms: u64| {
+                let url = format!("http://{}/{kind}-{ms}?ms={ms}", node.address);
+                tokio::spawn(node.client.get(url).send())
+            };
+            let holds = [busy(&second, 9_000), busy(&first, 3_000)];
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let started = Instant::now();
+            let reply = first.get(&format!("/{name}?{kind}=a")).await.unwrap();
+            let took = started.elapsed();
+            assert_eq!(reply, (200, "a".into()), "{kind} after {took:?}");
+            assert!(took < Duration::from_secs(7), "{kind}: {took:?}");
+            for hold in holds {
+                assert_eq!(hold.await.unwrap().unwrap().status(), 200);
+            }
+        }
+    });
+}

@@ -1795,6 +1795,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     name.as_deref(),
                     &method,
                     &args,
+                    epoch == 0,
                 )
                 .await;
                 // Classify failures before response decoding. An explicit stale
@@ -1813,6 +1814,13 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     Ok(_) => None,
                 };
                 if let Some(attempt) = attempt {
+                    // As for a fetch: a node that only had room by the last sample
+                    // is no owner, and the core now leaves it out.
+                    if epoch == 0 && attempt == celld_logic::routing::Attempt::NotOwner {
+                        app.invalidate_remote(scope.clone(), node, epoch).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        continue;
+                    }
                     match dispatcher
                         .retry(&app, &scope, attempt, None, Some("rpc"))
                         .await
@@ -2615,8 +2623,14 @@ pub(crate) async fn dispatch_forwarded_rpc(
     name: Option<String>,
     rpc_method: String,
     args: celld::js::RpcData,
+    capacity_handoff: bool,
 ) -> HttpReply {
-    let result = match app.request(scope.clone()).await {
+    let routed = if capacity_handoff {
+        app.capacity_request(scope.clone()).await
+    } else {
+        app.request(scope.clone()).await
+    };
+    let result = match routed {
         Ok(Routed {
             request,
             route: Route::Local,
@@ -2641,7 +2655,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
             route: Route::Remote { .. },
             ..
         })
-        | Err(RequestError::NoPeer) => {
+        | Err(RequestError::CapacityExhausted | RequestError::NoPeer) => {
             let mut stale = response(StatusCode::CONFLICT, "stale route");
             stale.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
