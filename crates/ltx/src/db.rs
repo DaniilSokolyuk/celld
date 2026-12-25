@@ -313,8 +313,16 @@ pub struct SyncTiming {
     pub checkpoint_restarts: u64,
 }
 
+/// Hears of the progress of a capture: the transaction, and how far it is.
+pub type Progress = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// What is written counts for more than what is read before that.
+const WRITTEN: u64 = 1 << 62;
+
 pub struct Db {
     host: crate::LtxHost,
+    /// Hears how far the capture of a transaction is ([`Db::on_progress`]).
+    progress: Option<Progress>,
     path: PathBuf,
     meta_path: PathBuf,
     /// Main connection: writes, PRAGMAs, checkpoints, page-size reads.
@@ -533,6 +541,7 @@ impl Db {
 
         let mut db = Db {
             host,
+            progress: None,
             path,
             meta_path,
             conn,
@@ -656,6 +665,19 @@ impl Db {
     pub fn read_ltx_file(&self, level: u32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {
         let path = self.ltx_path(level, min_txid, max_txid);
         Ok(self.host.read(Path::new(&path))?)
+    }
+
+    /// Tell `progress` how far each capture is: the transaction, and a number that grows
+    /// while its pages are found in the WAL and then written. A capture that begins anew
+    /// begins with small numbers again.
+    pub fn on_progress(&mut self, progress: Progress) {
+        self.progress = Some(progress);
+    }
+
+    fn moved(&self, txid: TXID, amount: u64) {
+        if let Some(progress) = &self.progress {
+            progress(txid.0, amount);
+        }
     }
 
     /// The same file, open and not read, with its length.
@@ -1570,7 +1592,8 @@ impl Db {
             None => self.host.open(&self.wal_path())?,
         };
         let mut write = || {
-            write_atomic(&self.host, tmp_path, final_path, |out| {
+            let written = |bytes| self.moved(tx_id, WRITTEN | bytes);
+            write_atomic(&self.host, tmp_path, final_path, &written, |out| {
                 let done = self.encode_pages(out, header, &mut wal_file, &wal, &pgnos)?;
                 Ok(done.is_some())
             })
@@ -1591,6 +1614,7 @@ impl Db {
         let Some(written) = written else {
             return Ok(None);
         };
+        self.moved(tx_id, u64::MAX);
         self.wal_file = Some(wal_file);
         #[cfg(test)]
         capture_tests::same_as_whole(self, info, &wal, &header, final_path);
@@ -1639,6 +1663,12 @@ impl Db {
         let frame_size = u64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as u64;
         let end_of = |frames: u32| WAL_HEADER_SIZE as u64 + u64::from(frames) * frame_size;
         let txid = self.pos()?.txid;
+        let progress = self.progress.clone();
+        let found = move |offset| {
+            if let Some(progress) = &progress {
+                progress(txid.0 + 1, offset);
+            }
+        };
         let mut attempt = 0;
         loop {
             // First the index: a commit that comes after it waits for the next capture.
@@ -1661,7 +1691,7 @@ impl Db {
                     return Ok(Scanned::StartedOver);
                 }
             }
-            let scanned = self.with_wal_file(|file| WalPages::scan(file, resume, end))?;
+            let scanned = self.with_wal_file(|file| WalPages::scan(file, resume, end, &found))?;
             let other = match (&scanned, index) {
                 (Ok(wal), Some(index)) => wal.salts != index.salts,
                 (Err(WalError::PrevFrameMismatch), Some(_)) => true,
@@ -1679,7 +1709,8 @@ impl Db {
                 std::thread::sleep(Duration::from_millis(attempt.min(10)));
             } else if image {
                 let nothing = Some(WAL_HEADER_SIZE as u64);
-                let scanned = self.with_wal_file(|file| WalPages::scan(file, None, nothing))?;
+                let scanned =
+                    self.with_wal_file(|file| WalPages::scan(file, None, nothing, &found))?;
                 return Ok(Scanned::Wal(scanned));
             } else {
                 return Ok(Scanned::StartedOver);
@@ -2275,7 +2306,7 @@ fn commit_after(file: &mut crate::HostFile, info: &SyncInfo, page_size: u32) -> 
     let first = WAL_HEADER_SIZE as i64;
     let frame = page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
     let resume = (info.offset != first).then_some((info.offset, info.salt1, info.salt2));
-    let wal = WalPages::scan(file, resume, None)?.map_err(Error::from)?;
+    let wal = WalPages::scan(file, resume, None, &|_| ())?.map_err(Error::from)?;
     if resume.is_none() && wal.file_len < (first + frame) as u64 {
         // No frame at all says nothing about a commit.
         return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());

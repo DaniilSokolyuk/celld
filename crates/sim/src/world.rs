@@ -562,6 +562,8 @@ pub struct World {
     long_rng: Rng,
     /// Which evictions release the record.
     release_rng: Rng,
+    /// Which uploads are large, how long their parts take, and where they stop.
+    part_rng: Rng,
     /// Which steps of an activation are slow, and how slow.
     slow_rng: Rng,
     /// Which requests leave work behind, and how long it runs.
@@ -618,6 +620,7 @@ impl World {
         let replace_rng = master.fork();
         let long_rng = master.fork();
         let release_rng = master.fork();
+        let part_rng = master.fork();
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -658,6 +661,7 @@ impl World {
             replacement: None,
             long_rng,
             release_rng,
+            part_rng,
             // Streams that `master` does not know, so that the others stay.
             slow_rng: Rng::new(seed ^ 0x534c_4f57_5741_4b45),
             task_rng: Rng::new(seed ^ 0x5441_534b_0000_0000),

@@ -510,6 +510,43 @@ fn a_fault_that_a_run_allows_does_not_excuse_another_bug() {
     }
 }
 
+/// Transactions of many megabytes on small nodes.
+fn large_uploads() -> SimConfig {
+    SimConfig {
+        large_uploads: 0.3,
+        duration_ms: 90_000,
+        ..SimConfig::calm()
+    }
+}
+
+/// A write waits for longer than one budget while its upload moves, and gives up when it
+/// does not. Nothing that was acknowledged is lost by either, also when nodes end.
+#[test]
+fn a_large_upload_is_waited_for_while_it_moves() {
+    let (mut long, mut refused) = (0, 0);
+    let crashing = SimConfig {
+        faults: SimConfig::crashing(4.0).faults,
+        chaos_ms: 45_000,
+        ..large_uploads()
+    };
+    for (seed, config) in (0..60).map(|seed| {
+        (
+            seed,
+            if seed % 2 == 0 {
+                large_uploads()
+            } else {
+                crashing.clone()
+            },
+        )
+    }) {
+        let outcome = run(seed, &config);
+        assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
+        long += outcome.stats.long_proofs;
+        refused += outcome.stats.refused_parts;
+    }
+    assert!(long > 50 && refused > 50, "{long} {refused}");
+}
+
 /// The kinds that `mutation` must cause and that did not fire in 40 seeds of
 /// a fleet in which the same seed does not fire them without it.
 fn uncaught(mutation: Mutation) -> Vec<&'static str> {
@@ -573,6 +610,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::StopGivesUp => &["request-lost"],
         Mutation::StopWaitsForTurn => &["evictions-held-by-a-turn"],
         Mutation::PlaceNotReturned | Mutation::IdleForgotten => &["idle-not-evicted"],
+        Mutation::RepeatedPartMoves => &["proof-without-progress"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -876,6 +914,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             failing_stops: 0.95,
             ..sleeping()
         },
+        Mutation::RepeatedPartMoves => large_uploads(),
         // Without the known failure, which is about alarms.
         Mutation::IdleClockAhead => SimConfig {
             alarm_probability: 0.0,

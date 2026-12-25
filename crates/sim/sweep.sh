@@ -31,8 +31,8 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 echo "seeds from $first"
 # Each worker takes its own part of the seeds, and turns between the core with
-# its invariants, the core as it ships, the rolling update of pods, and objects that
-# sleep after seconds.
+# its invariants, the core as it ships, the rolling update of pods, uploads in parts, and
+# objects that sleep after seconds.
 worker() {
   seed=$(($1 + $2 * 100000))
   short=$seed
@@ -42,6 +42,7 @@ worker() {
     sweep target/celld-sim-validated --swarm
     sweep target/sim-unvalidated/celld-sim --swarm
     sweep target/sim-unvalidated/celld-sim --rollout
+    sweep target/sim-unvalidated/celld-sim --swarm --large-uploads
     seed=$((seed + 50))
     # Its runs are longer, above all with the invariants. A part of a turn leaves the
     # others their seeds.

@@ -3219,9 +3219,11 @@ impl State {
                 // discover whichever peer acquired it.
                 | Effect::ReleaseOwner { op, .. }
                 | Effect::AdoptReleased { op, .. }
-                // A held write response: a swallowed durability proof must not
-                // hang a client forever.
-                | Effect::AwaitDurable { op, .. } => Some(*op),
+                // The read that follows the proof of a held response. The proof
+                // itself has no deadline here: how long it may take depends on
+                // whether it moves, which only the shell sees, and the shell
+                // always answers (`durability::proof_deadline`).
+                | Effect::VerifyOwnership { op, .. } => Some(*op),
                 _ => None,
             })
             .collect();

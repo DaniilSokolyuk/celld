@@ -352,6 +352,8 @@ impl World {
         let (now, who) = (self.t, self.who(node));
         // One attempt that was lost, the next sample, and one that ends.
         let bound = 2 * OPERATION_DEADLINE_MS + 2 * LOAD_SAMPLE_MS + 2_000 + self.busy_ms();
+        // The entry follows the proof of the write that set the alarm.
+        let bound = bound + self.longest_upload_ms();
         let quiet = now.saturating_sub(self.settled_from());
         let p = self.machines[node].proc_mut();
         let cells: Vec<String> = p.published.keys().cloned().collect();
@@ -396,6 +398,8 @@ impl World {
         // The whole allowance must have passed in a quiet fleet: a process
         // that just woke from a pause has had no chance to evict.
         let allowance = 2 * idle_ms + 2 * LOAD_SAMPLE_MS + 2_000 + self.stalled_ms();
+        // No cell goes before its last write is in the bucket.
+        let allowance = allowance + self.longest_upload_ms();
         // Over its memory ceiling a node walks down at its own pace, which
         // `memory_kept` judges.
         let now = self.t;
@@ -546,13 +550,15 @@ impl World {
     /// When the audit ends, the same is watched.
     pub(super) fn judge_alarms(&mut self, audit: bool) {
         let now = (WALL_EPOCH_MS + self.t) as i64;
+        // The next alarm rings when the write of the one before it is proven.
+        let slack = (ALARM_SLACK_MS + self.longest_upload_ms()) as i64;
         for cell in 0..self.config.cells {
             let cell = format!("c{cell}");
             let Some((epoch, content)) = self.checker.newest_held(&cell) else {
                 continue;
             };
             let at_ms = self.alarm_of(content, epoch).at_ms();
-            if let Some(at_ms) = at_ms.filter(|at| *at + (ALARM_SLACK_MS as i64) < now) {
+            if let Some(at_ms) = at_ms.filter(|at| *at + slack < now) {
                 if audit {
                     self.checker.audit_alarm_unfired(self.t, &cell, now - at_ms);
                 } else {
