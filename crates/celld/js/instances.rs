@@ -12,7 +12,7 @@
 //! The serial in the id is from meln1k/cellDST@53a4e380. That fork also stops the code
 //! itself, which needs a patched V8.
 
-use super::{actor_runtime_state, IoContext};
+use super::{actor_runtime_state, ActorRuntimeState, IoContext};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -73,8 +73,11 @@ impl Instances {
 
     /// Whether code of the event context `id` can still act. Code without an object can.
     pub(super) fn acts(&self, id: u64) -> bool {
+        self.runs(id) || self.answering.contains(&id)
+    }
+
+    fn runs(&self, id: u64) -> bool {
         serial_of(id).is_none_or(|serial| self.running.contains(&serial))
-            || self.answering.contains(&id)
     }
 
     pub(super) fn answered(&mut self, id: u64) {
@@ -102,6 +105,7 @@ pub(super) fn end(
         for serial in &instance.serials {
             instances.running.remove(serial);
         }
+        *state.acting.lock().unwrap() = None;
         instance.serials
     };
     let of_the_ended = |id: u64| serial_of(id).is_some_and(|serial| ended.contains(&serial));
@@ -127,7 +131,22 @@ pub(super) fn end(
 
 /// Whether an op acts on what the next instance has as well: the storage, the alarm and
 /// the sockets. An op that only starts an operation is refused when a driver takes it.
+///
+/// Three ops of the hot path need no check. A cursor has an id, which ends with the
+/// database, and a flush writes only what an instance that runs has queued.
 pub(super) const fn acts_on_the_object(op: &str) -> bool {
+    const UNCHECKED: [&str; 3] = [
+        "__sql_cursor_next",
+        "__sql_cursor_close",
+        "__storage_flush_pending_puts",
+    ];
+    let mut unchecked = 0;
+    while unchecked < UNCHECKED.len() {
+        if op.len() == UNCHECKED[unchecked].len() && starts_with(op, UNCHECKED[unchecked]) {
+            return false;
+        }
+        unchecked += 1;
+    }
     const PREFIXES: [&str; 6] = [
         "__storage_",
         "__sql_",
@@ -136,20 +155,23 @@ pub(super) const fn acts_on_the_object(op: &str) -> bool {
         "__queue_alarm_",
         "__ws_",
     ];
-    let op = op.as_bytes();
     let mut prefix = 0;
     while prefix < PREFIXES.len() {
-        let expected = PREFIXES[prefix].as_bytes();
-        let mut at = 0;
-        while at < expected.len() && at < op.len() && op[at] == expected[at] {
-            at += 1;
-        }
-        if at == expected.len() {
+        if starts_with(op, PREFIXES[prefix]) {
             return true;
         }
         prefix += 1;
     }
     false
+}
+
+const fn starts_with(op: &str, prefix: &str) -> bool {
+    let (op, prefix) = (op.as_bytes(), prefix.as_bytes());
+    let mut at = 0;
+    while at < prefix.len() && at < op.len() && op[at] == prefix[at] {
+        at += 1;
+    }
+    at == prefix.len()
 }
 
 /// Refuse the op of an instance that has ended. What only cleans up does nothing instead:
@@ -159,6 +181,13 @@ pub(super) fn refuses(
     op: &str,
     args: &v8::FunctionCallbackArguments,
 ) -> bool {
+    let record = scope.get_continuation_preserved_embedder_data();
+    let state = scope
+        .get_slot::<Arc<ActorRuntimeState>>()
+        .expect("actor runtime state slot");
+    if (state.acting.lock().unwrap().as_ref()).is_some_and(|acting| *acting == record) {
+        return false;
+    }
     let Some(id) = super::reaction_continuation_id(scope) else {
         return false;
     };
@@ -166,11 +195,19 @@ pub(super) fn refuses(
         return false;
     }
     let state = actor_runtime_state(scope);
-    if state.instances.lock().unwrap().acts(id) {
+    let instances = state.instances.lock().unwrap();
+    if instances.runs(id) {
+        drop(instances);
+        *state.acting.lock().unwrap() = Some(v8::Global::new(scope, record));
         return false;
     }
+    // An event that only answers still loses the right between two turns.
+    if instances.acts(id) {
+        return false;
+    }
+    drop(instances);
     let cleans_up = match op {
-        "__storage_cancel_pending_puts" | "__sql_cursor_close" | "__ws_take_released" => true,
+        "__storage_cancel_pending_puts" | "__ws_take_released" => true,
         "__storage_transaction_control" => args
             .get(1)
             .to_rust_string_lossy(scope)
@@ -227,7 +264,13 @@ mod tests {
         ] {
             assert!(acts_on_the_object(op), "{op}");
         }
-        for op in ["__op_timer", "__do_call", "__storage", "__w"] {
+        for op in [
+            "__op_timer",
+            "__do_call",
+            "__storage",
+            "__w",
+            "__sql_cursor_next",
+        ] {
             assert!(!acts_on_the_object(op), "{op}");
         }
     }
