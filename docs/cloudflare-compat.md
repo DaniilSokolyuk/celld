@@ -154,7 +154,14 @@ The `tail` and `email` handlers are unavailable.
   object in memory without a limit, because its end would close the socket. Cloudflare
   evicts the object after 70 to 140 idle seconds, and after 15 minutes.
 - An outbound Worker socket closes when its event and `waitUntil` work end. A
-  socket returned in the response stays open.
+  socket returned in the response stays open, and until it closes the other
+  sockets of its event stay open too, as in workerd.
+- A Worker or a Durable Object can return the response of a `fetch()` upgrade,
+  and the client then talks to that server. celld carries the frames through the
+  isolate, so the limits of `send()` below hold for them, and an object that
+  does so stays in memory while the socket is open. An end without a code
+  reaches the other side as 1000, and a lost connection as 1011; workerd passes
+  on 1005 and 1006.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A
   message larger than 1 MiB uses the complete budget.
 - If the isolate stops polling, celld discards unread frames during cleanup. A
