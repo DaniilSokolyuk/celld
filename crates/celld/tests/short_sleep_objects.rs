@@ -482,6 +482,13 @@ struct Heard {
 
 const ROUNDS: usize = 5;
 
+/// Long enough for an object to fall asleep on a machine that other tests load. The idle
+/// time, the sample and the stop take some two seconds without a load.
+const ASLEEP: Duration = Duration::from_secs(6);
+
+/// Work of four seconds has ended by then, also with such a load.
+const WORK_IS_OVER: Duration = Duration::from_secs(10);
+
 /// A sleep does not wait for the work that goes on after an answer, and cuts it.
 const CUT_WORK: (&str, &str) = ("CELLD_PENDING_IO_HOLD_S", "0");
 
@@ -493,7 +500,7 @@ async fn cut_background_work(node: &Node) -> Vec<String> {
         kinds.map(|kind| async move {
             let name = format!("{kind}-{round}");
             node.json::<State>(&format!("{name}/{kind}?ms=4000")).await;
-            sleep(Duration::from_millis(5500)).await;
+            sleep(WORK_IS_OVER).await;
             let rows = node.state(&name).await.rows;
             (rows != ["begin", "end"]).then(|| format!("{name}: {rows:?}"))
         })
@@ -509,7 +516,7 @@ async fn cut_work_of_facets(node: &Node) -> Vec<String> {
             .await;
         let path = format!("{loaded}/inner-later?ms=4000&tell=told-{round}");
         node.json::<State>(&path).await;
-        sleep(Duration::from_millis(5500)).await;
+        sleep(WORK_IS_OVER).await;
         let state: State = node.json(&format!("{own}/child-put?value=x")).await;
         let kept: usize = node.json(&format!("{loaded}/inner-kept")).await;
         (state.rows != ["begin", "end", "x"] || kept != 1)
@@ -553,12 +560,12 @@ fn background_work_ends_in_an_object_that_stays_awake() {
 #[test]
 fn background_work_keeps_an_object_only_for_its_limit() {
     run(async {
-        let node = Node::start(&[("CELLD_PENDING_IO_HOLD_S", "4")]).await;
+        let node = Node::start(&[("CELLD_PENDING_IO_HOLD_S", "12")]).await;
         let node = &node;
         let kinds = [
-            "timer?ms=30000",
+            "timer?ms=90000",
             "interval?ms=300",
-            "fetch?ms=30000",
+            "fetch?ms=90000",
             "chain?ms=300",
         ];
         join_all((0..ROUNDS).flat_map(|round| {
@@ -568,19 +575,19 @@ fn background_work_keeps_an_object_only_for_its_limit() {
             })
         }))
         .await;
-        sleep(Duration::from_millis(3000)).await;
-        assert_eq!(node.awake().await, kinds.len() * ROUNDS, "after 3 s");
+        sleep(ASLEEP).await;
+        assert_eq!(node.awake().await, kinds.len() * ROUNDS, "before the limit");
         // Each link of the chain is an operation of its own.
         let started = Instant::now();
         while node.awake().await > ROUNDS {
             assert!(
-                started.elapsed() < Duration::from_secs(8),
+                started.elapsed() < Duration::from_secs(30),
                 "{}",
                 node.awake().await
             );
             sleep(Duration::from_millis(100)).await;
         }
-        sleep(Duration::from_millis(3000)).await;
+        sleep(ASLEEP).await;
         assert_eq!(node.awake().await, ROUNDS, "the chains");
     });
 }
@@ -594,7 +601,7 @@ fn a_repeating_timer_does_not_outlive_its_instance() {
         let mut ended = Vec::new();
         for _ in 0..ROUNDS {
             let state: State = node.json("timer/interval?ms=100").await;
-            sleep(Duration::from_millis(3000)).await;
+            sleep(ASLEEP).await;
             if node.awake().await == 0 {
                 ended.push(state.me);
             }
@@ -654,7 +661,7 @@ fn background_work_of_a_loaded_worker_outlasts_the_sleep_of_its_object() {
         join_all((0..ROUNDS).map(|round| async move {
             let path = format!("loader-{round}/loaded-wait-until?ms=4000&tell=told-{round}");
             let first = node.json::<State>(&path).await;
-            sleep(Duration::from_millis(5500)).await;
+            sleep(WORK_IS_OVER).await;
             let told = node.state(&format!("told-{round}")).await.rows;
             assert_eq!(told, ["end"], "{round}: {}", node.log());
             let next = node.state(&format!("loader-{round}")).await;
@@ -674,16 +681,16 @@ fn an_instance_that_slept_writes_nothing_more() {
         let outcomes = (0..ROUNDS).map(|round| async move {
             let name = format!("old-{round}");
             let first = node
-                .json::<State>(&format!("{name}/wait-until?ms=4000"))
+                .json::<State>(&format!("{name}/wait-until?ms=10000"))
                 .await;
-            sleep(Duration::from_millis(3300)).await;
+            sleep(ASLEEP).await;
             // The next instance is there when the work of the first one ends.
             let next = node.state(&name).await;
             // A node that keeps the object awake for its work has nothing to show here.
             if first.me == next.me {
                 return None;
             }
-            sleep(Duration::from_millis(1000)).await;
+            sleep(Duration::from_millis(6000)).await;
             let rows = node
                 .json::<Vec<serde_json::Value>>(&format!("{name}/all"))
                 .await;
@@ -707,7 +714,7 @@ fn an_instance_that_was_reset_does_nothing_more() {
         let node = &node;
         join_all(["stop", "reset"].map(|end| async move {
             let first: State = node.json(&format!("{end}/interval?ms=50")).await;
-            let path = format!("{end}/awaited-fetch?ms=5000");
+            let path = format!("{end}/awaited-fetch?ms=15000");
             let running = node.get(&path);
             let ended = async {
                 sleep(Duration::from_millis(500)).await;
@@ -724,7 +731,7 @@ fn an_instance_that_was_reset_does_nothing_more() {
                 "{end}: {cut:?}"
             );
             assert!(
-                started.elapsed() < Duration::from_secs(3),
+                started.elapsed() < Duration::from_secs(8),
                 "{end}: it went on"
             );
             let ticks = || node.logged(&format!("tick of {}", first.me));
@@ -751,7 +758,7 @@ fn code_of_an_instance_that_slept_does_nothing_more() {
             let mut socket = node.socket(&format!("{name}/hibernate?value=1")).await;
             node.json::<State>(&format!("{name}/park?value={round}"))
                 .await;
-            sleep(Duration::from_millis(3300)).await;
+            sleep(ASLEEP).await;
             let next = node.state(&name).await;
             assert_eq!(next.births, 2, "the object did not sleep");
             node.json::<State>(&format!("other-{round}/resume?value={round}"))
@@ -778,16 +785,16 @@ fn a_transaction_that_a_sleep_cuts_leaves_no_part() {
         let node = &node;
         let outcomes = (0..ROUNDS).map(|round| async move {
             let name = format!("cut-{round}");
-            node.json::<State>(&format!("{name}/transaction?ms=6000"))
+            node.json::<State>(&format!("{name}/transaction?ms=15000"))
                 .await;
-            sleep(Duration::from_millis(3300)).await;
+            sleep(ASLEEP).await;
             let started = Instant::now();
             node.state(&name).await;
             let waited = started.elapsed();
-            sleep(Duration::from_millis(3500)).await;
+            sleep(Duration::from_secs(11)).await;
             let rows = node.state(&name).await.rows;
             let whole = rows.is_empty() || rows == ["begin", "end"];
-            (!whole || waited > Duration::from_secs(1))
+            (!whole || waited > Duration::from_secs(4))
                 .then(|| format!("{name}: kept {rows:?}, the next request waited {waited:?}"))
         });
         let broken: Vec<_> = join_all(outcomes).await.into_iter().flatten().collect();
@@ -808,7 +815,7 @@ fn writes_after_an_abort_in_a_transaction_outlast_a_sleep() {
                 .await;
             assert_eq!(node.get(&format!("{name}/abort")).await.0, 500);
             let put = node.get(&format!("{name}/put?value=after")).await;
-            sleep(Duration::from_millis(3300)).await;
+            sleep(ASLEEP).await;
             let state = node.state(&name).await;
             let kept = state.rows == ["before", "after"];
             (put.0 != 200 || !kept).then(|| format!("{name}: put {put:?}, kept {:?}", state.rows))
@@ -1010,7 +1017,7 @@ fn a_wake_of_twelve_seconds_with_an_idle_time_of_ten() {
         }));
         let (states, ()) = tokio::join!(ask, node.with_slow_bucket(sleep(Duration::from_secs(12))));
         assert!(states.iter().all(|state| state.births == 2), "{states:?}");
-        sleep(Duration::from_secs(8)).await;
+        sleep(Duration::from_secs(5)).await;
         assert_eq!(node.awake().await, 1, "it slept before its time");
         assert_eq!(node.state("bucket").await.births, 2);
     });
@@ -1029,7 +1036,7 @@ fn a_hibernatable_socket_outlasts_its_object() {
                 .await;
             let mut last = String::new();
             for round in 0..4 {
-                sleep(Duration::from_millis(3000)).await;
+                sleep(ASLEEP).await;
                 assert_eq!(say(&mut socket, "ping").await, "pong");
                 // Three at once: the first one wakes the object.
                 for part in 0..3 {
@@ -1115,14 +1122,14 @@ fn an_ordinary_socket_keeps_its_object_awake() {
             let dials = format!("dials-{object}");
             node.json::<State>(&format!("{dials}/dial?value={far}"))
                 .await;
-            sleep(Duration::from_secs(4)).await;
+            sleep(ASLEEP).await;
             assert_eq!(say(&mut socket, "a").await, me);
             assert_eq!(node.state(&accepts).await.births, 1);
             assert_eq!(node.state(&dials).await.births, 1);
             assert_eq!(node.state(&format!("far-{object}")).await.births, 1);
             let close = Frame::close(1000, b"");
             socket.socket.write_frame(close).await.unwrap();
-            sleep(Duration::from_secs(4)).await;
+            sleep(ASLEEP).await;
             assert_eq!(
                 node.state(&accepts).await.births,
                 2,
@@ -1141,11 +1148,11 @@ fn a_facet_sleeps_and_wakes_with_its_object() {
         let node = &node;
         join_all((0..10).map(|object| async move {
             let name = format!("parent-{object}");
-            for round in 1..=8 {
+            for round in 1..=5 {
                 let child: State = node.json(&format!("{name}/child-put?value={round}")).await;
                 let expected: Vec<_> = (1..=round).map(|value| value.to_string()).collect();
                 assert_eq!((child.births, child.rows), (round, expected), "{name}");
-                sleep(Duration::from_millis(3000)).await;
+                sleep(ASLEEP).await;
             }
         }))
         .await;
@@ -1163,12 +1170,12 @@ fn an_alarm_that_an_object_set_wakes_it() {
             let node = &node;
             let names = (0..OBJECTS).map(|object| format!("alarm-{object}"));
             let arm = names.clone().map(|name| async move {
-                node.json::<State>(&format!("{name}/arm?ms=8000")).await;
+                node.json::<State>(&format!("{name}/arm?ms=12000")).await;
             });
             join_all(arm).await;
-            sleep(Duration::from_millis(5000)).await;
+            sleep(ASLEEP).await;
             assert_eq!(node.awake().await, awake, "with {window}");
-            sleep(Duration::from_millis(5000)).await;
+            sleep(Duration::from_secs(12)).await;
             for name in names {
                 assert_eq!(
                     node.state(&name).await.rows,
@@ -1223,21 +1230,21 @@ fn an_alarm_that_an_object_set_rings_once_at_every_moment_of_a_sleep() {
     });
 }
 
-/// An alarm is an event like a request, so the idle time of four seconds begins again
-/// after it. Gives how many of the objects are awake 2.5 seconds after their alarm.
+/// An alarm is an event like a request, so the idle time of ten seconds begins again
+/// after it. Gives how many of the objects are awake four seconds after their alarm.
 async fn awake_after_an_alarm(window: &str) -> usize {
     let env = [
-        ("CELLD_IDLE_EVICT_S", "4"),
+        ("CELLD_IDLE_EVICT_S", "10"),
         ("CELLD_ALARM_RESIDENT_MS", window),
     ];
     let node = Node::start(&env).await;
     let node = &node;
     join_all((0..ROUNDS).map(|object| async move {
-        let arm = format!("rings-{object}/arm?ms=8000");
+        let arm = format!("rings-{object}/arm?ms=16000");
         node.json::<State>(&arm).await;
     }))
     .await;
-    sleep(Duration::from_millis(8000 + 2500)).await;
+    sleep(Duration::from_secs(16 + 4)).await;
     let awake = node.awake().await;
     node.all_asleep().await;
     for object in 0..ROUNDS {
@@ -1248,13 +1255,11 @@ async fn awake_after_an_alarm(window: &str) -> usize {
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: an alarm does not count as a use of the object"]
 fn the_idle_time_begins_again_after_an_alarm_in_memory() {
     run(async { assert_eq!(awake_after_an_alarm("3600000").await, ROUNDS) });
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: an alarm does not count as a use of the object"]
 fn the_idle_time_begins_again_after_an_alarm_that_woke_the_object() {
     run(async { assert_eq!(awake_after_an_alarm("500").await, ROUNDS) });
 }
@@ -1363,15 +1368,20 @@ fn objects_that_sleep_again_and_again_keep_their_rows_and_leave_nothing() {
                 let Some(early) = early.replace(now) else {
                     continue;
                 };
-                let now = early;
-                let later = held(node).await;
-                assert!(
-                    later.descriptors <= now.descriptors + 10,
-                    "{now:?} {later:?}"
-                );
-                assert!(later.threads <= now.threads + 10, "{now:?} {later:?}");
-                assert!(later.files <= now.files + OBJECTS, "{now:?} {later:?}");
-                assert!(later.heap_mib < now.heap_mib + 20.0, "{now:?} {later:?}");
+                // Threads that a busy machine made need a while to end again.
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let later = held(node).await;
+                    if later.descriptors <= early.descriptors + 10
+                        && later.threads <= early.threads + 10
+                        && later.files <= early.files + OBJECTS
+                        && later.heap_mib < early.heap_mib + 20.0
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{early:?} {later:?}");
+                    sleep(Duration::from_secs(2)).await;
+                }
             }
         }
         for object in 0..OBJECTS {

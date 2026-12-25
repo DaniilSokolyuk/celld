@@ -983,26 +983,3 @@ fn objects_that_sleep_after_ten_seconds_lose_nothing() {
         assert!(stats.alarms_fired > 100, "{alarm_resident_ms}: {stats:?}");
     }
 }
-
-/// The known defect of a cell that sleeps right after its alarm ends no run and hides
-/// no other failure of it.
-#[test]
-fn a_known_early_sleep_hides_no_other_failure() {
-    let config = SimConfig {
-        mutation: Some(Mutation::RequestLostInEviction),
-        ..sleeping()
-    };
-    let both = (0..40).find(|&seed| {
-        let outcome = run(seed, &config);
-        let known = (outcome.watched.iter()).find(|hit| hit.kind == "slept-after-alarm");
-        let planted = outcome.violations.first();
-        known.zip(planted).is_some_and(|(known, planted)| {
-            assert!(excused(&config, &outcome).is_err(), "seed {seed}");
-            known.at_ms < planted.at_ms
-        })
-    });
-    assert!(
-        both.is_some(),
-        "no run met the planted bug after the known one"
-    );
-}

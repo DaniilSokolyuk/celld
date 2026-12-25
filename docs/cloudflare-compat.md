@@ -136,6 +136,14 @@ The `tail` and `email` handlers are unavailable.
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
 
+### [Lifecycle of a Durable Object](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)
+
+- An idle object leaves memory only with `CELLD_IDLE_EVICT_S`, under memory pressure, or
+  at the residency cap. A request, an alarm, and the close of an ordinary WebSocket
+  begin the idle time again.
+- An alarm within the next hour keeps the object in memory, because its next start costs
+  requests to the bucket. `CELLD_ALARM_RESIDENT_MS=0` lets it sleep, as on Cloudflare.
+
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
 - An open WebSocket of `accept()`, or one that a Durable Object opened, keeps the
