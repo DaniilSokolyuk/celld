@@ -594,7 +594,9 @@ cache fills, if it can take that node's cells itself. An update that starts the
 new process before it stops an old one has three live nodes in a fleet of two,
 and waits for both old ones. A process that is not ready after one lease
 lifetime logs `ready_gate_closed` with the reason, and again when the reason
-is another one. At `CELLD_READY_FLEET_GATE_MS`,
+is another one. It asks the bucket once a second, and gives up on a request that
+has no answer in 5 seconds: the next one gets twice that time, up to 30
+seconds. At `CELLD_READY_FLEET_GATE_MS`,
 celld logs `ready_gate_expired` once, but readiness stays closed, so set
 an orchestrator rollout deadline. After the first healthy response, fleet
 state does not remove readiness.

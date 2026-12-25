@@ -5,8 +5,8 @@
 //! replacement relieves.
 
 use celld_logic::drain::{
-    baseline_of_claim, fleet_status, may_claim, DrainToken, FleetUnsettled, RestorationBaseline,
-    TOKEN_TTL_MS,
+    baseline_of_claim, fleet_status, gate_look_ms, may_claim, DrainToken, FleetUnsettled,
+    RestorationBaseline, TOKEN_TTL_MS,
 };
 use celld_logic::pressure::{Load, PressureConfig};
 use celld_logic::CapacityPeer;
@@ -307,4 +307,11 @@ fn a_fresh_token_holds_before_the_lease_of_its_donor_says_that_it_drains() {
     assert!(!may(12_000, true));
     assert!(!may(12_000, false));
     assert!(may(15_001, false));
+}
+
+#[test]
+fn a_look_that_hangs_ends_soon_and_a_slow_bucket_gets_more_time() {
+    let looks: Vec<_> = (0..5).map(gate_look_ms).collect();
+    assert_eq!(looks, [5_000, 10_000, 20_000, 30_000, 30_000]);
+    assert_eq!(gate_look_ms(u32::MAX), 30_000);
 }

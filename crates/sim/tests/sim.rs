@@ -1015,6 +1015,23 @@ fn every_planted_bug_is_caught_by_its_check() {
     );
 }
 
+/// The network of a node hangs, and comes back just after its readiness gate asked the
+/// bucket. That one request has no answer for as long as the client waits, and the next
+/// one is answered at once.
+#[test]
+fn one_read_that_hangs_does_not_keep_a_node_unready() {
+    let config = SimConfig {
+        fleet: true,
+        nodes: 2,
+        ..SimConfig::swarm(31032004170)
+    };
+    let outcome = run(31032004170, &config);
+    let stuck: Vec<_> = (outcome.watched.iter())
+        .filter(|v| v.kind == "ready-stuck")
+        .collect();
+    assert!(stuck.is_empty(), "{stuck:?}");
+}
+
 /// A bucket that needs seconds makes a stop take longer than the time between two
 /// load samples. The sample within the stop hid what the stop gave back, and the
 /// node shed for good: it kept idle cells and refused one that it owned. The three

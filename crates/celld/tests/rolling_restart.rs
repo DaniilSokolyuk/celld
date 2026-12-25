@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
+
+#[allow(dead_code)]
+#[path = "support/counting_s3.rs"]
+mod counting_s3;
 
 /// The deploy library runs in this process and takes one host runtime.
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -3972,6 +3976,33 @@ fn a_new_pod_waits_for_a_donor_that_lives() {
         assert_eq!(closed.len(), 1, "{log}");
         assert!(closed[0].contains("holder=\"first\""), "{log}");
         assert!(closed[0].contains("Drain"), "{log}");
+    });
+}
+
+/// The bucket never answers the first look at the drain token, and answers the next one
+/// at once. The client alone would wait 15 seconds for the first.
+#[test]
+fn a_look_at_the_bucket_that_hangs_does_not_keep_a_pod_unready() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let bucket = counting_s3::Bucket::serve(&root.path().join("objects.sqlite3"));
+        let looks = AtomicUsize::new(0);
+        bucket.slow_down(move |_, key| {
+            let token = key.ends_with("drain/token.json");
+            match token && looks.fetch_add(1, Ordering::SeqCst) == 0 {
+                true => Duration::from_secs(120),
+                false => Duration::ZERO,
+            }
+        });
+        let env = [&POD[..], &bucket.env()[..]].concat();
+        let node = Node::start_with(root.path(), "only", &env).await;
+        let log = node.log.lock().unwrap().clone();
+        let open = (log.lines()).find(|line| line.contains("ready_gate_open"));
+        let waited = open.and_then(|line| line.split("waited_ms=").nth(1));
+        let waited = waited.and_then(|rest| rest.split_whitespace().next());
+        let waited: u64 = waited.expect("a time").parse().unwrap();
+        assert!((5_000..12_000).contains(&waited), "{log}");
     });
 }
 

@@ -5381,14 +5381,26 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 let started = std::time::Instant::now();
                 let mut deadline_reported = false;
                 let mut told = None;
+                let mut missed = 0_u32;
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tick.tick().await;
-                    let (current, peers) = tokio::join!(
-                        celld::drain_token::read(&bucket),
-                        ownership.read_capacity_peers()
-                    );
+                    let look_ms = celld_logic::drain::gate_look_ms(missed);
+                    let look = std::time::Duration::from_millis(look_ms);
+                    let mut in_time = true;
+                    let read = async {
+                        tokio::join!(
+                            celld::drain_token::read(&bucket),
+                            ownership.read_capacity_peers()
+                        )
+                    };
+                    let (current, peers) =
+                        tokio::time::timeout(look, read).await.unwrap_or_else(|_| {
+                            in_time = false;
+                            let late = || anyhow::anyhow!("no answer in {look_ms} ms");
+                            (Err(late()), Err(late()))
+                        });
                     // Judge lease and token expiry after the I/O. A slow list
                     // must not make a record live at the time before the read.
                     let now_ms = celld::ownership_store::now_ms();
@@ -5412,7 +5424,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                             .filter(|peer| peer.expires_ms > now_ms)
                             .map(|peer| peer.node.clone())
                             .collect();
-                        if let Some(session) = logs.log_on_a_live_follower(&live).await {
+                        let open = logs.log_on_a_live_follower(&live);
+                        let open = tokio::time::timeout(look, open).await.unwrap_or_else(|_| {
+                            in_time = false;
+                            Some(format!("nodes/ (no answer in {look_ms} ms)"))
+                        });
+                        if let Some(session) = open {
                             // A log that nobody can recover must not hold a
                             // rollout for ever.
                             if waited_ms >= gate_ms {
@@ -5429,6 +5446,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                             }
                         }
                     }
+                    missed = if in_time { 0 } else { missed.saturating_add(1) };
                     if status.is_ok() {
                         let readiness_reason = if peers.as_ref().ok().is_some_and(|peers| {
                             celld_logic::drain::joining_contributes_successor_capacity(
