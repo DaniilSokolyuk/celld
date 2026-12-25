@@ -191,8 +191,10 @@ The `tail` and `email` handlers are unavailable.
   that goes out, workerd can drop such a chunk without an error.
 - After `clone()` or `tee()` of a body from the network, what one half has not read waits
   in memory for it, up to `CELLD_TEE_BUFFER_MB`. In workerd both halves fail above its
-  limit. Here the faster half waits for the slower one, and only a half that nobody has
-  begun to read, or that takes nothing for 60 seconds, fails with the error of workerd.
+  limit, and up to 16 KiB before it, because it does not look whether the body goes on.
+  Here a body of exactly the limit passes, and one chunk more is held to know that. The
+  faster half waits for the slower one, and only a half that nobody has begun to read, or
+  that takes nothing for 60 seconds, fails with the error of workerd.
   Both halves end with the event that divided the body. The chunks of a stream that
   JavaScript made wait in the isolate, without this limit, as in workerd.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
