@@ -83,10 +83,13 @@ export class Room extends Base {
       case "opening":
         fetch(`${url.origin}/far-${name}/slow?for=${name}`, upgrade).then((reply) => reply.webSocket.accept());
         new WebSocket(`${url.origin.replace("http", "ws")}/far-${name}/slow?for=${name}`);
-        await wait(100);
-        this.ctx.abort("ended");
-      case "slow": await wait(1000); console.log("[" + url.searchParams.get("for") + "] answers");
+        await wait(30_000);
+        return new Response("not ended");
+      case "slow":
+        console.log(`[${url.searchParams.get("for")}] is asked`);
+        while (!this.mayAnswer) await wait(20);
         return peer(url.searchParams.get("for"));
+      case "answer": this.mayAnswer = true; return new Response("ok");
       case "dial": return new Response(await this.dial(a, name, url.origin));
       case "end": return new Response(await this.end(a));
       case "child-dial": return new Response(await child().dial(a, name, url.origin));
@@ -151,6 +154,11 @@ async fn say(client: &mut ws_client::Connection) -> Result<String, String> {
     let word = Frame::text(Payload::Borrowed(b"word"));
     let sent = client.socket.write_frame(word).await;
     sent.map_err(|error| error.to_string())?;
+    hear(client).await
+}
+
+/// The next text, or how the connection ended.
+async fn hear(client: &mut ws_client::Connection) -> Result<String, String> {
     let frame = tokio::time::timeout(Duration::from_secs(5), client.socket.read_frame()).await;
     let frame = frame.map_err(|_| "silence".to_string())?;
     let frame = frame.map_err(|error| format!("dropped: {error}"))?;
@@ -215,14 +223,22 @@ async fn a_socket_that_an_object_opened_ends_with_its_instance() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_socket_that_opens_after_the_end_of_its_instance_ends_too() {
     let dev = Dev::start(CONFIG, WORKER, &[]).await;
-    assert_eq!(dev.get("/a/opening").await.0, 500);
+    let twice = async |text: &str| {
+        let started = Instant::now();
+        while dev.log().matches(text).count() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(8), "{}", dev.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let end = async {
+        twice("[a] is asked").await;
+        dev.get("/a/end/abort").await
+    };
+    let (opening, end) = tokio::join!(dev.get("/a/opening"), end);
+    assert_eq!((opening.0, end.0), (500, 500));
     let me = dev.get("/a/me").await;
-    let started = Instant::now();
-    let count = |text: &str| dev.log().matches(text).count();
-    while count("[a] heard close 1006 false") < 2 {
-        assert!(started.elapsed() < Duration::from_secs(8), "{}", dev.log());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert_eq!(dev.get("/far-a/answer").await.0, 200);
+    twice("[a] heard close 1006 false").await;
     assert_eq!(dev.get("/a/me").await, me);
 }
 
@@ -265,9 +281,17 @@ async fn the_sockets_of_the_clients_stay_as_they_were() {
         let mut sleeper = open(&dev, &format!("/{how}/hibernate")).await;
         let first = say(&mut sleeper).await.unwrap();
         dev.get(&format!("/{how}/end/{how}")).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let next = dev.get(&format!("/{how}/me")).await.1;
-        assert_ne!(next, first);
+        let started = Instant::now();
+        let mut next = dev.get(&format!("/{how}/me")).await;
+        while next.0 != 200 || next.1 == first {
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "{how}: {next:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            next = dev.get(&format!("/{how}/me")).await;
+        }
+        let next = next.1;
         assert_eq!(say(&mut sleeper).await, Ok(next), "{how}");
     }
 }
@@ -284,8 +308,7 @@ async fn an_accepted_client_is_dropped_with_the_instance() {
             let mut client = open(&dev, &format!("/{name}/{of}accept")).await;
             say(&mut client).await.unwrap();
             dev.get(&format!("/{name}/{of}end/{how}")).await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let end = say(&mut client).await.unwrap_err();
+            let end = hear(&mut client).await.unwrap_err();
             assert!(!end.contains("Close") && end != "silence", "{name}: {end}");
             // The next instance has a client of its own.
             let me = dev.get(&format!("/{name}/me")).await;
@@ -302,8 +325,7 @@ async fn an_accepted_client_is_dropped_with_the_instance() {
     for _ in 0..10 {
         let url = format!("ws://127.0.0.1:{}/a/accept/ending", dev.port);
         if let Ok(mut client) = ws_client::connect(&url, Default::default()).await {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let end = say(&mut client).await.unwrap_err();
+            let end = hear(&mut client).await.unwrap_err();
             assert!(end != "silence", "{end}");
         }
     }

@@ -64,11 +64,12 @@ export class Room extends Base {
   async alarm() {
     const kind = this.ctx.storage.kv.get("kind");
     if (kind === undefined) return this.add("alarm");
-    await this.env.ROOM.getByName("log").rang();
+    await this.env.ROOM.getByName("log").rang(Date.now());
     await this.cut(kind);
   }
   rings = [];
-  rang() { this.rings.push(Date.now()); }
+  // The time is that of the alarm: this object can be slow to start.
+  rang(at) { this.rings.push(at); }
   async fetch(request) {
     const url = new URL(request.url);
     const [, , action, kind] = url.pathname.split("/");
@@ -104,7 +105,12 @@ export class Room extends Base {
       }
       case "receive": {
         let n = 0;
-        try { for await (const chunk of request.body) n += chunk.length; }
+        try {
+          for await (const chunk of request.body) {
+            if (n === 0) console.log("receiver has read");
+            n += chunk.length;
+          }
+        }
         catch (error) { console.log("receiver of " + (n > 0) + ": " + error.message); this.add("cut body"); throw error; }
         this.add("whole body");
         return new Response("whole");
@@ -168,8 +174,10 @@ async fn nothing_is_written_after_an_abort() {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            let me = after_reset(dev, &format!("/{name}/{of}me"), &first.1)
+                .await
+                .1;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let me = ask(dev, &format!("/{name}/{of}me")).await.1;
             let all = ask(dev, &format!("/{name}/{of}all")).await.1;
             let wrong = all != kept.join(",") || me == first.1;
             wrong.then(|| {
@@ -190,6 +198,19 @@ async fn nothing_is_written_after_an_abort() {
 async fn ask(dev: &Dev, path: &str) -> (u16, String) {
     let reply = tokio::time::timeout(Duration::from_secs(8), dev.get(path)).await;
     reply.unwrap_or((0, "no answer".into()))
+}
+
+/// Who answers once the instance `first` has gone, or the last answer when it stays.
+async fn after_reset(dev: &Dev, path: &str, first: &str) -> (u16, String) {
+    let started = Instant::now();
+    loop {
+        let reply = ask(dev, path).await;
+        let reset = reply.0 == 200 && reply.1 != first;
+        if reset || started.elapsed() > Duration::from_secs(8) {
+            return reply;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn logged(dev: &Dev, text: &str, within: Duration) -> Option<Duration> {
@@ -218,7 +239,9 @@ async fn a_body_ends_with_either_object() {
         let path = format!("/a/upload/b{query}");
         let upload = dev.get(&path);
         let ended = async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Both objects have to be in the middle of the body.
+            let read = logged(&dev, "receiver has read", Duration::from_secs(20)).await;
+            assert!(read.is_some(), "{end}{query}: no upload\n{}", dev.log());
             assert_eq!(dev.get(&format!("/{end}/abort")).await.0, 500);
             Instant::now()
         };
