@@ -211,14 +211,25 @@ pub(crate) fn object_json(
 /// The most that the names and the values of `customMetadata` have together on R2.
 const MAX_CUSTOM_METADATA: usize = 8_192;
 
-/// The error of R2 for more. The store would refuse it too, but later, and in words of
-/// its own.
+const METADATA_TOO_LARGE: &str =
+    "put: Your metadata headers exceed the maximum allowed metadata size. (10012)";
+
+/// Why a write failed, in the words of R2 where it has some: a store can take less
+/// metadata than R2 does. S3 has a limit of 2 KB.
+pub(crate) fn write_error(error: anyhow::Error) -> String {
+    // The reason of the store is a cause of the error.
+    let error = format!("{error:#}");
+    match error.contains("MetadataTooLarge") {
+        true => METADATA_TOO_LARGE.into(),
+        false => error,
+    }
+}
+
+/// The error of R2 for more. The store would refuse it too, but later.
 pub(crate) fn check_custom(custom: &BTreeMap<String, String>) -> Result<(), String> {
     let size = custom.iter().map(|(name, value)| name.len() + value.len());
     match size.sum::<usize>() > MAX_CUSTOM_METADATA {
-        true => Err(
-            "put: Your metadata headers exceed the maximum allowed metadata size. (10012)".into(),
-        ),
+        true => Err(METADATA_TOO_LARGE.into()),
         false => Ok(()),
     }
 }
@@ -663,7 +674,7 @@ pub(crate) async fn put_once(
             &conditions,
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(write_error)?;
     Ok(match meta {
         // R2 answers a refused precondition with `null`, not a throw.
         None => serde_json::json!({ "stored": false }).to_string(),
@@ -773,7 +784,7 @@ impl PutStream {
                         &self.envelope().write(),
                     )
                     .await
-                    .map_err(|error| error.to_string())?,
+                    .map_err(write_error)?,
             );
         }
         let upload = self.upload.as_mut().expect("just opened");

@@ -37,6 +37,7 @@ pub(crate) use crate::r2_store::put_once;
 pub(crate) use crate::r2_store::puts;
 pub(crate) use crate::r2_store::read;
 pub(crate) use crate::r2_store::store;
+use crate::r2_store::write_error;
 pub(crate) use crate::r2_store::Envelope;
 pub(crate) use crate::r2_store::GetRequest;
 pub(crate) use crate::r2_store::PutRequest;
@@ -498,7 +499,7 @@ pub(super) fn op_r2_mp_begin(
         let upload = store
             .begin_multipart(&blob, &envelope.write())
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(write_error)?;
         hold_upload(&upload_id, bucket_name, key, upload, envelope);
         Ok(upload_id)
     });
@@ -524,9 +525,7 @@ pub(crate) async fn open_in_store(
     };
     let blob = blob_key(bucket_name, key);
     let opened = store()?.open_upload(&blob, &envelope.write(), mark).await;
-    opened
-        .map(|upload| upload.to_string())
-        .map_err(|error| format!("{error:#}"))
+    opened.map(|upload| upload.to_string()).map_err(write_error)
 }
 
 fn hold_upload(
