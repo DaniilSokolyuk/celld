@@ -239,3 +239,50 @@ fn copies_give_way_to_a_recovery() {
         assert_eq!(left(&copies), [false, true]);
     });
 }
+
+/// The fill of a paged cell leaves room for the writes of the live cells, and goes on when
+/// there is more.
+#[test]
+fn the_fill_of_a_paged_cell_leaves_room_for_writes() {
+    run(async {
+        let first = Node::start_with_mib(40).await;
+        first.evict().await;
+        let directory = tempfile::tempdir().unwrap();
+        let watch = directory.path().join("node");
+        let ltx = start_paged(&watch, first.store.clone(), "64");
+        // A step of the fill needs up to 12 of the 24 MiB to spare.
+        let disk = CLONE_LEAVES_FREE + 24 * MIB;
+        let cell = watch.clone();
+        ltx.preserved.lock().unwrap().disk = Box::new(move |_| {
+            let free = disk.saturating_sub(allocated_below(&cell));
+            Ok(Space { free, total: disk })
+        });
+        let vfs = open(&ltx, CELL).await.unwrap().vfs.unwrap();
+        let hydration = || celld_ltx::paged_vfs::hydration(&vfs).unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let used = allocated_below(&watch) / MIB;
+        assert!((4..=24).contains(&used), "the node uses {used} MiB");
+        assert!(!hydration().complete());
+        assert_eq!(ltx.preserved.lock().unwrap().claimed(), 0);
+        on_a_disk(&ltx, 1024 * MIB, 0);
+        let started = std::time::Instant::now();
+        while !hydration().complete() {
+            assert!(started.elapsed().as_secs() < 30, "the fill does not go on");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+}
+
+/// What the files take on the disk, without their holes.
+fn allocated_below(directory: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        bytes += match entry.metadata() {
+            Ok(meta) if meta.is_dir() => allocated_below(&entry.path()),
+            Ok(meta) => meta.blocks() * 512,
+            Err(_) => 0,
+        };
+    }
+    bytes
+}
