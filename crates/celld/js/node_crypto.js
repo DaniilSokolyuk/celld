@@ -280,38 +280,86 @@
   const digestInfo = (name) =>
     kDigests[String(name).toLowerCase().replace("-", "")];
 
-  // Workerd's C++ HashHandle, with the incremental EVP context replaced by
-  // buffered chunks and a one-shot host op at digest time. `copy()` clones
-  // the buffered chunks; digest-after-digest returns the cached bytes, and
+  // The input of a hash. A short one waits here for a one-shot host op, which
+  // is what most hashes need. A longer one goes to a running hash of the host
+  // as it comes, so that nothing of a large input stays in memory. `prefix`
+  // gives what a running hash has to begin with.
+  const kShortInput = 64 * 1024;
+  let runningHashes;
+  class HashInput {
+    #algorithm;
+    #chunks = [];
+    #size = 0;
+    #id = 0;
+    #prefix;
+    constructor(algorithm, prefix) {
+      this.#algorithm = algorithm;
+      this.#prefix = prefix;
+    }
+    #run(id) {
+      this.#id = id;
+      // Frees the hash of an input that nobody finishes.
+      runningHashes ??= new FinalizationRegistry((id) => $$digestFree(id));
+      runningHashes.register(this, id);
+    }
+    get running() { return this.#id !== 0; }
+    update(data) {
+      this.#size += data.byteLength;
+      if (this.#id === 0 && this.#size > kShortInput) {
+        this.#run($$digestNew(this.#algorithm));
+        if (this.#prefix) $$digestUpdate(this.#id, this.#prefix());
+        for (const chunk of this.#chunks) $$digestUpdate(this.#id, chunk);
+        this.#chunks = [];
+      }
+      if (this.#id !== 0) $$digestUpdate(this.#id, data);
+      else this.#chunks.push(copyU8(data));
+    }
+    bytes() { return concatU8(this.#chunks); }
+    finish() {
+      return this.#id !== 0
+        ? $$digestFinish(this.#id)
+        : $$digest(this.#algorithm, this.bytes());
+    }
+    copy() {
+      const copy = new HashInput(this.#algorithm);
+      copy.#size = this.#size;
+      if (this.#id !== 0) copy.#run($$digestCopy(this.#id));
+      else copy.#chunks = this.#chunks.slice();
+      return copy;
+    }
+  }
+
+  // Workerd's C++ HashHandle. `copy()` clones the state;
+  // digest-after-digest returns the cached bytes, and
   // update/copy after digest throw like Workerd's finalized context.
   class HashHandle {
-    constructor(algorithm, xofLen, _chunks) {
+    constructor(algorithm, xofLen, _input) {
       const info = digestInfo(algorithm);
       if (!info) throw new Error("Digest method not supported");
       if (xofLen !== undefined && xofLen !== info[1])
         throw new Error("invalid digest size");
       this.alg = algorithm;
       this.info = info;
-      this.chunks = _chunks ? _chunks.slice() : [];
+      this.input = _input ? _input.copy() : new HashInput(info[0]);
       this.result = null;
     }
     update(data) {
       if (this.result)
         throw new Error("Hash context has already been finalized.");
-      this.chunks.push(copyU8(data));
+      this.input.update(data);
       return 1;
     }
     digest() {
       if (this.result) return this.result.slice();
-      const out = $$digest(this.info[0], concatU8(this.chunks));
-      this.chunks = null;
+      const out = this.input.finish();
+      this.input = null;
       this.result = out;
       return out.slice();
     }
     copy(xofLen) {
       if (this.result)
         throw new Error("Hash context has already been finalized.");
-      return new HashHandle(this.alg, xofLen, this.chunks);
+      return new HashHandle(this.alg, xofLen, this.input);
     }
   }
   class HmacHandle {
@@ -322,17 +370,27 @@
       // key: bytes, or a CryptoKey (from a KeyObject or WebCrypto).
       this.key = copyU8(
         key instanceof CryptoKey ? key.__celldMaterial.bytes : key);
-      this.chunks = [];
+      this.input = new HashInput(info[0], () => this.padded(0x36));
+    }
+    // The key as RFC 2104 mixes it into a hash: a block of it under a pad.
+    padded(pad) {
+      const block = new Uint8Array(this.info[1] > 32 ? 128 : 64);
+      block.set(this.key.byteLength > block.byteLength
+        ? $$digest(this.info[0], this.key) : this.key);
+      return block.map((byte) => byte ^ pad);
     }
     update(data) {
-      if (!this.chunks)
+      if (!this.input)
         throw new Error("HMAC context has already been finalized.");
-      this.chunks.push(copyU8(data));
+      this.input.update(data);
       return 1;
     }
     digest() {
-      const sig = $$hmacSign(this.info[0], this.key, concatU8(this.chunks));
-      this.chunks = null;
+      const { input } = this;
+      this.input = null;
+      const sig = input.running
+        ? $$digest(this.info[0], concatU8([this.padded(0x5c), input.finish()]))
+        : $$hmacSign(this.info[0], this.key, input.bytes());
       if (!sig) throw new Error("HMAC digest failed");
       return sig;
     }

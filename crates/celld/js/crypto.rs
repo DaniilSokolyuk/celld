@@ -1531,7 +1531,8 @@ pub(super) fn op_webcrypto_digest(
     webcrypto_return_bytes(scope, rv, &digest);
 }
 
-/// The hash of a `DigestStream` that is still being written.
+/// The hash of an input that still comes: of a `DigestStream`, or of a `Hash` or `Hmac`
+/// of `node:crypto`.
 enum RunningDigest {
     Hash(Box<dyn sha2::digest::DynDigest>),
     Crc32(crc::Digest<'static, u32>),
@@ -1562,6 +1563,14 @@ impl RunningDigest {
         }
     }
 
+    fn copy(&self) -> Self {
+        match self {
+            Self::Hash(hash) => Self::Hash(hash.box_clone()),
+            Self::Crc32(crc) => Self::Crc32(crc.clone()),
+            Self::Crc64(crc) => Self::Crc64(crc.clone()),
+        }
+    }
+
     fn finish(self) -> Vec<u8> {
         match self {
             Self::Hash(hash) => hash.finalize().into_vec(),
@@ -1577,6 +1586,14 @@ impl RunningDigest {
 struct RunningDigests {
     last: u64,
     open: HashMap<u64, RunningDigest>,
+}
+
+impl RunningDigests {
+    fn add(&mut self, digest: RunningDigest) -> u64 {
+        self.last += 1;
+        self.open.insert(self.last, digest);
+        self.last
+    }
 }
 
 fn running_digests<'a>(scope: &'a mut v8::PinScope) -> &'a mut RunningDigests {
@@ -1596,10 +1613,22 @@ pub(super) fn op_digest_new(
     let Some(digest) = RunningDigest::new(&algorithm) else {
         return;
     };
+    let id = running_digests(scope).add(digest);
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `$$digestCopy(id)` -> the id of a second one that goes on by itself.
+pub(super) fn op_digest_copy(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let digests = running_digests(scope);
-    digests.last += 1;
-    let id = digests.last;
-    digests.open.insert(id, digest);
+    let Some(copy) = digests.open.get(&id).map(RunningDigest::copy) else {
+        return;
+    };
+    let id = digests.add(copy);
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -1630,7 +1659,7 @@ pub(super) fn op_digest_finish(
     }
 }
 
-/// `$$digestFree(id)`: the stream ended without a digest, or nobody has it any more.
+/// `$$digestFree(id)`: its input ended without a digest, or nobody has it any more.
 pub(super) fn op_digest_free(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
