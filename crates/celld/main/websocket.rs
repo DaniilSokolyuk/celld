@@ -582,6 +582,7 @@ async fn local_websocket_pipe(
     celld::js::ws_register(far.id(), cell_tx);
     let _ = reply.send(Ok(celld::js::OutboundWsOpen {
         protocol: None,
+        headers: Vec::new(),
         declined: None,
     }));
     // Set only by a close the caller sent. A close from the cell needs no
@@ -698,6 +699,7 @@ async fn remote_websocket_pipe(
     celld::js::ws_register(id, outbound);
     let _ = reply.send(Ok(celld::js::OutboundWsOpen {
         protocol: None,
+        headers: Vec::new(),
         declined: None,
     }));
     let (close, _writer) = {
@@ -790,6 +792,7 @@ pub(crate) async fn outbound_websocket_task(
             };
             let _ = reply.send(Ok(celld::js::OutboundWsOpen {
                 protocol: None,
+                headers: Vec::new(),
                 declined: Some(declined),
             }));
             return Ok(());
@@ -840,6 +843,7 @@ pub(crate) async fn outbound_websocket_task(
     if reply
         .send(Ok(celld::js::OutboundWsOpen {
             protocol,
+            headers: super::header_pairs(&connection.headers).collect(),
             declined: None,
         }))
         .is_err()

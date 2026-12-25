@@ -42,6 +42,7 @@ pub(super) fn transfer_worker_websocket_handoff(id: u64) -> Option<WorkerWebSock
         .unwrap()
         .retain(|opened| *opened != id);
     context.socket_queues.lock().unwrap().push(id);
+    context.given_sockets.lock().unwrap().push(id);
     Some(WorkerWebSocket { id, inbound })
 }
 
@@ -443,6 +444,7 @@ pub(super) fn op_ws_upgrade(
             None => serde_json::json!({
                 "upgraded": true,
                 "protocol": open.protocol.unwrap_or_default(),
+                "headers": open.headers,
             })
             .to_string(),
         })
@@ -464,16 +466,21 @@ pub(super) fn op_ws_next(
         .map(|n| n.value() as u64)
         .unwrap_or(0);
     let queue = ws_pull().lock().unwrap().get(&id).cloned();
+    let context = Arc::downgrade(&event_context(scope));
     let async_id = asyncrt::enqueue_io_context(async move {
         let Some(queue) = queue else {
             return Ok(WsPull::Close(1006, "socket is not registered".into(), false).encode());
         };
         let mut queue = queue.lock().await;
-        Ok(queue
+        let frame = queue
             .recv()
             .await
-            .unwrap_or_else(|| WsPull::Close(1006, String::new(), false))
-            .encode())
+            .unwrap_or_else(|| WsPull::Close(1006, String::new(), false));
+        if let (WsPull::Close(..), Some(context)) = (&frame, context.upgrade()) {
+            let mut given = context.given_sockets.lock().unwrap();
+            given.retain(|given| *given != id);
+        }
+        Ok(frame.encode())
     });
     rv.set(promise_for(scope, async_id));
 }

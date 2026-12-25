@@ -53,6 +53,8 @@ pub struct DeclinedUpgrade {
 /// What an outbound handshake produced.
 pub struct OutboundWsOpen {
     pub protocol: Option<String>,
+    /// The headers of the 101, for the response that `fetch()` gives.
+    pub headers: Vec<(String, String)>,
     pub declined: Option<DeclinedUpgrade>,
 }
 
