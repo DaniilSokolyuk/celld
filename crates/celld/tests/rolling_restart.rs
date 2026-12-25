@@ -1676,6 +1676,48 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
     });
 }
 
+/// Two nodes leave at once, and a new one is there. The first is gone, with its address,
+/// but its lease still lives and says that it leaves. The second one has no reason to ask
+/// it before the new one: it would wait five seconds for the answer.
+#[test]
+fn a_donor_offers_no_cell_to_a_node_that_has_left() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let start = |name| Node::start(root.path(), name);
+        let (donor, new) = tokio::join!(start("donor"), start("new"));
+        for cell in 0..CELLS {
+            let node = [&donor, &new][cell % 2];
+            let reply = node.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+        assert!(store.owned_by("donor") > 0);
+
+        // Nobody ever accepts a connection here, as at the address of a pod that is gone.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
+        let (lease, _) = bucket.get("nodes/new.json").await.unwrap().unwrap();
+        let mut lease: serde_json::Value = serde_json::from_slice(&lease).unwrap();
+        lease["node"] = "left".into();
+        lease["addr"] = silent.local_addr().unwrap().to_string().into();
+        let expires_ms = lease["expires_ms"].as_u64().unwrap();
+        lease["expires_ms"] = (expires_ms + 60_000).into();
+        lease["load"]["draining"] = true.into();
+        lease["load"]["resident_cells"] = 0.into();
+        lease.as_object_mut().unwrap().remove("log");
+        let lease = serde_json::to_vec(&lease).unwrap();
+        bucket.put("nodes/left.json", lease).await.unwrap();
+
+        let log = donor.stop().await;
+        assert!(!log.contains("cell_handoff_unanswered"), "{log}");
+        assert!(log.contains("cell_handoff_accepted"), "{log}");
+        assert_eq!(store.owned_by("donor"), 0, "{log}");
+        for cell in 0..CELLS {
+            new.assert_rows(cell, "a").await;
+        }
+    });
+}
+
 /// The host of a removed node answers nothing until its lease is over, and a
 /// node that starts in that time must not take it for a follower.
 #[test]

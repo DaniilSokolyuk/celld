@@ -2348,6 +2348,9 @@ fn handoff_exclusions(
             "reports_adoption_capacity",
         ),
         (!peer.paced_handoff, "paced_handoff"),
+        // It takes none, and it has no cells any more, so it would come first. Its
+        // lease outlives it, and a pod that is gone does not even refuse.
+        (peer.draining, "draining"),
     ]
     .into_iter()
     .filter_map(|(excluded, reason)| excluded.then_some(reason))
@@ -4905,6 +4908,26 @@ mod handoff_directory_tests {
         assert_eq!(directory.patience("peer"), HANDOFF_SILENT_OFFER_TIMEOUT);
         directory.note("peer", false);
         assert_eq!(directory.patience("peer"), HANDOFF_OFFER_TIMEOUT);
+    }
+
+    #[test]
+    fn a_cell_is_not_offered_to_a_peer_that_leaves() {
+        let left = CapacityPeer {
+            draining: true,
+            ..peer("left")
+        };
+        let busy = CapacityPeer {
+            resident_cells: 40,
+            ..peer("busy")
+        };
+        let ranked = |peers| -> Vec<String> {
+            let ranked = rank_handoff_candidates(peers, "donor", "cell", NOW);
+            ranked.into_iter().map(|peer| peer.node).collect()
+        };
+        assert_eq!(ranked(vec![left.clone(), busy]), ["busy"]);
+        assert_eq!(ranked(vec![left]), [""; 0]);
+        // It stays after all, and says so in its next lease.
+        assert_eq!(ranked(vec![peer("left")]), ["left"]);
     }
 
     #[test]
