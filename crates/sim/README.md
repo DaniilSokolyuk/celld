@@ -51,9 +51,13 @@ write. What it cannot explain is `NEW`.
 - `stale-read`: a read needs no look at the owner record, so an owner that lost a
   cell and does not know it answers from what it has. A peer takes the cell too
   early when its clock is ahead of the owner's; a suspended owner answers too late.
-  After an in-place restart, see below, the replacement does not know of the peer.
-  The end of the lease does not end this, for the owner renews it. The next proof
-  of a write through the bucket does, for it reads the record.
+  What ends it depends on the durability. With a fleet the takeover seals the log in
+  the lease record of the owner, so the next renewal fails and the owner fences
+  itself. With the bucket nothing tells the owner: it renews its lease and goes on
+  until the next proof of a write, which reads the owner record, or until the cell
+  leaves memory. A suspended owner ends at its next renewal in both. After an in-place
+  restart, see below, the replacement does not know of the peer, and has a lease and
+  a log of its own: it goes on until a proof through the bucket, also in a fleet.
 - `late-ack` and `lost-write` after an in-place restart
   (`POST /shutdown?handoff=preserve`) with fleet durability. The replacement opens
   its databases without a look at the owner records. If a peer took a cell on the
