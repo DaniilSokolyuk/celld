@@ -280,9 +280,13 @@ impl NodeLogManager {
         let last = rows.files.last().map_or(0, |(txid, _)| *txid);
         let covered = self.covered(&rows.cell, rows.epoch, last).await?;
         rows.files.retain(|(txid, _)| *txid > covered);
+        if rows.files.is_empty() {
+            // Of a retired epoch every transaction is covered, up to the last number.
+            return Ok((rows, Look::Whole));
+        }
         // The record moves on before the rows of the old epoch do, so it does not
         // prove that nothing is missing. But the cell can have other rows since.
-        if !rows.files.is_empty() && !self.is_owner(node, &rows.cell, rows.epoch).await? {
+        if !self.is_owner(node, &rows.cell, rows.epoch).await? {
             warn!(
                 cell = rows.cell,
                 epoch = rows.epoch,
