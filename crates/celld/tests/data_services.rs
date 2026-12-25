@@ -81,6 +81,9 @@ export default {
     if (url.pathname === "/send") await env.JOBS.send({ from: "app" });
     return new Response("ok");
   },
+  async scheduled(event, env) {
+    await env.KV.put("cron", String(event.scheduledTime));
+  },
   async queue(batch) {
     throw new Error("every message of this queue fails");
   },
@@ -137,13 +140,17 @@ impl Fleet {
             http: reqwest::Client::new(),
         };
         std::fs::write(fleet.root.path().join("wrangler.json"), CONFIG).unwrap();
-        std::fs::write(fleet.root.path().join("index.js"), WORKER).unwrap();
         std::fs::write(fleet.root.path().join("token"), "secret").unwrap();
-        let deployed = fleet.command("cli", &["deploy", "."]).output().await;
+        fleet.deploy(WORKER).await;
+        fleet
+    }
+
+    async fn deploy(&self, worker: &str) {
+        std::fs::write(self.root.path().join("index.js"), worker).unwrap();
+        let deployed = self.command("cli", &["deploy", "."]).output().await;
         let deployed = deployed.unwrap();
         let stderr = String::from_utf8_lossy(&deployed.stderr);
         assert!(deployed.status.success(), "{stderr}");
-        fleet
     }
 
     fn command(&self, name: &str, args: &[&str]) -> Command {
@@ -1997,4 +2004,93 @@ async fn an_answered_write_outlives_its_node() {
     let info = tokio::time::timeout(Duration::from_secs(90), read).await;
     assert_eq!(info.expect("nobody takes the cell over")["keys"], 2_000);
     assert_eq!(next.backlog(&fleet, "jobs").await, 1);
+}
+
+fn unix_ms() -> u64 {
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    now.as_millis() as u64
+}
+
+/// The runtime classes of KV and queues need no application. The work of the application
+/// comes due while it does not load, and waits until it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_for_data_only_keeps_what_it_takes() {
+    let fleet = Fleet::deployed().await;
+    let crons = r#"{ "triggers":{"crons":["* * * * *"]}, "name""#;
+    let config = CONFIG.replacen("{\n  \"name\"", crons, 1);
+    std::fs::write(fleet.root.path().join("wrangler.json"), config).unwrap();
+    fleet.deploy(WORKER).await;
+    let node = fleet.node("node").await;
+    let (value, object) = ("kv/sessions/values/a", "r2/files/objects/a");
+    let cron = "kv/sessions/values/cron";
+    for path in [value, object, cron] {
+        let put = node.ask(&fleet, Method::PUT, path, "before").await;
+        assert_eq!(put.status, 200, "{path}");
+    }
+    drop(node);
+    let stopped = unix_ms();
+    fleet.deploy("throw new Error('it does not load')").await;
+    // The lease of the healthy node has to end.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let node = fleet.node("node").await;
+    let health = node.app(&fleet, "/.well-known/celld/health").await;
+    assert_eq!(health.json()["reason"], "data_only");
+
+    // A node that has just started can still be without its lease.
+    let begun = Instant::now();
+    while node.get(&fleet, value).await.status == 503 {
+        assert!(begun.elapsed() < Duration::from_secs(20), "it stays closed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ran = node.get(&fleet, cron).await.body;
+    for path in [value, object] {
+        assert_eq!(node.get(&fleet, path).await.body, b"before", "{path}");
+        let put = node.ask(&fleet, Method::PUT, path, "after").await;
+        assert_eq!(put.status, 200, "{path}");
+    }
+    // Its consumer fails on every message, so both go to `lost` in the end.
+    for delay in [0, 2] {
+        let message = json!({"body": "kept", "delay_seconds": delay});
+        let sent = node.post(&fleet, "queue/mail/messages", message).await;
+        assert_eq!(sent.status, 200, "{}", sent.json());
+    }
+    let pull = json!({"batch_size": 1});
+    let pull = node.post(&fleet, "queue/mail/messages/pull", pull).await;
+    assert_eq!(pull.refusal(), refused(409, "has_consumer"));
+    let other = node.get(&fleet, "queue/other/metrics").await;
+    assert_eq!(other.refusal(), refused(404, "no_such_queue"));
+
+    // The delay ends, and a minute of the cron comes.
+    let minute = 60_000 - unix_ms() % 60_000;
+    tokio::time::sleep(Duration::from_millis(minute.max(2000) + 2000)).await;
+    assert_eq!(node.backlog(&fleet, "mail").await, 2);
+    assert_eq!(node.backlog(&fleet, "lost").await, 0);
+    assert_eq!(node.get(&fleet, cron).await.body, ran);
+
+    drop(node);
+    fleet.deploy(WORKER).await;
+    let healed = unix_ms();
+    let node = fleet.node("node").await;
+    let begun = Instant::now();
+    while node.get(&fleet, value).await.status == 503 {
+        assert!(begun.elapsed() < Duration::from_secs(20), "it stays closed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for path in [value, object] {
+        assert_eq!(node.get(&fleet, path).await.body, b"after", "{path}");
+    }
+    let begun = Instant::now();
+    let missed = loop {
+        let ran_now = node.get(&fleet, cron).await.body;
+        if node.backlog(&fleet, "lost").await == 2 && ran_now != ran {
+            break String::from_utf8(ran_now).unwrap().parse::<u64>().unwrap();
+        }
+        assert!(begun.elapsed() < Duration::from_secs(40), "nobody ran it");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(node.backlog(&fleet, "mail").await, 0);
+    assert!(
+        (stopped - 60_000..healed).contains(&missed),
+        "{stopped} {missed} {healed}"
+    );
 }
