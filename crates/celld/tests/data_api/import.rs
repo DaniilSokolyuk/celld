@@ -576,6 +576,29 @@ async fn an_answer_before_the_end_of_the_file_arrives() {
     assert_eq!(fleet.rows(&owner).await, Ok(vec![1, 2]));
 }
 
+/// A file can end before its first statement does, or have none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_ends_where_it_ends() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("node").await;
+    let cell = fleet.database(&node).await;
+    let files = [
+        ("empty", "", 0),
+        ("comment", "-- nothing to do\n", 0),
+        ("open", "INSERT INTO kept VALUES (2)", 1),
+        ("pragma", "PRAGMA foreign_keys=OFF", 1),
+        ("closed", "INSERT INTO kept VALUES (3);", 1),
+    ];
+    for (id, file, statements) in files {
+        let query = format!("id={id}");
+        let import = fleet.import(&node, &cell, &query, file);
+        let end = tokio::time::timeout(Duration::from_secs(30), import).await;
+        let (_, end) = end.unwrap_or_else(|_| panic!("{id} has no end"));
+        assert_eq!(end["done"], true, "{id}: {end}");
+        assert_eq!(end["statements"], statements, "{id}: {end}");
+    }
+}
+
 /// An import that the database no longer remembers is done all the same, so nobody says
 /// that it failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
