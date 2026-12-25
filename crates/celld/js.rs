@@ -745,7 +745,11 @@ fn fetch_client() -> reqwest::ClientBuilder {
 thread_local! {
     // One outbound HTTP client per JS thread — building it per fetch rebuilds
     // the TLS stack every call (async-op-hazards.md).
-    static HTTP: reqwest::Client = fetch_client().build().unwrap();
+    static HTTP: reqwest::Client = fetch_client()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            crate::http_streams::upload_is_over();
+            reqwest::redirect::Policy::default().redirect(attempt)
+        })).build().unwrap();
     static HTTP_MANUAL: reqwest::Client = fetch_client()
         .redirect(reqwest::redirect::Policy::none()).build().unwrap();
     // A separate policy stops an `error` request before reqwest can replay it
@@ -12521,6 +12525,7 @@ impl IoContext {
                                 return attempt.error(RedirectSubrequestLimit(error));
                             }
                         }
+                        crate::http_streams::upload_is_over();
                         attempt.follow()
                     }))
                     .build()
