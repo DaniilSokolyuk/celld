@@ -985,10 +985,17 @@ async fn send_peer_abort(
     Ok(())
 }
 
-/// Call the reserved cron cell's arm endpoint, through the ordinary Durable
+/// A reserved cell that has to look at its deployment, and how to ask it.
+struct ArmCall {
+    cell: String,
+    name: Option<String>,
+    url: &'static str,
+}
+
+/// Call the arm endpoint of a reserved cell, through the ordinary Durable
 /// Object routing path so ownership resolution and remote forwarding are the
 /// ones every other call gets.
-async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+async fn arm_reserved_cell(app: AppHandle, call: &ArmCall) -> anyhow::Result<()> {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let body = celld::js::RequestBody::Bytes(Bytes::new());
     dispatch_do_call(
@@ -997,9 +1004,9 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
             request_id: None,
             cancel: None,
             deliver_abort_to_handler: false,
-            scope: cell,
-            name: None,
-            url: "https://cron.celld.internal/arm".to_string(),
+            scope: call.cell.clone(),
+            name: call.name.clone(),
+            url: call.url.to_string(),
             method: "POST".to_string(),
             body_guard: celld::js::RequestBodyGuard::of(&body),
             body,
@@ -1010,14 +1017,15 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
         },
     )
     .await;
-    let response = receive.await.context("cron arm dispatch dropped")??;
+    let response = receive.await.context("arm dispatch dropped")??;
     if !(200..300).contains(&response.status) {
-        anyhow::bail!("cron arm returned status {}", response.status);
+        anyhow::bail!("arm returned status {}", response.status);
     }
     Ok(())
 }
 
-/// Arm the current deployment's cron schedule, if it declares one.
+/// Arm what the current deployment starts without a request: its cron schedule,
+/// and the brokers of the queues in `queues`.
 ///
 /// A cron cell has no client to wake it, so somebody has to make the first
 /// call; every node makes it, and ownership CAS decides which one keeps the
@@ -1025,18 +1033,32 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
 /// node -- the same arbiter that makes an alarm fire once per fleet makes a
 /// cron trigger fire once too. Boot and adoption both come through here, so
 /// a schedule change arrives with the deployment that carries it.
-fn spawn_cron_arm(app: AppHandle) {
+///
+/// A broker without a consumer has no alarm for its messages. The consumer that
+/// comes with a deployment gets them then, and not after the next send.
+fn spawn_arms(app: AppHandle, queues: Vec<String>) {
     let Some(runtime) = app.runtime.clone() else {
         return;
     };
     let generation = runtime.generation();
-    let Some(cell) = generation.cron_cell() else {
+    let cron = generation.cron_cell().map(|cell| ArmCall {
+        cell,
+        name: None,
+        url: "https://cron.celld.internal/arm",
+    });
+    let brokers = queues.into_iter().map(|queue| ArmCall {
+        cell: celld::js::queue_cell_scope(&queue),
+        name: Some(queue),
+        url: "https://queue.celld.internal/__qArm",
+    });
+    let mut calls: Vec<ArmCall> = cron.into_iter().chain(brokers).collect();
+    if calls.is_empty() {
         return;
-    };
+    }
     let generation = generation.id();
     tokio::spawn(async move {
-        // Nothing else arms a schedule that is new, so this goes on until the
-        // cell has answered or another deployment is there, which arms its own.
+        // Nothing else arms what is new, so this goes on until each cell has
+        // answered or another deployment is there, which arms its own.
         let mut delay = std::time::Duration::from_millis(500);
         while runtime.generation().id() == generation {
             // Routing needs node authority, exactly as the wake scan does.
@@ -1044,12 +1066,17 @@ fn spawn_cron_arm(app: AppHandle) {
             while !app.healthy().await && Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            match arm_cron_schedule(app.clone(), cell.clone()).await {
-                Ok(()) => return,
-                Err(error) => {
-                    tracing::warn!(cell, %error, "cron schedule not armed, retrying");
+            let mut left = Vec::new();
+            for call in calls {
+                if let Err(error) = arm_reserved_cell(app.clone(), &call).await {
+                    tracing::warn!(cell = call.cell, %error, "reserved cell not armed, retrying");
+                    left.push(call);
                 }
             }
+            if left.is_empty() {
+                return;
+            }
+            calls = left;
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(std::time::Duration::from_secs(30));
         }
@@ -1059,7 +1086,7 @@ fn spawn_cron_arm(app: AppHandle) {
 /// Adopt the deployment `pointer` names.
 ///
 /// The same two calls boot makes -- `DeploymentGraph::load` and
-/// `Generation::build` -- then the flip and the cron arm. A build that fails
+/// `Generation::build` -- then the flip and the arms. A build that fails
 /// leaves the current generation serving; nothing has changed until `adopt`.
 async fn adopt_deployment(
     app: &AppHandle,
@@ -1113,7 +1140,10 @@ async fn adopt_deployment(
         max_age_ms: celld::generation::max_age().as_millis() as u64,
         eager_classes: adopted.reserved_classes(),
     });
-    spawn_cron_arm(app.clone());
+    let had = current.consumed_queues();
+    let mut queues = adopted.consumed_queues();
+    queues.retain(|queue| !had.contains(queue));
+    spawn_arms(app.clone(), queues);
     ReloadOutcome::Adopted {
         generation: adopted.id(),
         version: adopted.version().to_string(),
@@ -5393,7 +5423,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
 
     // Arm the schedule, then watch the pointer. Adoption arms it again, so
     // a cron change travels with the deployment that carries it.
-    spawn_cron_arm(app.clone());
+    let queues = (app.runtime.as_ref())
+        .map(|runtime| runtime.generation().consumed_queues())
+        .unwrap_or_default();
+    spawn_arms(app.clone(), queues);
     if let Some(bucket) = deploy_bucket {
         start_pointer_watcher(
             app.clone(),
