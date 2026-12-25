@@ -548,18 +548,16 @@ fn a_large_upload_is_waited_for_while_it_moves() {
 }
 
 /// Cells that wait for the places of others, whose uploads all move, are served late, and
-/// so is one whose handler throws between two large uploads of its own. In the last run
-/// no node lived for most of the probe besides.
+/// so is one whose handler throws between two large uploads of its own.
 #[test]
 fn the_probe_waits_for_large_uploads_that_move() {
     for seed in [
+        30842003086,
         30842007473,
-        30844001499,
-        30845010262,
+        30845010991,
         30845014462,
         31042005931,
         31044005322,
-        31042003615,
     ] {
         let config = SimConfig {
             large_uploads: 0.2,
@@ -572,16 +570,23 @@ fn the_probe_waits_for_large_uploads_that_move() {
 }
 
 /// Both nodes sleep past their leases, one of them until the probe begins, and their
-/// machines start them again half a minute later.
+/// machines start them again half a minute later. In the second run a moving upload holds
+/// the last place besides.
 #[test]
 fn the_probe_waits_for_nodes_that_slept_past_their_leases() {
-    let config = SimConfig {
+    let pair = SimConfig {
         fleet: true,
         nodes: 2,
         ..SimConfig::swarm(30835022976)
     };
-    let outcome = run(30835022976, &config);
-    assert_eq!(excused(&config, &outcome), Ok(()));
+    let uploads = SimConfig {
+        large_uploads: 0.2,
+        ..SimConfig::swarm(31042003615)
+    };
+    for (seed, config) in [(30835022976, pair), (31042003615, uploads)] {
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+    }
 }
 
 /// More time hides no bug: the probe went on in these runs, for uploads or for a node that
@@ -589,44 +594,48 @@ fn the_probe_waits_for_nodes_that_slept_past_their_leases() {
 /// passes.
 #[test]
 fn a_probe_that_goes_on_still_finds_what_nobody_serves() {
-    let uploads = SimConfig {
-        websocket_probability: 0.0,
-        faults: Faults {
-            cold_start_failures: 0.3,
-            unreadable_cleanups: 0.5,
-            ..Faults::default()
-        },
-        chaos_ms: 45_000,
-        ..large_uploads()
+    let uploads = |seed| SimConfig {
+        large_uploads: 0.2,
+        ..SimConfig::swarm(seed)
     };
-    let pauses = SimConfig {
+    let pauses = || SimConfig {
         nodes: 2,
         ttl_ms: 5_000,
         duration_ms: 30_000,
         chaos_ms: 30_000,
         faults: Faults {
-            pauses: 8.0,
+            pauses: 20.0,
             max_pause_ms: 30_000,
             ..Faults::default()
         },
         ..SimConfig::calm()
     };
-    for (mutation, kind, base) in [
-        (Mutation::CleanupRetriesUnreadable, "liveness", &uploads),
-        (Mutation::AlarmsUnreported, "alarm-not-fired", &uploads),
-        (Mutation::RejectClaims, "liveness", &pauses),
+    let (unserved, unfired) = ("liveness", "alarm-not-fired");
+    for (mutation, kind, seed, base) in [
+        (
+            Mutation::CleanupRetriesUnreadable,
+            unserved,
+            30843006106,
+            uploads(30843006106),
+        ),
+        (
+            Mutation::AlarmsUnreported,
+            unfired,
+            30842027313,
+            uploads(30842027313),
+        ),
+        (Mutation::RejectClaims, unserved, 18, pauses()),
+        (Mutation::AlarmsUnreported, unfired, 20, pauses()),
     ] {
+        assert_eq!(excused(&base, &run(seed, &base)), Ok(()), "seed {seed}");
         let planted = SimConfig {
             mutation: Some(mutation),
-            ..base.clone()
+            ..base
         };
-        let found = (0..200).any(|seed| {
-            let outcome = run(seed, &planted);
-            outcome.stats.longer_probes > 0
-                && outcome.violations.iter().any(|v| v.kind == kind)
-                && run(seed, base).passed()
-        });
-        assert!(found, "{mutation:?} is not found in a longer probe");
+        let outcome = run(seed, &planted);
+        assert!(outcome.stats.longer_probes > 0, "seed {seed}: no more time");
+        let found = outcome.violations.iter().any(|v| v.kind == kind);
+        assert!(found, "seed {seed}: {mutation:?} is not found");
     }
 }
 
@@ -639,6 +648,29 @@ fn a_clock_that_is_set_back_explains_a_stale_read() {
     let stale = (outcome.violations.iter()).any(|v| v.kind == "stale-read");
     assert!(stale, "the run has no stale read any more");
     assert_eq!(excused(&config, &outcome), Ok(()));
+}
+
+/// Clocks that are set back do not excuse an owner that trusts its lease for too long.
+#[test]
+fn a_clock_that_is_set_back_hides_no_lease_held_too_long() {
+    let config = SimConfig {
+        mutation: Some(Mutation::SlowMonoClock),
+        faults: Faults {
+            clock_steps: 4.0,
+            max_clock_step_ms: 3_000,
+            max_skew_ms: 1_000,
+            partitions: 3.0,
+            max_partition_ms: 15_000,
+            ..Faults::default()
+        },
+        ..SimConfig::calm()
+    };
+    let found = (0..20).filter(|seed| {
+        let outcome = run(*seed, &config);
+        let mut stale = outcome.violations.iter().filter(|v| v.kind == "stale-read");
+        stale.any(|v| v.cause.is_none())
+    });
+    assert!(found.count() > 3);
 }
 
 /// The kinds that `mutation` must cause and that did not fire in 40 seeds of
@@ -1333,12 +1365,12 @@ fn stops_behind_a_long_turn_give_their_places_up() {
 }
 
 /// A busy actor reads that a socket has opened when it has reset the cell already. Few
-/// seeds come to that: in these three the core held the socket, until it refused it.
+/// seeds come to that: in these four the invariant fails without the refusal.
 /// `crates/logic/tests/late_socket.rs` shows the same in one step.
 #[test]
 fn a_socket_that_opens_beside_a_reset_is_refused() {
     std::thread::scope(|scope| {
-        for (stalls, seed) in [(30.0, 50), (60.0, 55), (60.0, 58)] {
+        for (stalls, seed) in [(30.0, 35), (60.0, 10), (60.0, 79), (60.0, 89)] {
             scope.spawn(move || {
                 let config = SimConfig {
                     stalls,
