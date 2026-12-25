@@ -95,6 +95,7 @@ pub fn disable_page_preallocation() -> Result<()> {
 }
 
 fn disable_lookaside(conn: &Connection) -> Result<()> {
+    crate::require_fts5_guard();
     // SQLite's default lookaside arena reserves 48 KiB for each connection.
     // Every resident cell owns both connections below, so the unused arenas
     // repeat a fixed cost at fleet density. LTX prepares a fixed, small SQL

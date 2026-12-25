@@ -1,0 +1,5 @@
+# SQLite is compiled with crates/ltx/sqlite/celld_fts5_guard.h. A build that
+# replaces one of these variables must add ours: see docs/building.md.
+[env]
+CPATH = { value = "crates/ltx/sqlite", relative = true }
+LIBSQLITE3_FLAGS = "-DSQLITE_CUSTOM_INCLUDE=celld_fts5_guard.h"

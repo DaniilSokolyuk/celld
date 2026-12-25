@@ -1188,6 +1188,7 @@ fn finish_open(
         result == rusqlite::ffi::SQLITE_OK,
         "failed to disable SQLite lookaside"
     );
+    celld_ltx::require_fts5_guard();
     keep_real_text(&c)?;
     if sqlite_vec {
         register_vec0_extension(&c)?;
