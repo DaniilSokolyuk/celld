@@ -564,6 +564,7 @@ async fn a_node_leaves_while_the_application_writes() {
 async fn a_pair_with_an_open_socket_is_replaced_whole() {
     let fleet = Fleet::leaver().await;
     let [mut a, mut b] = fleet.pair(&[]).await;
+    let warm = fleet.act_on(&a, "warm0/read").await;
     for turn in 1..=2 {
         let _socket = socket(&a, "talks/socket").await;
         fleet.act_on(&a, "talks/write?1").await;
@@ -580,7 +581,7 @@ async fn a_pair_with_an_open_socket_is_replaced_whole() {
         (a, b) = (b, new);
     }
     fleet
-        .rows_until(&b, "warm0/read", "1", Duration::from_secs(20))
+        .rows_until(&b, "warm0/read", &warm, Duration::from_secs(20))
         .await;
     drop(a);
     assert_eq!(fleet.losses(), [""; 0]);
