@@ -109,6 +109,7 @@ pub(super) fn end(
         *state.acting.lock().unwrap() = None;
         instance.serials
     };
+    crate::ws_registry::ws_drop_outbound(cell);
     let of_the_ended = |id: u64| serial_of(id).is_some_and(|serial| ended.contains(&serial));
     // An upgrade under the lock may drop the last reference, and that takes the lock.
     let contexts: Vec<_> = {

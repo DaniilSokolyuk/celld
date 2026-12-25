@@ -416,7 +416,13 @@ impl OutboundWebSocketSink {
 
     async fn message(&self, websocket: u64, data: celld::js::WsIn) -> anyhow::Result<()> {
         match self {
-            Self::Cell { app, socket } => dispatch_ws_message(app, socket, websocket, data).await,
+            Self::Cell { app, socket } => {
+                anyhow::ensure!(
+                    celld::js::ws_is_registered(websocket),
+                    "the instance that opened the WebSocket has ended"
+                );
+                dispatch_ws_message(app, socket, websocket, data).await
+            }
             Self::Isolate(tx) => tx
                 .send(data.into())
                 .await
@@ -433,8 +439,14 @@ impl OutboundWebSocketSink {
     ) -> anyhow::Result<()> {
         match self {
             Self::Cell { app, socket } => {
-                let result =
-                    dispatch_ws_closed(app, socket, websocket, code, reason, was_clean).await;
+                // The next instance has never heard of a socket that ended with the one
+                // before it.
+                let result = match celld::js::ws_is_registered(websocket) {
+                    true => {
+                        dispatch_ws_closed(app, socket, websocket, code, reason, was_clean).await
+                    }
+                    false => Ok(()),
+                };
                 app.websocket_closed(socket.cell().to_string(), websocket);
                 result
             }
@@ -580,14 +592,18 @@ async fn local_websocket_pipe(
     // entry here: the isolate that sent it has already told the cell's own
     // handler, and telling it again would be a second `webSocketClose`.
     let mut caller_close: Option<(u16, String)> = None;
+    let mut caller_gone = false;
     let mut far_close: Option<(u16, String)> = None;
     let carry = async {
         loop {
             celld::asyncrt::select! {
                 frame = from_caller.recv() => {
                     let data = match frame {
-                        // The caller's request retired and took its socket with it.
-                        None => break,
+                        // The instance of the caller ended and took its socket with it.
+                        None => {
+                            caller_gone = true;
+                            break;
+                        }
                         Some(celld::js::WsOut::Close(code, reason)) => {
                             caller_close = Some((code, reason));
                             break;
@@ -633,6 +649,8 @@ async fn local_websocket_pipe(
         // The caller hears its own close, as from a socket over the network.
         let _ = pull.send_close(code, reason.clone(), true);
         far.closed(code, reason, true).await;
+    } else if caller_gone {
+        far.closed(1006, String::new(), false).await;
     }
     // A pipe that ended without a close. The first close of a queue is the
     // only one, so this changes nothing after one.
@@ -808,6 +826,10 @@ pub(crate) async fn outbound_websocket_task(
         return Ok(());
     }
 
+    // The event that opened it has ended meanwhile, perhaps with its instance.
+    if reply.is_closed() {
+        return Ok(());
+    }
     let (outbound, mut outputs) = celld::js::ws_queue(id, sink.scope());
     sink.register(id);
     celld::js::ws_register(id, outbound);
