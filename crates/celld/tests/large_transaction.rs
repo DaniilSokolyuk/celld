@@ -312,7 +312,7 @@ fn a_small_write_behind_a_large_one_waits_for_it() {
                 .await
                 .is_err());
         };
-        tokio::select! {
+        celld::asyncrt::select! {
             kept = large => panic!("answered before the bucket had it: {kept:?}"),
             () = small => {}
         }
@@ -331,7 +331,7 @@ fn a_kill_in_the_middle_leaves_all_or_nothing() {
                 true if is_row(call) => Fault::Slow(Duration::from_secs(3)),
                 _ => Fault::None,
             });
-            tokio::select! {
+            celld::asyncrt::select! {
                 kept = pair.first.get("/room?put=b&mb=20") => panic!("{op}: {kept:?}"),
                 () = pair.wait_for_calls(op, count) => {}
             }
