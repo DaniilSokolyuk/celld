@@ -30,6 +30,8 @@ function bytes(chunk) {
     return new Uint8Array(chunk.buffer, chunk.byteOffset,
                           chunk.byteLength);
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  // As in workerd, a string is written as its UTF-8.
+  if (typeof chunk === 'string') return new TextEncoder().encode(chunk);
   throw new TypeError(NOT_BYTES);
 }
 
