@@ -156,7 +156,7 @@ fn a_capture_beside_a_commit_that_stands_still() {
         let stood = (0..40)
             .take_while(|barrier| capture_meanwhile(*barrier, starts_over))
             .count();
-        println!("starts over: {starts_over}, {stood} barriers");
+        eprintln!("starts over: {starts_over}, {stood} barriers");
         // A WAL that starts over takes more of them.
         assert!(
             (if starts_over { 4..40 } else { 2..4 }).contains(&stood),
