@@ -655,6 +655,8 @@ impl World {
         for request in requests {
             let p = self.machines[node].proc_mut();
             if let Some((cell, _)) = p.bodies.remove(&request) {
+                // It used the cell until now.
+                self.touch(node, &cell);
                 let delay = self.net_rng.range(0, 3);
                 self.work(node, delay, Work::ActivityDone { request, cell });
                 continue;
