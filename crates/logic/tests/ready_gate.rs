@@ -308,3 +308,34 @@ fn a_fresh_token_holds_before_the_lease_of_its_donor_says_that_it_drains() {
     assert!(!may(12_000, false));
     assert!(may(15_001, false));
 }
+
+/// `new` was restarted in place with as many cells as the fullest of the others, so it
+/// can take none of theirs.
+fn restarted_beside(others: &[usize], max_restoring: u64) -> Result<(), FleetUnsettled> {
+    let most = others.iter().copied().max().unwrap_or(0);
+    let names = ["a", "b", "c"];
+    let mut fleet = vec![peer("new", most)];
+    fleet.extend((names.iter().zip(others)).map(|(name, cells)| peer(name, *cells)));
+    fleet_status(None, "new", 1, &fleet, max_restoring)
+}
+
+#[test]
+fn a_few_cells_on_one_node_do_not_hold_a_restarted_node_back() {
+    assert_eq!(restarted_beside(&[0, 2, 0], 1), Ok(()));
+    assert_eq!(restarted_beside(&[0, 10, 0], 16), Ok(()));
+    assert_eq!(restarted_beside(&[7, 0], 16), Ok(()));
+}
+
+#[test]
+fn a_node_with_far_more_than_its_share_holds_a_restarted_node_back() {
+    // The share is 134 of 300, and one activation budget is 16.
+    let skew = |current| {
+        Err(FleetUnsettled::OwnershipSkew {
+            current,
+            maximum: 150,
+        })
+    };
+    assert_eq!(restarted_beside(&[75, 150, 75], 16), Ok(()));
+    assert_eq!(restarted_beside(&[75, 151, 74], 16), skew(151));
+    assert_eq!(restarted_beside(&[0, 300, 0], 16), skew(300));
+}

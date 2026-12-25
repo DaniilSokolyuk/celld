@@ -166,7 +166,8 @@ fn waits_for_memory(
 /// leases. The joining node must publish itself and have memory headroom, no
 /// live peer may hold it back for its own memory (`waits_for_memory`), each live
 /// node must return to its pre-donor restore baseline, and incumbent ownership
-/// must fit the successor-share envelope.
+/// must fit the successor-share envelope and one activation budget
+/// (`max_restoring`).
 pub fn fleet_status(
     existing: Option<&DrainToken>,
     node: &str,
@@ -231,7 +232,10 @@ pub fn fleet_status(
     //
     // An unpaced or already-full joining node cannot repair ownership during
     // the next drain. Its incumbents must therefore remain within one equal
-    // successor share above their mean.
+    // successor share above their mean, and one activation budget: what the fleet
+    // restores in one go is no reason to wait, as for the restores above. With a few
+    // cells the share is one or two, and an idle fleet moves none, so a node restarted
+    // in place beside one that holds a cell too many would never become ready.
     let incumbents = live
         .iter()
         .filter(|peer| peer.node != node)
@@ -254,6 +258,8 @@ pub fn fleet_status(
             .map(|peer| peer.resident_cells)
             .max()
             .unwrap_or_default();
+        let slack = usize::try_from(max_restoring).unwrap_or(usize::MAX);
+        let maximum = maximum.saturating_add(slack);
         if current > maximum && !joining_can_absorb {
             return Err(FleetUnsettled::OwnershipSkew { current, maximum });
         }

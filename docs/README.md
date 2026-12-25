@@ -595,7 +595,8 @@ within three minutes.
 
 A new process does not report healthy until the fleet settles: no node
 drains, every node has memory headroom, the restore backlogs are small, and
-ownership is balanced. In a fleet of two live nodes the new process looks at
+ownership is balanced, up to the `CELLD_ACTIVATIONS` cells that a node can
+restore at once. In a fleet of two live nodes the new process looks at
 its own memory only: the other node is the next one to stop, and it can stay
 full until then. In a larger fleet it does not wait for a node that only file
 cache fills, if it can take that node's cells itself. An update that starts the
