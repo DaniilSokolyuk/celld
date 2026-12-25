@@ -122,14 +122,24 @@ pub async fn import(
         Err(error) => return Ok(Import::Failed(error)),
     };
     closed.running.committed.store(true, Ordering::SeqCst);
+    let begun = crate::asyncrt::mono_ms();
     if let Some(replication) = runtime.replication() {
         // If this fails, the proof packs it again and says why it cannot.
         if let Err(error) = replication.ltx().pack(cell, epoch).await {
             tracing::warn!(%error, "an import could not be packed before its proof");
         }
     }
+    let packed = crate::asyncrt::mono_ms();
     // Position 0 stands for all that is committed by now.
-    Ok(match runtime.await_durable(cell, epoch, 0).await {
+    let proof = runtime.await_durable(cell, epoch, 0).await;
+    tracing::info!(
+        event = "import_proof",
+        pack_ms = packed - begun,
+        proof_ms = crate::asyncrt::mono_ms() - packed,
+        proven = proof.is_ok(),
+        "the proof of an import has ended"
+    );
+    Ok(match proof {
         Ok(_) => Import::Done(loaded),
         Err(error) => Import::Unknown(error),
     })

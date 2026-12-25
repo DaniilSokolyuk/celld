@@ -30,8 +30,13 @@ const STATEMENT_BYTES: usize = 100_000;
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Loaded {
     pub statements: u64,
-    /// Rows that the statements inserted, updated or deleted.
+    /// Rows that the statements inserted, updated or deleted. D1 of celld calls the same
+    /// number `rows_written`.
     pub changes: u64,
+    /// Counted as D1 counts it for a query.
+    pub rows_read: u64,
+    /// How long the file and its checks took, without the wait for the proof.
+    pub duration_ms: u64,
     /// The size of the database after it, in bytes.
     pub size: u64,
 }
@@ -204,7 +209,8 @@ fn transact(
 ) -> Result<Loaded, Error> {
     db.pragma_update(None, "foreign_keys", !is_dump)?;
     db.execute_batch("BEGIN IMMEDIATE")?;
-    let mut phase = Instant::now();
+    let begun = Instant::now();
+    let mut phase = begun;
     let mut took = || {
         std::mem::replace(&mut phase, Instant::now())
             .elapsed()
@@ -216,7 +222,7 @@ fn transact(
     let check_before_ms = took();
     let before = db.total_changes();
     crate::storage::guard_sql(db).map_err(|error| Error::Ended(format!("{error:#}")))?;
-    let statements = run(db, pieces, limits)?;
+    let (statements, rows_read) = run(db, pieces, limits)?;
     // What follows is of celld.
     db.authorizer(None::<NoGuard>)?;
     let changes = db.total_changes() - before;
@@ -230,9 +236,24 @@ fn transact(
     db.execute_batch(OUTCOMES)?;
     let size = "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size";
     let size = db.query_row(size, [], |row| row.get(0))?;
+    let loaded = Loaded {
+        statements,
+        changes,
+        rows_read,
+        duration_ms: begun.elapsed().as_millis() as u64,
+        size,
+    };
     db.execute(
-        "INSERT INTO _cf_IMPORT (id, statements, changes, size) VALUES (?, ?, ?, ?)",
-        (&limits.running.id, statements, changes, size),
+        "INSERT INTO _cf_IMPORT (id, statements, changes, rows_read, duration_ms, size)
+         VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            &limits.running.id,
+            statements,
+            changes,
+            rows_read,
+            loaded.duration_ms,
+            size,
+        ),
     )?;
     db.execute(
         "DELETE FROM _cf_IMPORT WHERE at <= (SELECT max(at) FROM _cf_IMPORT) - ?",
@@ -252,11 +273,7 @@ fn transact(
         commit_ms = took(),
         "an import is in the database"
     );
-    Ok(Loaded {
-        statements,
-        changes,
-        size,
-    })
+    Ok(loaded)
 }
 
 /// How many outcomes are kept, for a control plane that asks late.
@@ -264,7 +281,7 @@ const KEPT: usize = 16;
 
 const OUTCOMES: &str = "CREATE TABLE IF NOT EXISTS _cf_IMPORT (
     at INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, statements INTEGER,
-    changes INTEGER, size INTEGER)";
+    changes INTEGER, rows_read INTEGER, duration_ms INTEGER, size INTEGER)";
 
 /// The import of this id, if it is in the database.
 pub fn done(db: &Connection, id: &str) -> rusqlite::Result<Option<Loaded>> {
@@ -272,12 +289,15 @@ pub fn done(db: &Connection, id: &str) -> rusqlite::Result<Option<Loaded>> {
     if db.query_row(exists, [], |_| Ok(())).optional()?.is_none() {
         return Ok(None);
     }
-    let sql = "SELECT statements, changes, size FROM _cf_IMPORT WHERE id = ?";
+    let sql = "SELECT statements, changes, rows_read, duration_ms, size \
+               FROM _cf_IMPORT WHERE id = ?";
     db.query_row(sql, [id], |row| {
         Ok(Loaded {
             statements: row.get(0)?,
             changes: row.get(1)?,
-            size: row.get(2)?,
+            rows_read: row.get(2)?,
+            duration_ms: row.get(3)?,
+            size: row.get(4)?,
         })
     })
     .optional()
@@ -287,15 +307,16 @@ fn run(
     db: &Connection,
     pieces: impl IntoIterator<Item = Result<Vec<u8>, String>>,
     limits: &Limits,
-) -> Result<u64, Error> {
+) -> Result<(u64, u64), Error> {
     let running = &limits.running;
     let mut statements = Statements::new(STATEMENT_BYTES);
-    let mut number = 0;
+    let (mut number, mut rows_read) = (0, 0);
     let mut each = |sql: &str, line: u64| {
         number += 1;
         running.statements.store(number, Ordering::Relaxed);
         limits.check()?;
-        statement(db, sql).map_err(|why| Error::Statement { number, line, why })
+        rows_read += statement(db, sql).map_err(|why| Error::Statement { number, line, why })?;
+        Ok::<_, Error>(())
     };
     for piece in pieces {
         let piece = piece.map_err(Error::Cut)?;
@@ -307,19 +328,25 @@ fn run(
     }
     limits.check()?;
     statements.finish(&mut each)?;
-    Ok(number)
+    Ok((number, rows_read))
 }
 
-fn statement(db: &Connection, sql: &str) -> Result<(), String> {
+/// Run it, and say how many rows it read, as `d1_rows_read` in `storage.rs` counts them.
+fn statement(db: &Connection, sql: &str) -> Result<u64, String> {
     let run = || {
         let mut statement = db.prepare(sql)?;
         let mut rows = statement.raw_query();
-        while rows.next()?.is_some() {}
-        Ok(())
+        let mut answered = 0;
+        while rows.next()?.is_some() {
+            answered += 1;
+        }
+        drop(rows);
+        let steps = statement.get_status(rusqlite::StatementStatus::FullscanStep) as u64;
+        Ok(answered.max(steps + u64::from(steps > 0)))
     };
     // Without this the authorizer takes it for SQL of celld, which may touch the tables
     // of celld.
-    let ran: rusqlite::Result<()> = crate::storage::as_user_sql(run);
+    let ran: rusqlite::Result<u64> = crate::storage::as_user_sql(run);
     ran.map_err(|error| match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) => {
             format!("{error}: an import is one transaction, and some statements are not allowed")
@@ -734,6 +761,17 @@ mod tests {
         }
         assert_eq!(done(&db, "3").unwrap(), None);
         assert!(done(&db, "4").unwrap().is_some() && done(&db, "19").unwrap().is_some());
+    }
+
+    /// A full scan counts the rows that it steps over, also those that it does not give out.
+    #[test]
+    fn an_import_says_how_many_rows_it_read_and_wrote() {
+        let (_directory, mut db) = empty();
+        let file = "CREATE TABLE t (x); INSERT INTO t VALUES (1), (2), (3), (4);
+            SELECT * FROM t WHERE x > 3; UPDATE t SET x = x + 1; DELETE FROM t WHERE x = 5;";
+        let loaded = import(&mut db, pieces(file, 7)).unwrap();
+        assert_eq!((loaded.changes, loaded.rows_read), (4 + 4 + 1, 4 + 4 + 4));
+        assert_eq!(done(&db, "one").unwrap(), Some(loaded));
     }
 
     /// Each limit ends a file between two statements and within one, and says which it was.

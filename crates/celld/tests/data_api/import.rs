@@ -400,6 +400,41 @@ async fn a_table_that_refers_to_itself_without_an_index_goes_back() {
     }
 }
 
+/// The log of a pair packs all objects that wait for a proof in one round. The rows of an
+/// import take longer than a proof may, so they must not be packed in one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_objects_of_a_pair_write_while_a_large_import_is_packed() {
+    let fleet = Fleet::deployed().await;
+    let env = [("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "1")];
+    let owner = fleet.node_with("owner", &env).await;
+    let cell = fleet.database(&owner).await;
+    let _follower = fleet.node_with("follower", &env).await;
+    fleet.fill(&owner, 1).await;
+    // The pair begins to acknowledge for each other.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+
+    let file = "CREATE TABLE big (body BLOB); WITH RECURSIVE n(i) AS
+        (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+        INSERT INTO big SELECT randomblob(1000000) FROM n;";
+    let import = fleet.import(&owner, &cell, "id=large", file);
+    let mut import = std::pin::pin!(import);
+    let mut slowest = Duration::ZERO;
+    let end = loop {
+        let begun = Instant::now();
+        // It fails unless the answer is 200.
+        let write = async {
+            fleet.fill(&owner, 1).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        celld::asyncrt::select! {
+            end = &mut import => break end,
+            () = write => slowest = slowest.max(begun.elapsed()),
+        }
+    };
+    assert_eq!(end.1["done"], true, "{end:?}");
+    assert!(slowest < Duration::from_secs(1), "{slowest:?}");
+}
+
 /// A new deployment does not wait for a file that is still on its way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_deployment_gives_the_import_up() {

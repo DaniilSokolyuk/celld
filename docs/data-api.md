@@ -137,12 +137,12 @@ The answer has one line of JSON for each second, and the last line says how it e
 
 ```json
 {"bytes":73400320,"id":"load-7","state":"running","statements":81233}
-{"changes":190412,"done":true,"id":"load-7","size":209715200,"statements":190420}
+{"changes":190412,"done":true,"duration_ms":9120,"id":"load-7","rows_read":8,"size":209715200,"statements":190420}
 ```
 
 | Last line | Meaning |
 |---|---|
-| `"done": true` | All of it is in the database and durable. `changes` counts rows, and `size` is the size of the database in bytes |
+| `"done": true` | All of it is in the database and durable. `changes` counts the rows that were written, `rows_read` those that were read, both as D1 of celld counts them for a query. `size` is the size of the database in bytes. `duration_ms` is without the wait for the proof |
 | `"state": "failed"` | The database is as it was before. `error` says why, and `statement` is the number of the statement, from 1 |
 | `"state": "unknown"` | The rows were written, and nobody has proven that they stay |
 | No such line | The connection broke. Ask, as below |

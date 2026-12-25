@@ -608,9 +608,10 @@ class Meter:
             time.sleep(2)
     def result(self, since):
         self.on = False; mb = lambda b: round(b / 2**20, 1)
-        before = [b for at, b in self.anon if at < since]; during = [b for at, b in self.anon if at >= since]
+        before = [b for at, b in self.anon if at < since]; during_at = [(at, b) for at, b in self.anon if at >= since]; during = [b for _, b in during_at]
         events = dict(line.split() for line in self.read("memory.events").splitlines())
         return dict(anon_before=mb(sorted(before)[len(before) // 2]), anon_most=mb(max(during)), anon_grew=mb(max(during) - sorted(before)[len(before) // 2]),
+                    anon_each_5s=[mb(max(b for at, b in during_at if int((at - since) / 5) == n)) for n in sorted({int((at - since) / 5) for at, _ in during_at})],
                     peak=mb(int(self.read("memory.peak"))), events=events, disk_most_mb=self.disk // 1024, wal_most_mb=self.wal // 1024)
 def imports():
     version, kind, size, count = ARGS[0], ARGS[1], int(ARGS[2]) * 2**20, ARGS[3]; kills = "kill" in ARGS[4:]
@@ -618,10 +619,13 @@ def imports():
     extra = ("-v", f"{os.path.abspath(OUT)}/token:/token:ro", "-e", "CELLD_DATA_TOKEN_FILE=/token")
     a = Pod(version, extra); a.wait_ready()
     made = "CREATE TABLE kept (x)"
-    if kind == "index": made += "; CREATE TABLE load (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id), body TEXT); CREATE INDEX load_body ON load (body)"
-    say("d1", d1(a, made))
+    if kind == "index": made += "; CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE load (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id), body TEXT); CREATE INDEX load_body ON load (body)"
+    def prepare(sql):
+        status, body = d1(a, sql)
+        if status != 200: raise RuntimeError(f"the database is not as this case needs it: {body}")
+    prepare(made)
     if kind == "index":
-        for n in range(20): say("fill", d1(a, f"INSERT INTO load WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 11000) SELECT {n} * 11000 + i, NULL, hex(randomblob(75)) FROM n"))
+        for n in range(20): prepare(f"INSERT INTO load WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 11000) SELECT {n} * 11000 + i, NULL, hex(randomblob(75)) FROM n")
     b = None
     if count == "pair": b = Pod(version, extra); in_fleet(a, b)
     cell = re.search(r"__D1Database:\w+", docker("exec", f"{P}-s3", "ls", "/data/pods/cells"))[0]
@@ -634,7 +638,7 @@ def imports():
             except (OSError, http.client.HTTPException) as e: status = type(e).__name__
             waits.append((at, time.time() - at, status)); time.sleep(0.2)
     for me in range(4): threading.Thread(target=client, args=(me,), daemon=True).start()
-    meter = Meter(a); time.sleep(15); began = time.time(); seen = {}
+    meter = Meter(a); follower = Meter(b) if b else None; time.sleep(15); began = time.time(); seen = {}
     def watch():
         while on[0]:
             try: line = data_api(a, "GET", f"{cell}/import?id=one", timeout=30)[1]
@@ -646,8 +650,9 @@ def imports():
     try: end = data_api(a, "POST", f"{cell}/import?id=one", sql_file(kind, size))
     except (OSError, ValueError, http.client.HTTPException) as e: end = (0, {"error": type(e).__name__})
     ended = time.time(); say("end", end); result = {}
-    if not kills: time.sleep(20); result = meter.result(began)
+    if not kills: time.sleep(20); result = dict(meter.result(began), follower=follower and follower.result(began))
     on[0] = False; meter.on = False
+    if follower: follower.on = False
     def times(those):
         t = sorted(w for _, w, status in those if status == 200)
         return dict(answers=len(t), others=dict(collections.Counter(str(s) for _, _, s in those if s != 200)), median_ms=round(1000 * t[len(t) // 2]) if t else None, p99_ms=round(1000 * t[len(t) * 99 // 100]) if t else None, longest_ms=round(1000 * t[-1]) if t else None)
