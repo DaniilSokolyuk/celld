@@ -1128,6 +1128,9 @@ impl Pool {
                 }
                 Err(_) => {}
             }
+            if slot.heap.as_ref().is_some_and(|heap| heap.over_memory()) {
+                census.over_memory += 1;
+            }
             if load.retiring {
                 census.retiring += 1;
             } else {
@@ -1238,8 +1241,15 @@ mod reap_tests {
     use super::*;
 
     fn worker() -> Result<js::Worker> {
+        worker_that_holds("")
+    }
+
+    fn worker_that_holds(held: &str) -> Result<js::Worker> {
         js::Worker::load_config(Arc::new(js::WorkerConfig::new(js::WorkerConfigOptions {
-            src: "export default { fetch() { return new Response('ok'); } };".into(),
+            src: format!(
+                "globalThis.held = [{held}];
+                 export default {{ fetch() {{ return new Response('ok'); }} }};"
+            ),
             script_name: "reap".into(),
             do_classes: Vec::new(),
             bindings: Vec::new(),
@@ -1254,6 +1264,35 @@ mod reap_tests {
             modules: Vec::new(),
             compat: js::Compat::default(),
         })))
+    }
+
+    /// The buffers are outside of the heap that V8 limits, and `/state` tells of them.
+    #[test]
+    fn an_isolate_over_its_memory_is_counted_and_kept() {
+        let runtime = crate::asyncrt::unit_test_runtime();
+        crate::runtime::init_engine();
+        runtime.block_on(async {
+            for (held, over) in [("", 0), ("new ArrayBuffer(200 << 20)", 1)] {
+                let limits = PoolLimits {
+                    grow_at: 2,
+                    shrink_under: 1,
+                    max_stateless: 4,
+                    max_requests: None,
+                    max_cells: 32,
+                };
+                let cycle = std::time::Duration::from_millis(10);
+                let build = Box::new(move || worker_that_holds(held));
+                let pool = Pool::new(limits, cycle, build);
+                let _home = pool.place_cell().unwrap();
+                let slot = pool.housing().remove(0);
+                for _ in 0..2 {
+                    slot.turn_unless_freed(|_| ()).await.unwrap();
+                }
+                let census = pool.census();
+                assert_eq!((census.over_memory, census.live), (over, 1), "{held:?}");
+                assert!(!slot.observe().heap_crowded, "placement goes on as before");
+            }
+        });
     }
 
     #[test]

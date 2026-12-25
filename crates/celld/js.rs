@@ -2533,6 +2533,21 @@ const HEAP_RECOVERY_SHARE: f64 = 0.75;
 /// condemned isolate on collecting than on serving.
 const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
 
+const OVER_MEMORY_LINE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A script can have several isolates, and a loader gives each of its Workers a name.
+fn due_for_over_memory_line(script: &str, now: Instant) -> bool {
+    static LINES: Mutex<std::collections::BTreeMap<String, Instant>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    let mut lines = LINES.lock().unwrap();
+    lines.retain(|_, at| now.saturating_duration_since(*at) < OVER_MEMORY_LINE_INTERVAL);
+    let due = !lines.contains_key(script);
+    if due {
+        lines.insert(script.to_string(), now);
+    }
+    due
+}
+
 pub(crate) struct HeapLimitState {
     excessively_exceeded: AtomicBool,
     /// What was in use at the end of the last turn, garbage included.
@@ -2542,6 +2557,11 @@ pub(crate) struct HeapLimitState {
     /// the current one.
     limit: usize,
     last_gc_nudge: Mutex<Option<Instant>>,
+    /// The heap and the buffers outside of it were over the limit after a collection.
+    over_memory: AtomicBool,
+    /// When the next collection may look whether they are.
+    next_memory_look: Mutex<Option<Instant>>,
+    script: String,
     /// An explicit admission refusal cannot use the condemnation flag because
     /// recovery clears that flag at the next turn.
     #[cfg(celld_internal_tests)]
@@ -2549,6 +2569,50 @@ pub(crate) struct HeapLimitState {
 }
 
 impl HeapLimitState {
+    /// Say when the isolate holds more than its limit, of the heap and the buffers outside
+    /// of it together, as workerd counts (`SingleTenantIsolateLimitEnforcer`). It only
+    /// reports: V8 limits the heap alone, and applications may hold more today. V8 does
+    /// not count the memory of WebAssembly.
+    fn look_at_memory(&self, isolate: &mut v8::Isolate, held: v8::HeapStatistics) {
+        let sum = |held: &v8::HeapStatistics| held.used_heap_size() + held.external_memory();
+        if sum(&held) <= self.limit {
+            self.over_memory.store(false, Ordering::Relaxed);
+            return;
+        }
+        let mut next_look = self.next_memory_look.lock().unwrap();
+        let now = Instant::now();
+        if next_look.is_some_and(|at| now < at) {
+            return;
+        }
+        // Dead buffers count until a collection.
+        isolate.low_memory_notification();
+        let held = isolate.get_heap_statistics();
+        let over = sum(&held) > self.limit;
+        self.over_memory.store(over, Ordering::Relaxed);
+        // Who is over the limit is told once a minute, so it pays for no more collections.
+        let wait = if over {
+            OVER_MEMORY_LINE_INTERVAL
+        } else {
+            HEAP_GC_NUDGE_INTERVAL
+        };
+        *next_look = Some(Instant::now() + wait);
+        if over && due_for_over_memory_line(&self.script, now) {
+            tracing::warn!(
+                event = "isolate_over_memory",
+                script = self.script,
+                heap_bytes = held.used_heap_size(),
+                external_bytes = held.external_memory(),
+                limit_bytes = self.limit,
+                "the heap and the buffers of an isolate are over CELLD_V8_HEAP_LIMIT_MB \
+                 together; workerd replaces such an isolate"
+            );
+        }
+    }
+
+    pub(crate) fn over_memory(&self) -> bool {
+        self.over_memory.load(Ordering::Relaxed)
+    }
+
     /// Whether placement prefers another isolate.
     pub(crate) fn crowded(&self) -> bool {
         self.excessively_exceeded.load(Ordering::Relaxed)
@@ -4504,8 +4568,11 @@ impl Worker {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
-        let used = inner.isolate.lock().get_heap_statistics().used_heap_size();
+        let mut isolate = inner.isolate.lock();
+        let held = isolate.get_heap_statistics();
+        let used = held.used_heap_size();
         inner.heap.used.store(used, Ordering::Relaxed);
+        inner.heap.look_at_memory(&mut isolate, held);
     }
 
     /// The heap V8 reports for this isolate. Takes the isolate lock, so the
@@ -6258,6 +6325,9 @@ impl Worker {
             used: AtomicUsize::new(0),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
+            over_memory: AtomicBool::new(false),
+            next_memory_look: Mutex::new(None),
+            script: script_name.to_string(),
             #[cfg(celld_internal_tests)]
             forced_admission_refusal: AtomicBool::new(false),
         });

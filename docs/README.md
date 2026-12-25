@@ -493,11 +493,17 @@ cache, active or not, so a node can have headroom while `pressured` is true.
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
-| `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
+| `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes`, `over_memory` |
 
 A `live_empty` count that persists for more than 30 seconds means that
 isolate maintenance does not run. A persistent `retiring` count means that
 a turn or a request still holds the heap.
+
+`over_memory` counts isolates whose JavaScript heap and ArrayBuffers together
+are over `CELLD_V8_HEAP_LIMIT_MB` (default: 128). celld limits the heap alone, so
+it goes on. workerd, with a memory limit set, counts both and replaces such an
+isolate. The log names the script
+once a minute (`isolate_over_memory`). WebAssembly memory is not counted.
 
 A positive `capacity_waiting` or a `pressured` lease is the signal to add
 a node. Scale down only when every remaining node reports
