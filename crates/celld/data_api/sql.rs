@@ -635,6 +635,8 @@ mod tests {
         let works = [
             "data_version",
             "incremental_vacuum",
+            // Each pragma that is read as a table joins it.
+            "module_list",
             "optimize",
             "shrink_memory",
             "wal_checkpoint",

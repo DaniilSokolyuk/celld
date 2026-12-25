@@ -276,7 +276,9 @@ async fn a_node_that_dies_in_a_write_does_not_say_that_nothing_ran() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_that_stops_ends_a_statement_that_runs() {
     let fleet = Fleet::deployed().await;
-    let mut node = fleet.node("a").await;
+    // The handlers have five eighths of this.
+    let env = [("CELLD_SHUTDOWN_TOTAL_MS", "12000")];
+    let mut node = fleet.node_with("a", &env).await;
     let (scope, _) = fleet.visit(&node).await;
     let numbers = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)";
     let write = format!("{numbers} INSERT INTO built SELECT i FROM n WHERE i % 3000 = 0");
@@ -298,7 +300,7 @@ async fn a_node_that_stops_ends_a_statement_that_runs() {
         .args(["-TERM", &pid])
         .status();
     assert!(sent.unwrap().success());
-    let ended = tokio::time::timeout(Duration::from_secs(30), node.process.wait()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(12), node.process.wait()).await;
     assert!(ended.expect("it does not stop").unwrap().success());
     eprintln!("the node stopped after {:?}", begun.elapsed());
     for answer in asked {
