@@ -3163,8 +3163,10 @@ fn d1_is_cut(error: &str) -> bool {
 
 /// The error of the statement at `sql[from..]`, in the words of D1: "Error in line N:
 /// <line>: <error>" (workerd, `exec` in d1-api.ts). Cloudflare runs each line as a
-/// statement; here it is the line in which the statement begins.
+/// statement; here it is the line in which the statement begins. A line of a dump can
+/// be megabytes long, so the error has only its first characters.
 fn d1_error_in_line(sql: &str, from: usize, error: &str) -> String {
+    const SHOWN_CHARS: usize = 300;
     let mut statement = &sql[from..];
     loop {
         let trimmed = statement.trim_start_matches([' ', '\t', '\n', '\r', '\x0c', ';']);
@@ -3185,7 +3187,11 @@ fn d1_error_in_line(sql: &str, from: usize, error: &str) -> String {
     let number = sql[first.min(at)..at].matches('\n').count() + 1;
     let begin = sql[..at].rfind('\n').map_or(0, |end| end + 1);
     let line = sql[begin..].lines().next().unwrap_or_default().trim();
-    format!("Error in line {number}: {line}: {error}")
+    let (line, more) = match line.char_indices().nth(SHOWN_CHARS) {
+        Some((end, _)) => (&line[..end], "..."),
+        None => (line, ""),
+    };
+    format!("Error in line {number}: {line}{more}: {error}")
 }
 
 /// The count and rows of an exec-style run over `source`. On success the

@@ -89,13 +89,19 @@ const ERRORS: &[(&str, &str, &str)] = &[
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_names_the_line_and_the_error_of_sqlite() {
-    let statements: Vec<&str> = ERRORS.iter().map(|(sql, ..)| *sql).collect();
+    // A line of a dump: 1 MB, and of characters of two bytes.
+    let long = format!("SELECT 1;\nSELECT no_column; -- {}", "ä".repeat(500_000));
+    let shown = format!("2: SELECT no_column; -- {}...", "ä".repeat(279));
+    let mut errors = ERRORS.to_vec();
+    errors.push((&long, &shown, "no such column: no_column"));
+    let statements: Vec<&str> = errors.iter().map(|(sql, ..)| *sql).collect();
     let worker = WORKER.replace("STATEMENTS", &json!(statements).to_string());
     let dev = Dev::start(CONFIG, &worker, &[]).await;
     let (status, body) = dev.get("/").await;
     assert_eq!(status, 200, "{body}\n{}", dev.log());
     let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let wrong: Vec<String> = (ERRORS.iter().zip(answer["errors"].as_array().unwrap()))
+    assert_eq!(answer["errors"].as_array().unwrap().len(), errors.len());
+    let wrong: Vec<String> = (errors.iter().zip(answer["errors"].as_array().unwrap()))
         .map(|((_, line, error), got)| (format!("Error in line {line}: {error}"), got))
         .filter(|(wanted, got)| *got != wanted)
         .map(|(wanted, got)| format!("wanted {wanted}\n   got {got}"))
