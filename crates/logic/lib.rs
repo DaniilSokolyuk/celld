@@ -5747,14 +5747,6 @@ impl State {
         self.evict_idle(self.now_mono_ms, effects);
     }
 
-    /// A bounded stop gave up. The host dropped the runtime and kept the
-    /// database open, which is the state a generation swap leaves between
-    /// its halves, so the cell restarts on the open handle at the same
-    /// epoch through the swap's own path. The eviction is recorded as
-    /// refused, so idle eviction waits another idle period before it tries
-    /// the cell again instead of stopping it on every sample. Without this a
-    /// cell whose final proof stalled retried every 10 s without end and
-    /// answered nobody (the 2026-09-03 whale runs).
     /// An eviction found the isolate in a long turn and has changed nothing. The
     /// cell stays, and serves whoever has asked for it meanwhile. Its neighbours are left
     /// alone for a while: each of them would hold a place for evictions for nothing.
@@ -5799,6 +5791,14 @@ impl State {
         until.is_some_and(|until| *until > self.now_mono_ms)
     }
 
+    /// A bounded stop gave up. The host dropped the runtime and kept the
+    /// database open, which is the state a generation swap leaves between
+    /// its halves, so the cell restarts on the open handle at the same
+    /// epoch through the swap's own path. The eviction is recorded as
+    /// refused, so idle eviction waits another idle period before it tries
+    /// the cell again instead of stopping it on every sample. Without this a
+    /// cell whose final proof stalled retried every 10 s without end and
+    /// answered nobody (the 2026-09-03 whale runs).
     fn runtime_stop_failed(&mut self, op: OpId, error: EvictError, effects: &mut Vec<Effect>) {
         let Some(id) = self.take_cell_op(
             op,
