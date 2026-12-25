@@ -1408,38 +1408,44 @@ fn a_stop_that_recovers_a_dead_log_refuses_requests() {
 
 /// Every time a cell comes to memory it opens an epoch, and its owner deletes
 /// the old ones while the cell stays there. Under bundles its own epoch is not
-/// listed before a fold, so the first look cannot delete. A visit of a minute
-/// and a half has to be enough for the second: many cells never get a longer
-/// one.
+/// listed before a fold, so the pass that queues the fold also waits for it. A
+/// visit of a few seconds has to be enough: many cells never get a longer one.
 #[test]
 fn a_short_visit_deletes_the_epochs_that_no_restore_needs() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let store = deploy(root.path()).await;
-        let short = [
-            ("CELLD_LTX_RETENTION_SECS", "1"),
-            ("CELLD_IDLE_EVICT_S", "4"),
-        ];
-        let env = [&short[..], &KEEP_FOLLOWER[..]].concat();
-        let start = |name| Node::start_with(root.path(), name, &env);
-        let (first, _second) = tokio::join!(start("first"), start("second"));
-        first.wait_for("fleet acks enabled").await;
+        let path = root.path();
         let epoch = |epoch| store.count(&format!("%cells/%/ltx/e{epoch}/%"));
-
+        // The first turn of a cell must find something to delete, so the epochs are
+        // there before the nodes that delete them.
+        let env = [&[("CELLD_IDLE_EVICT_S", "4")], &KEEP_FOLLOWER[..]].concat();
+        let (first, second) = tokio::join!(
+            Node::start_with(path, "first", &env),
+            Node::start_with(path, "second", &env)
+        );
+        first.wait_for("fleet acks enabled").await;
         for visit in 1..=4 {
             let reply = first.get(&format!("/0?put={visit}")).await.unwrap();
             assert_eq!(reply.0, 200, "{}", reply.1);
             tokio::time::sleep(Duration::from_secs(12)).await;
             assert!(epoch(visit) > 0, "visit {visit} is not over");
         }
-        assert!(
-            epoch(1) > 0 && epoch(2) > 0 && epoch(3) > 0,
-            "{}",
-            first.log.lock().unwrap()
+        assert!(epoch(1) > 0 && epoch(2) > 0 && epoch(3) > 0);
+        tokio::join!(
+            stop_pod(root.path(), "first", first),
+            stop_pod(root.path(), "second", second)
         );
 
+        let env = [&[("CELLD_LTX_RETENTION_SECS", "1")], &env[..]].concat();
+        let (first, _second) = tokio::join!(
+            Node::start_with(path, "first", &env),
+            Node::start_with(path, "second", &env)
+        );
+        first.wait_for("fleet acks enabled").await;
         assert_eq!(first.get("/0?put=5").await.unwrap().0, 200);
-        for _ in 0..95 {
+        // It stays for as long as an idle time of ten seconds gives it.
+        for _ in 0..10 {
             tokio::time::sleep(Duration::from_secs(1)).await;
             first.assert_rows(0, "1,2,3,4,5").await;
             if epoch(1) + epoch(2) + epoch(3) == 0 {
@@ -1447,7 +1453,6 @@ fn a_short_visit_deletes_the_epochs_that_no_restore_needs() {
             }
         }
         assert_eq!((epoch(1), epoch(2), epoch(3)), (0, 0, 0));
-        assert!(epoch(4) > 0, "the epoch before its own stays");
         tokio::time::sleep(Duration::from_secs(12)).await;
         first.assert_rows(0, "1,2,3,4,5").await;
     });

@@ -190,11 +190,9 @@ fn a_node_remembers_nothing_of_the_epochs_that_are_over() {
     });
 }
 
-/// A pass of epoch GC looks at each epoch that waits for its grace, with a listing each.
-/// The wait after a pass that found nothing counts for one epoch of the cell, so an
-/// object that sleeps often has the next pass at once.
+/// The epochs that wait for their grace cost a pass of epoch GC no request of their own.
 #[test]
-fn a_pass_of_epoch_gc_costs_a_listing_for_each_epoch_in_its_grace() {
+fn a_pass_of_epoch_gc_lists_a_stream_once() {
     run(async {
         let mut node = Node::start_large().await;
         for value in 4..90 {
@@ -212,6 +210,21 @@ fn a_pass_of_epoch_gc_costs_a_listing_for_each_epoch_in_its_grace() {
         let outcome = outcome.unwrap().unwrap();
         eprintln!("{listings} listings, {outcome:?}");
         assert!(outcome.deleted.is_empty() && !outcome.settled);
-        assert!(listings <= 70, "{listings}");
+        assert_eq!(listings, 1);
+
+        // Above a page each epoch takes a listing of its own, so a pass ends at the first
+        // ones that wait. The keys that make the page are in one that waits, too.
+        node.fill_a_page().await;
+        let pass = node
+            .ltx
+            .gc_superseded_epochs(CELL, node.epoch, 3_600_000, owner);
+        let (outcome, listings) = node.listings(pass).await;
+        let outcome = outcome.unwrap().unwrap();
+        eprintln!("{listings} listings, {outcome:?}");
+        assert!(outcome.deleted.is_empty() && !outcome.settled);
+        assert!(listings <= 12, "{listings}");
+        // Without the wait it deletes as many as a pass may.
+        let deleted = node.collect().await.unwrap().deleted;
+        assert_eq!(deleted.len(), EPOCH_GC_EPOCHS_PER_PASS);
     });
 }

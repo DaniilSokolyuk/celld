@@ -487,6 +487,12 @@ epoch prefixes that no restore reads, in both `CELLD_DURABILITY` modes:
    object. It keeps its own epoch, the one before, and each epoch that was written
    or superseded within the configured time.
 
+A pass runs every five seconds and looks at up to six cells that are awake, those that
+have waited the longest first. A cell keeps its place while it sleeps. After a pass it
+waits five minutes, also over its sleeps, or an hour when nothing is left to delete and it
+stays awake. In fleet mode the rows of a cell can be in bundles only; the pass then writes
+the first object of the epoch, one PUT, and uses it at once.
+
 The order matters: otherwise a fenced owner could delete its successor's base.
 A late delete is safe because an epoch that the chain passes over never rejoins it.
 This relies on list-after-write consistency.
