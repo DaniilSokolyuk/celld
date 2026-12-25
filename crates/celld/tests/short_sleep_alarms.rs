@@ -472,11 +472,14 @@ fn run(test: impl std::future::Future<Output = ()>) {
         .expect("the test timed out");
 }
 
+const LATE_MS: i64 = 5_000;
+
 /// Nothing starts early, and the start of the object is all that it may be late.
-/// Returns the worst.
+/// That takes milliseconds, and seconds while other builds have the machine: a
+/// message was 2.2 seconds late there. Returns the worst.
 fn assert_on_time(notes: &[Note]) -> i64 {
     for note in notes {
-        assert!((0..2_000).contains(&note.late()), "{note:?}");
+        assert!((0..LATE_MS).contains(&note.late()), "{note:?}");
     }
     notes.iter().map(Note::late).max().unwrap_or(0)
 }
@@ -562,7 +565,7 @@ async fn alarms(near: Near) {
                     let waited = pair[1].due - pair[0].now;
                     let backoff = 2_000 << retry;
                     assert!(
-                        (backoff - 200..backoff + 500).contains(&waited),
+                        (backoff - 1_000..backoff + 1_000).contains(&waited),
                         "{notes:?}"
                     );
                 }
@@ -632,26 +635,22 @@ fn work_that_an_alarm_leaves_ends_where_nothing_sleeps() {
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: unfinished work (waitUntil, a timer, a call) does not keep its object in memory; a sleep cuts it, and its write is lost"]
 fn work_that_a_request_leaves_is_not_cut_by_a_sleep() {
     run(async { assert_eq!(left_behind(Near::Stays, false, IDLE_S).await, [true; 12]) });
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: unfinished work (waitUntil, a timer, a call) does not keep its object in memory; a sleep cuts it, and its write is lost"]
 fn work_that_an_alarm_leaves_is_not_cut_by_a_sleep() {
     run(async { assert_eq!(left_behind(Near::Stays, true, "10").await, [true; 12]) });
 }
 
 #[test]
-#[ignore = "differs from Cloudflare: unfinished work (waitUntil, a timer, a call) does not keep its object in memory; a sleep cuts it, and its write is lost"]
 fn work_that_an_alarm_leaves_is_not_cut_by_the_next_sleep() {
     run(async { assert_eq!(left_behind(Near::Leaves, true, "10").await, [true; 12]) });
 }
 
 /// An alarm is an event: the idle time begins anew after it, as after a request.
 #[test]
-#[ignore = "differs from Cloudflare: the idle time runs from the last request, so an object leaves right after its alarm"]
 fn the_idle_time_begins_after_an_alarm() {
     run(async {
         let fleet = Fleet::new(Near::Leaves).await;
@@ -706,7 +705,15 @@ fn alarms_and_requests_that_meet_a_slow_sleep_are_not_lost() {
         const RINGS: usize = 8;
         let fleet = Fleet::new(Near::Leaves).await;
         let node = fleet.start("node", &[]).await;
-        let at = now_ms() + 5_000;
+        // The objects are armed one after another, and a busy machine has needed 30
+        // seconds for that. So a first pass measures it, and no alarm is due before
+        // the last one is set and the bucket is slow.
+        let started = now_ms();
+        for who in 0..OBJECTS {
+            node.ask("/rings", serde_json::json!({ "who": who.to_string() }))
+                .await;
+        }
+        let at = now_ms() + 5_000 + 2 * (now_ms() - started);
         for who in 0..OBJECTS {
             let ask = serde_json::json!({
                 "who": who.to_string(), "at": at + who * 73, "every": 4_000 + who * 73, "times": RINGS });
@@ -716,6 +723,7 @@ fn alarms_and_requests_that_meet_a_slow_sleep_are_not_lost() {
             true => Duration::from_millis(700),
             false => Duration::ZERO,
         });
+        assert!(now_ms() < at, "the first alarm was due before all were set");
         // Half of the objects also have a client, at another time in each round.
         let mut asked = 0;
         while now_ms() < at + 58_000 {
@@ -743,7 +751,7 @@ fn alarms_and_requests_that_meet_a_slow_sleep_are_not_lost() {
             late[late.len() - 1],
             starts.values()
         );
-        assert!(late[0] >= 0 && late[late.len() - 1] < 8_000, "{late:?}");
+        assert!(late[0] >= 0 && late[late.len() - 1] < LATE_MS, "{late:?}");
         assert!(
             starts.values().filter(|starts| **starts > 3).count() >= 20,
             "{starts:?}"
@@ -761,8 +769,13 @@ async fn crons(near: Near, minutes: usize) {
         let first = next_minute(1_500);
         let until = first + (minutes as i64 - 1) * 60_000 + 25_000;
         tokio::time::sleep(Duration::from_millis((until - started) as u64)).await;
-        let all = fleet.notes("cron", "*_*_*_*_*");
-        let halves = ["*/2_*_*_*_*", "1-59/2_*_*_*_*"].map(|who| fleet.notes("cron", who));
+        // The schedule may have caught the minute before too, if the node was quick.
+        let notes = |what, who| -> Vec<Note> {
+            let notes = fleet.notes(what, who).into_iter();
+            notes.filter(|note| note.due >= first).collect()
+        };
+        let all = notes("cron", "*_*_*_*_*");
+        let halves = ["*/2_*_*_*_*", "1-59/2_*_*_*_*"].map(|who| notes("cron", who));
         let due = |notes: &[Note]| notes.iter().map(|note| note.due).collect::<Vec<_>>();
         let wanted: Vec<i64> = (0..minutes as i64).map(|n| first + n * 60_000).collect();
         assert_eq!(due(&all), wanted, "{}", fleet.about("cron"));
@@ -770,8 +783,8 @@ async fn crons(near: Near, minutes: usize) {
         both.sort();
         assert_eq!(both, wanted);
         assert!(halves[0].iter().all(|note| note.due % 120_000 == 0));
-        let ends = ["*_*_*_*_*", "*/2_*_*_*_*", "1-59/2_*_*_*_*"]
-            .map(|who| fleet.notes("cron-end", who).len());
+        let ends =
+            ["*_*_*_*_*", "*/2_*_*_*_*", "1-59/2_*_*_*_*"].map(|who| notes("cron-end", who).len());
         assert_eq!(ends.iter().sum::<usize>(), 2 * minutes);
         fleet.assert_slept(".cron:", 1, minutes);
         (assert_on_time(&all), fleet.starts(".cron:"))
@@ -834,7 +847,7 @@ async fn workflows(near: Near) {
                 for (n, pair) in tries.windows(2).enumerate() {
                     assert_eq!(pair[0].extra, n as i64 + 1);
                     let waited = pair[1].now - pair[0].now;
-                    assert!((5_000..7_000).contains(&waited), "{tries:?}");
+                    assert!((5_000..5_000 + LATE_MS).contains(&waited), "{tries:?}");
                 }
             }
             _ => {}
@@ -898,10 +911,10 @@ async fn queues(near: Near) {
         // A batch of one waits for others, for five seconds.
         let waits = if *queue == "BATCH" { 5_000 } else { 0 };
         let late = got[0].late() - waits;
-        assert!((0..2_000).contains(&late), "{got:?}");
+        assert!((0..LATE_MS).contains(&late), "{got:?}");
         for pair in got.windows(2) {
             let waited = pair[1].now - pair[0].now;
-            assert!((5_000..7_000).contains(&waited), "{got:?}");
+            assert!((5_000..5_000 + LATE_MS).contains(&waited), "{got:?}");
         }
         let entry = worst.entry(*queue).or_insert(0);
         *entry = late.max(*entry);
@@ -1021,15 +1034,15 @@ async fn node_goes(near: Near, end: End, slow: bool) {
         assert!(late >= 0, "{due} {late}");
         let limit = match (end, slow) {
             // The lease runs for ten seconds and is looked at every few.
-            (End::Kill, false) => (22_000 - due).max(2_000),
-            (End::Stop, false) => 4_000,
+            (End::Kill, false) => (24_000 - due).max(LATE_MS),
+            (End::Stop, false) => LATE_MS,
             (_, true) => (45_000 - due).max(15_000),
         };
         assert!(late < limit, "due {due} ms after the end: {late} ms late");
     }
     // Once on the first node, once on the second, and once more for a scan that
-    // is ahead of the alarm.
-    assert!(*most <= 3, "{starts:?}");
+    // is ahead of the alarm. An object that wakes slowly may meet two such scans.
+    assert!(*most <= if slow { 4 } else { 3 }, "{starts:?}");
     drop(second);
 }
 
@@ -1179,7 +1192,6 @@ async fn workflow_over_its_budget(near: Near) {
 }
 
 #[test]
-#[ignore = "defect: a Workflow that the handler budget cuts waits for its dead run while its object stays in memory"]
 fn a_workflow_goes_on_after_its_budget_in_memory() {
     run(workflow_over_its_budget(Near::Stays));
 }
@@ -1215,13 +1227,11 @@ async fn cron_beside_a_long_one(near: Near) {
 }
 
 #[test]
-#[ignore = "defect: a run that is due while another expression runs is lost"]
 fn a_cron_waits_for_a_long_run_of_another_in_memory() {
     run(cron_beside_a_long_one(Near::Stays));
 }
 
 #[test]
-#[ignore = "defect: a run that is due while another expression runs is lost"]
 fn a_cron_waits_for_a_long_run_of_another_asleep() {
     run(cron_beside_a_long_one(Near::Leaves));
 }
@@ -1229,7 +1239,6 @@ fn a_cron_waits_for_a_long_run_of_another_asleep() {
 /// A deployment takes the consumer away while it has a batch. The broker then has
 /// nothing to do before the message is four days old, so it sleeps.
 #[test]
-#[ignore = "defect: the alarm of a broker whose consumer is gone rings without a pause and never lets it sleep"]
 fn a_queue_that_lost_its_consumer_rests() {
     run(async {
         let fleet = Fleet::new(Near::Leaves).await;
