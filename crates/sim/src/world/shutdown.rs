@@ -229,16 +229,20 @@ impl World {
     }
 
     /// The process exits. With a clean-reload marker, the files of every
-    /// database it did not keep open are pruned, and the replacement starts
-    /// at once. A prune that leaves anything else behind, an eviction
+    /// database that is not a resident one are pruned, and the replacement
+    /// starts at once. That includes the database of a restore that the
+    /// shutdown cancelled: production closes and certifies what the core calls
+    /// resident (`presence_snapshot`), and its replacement removes a file that
+    /// came later. A prune that leaves anything else behind, an eviction
     /// snapshot included, abandons the marker (`clean_reload_abandoned`).
     fn exit(&mut self, node: usize, mut marker: Option<String>) {
         let who = self.who(node);
-        if marker.is_some() {
-            let keep: Vec<_> = self.open_epochs(node);
-            if !self.machines[node].disk.prune_except(&keep) {
-                marker = None;
-            }
+        let residents = self.machines[node].proc().state.presence_snapshot().cells;
+        let keep: Vec<_> = (residents.into_iter())
+            .map(|cell| (cell.id, cell.epoch))
+            .collect();
+        if marker.is_some() && !self.machines[node].disk.prune_except(&keep) {
+            marker = None;
         }
         let clean = marker.is_some();
         self.note(|| format!("exit {who} (clean reload: {clean})"));
@@ -246,6 +250,10 @@ impl World {
         self.release_token(node);
         self.machines[node].reload = marker;
         self.crash(node, false);
+        if clean {
+            // What was open is on the disk now.
+            self.machines[node].disk.prune_except(&keep);
+        }
     }
 }
 
