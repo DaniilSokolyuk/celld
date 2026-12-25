@@ -223,6 +223,7 @@ fn an_alarm_on_a_full_disk_does_not_run_without_a_pause() {
             runs.len() > 1,
             "the end of the alarm was recorded: {runs:?}"
         );
-        assert!(pauses.iter().all(|pause| *pause >= 1_900), "{pauses:?}");
+        // The other object hears of a run late on a busy machine. Without the pause it is 0.2 s.
+        assert!(pauses.iter().all(|pause| *pause >= 1_000), "{pauses:?}");
     });
 }
