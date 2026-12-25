@@ -298,19 +298,28 @@ class CelldHttpBodyStream extends ReadableStream {
     return body !== null && typeof body === "object" && #id in body
       ? body.#id : undefined;
   }
-  constructor(streamId, length = undefined) {
+  #signal;
+  // `signal` is the one that can end this body: see `__callResponseBody`.
+  constructor(streamId, length = undefined, signal = undefined) {
     const id = Number(streamId);
     super({
       async pull(controller) {
         // A chunk arrives as a Uint8Array. The host moves it in without
         // a copy. The end of the stream arrives as a string.
-        const chunk = await __http_stream_read(id);
+        let chunk;
+        try {
+          chunk = await __http_stream_read(id);
+        } catch (error) {
+          throw signal?.aborted && error?.message === __BODY_ABORTED
+            ? signal.reason : error;
+        }
         if (typeof chunk === "string") controller.close();
         else controller.enqueue(chunk);
       },
       cancel() { __http_stream_cancel(id); },
     }, { highWaterMark: 0 });
     this.#id = id;
+    this.#signal = signal;
     this.__celldStreamId = id;
     if (length !== undefined) this._expectedLength = length;
   }
@@ -323,11 +332,54 @@ class CelldHttpBodyStream extends ReadableStream {
       __http_stream_tee(this.#id),
     );
     return [
-      new CelldHttpBodyStream(left, length),
-      new CelldHttpBodyStream(right, length),
+      new CelldHttpBodyStream(left, length, this.#signal),
+      new CelldHttpBodyStream(right, length, this.#signal),
     ];
   }
 }
+// The text of `BODY_ABORTED` in http_streams.rs.
+const __BODY_ABORTED = "the body was ended by an AbortSignal";
+// What an abort has to end, by its signal: the ids of host bodies, and functions
+// for bodies that JavaScript makes. A signal can outlive many calls, and nothing
+// tells it when a body that went to the client is through. So the ids of bodies
+// that are gone leave when the set has doubled.
+const __bodiesOfSignal = new WeakMap();
+const __endWithSignal = (signal, body) => {
+  let bodies = __bodiesOfSignal.get(signal);
+  if (bodies === undefined)
+    __bodiesOfSignal.set(signal, bodies = { all: new Set(), limit: 64 });
+  if (bodies.all.size >= bodies.limit) {
+    for (const one of bodies.all)
+      if (typeof one === "number" && !__http_stream_is_abortable(one))
+        bodies.all.delete(one);
+    bodies.limit = Math.max(64, 2 * bodies.all.size);
+  }
+  bodies.all.add(body);
+  return () => bodies.all.delete(body);
+};
+const __endBodiesOfSignal = (signal) => {
+  const bodies = __bodiesOfSignal.get(signal);
+  if (bodies === undefined) return;
+  __bodiesOfSignal.delete(signal);
+  for (const body of bodies.all) {
+    if (typeof body === "number") __http_stream_abort(body);
+    else body(signal.reason);
+  }
+};
+// The body of the answer `r` to a call with `signal`. As in workerd, the signal
+// goes on to hold for the body after the head has come.
+const __callResponseBody = (r, signal, length = undefined) => {
+  if (r.streamId === undefined)
+    return r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+  if (!signal) return new CelldHttpBodyStream(r.streamId, length);
+  if (signal.aborted) {
+    __http_stream_cancel(r.streamId);
+    throw signal.reason;
+  }
+  const id = __http_stream_abortable(r.streamId);
+  __endWithSignal(signal, id);
+  return new CelldHttpBodyStream(id, length, signal);
+};
 // The body for the clone of a Request or Response. A stream is divided: the owner
 // keeps one half. A body that somebody has read from, or holds a reader of, has no
 // clone, and the words are workerd's.
@@ -979,9 +1031,7 @@ const __outboundFetch = async (input, init, keepHost) => {
   // Direct network responses always carry a stream id. A transferred
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
-  const responseBody = r.streamId !== undefined
-    ? new CelldHttpBodyStream(r.streamId, r.length ?? undefined)
-    : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+  const responseBody = __callResponseBody(r, signal, r.length ?? undefined);
   const response = new Response(
     responseBody,
     { status: r.status, headers: r.headers, __received: true },
@@ -3397,6 +3447,8 @@ const __abortSignal = (signal, reason) => {
   if (signal.aborted) return;
   signal.aborted = true;
   signal.reason = reason;
+  // Before the listeners, as in workerd: one that throws keeps no connection.
+  __endBodiesOfSignal(signal);
   signal.dispatchEvent(new Event("abort"));
 };
 const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
@@ -3770,9 +3822,7 @@ __celld.__makeLoader = () => {
           __registerWaitUntil(delivery);
         }
         const r = JSON.parse(await response);
-        const responseBody = r.streamId !== undefined
-          ? new CelldHttpBodyStream(r.streamId)
-          : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+        const responseBody = __callResponseBody(r, signal);
         return __wrapServiceResponse(
           new Response(responseBody, {
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
@@ -4080,7 +4130,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
               new Error("The client has disconnected")))
         : await dispatch;
       __attachResponseRequestCancellation(
-        response, requestController, true);
+        response, requestController, true, signal);
       return __finishServiceFetch(response, req, redirectState);
     }
     if (script === __cell.script && entrypoint === null &&
@@ -4093,7 +4143,10 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       try {
         const response = await __ctxRun(undefined,
           () => __cell.selfFetch(req, __cell.env, ctx));
-        if (response instanceof Response) __crossInIsolate(response);
+        if (signal)
+          __attachResponseRequestCancellation(
+            response, new AbortController(), true, signal);
+        else if (response instanceof Response) __crossInIsolate(response);
         return __finishServiceFetch(response, req, redirectState);
       } finally {
         __cell.svcDepth--;
@@ -4114,11 +4167,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       : __svc_call(
         script, req.url, req.method, sent.body, headers, sent.streamId,
         entrypoint, propsSc)));
-    const responseBody = r.streamId !== undefined
-      ? new CelldHttpBodyStream(r.streamId)
-      : r.body !== undefined
-        ? r.body
-        : Uint8Array.from(r.bodyBytes || []);
+    const responseBody = __callResponseBody(r, signal);
     return __finishServiceFetch(
       new Response(responseBody, {
         status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
@@ -5736,11 +5785,7 @@ class DurableObjectNamespace {
             signal,
           );
         })));
-        const body = r.streamId !== undefined
-          ? new CelldHttpBodyStream(r.streamId)
-          : r.body !== undefined
-            ? r.body
-            : Uint8Array.from(r.bodyBytes || []);
+        const body = __callResponseBody(r, signal);
         // An upgrade the cell answered with. The pair straddles two isolates,
         // so the client end cannot be the peer object itself -- it is a new
         // socket the host joins to the cell's on `accept()`. A caller that
@@ -5782,6 +5827,8 @@ const __attachResponseRequestCancellation = (
   response,
   requestController,
   wrapBody,
+  // The caller's: its abort ends the body.
+  signal = undefined,
 ) => {
   if (!(response instanceof Response) ||
       response._bodyBytes !== null ||
@@ -5800,22 +5847,46 @@ const __attachResponseRequestCancellation = (
   } else {
     requestControllers.push(requestController);
   }
-  if (!wrapBody || response.__celldCancellationWrapped) return;
+  if (!wrapBody || response.__celldCancellationWrapped && !signal) return;
   const reader = response.body.getReader();
+  const abandon = async () => {
+    const reason = new Error("The client has disconnected");
+    for (const controller of requestControllers) {
+      if (!controller.signal.aborted) controller.abort(reason);
+    }
+    try {
+      await reader.cancel(reason);
+    } catch {}
+  };
+  let through = () => {};
   response.body = new ReadableStream({
-    async pull(controller) {
-      const bytes = await __nextSentBytes(reader);
-      if (bytes === undefined) controller.close();
-      else controller.enqueue(bytes);
+    start(controller) {
+      if (!signal) return;
+      const end = (reason) => {
+        controller.error(reason);
+        abandon();
+      };
+      if (signal.aborted) end(signal.reason);
+      else through = __endWithSignal(signal, end);
     },
-    async cancel() {
-      const reason = new Error("The client has disconnected");
-      for (const controller of requestControllers) {
-        if (!controller.signal.aborted) controller.abort(reason);
-      }
+    async pull(controller) {
+      let bytes;
       try {
-        await reader.cancel(reason);
-      } catch {}
+        bytes = await __nextSentBytes(reader);
+      } catch (error) {
+        through();
+        throw error;
+      }
+      // The abort has given the stream its error while this read waited.
+      if (signal?.aborted) return;
+      if (bytes === undefined) {
+        through();
+        controller.close();
+      } else controller.enqueue(bytes);
+    },
+    cancel() {
+      through();
+      return abandon();
     },
   }, { highWaterMark: 0 });
   Object.defineProperty(response, "__celldCancellationWrapped", {

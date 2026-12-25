@@ -169,6 +169,8 @@ The `tail` and `email` handlers are unavailable.
   long for each next part of its body. A body that goes on has no limit.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
+- The `signal` of a call to a facet, of a call to static assets, and of a `fetch()` that
+  opens a WebSocket has no effect after the call has begun.
 - celld closes an HTTP/2 connection whose host floods it with small frames, and every
   `fetch()` on it fails. That takes about 10,000 unread DATA frames of 12 bytes on one
   connection. Small frames that still arrive for an aborted `fetch()` count until larger
