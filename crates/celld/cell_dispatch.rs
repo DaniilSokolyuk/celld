@@ -450,6 +450,10 @@ mod tests {
                 let error =
                     local_request_error(LocalRequestFailure::OutputGate { verdict, handler });
                 let text = error.to_string();
+                assert!(
+                    text.starts_with("route failed: durability unproven"),
+                    "{text}"
+                );
                 assert!(text.contains("the call ran"), "{text}");
                 assert!(error.downcast_ref::<RoutedRequestError>().is_none());
             }
