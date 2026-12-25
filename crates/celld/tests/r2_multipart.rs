@@ -18,12 +18,12 @@ use tokio::process::{Child, Command};
 #[path = "support/s3_of_database.rs"]
 mod s3;
 
-use s3::S3;
+use s3::{Fault, S3};
 
 const CONFIG: &str = r#"{
   "name":"files", "main":"index.js", "no_bundle":true,
   "compatibility_date":"2026-01-01",
-  "r2_buckets":[{"binding":"FILES","bucket_name":"files"}]
+  "r2_buckets":[{"binding":"FILES","bucket_name":"files"},{"binding":"OTHERS","bucket_name":"others"}]
 }"#;
 
 const WORKER: &str = r#"
@@ -33,16 +33,29 @@ export default {
     const [, step, key] = url.pathname.split("/");
     if (!key) return new Response("ok");
     const id = url.searchParams.get("id");
+    if (url.searchParams.has("others")) env = { FILES: env.OTHERS };
     try {
-      if (step === "begin") return new Response((await env.FILES.createMultipartUpload(key)).uploadId);
+      if (step === "begin") {
+        const upload = await env.FILES.createMultipartUpload(key, {
+          httpMetadata: { contentType: "text/plain" },
+          customMetadata: { Name: "ä" },
+        });
+        return new Response(upload.uploadId);
+      }
       if (step === "part") {
         const upload = env.FILES.resumeMultipartUpload(key, id);
         return Response.json(await upload.uploadPart(Number(url.searchParams.get("n")), request.body));
       }
       if (step === "complete") {
         const upload = env.FILES.resumeMultipartUpload(key, id);
-        return Response.json((await upload.complete(await request.json())).size);
+        const { size, customMetadata, httpMetadata } = await upload.complete(await request.json());
+        return Response.json([size, customMetadata, httpMetadata.contentType]);
       }
+      if (step === "abort") {
+        await env.FILES.resumeMultipartUpload(key, id).abort();
+        return new Response("aborted");
+      }
+      if (step === "delete") return new Response(await env.FILES.delete(key));
       if (step === "put") return Response.json((await env.FILES.put(key, request.body)).size);
       if (step === "whole") return Response.json((await env.FILES.put(key, await request.arrayBuffer())).size);
       return new Response((await env.FILES.get(key))?.body);
@@ -66,12 +79,8 @@ fn run(test: impl std::future::Future<Output = ()>) {
         .expect("the test timed out");
 }
 
-async fn deploy(root: &Path) -> S3 {
-    std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
-    std::fs::write(root.join("index.js"), WORKER).unwrap();
-    let s3 = S3::serve().await;
-    let bucket = s3.open();
-    let built = deploy::build(&deploy::Options {
+fn build(root: &Path) -> deploy::Built {
+    deploy::build(&deploy::Options {
         config: Some(root.to_owned()),
         bucket: None,
         endpoint: None,
@@ -82,7 +91,15 @@ async fn deploy(root: &Path) -> S3 {
         local_images: true,
         no_activate: false,
     })
-    .unwrap();
+    .unwrap()
+}
+
+async fn deploy(root: &Path) -> S3 {
+    std::fs::write(root.join("wrangler.json"), CONFIG).unwrap();
+    std::fs::write(root.join("index.js"), WORKER).unwrap();
+    let s3 = S3::serve().await;
+    let bucket = s3.open();
+    let built = build(root);
     celld::wake_format::ensure_ready(&bucket).await.unwrap();
     deploy::write(&bucket, &built).await.unwrap();
     s3
@@ -107,9 +124,15 @@ fn capture(output: impl AsyncRead + Send + Unpin + 'static, log: Arc<Mutex<Strin
 
 impl Node {
     async fn start(root: &Path, s3: &S3, name: &str, env: &[(&str, &str)]) -> Self {
+        // The store of `celld dev` is a file, and takes no credentials.
+        let dev = env
+            .iter()
+            .any(|(name, _)| *name == "CELLD_INTERNAL_DEV_STORE");
+        let bucket = if dev { "celld-dev" } else { s3::BUCKET };
+        let store = if dev { Vec::new() } else { s3.env().to_vec() };
         let mut child = Command::new(env!("CARGO_BIN_EXE_celld"))
             .current_dir(root)
-            .args(["--no-control-plane", "--bucket", s3::BUCKET])
+            .args(["--no-control-plane", "--bucket", bucket])
             .args(["--listen", "127.0.0.1:0"])
             .env_clear()
             .env("CELLD_WATCH", root.join(name))
@@ -117,7 +140,7 @@ impl Node {
             .env("RUST_LOG", "info")
             // Pressure on the test machine must not move an object.
             .env("CELLD_MAX_RSS_MB", "0")
-            .envs(s3.env())
+            .envs(store)
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -197,6 +220,11 @@ impl Node {
         (reply.status().as_u16(), reply.text().await.unwrap())
     }
 
+    async fn complete(&self, id: &str, parts: &str) -> (u16, String) {
+        self.post(&format!("/complete/one?id={id}"), parts.into())
+            .await
+    }
+
     async fn part(&self, id: &str, n: u32, fill: u8) -> (u16, String) {
         let body = vec![fill; 5 << 20];
         self.post(&format!("/part/one?id={id}&n={n}"), body).await
@@ -210,47 +238,246 @@ fn runs(body: &str) -> String {
     runs.into_iter().collect()
 }
 
-const LIST: &str = r#"[{"partNumber":1,"etag":""},{"partNumber":2,"etag":""}]"#;
+/// The answer to `complete` for a file of `size` MiB, with all that the opening gave.
+fn whole(size: usize) -> (u16, String) {
+    let answer = format!(r#"[{},{{"Name":"ä"}},"text/plain"]"#, size << 20);
+    (200, answer)
+}
 
-/// Two uploads of one key, each opened on another node. A part of the first one that
-/// comes to the node of the second is refused: that node does not know the upload.
+fn gone(answer: &(u16, String)) {
+    let text = "The specified multipart upload does not exist. (10024)";
+    assert_eq!(*answer, (409, text.to_owned()));
+}
+
+/// What `uploadPart` answered, as the list for `complete`.
+fn list(parts: &[&(u16, String)]) -> String {
+    let parts: Vec<_> = parts.iter().map(|part| part.1.as_str()).collect();
+    format!("[{}]", parts.join(","))
+}
+
+async fn two_nodes() -> (tempfile::TempDir, S3, Node, Node) {
+    let root = tempfile::tempdir().unwrap();
+    let s3 = deploy(root.path()).await;
+    let (a, b) = tokio::join!(
+        Node::start(root.path(), &s3, "a", &[]),
+        Node::start(root.path(), &s3, "b", &[])
+    );
+    (root, s3, a, b)
+}
+
+/// Each step is a request of its own, and any node gets it: also after the death of the
+/// node that opened the upload.
 #[test]
-fn a_part_never_goes_into_the_file_of_another_upload() {
+fn an_upload_goes_on_on_any_node() {
     run(async {
-        let root = tempfile::tempdir().unwrap();
-        let s3 = deploy(root.path()).await;
-        let (a, b) = tokio::join!(
-            Node::start(root.path(), &s3, "a", &[]),
-            Node::start(root.path(), &s3, "b", &[])
-        );
-        let (_, first) = a.get("/begin/one").await;
-        let (_, second) = b.get("/begin/one").await;
-        assert_eq!(a.part(&first, 1, b'x').await.0, 200);
-        assert_eq!(b.part(&second, 1, b'y').await.0, 200);
-        let astray = b.part(&first, 2, b'x').await;
-        assert_eq!(b.part(&second, 2, b'y').await.0, 200, "{astray:?}");
-        let done = b
-            .post(&format!("/complete/one?id={second}"), LIST.into())
-            .await;
-        assert_eq!(done, (200, (10 << 20).to_string()));
-        assert_eq!(runs(&b.get("/get/one").await.1), "y", "{astray:?}");
-        assert_eq!(astray.0, 409, "{astray:?}");
+        let (_root, s3, a, b) = two_nodes().await;
+        let (_, id) = a.get("/begin/one").await;
+        s3.take_calls();
+        let two = b.part(&id, 2, b'b').await;
+        let wrong = a.part(&id, 1, b'x').await;
+        drop(a);
+        let one = b.part(&id, 1, b'a').await;
+        assert_eq!((one.0, two.0, wrong.0), (200, 200, 200), "{one:?} {two:?}");
+        use md5::Digest as _;
+        let etag = format!("{:x}", md5::Md5::digest(vec![b'a'; 5 << 20]));
+        assert_eq!(one.1, format!(r#"{{"etag":"{etag}","partNumber":1}}"#));
+        // The part that was replaced is not there any more.
+        let old = b.complete(&id, &list(&[&wrong, &two])).await;
+        let text = "One or more of the specified parts could not be found. (10025)";
+        assert_eq!(old, (409, text.to_owned()));
+        assert_eq!(b.complete(&id, &list(&[&two, &one])).await, whole(10));
+        assert_eq!(runs(&b.get("/get/one").await.1), "ab");
+        let calls: Vec<_> = s3.take_calls().into_iter().map(|call| call.op).collect();
+        let calls: Vec<_> = calls.into_iter().filter(|op| *op != "LIST").collect();
+        let last = &calls[calls.len() - 3..];
+        assert_eq!(last, ["COMPLETE", "HEAD", "GET"], "{calls:?}");
     });
 }
 
-/// The next process of a node does not take an id of the last one for its own.
+/// Two uploads of one key, each opened on another node, and parts that go astray.
 #[test]
-fn an_id_from_before_a_restart_is_unknown() {
+fn a_part_never_goes_into_the_file_of_another_upload() {
+    run(async {
+        let (_root, _s3, a, b) = two_nodes().await;
+        let (_, first) = a.get("/begin/one").await;
+        let (_, second) = b.get("/begin/one").await;
+        let (x1, y1) = tokio::join!(a.part(&first, 1, b'x'), b.part(&second, 1, b'y'));
+        let (x2, y2) = tokio::join!(b.part(&first, 2, b'x'), a.part(&second, 2, b'y'));
+        assert_eq!(b.complete(&second, &list(&[&y1, &y2])).await, whole(10));
+        assert_eq!(runs(&a.get("/get/one").await.1), "y");
+        assert_eq!(b.complete(&first, &list(&[&x1, &x2])).await, whole(10));
+        assert_eq!(runs(&a.get("/get/one").await.1), "x");
+    });
+}
+
+/// The id comes from outside. One of another key or binding, and one that no store gave,
+/// has the error of R2, and no object changes.
+#[test]
+fn a_foreign_id_reaches_nothing() {
+    run(async {
+        let (_root, s3, a, _b) = two_nodes().await;
+        let (_, id) = a.get("/begin/one").await;
+        let one = a.part(&id, 1, b'a').await;
+        for (key, others) in [("two", ""), ("one", "&others=1")] {
+            let part = format!("/part/{key}?id={id}&n=1{others}");
+            gone(&a.post(&part, vec![b'x'; 9]).await);
+            let complete = format!("/complete/{key}?id={id}{others}");
+            gone(&a.post(&complete, list(&[&one]).into()).await);
+            // To end what is not there is no error, and `one` stays open.
+            let abort = format!("/abort/{key}?id={id}{others}");
+            assert_eq!(a.get(&abort).await.0, 200);
+        }
+        s3.take_calls();
+        let mark = id.split_once('.').unwrap().0;
+        let long = "x".repeat(3000);
+        for bad in [
+            "1",
+            "",
+            &format!("{mark}.a%26uploads="),
+            &format!("{mark}.{long}"),
+        ] {
+            gone(&a.part(bad, 1, b'x').await);
+            gone(&a.complete(bad, &list(&[&one])).await);
+            gone(&a.get(&format!("/abort/one?id={bad}")).await);
+        }
+        let calls = s3.take_calls();
+        assert!(
+            calls.iter().all(|call| !call.key.starts_with("r2/")),
+            "{calls:?}"
+        );
+        assert_eq!(a.complete(&id, &list(&[&one])).await, whole(5));
+        assert_eq!(s3.keys("r2/").len(), 1);
+    });
+}
+
+/// The answer to a completion gets lost, and the next attempt finds no upload. The file
+/// is there, so the call succeeds, and so does one more. A part that comes late, and a
+/// completion after somebody else wrote the key, fail.
+#[test]
+fn a_completion_whose_answer_was_lost_is_a_success() {
+    run(async {
+        let (_root, s3, a, b) = two_nodes().await;
+        let (_, id) = a.get("/begin/one").await;
+        let one = a.part(&id, 1, b'a').await;
+        let lost = std::sync::atomic::AtomicBool::new(false);
+        s3.misbehave(move |call| {
+            let first =
+                call.op == "COMPLETE" && !lost.swap(true, std::sync::atomic::Ordering::Relaxed);
+            if first {
+                Fault::Lose
+            } else {
+                Fault::None
+            }
+        });
+        assert_eq!(a.complete(&id, &list(&[&one])).await, whole(5));
+        let calls = s3.take_calls();
+        let completes = calls.iter().filter(|call| call.op == "COMPLETE").count();
+        assert_eq!(completes, 2, "the answer was not lost: {calls:?}");
+        assert_eq!(b.complete(&id, &list(&[&one])).await, whole(5));
+        s3.take_calls();
+        for (wrong, says) in [
+            (r#"[{"partNumber":1}]"#, "no etag"),
+            (r#"[{"partNumber":2,"etag":"a"}]"#, "without a gap"),
+        ] {
+            let answer = b.complete(&id, wrong).await;
+            assert!(answer.0 == 409 && answer.1.contains(says), "{answer:?}");
+        }
+        let calls = s3.take_calls();
+        assert!(
+            calls.iter().all(|call| !call.key.starts_with("r2/")),
+            "{calls:?}"
+        );
+        gone(&b.part(&id, 2, b'x').await);
+        assert_eq!(b.get(&format!("/abort/one?id={id}")).await.0, 200);
+        assert_eq!(runs(&b.get("/get/one").await.1), "a");
+        assert_eq!(b.post("/put/one", vec![b'z'; 9]).await.0, 200);
+        gone(&b.complete(&id, &list(&[&one])).await);
+        assert_eq!(b.get("/get/one").await.1, "z".repeat(9));
+    });
+}
+
+/// S3 can answer 200 and mean an error.
+#[test]
+fn an_answer_that_says_nothing_good_is_an_error() {
+    run(async {
+        let (_root, s3, a, _b) = two_nodes().await;
+        let (_, id) = a.get("/begin/one").await;
+        let one = a.part(&id, 1, b'a').await;
+        s3.misbehave(|call| match call.op {
+            "COMPLETE" => Fault::Say("<Error><Code>AccessDenied</Code></Error>"),
+            "BEGIN" if call.key.ends_with("empty") => Fault::Say(
+                "<InitiateMultipartUploadResult><UploadId></UploadId></InitiateMultipartUploadResult>",
+            ),
+            "BEGIN" => Fault::Say("<InitiateMultipartUploadResult></InitiateMultipartUploadResult>"),
+            _ => Fault::None,
+        });
+        assert_eq!(a.complete(&id, &list(&[&one])).await.0, 409);
+        assert!(s3.keys("r2/").is_empty());
+        for key in ["empty", "none"] {
+            let opened = a.get(&format!("/begin/{key}")).await;
+            assert_eq!(opened.0, 409, "{opened:?}");
+        }
+        a.logs("r2_upload_without_an_id").await;
+        s3.behave();
+        assert_eq!(a.complete(&id, &list(&[&one])).await, whole(5));
+    });
+}
+
+/// An abort beside a completion: the file is whole, or there is none and the call fails.
+#[test]
+fn an_abort_beside_a_completion_leaves_no_half_file() {
+    run(async {
+        let (_root, s3, a, b) = two_nodes().await;
+        for round in 0..20 {
+            let (_, id) = a.get("/begin/one").await;
+            let parts = tokio::join!(a.part(&id, 1, b'a'), b.part(&id, 2, b'b'));
+            let parts = list(&[&parts.0, &parts.1]);
+            let abort = format!("/abort/one?id={id}");
+            let (done, aborted) = tokio::join!(a.complete(&id, &parts), async {
+                tokio::time::sleep(Duration::from_millis(round / 2)).await;
+                b.get(&abort).await
+            });
+            assert_eq!(aborted.0, 200, "{aborted:?}");
+            if done.0 == 200 {
+                assert_eq!(done, whole(10));
+                assert_eq!(runs(&a.get("/get/one").await.1), "ab");
+            } else {
+                gone(&done);
+                assert!(s3.keys("r2/").is_empty());
+            }
+            a.get("/delete/one").await;
+        }
+    });
+}
+
+/// `celld dev` keeps its objects in a file, and an upload there goes on in the same way.
+#[test]
+fn an_upload_goes_on_over_the_store_of_celld_dev() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let s3 = deploy(root.path()).await;
-        let node = Node::start(root.path(), &s3, "a", &[]).await;
-        let (_, old) = node.get("/begin/one").await;
-        drop(node);
-        let node = Node::start(root.path(), &s3, "a", &[]).await;
-        let (_, new) = node.get("/begin/one").await;
-        let astray = node.part(&old, 1, b'x').await;
-        assert_eq!(astray.0, 409, "{astray:?}");
-        assert_eq!(node.part(&new, 1, b'y').await.0, 200);
+        let file = root.path().join("objects.sqlite3");
+        let store = celld::dev::open_local_bucket(&file).unwrap();
+        celld::wake_format::ensure_ready(&store).await.unwrap();
+        deploy::write(&store, &build(root.path())).await.unwrap();
+        let env = [("CELLD_INTERNAL_DEV_STORE", file.to_str().unwrap())];
+        let a = Node::start(root.path(), &s3, "a", &env).await;
+        let (_, id) = a.get("/begin/one").await;
+        let two = a.part(&id, 2, b'b').await;
+        let wrong = a.part(&id, 1, b'x').await;
+        drop(a);
+        let b = Node::start(root.path(), &s3, "b", &env).await;
+        let one = b.part(&id, 1, b'a').await;
+        assert_eq!(b.complete(&id, &list(&[&wrong, &two])).await.0, 409);
+        gone(
+            &b.post(&format!("/part/two?id={id}&n=1"), vec![b'x'; 9])
+                .await,
+        );
+        assert_eq!(b.complete(&id, &list(&[&one, &two])).await, whole(10));
+        assert_eq!(runs(&b.get("/get/one").await.1), "ab");
+        gone(&b.part(&id, 3, b'x').await);
+        let (_, id) = b.get("/begin/one").await;
+        assert_eq!(b.get(&format!("/abort/one?id={id}")).await.0, 200);
+        gone(&b.part(&id, 1, b'x').await);
     });
 }

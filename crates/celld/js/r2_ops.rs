@@ -39,6 +39,9 @@ pub(crate) use crate::r2_store::store;
 pub(crate) use crate::r2_store::Envelope;
 pub(crate) use crate::r2_store::GetRequest;
 pub(crate) use crate::r2_store::PutRequest;
+use crate::r2_upload::part_ids;
+use crate::r2_upload::UploadName;
+use crate::r2_upload::UploadedPart;
 
 /// How long an untouched multipart upload or streaming write is kept
 /// before the host abandons it. A push that streams a multi-gigabyte pack
@@ -309,9 +312,12 @@ pub(super) fn op_r2_put_end(
 }
 
 // ---- multipart -----------------------------------------------------------
+//
+// Where the store names an upload, no node holds anything of it: see `r2_upload.rs`. The
+// entries below are for a store that does not, which is Azure. There an upload lives on
+// the node that opened it.
 
 struct UploadEntry {
-    bucket_name: String,
     key: String,
     upload: Box<dyn MultipartUpload>,
     /// Part numbers already handed to the store, in that order. The store
@@ -339,6 +345,46 @@ impl UploadEntry {
         self.flushed.last().map_or(1, |last| last + 1)
     }
 
+    /// Take in one part, and give the store what is in turn.
+    async fn take(
+        &mut self,
+        upload_id: &str,
+        part_number: u32,
+        bytes: PutPayload,
+    ) -> Result<(), String> {
+        if self.flushed.contains(&part_number) {
+            return Err(format!(
+                "R2 multipart part {part_number} of upload {upload_id} was already handed to \
+                 the object store, which appends parts and cannot rewrite one: celld \
+                 replaces a part that is still waiting its turn, not one already written. \
+                 Send the replacement before the part in front of it, or open the upload \
+                 again"
+            ));
+        }
+        // R2 replaces a part when its number is uploaded again. A part
+        // still waiting its turn is replaced in place, so the bytes it
+        // displaces leave the backlog with it: counting the replacement
+        // without discounting the replaced would grow `held` past what
+        // is actually held and refuse an upload well inside the limit.
+        let replaced = self
+            .pending
+            .get(&part_number)
+            .map_or(0, PutPayload::content_length);
+        let held = self.held - replaced + bytes.content_length();
+        if held > PART_BACKLOG {
+            return Err(format!(
+                "R2 multipart upload {upload_id} is holding {} bytes of parts waiting for \
+                 part {}: celld hands parts to the object store in ascending order, so \
+                 upload the parts in front of the ones running ahead",
+                self.held,
+                self.next(),
+            ));
+        }
+        self.held = held;
+        self.pending.insert(part_number, bytes);
+        self.drain().await
+    }
+
     /// Hand the store every held part that is now in turn.
     async fn drain(&mut self) -> Result<(), String> {
         loop {
@@ -358,7 +404,14 @@ impl UploadEntry {
 }
 
 /// The open uploads, by the id that the Worker has.
-type Uploads = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<UploadEntry>>>>;
+type Uploads = std::sync::Mutex<HashMap<String, HeldUpload>>;
+
+#[derive(Clone)]
+struct HeldUpload {
+    bucket_name: String,
+    key: String,
+    upload: Arc<tokio::sync::Mutex<UploadEntry>>,
+}
 
 static UPLOADS: OnceLock<Uploads> = OnceLock::new();
 
@@ -393,6 +446,7 @@ fn reap_uploads() {
             .filter(|(_, entry)| {
                 // An upload with a part in flight is busy, not abandoned.
                 entry
+                    .upload
                     .try_lock()
                     .is_ok_and(|entry| entry.touched.elapsed() >= IDLE)
             })
@@ -404,7 +458,7 @@ fn reap_uploads() {
     };
     for entry in stale {
         asyncrt::op_handle().spawn(async move {
-            if let Err(error) = entry.lock().await.upload.abort().await {
+            if let Err(error) = entry.upload.lock().await.upload.abort().await {
                 tracing::warn!(%error, "abandoned R2 multipart upload could not be aborted");
             }
         });
@@ -428,69 +482,76 @@ pub(super) fn op_r2_mp_begin(
         reap_uploads();
         // A multipart object carries no md5, on R2 or here, so nothing is
         // computed over parts that were never seen whole.
+        let upload_id = new_upload_id();
+        let store = store()?;
         let envelope = Envelope {
             custom: request.custom,
             http: request.http,
             checksums: BTreeMap::new(),
             storage_class: request.storage_class,
+            upload: store.uploads.is_some().then(|| upload_id.clone()),
         };
-        let upload = store()?
-            .begin_multipart(&blob_key(&bucket_name, &key), &envelope.write())
+        let blob = blob_key(&bucket_name, &key);
+        if store.uploads.is_some() {
+            let opened = store.open_upload(&blob, &envelope.write(), upload_id).await;
+            return opened
+                .map(|upload| upload.to_string())
+                .map_err(|error| format!("{error:#}"));
+        }
+        let upload = store
+            .begin_multipart(&blob, &envelope.write())
             .await
             .map_err(|error| error.to_string())?;
-        let upload_id = new_upload_id();
-        uploads().lock().unwrap().insert(
-            upload_id.clone(),
-            Arc::new(tokio::sync::Mutex::new(UploadEntry {
-                bucket_name,
-                key,
-                upload,
-                flushed: Vec::new(),
-                pending: BTreeMap::new(),
-                held: 0,
-                envelope,
-                written: 0,
-                touched: Instant::now(),
-            })),
-        );
+        hold_upload(&upload_id, bucket_name, key, upload, envelope);
         Ok(upload_id)
     });
     rv.set(promise_for(scope, id));
 }
 
-/// `__r2_mp_resume(bucketName, key, uploadId)`. Answers the id when
-/// the upload is one this node still holds open.
-pub(super) fn op_r2_mp_resume(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+fn hold_upload(
+    upload_id: &str,
+    bucket_name: String,
+    key: String,
+    upload: Box<dyn MultipartUpload>,
+    envelope: Envelope,
 ) {
-    let bucket_name = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let upload_id = args.get(2).to_rust_string_lossy(scope);
-    let id = asyncrt::enqueue(async move {
-        let entry = uploads().lock().unwrap().get(&upload_id).cloned();
-        let entry = match entry {
-            Some(entry) => Some(entry.lock_owned().await),
-            None => None,
-        };
-        match entry.as_deref() {
-            Some(entry) if entry.bucket_name == bucket_name && entry.key == key => {
-                Ok(upload_id.clone())
-            }
-            Some(_) => Err(format!(
-                "R2 multipart upload {upload_id} was opened for another key or binding"
-            )),
-            // The handle the object store hands out cannot be re-derived
-            // from an id, so an upload outlives only the node that opened
-            // it — and only until that node restarts.
-            None => Err(format!(
-                "R2 multipart upload {upload_id} is not open on this node: celld can resume an \
-                 upload within the node that created it, not across nodes or restarts"
-            )),
-        }
-    });
-    rv.set(promise_for(scope, id));
+    let entry = UploadEntry {
+        key: key.clone(),
+        upload,
+        flushed: Vec::new(),
+        pending: BTreeMap::new(),
+        held: 0,
+        envelope,
+        written: 0,
+        touched: Instant::now(),
+    };
+    let held = HeldUpload {
+        bucket_name,
+        key,
+        upload: Arc::new(tokio::sync::Mutex::new(entry)),
+    };
+    uploads().lock().unwrap().insert(upload_id.to_owned(), held);
+}
+
+/// The upload that this node holds open under the id, for this key and binding.
+fn held_upload(
+    bucket_name: &str,
+    key: &str,
+    upload_id: &str,
+) -> Result<Arc<tokio::sync::Mutex<UploadEntry>>, String> {
+    let entry = uploads().lock().unwrap().get(upload_id).cloned();
+    let entry = entry.ok_or_else(|| {
+        format!(
+            "R2 multipart upload {upload_id} is not open on this node: on this object store \
+             celld can go on with an upload only on the node that opened it, until it restarts"
+        )
+    })?;
+    if entry.bucket_name != bucket_name || entry.key != key {
+        return Err(format!(
+            "R2 multipart upload {upload_id} was opened for another key or binding"
+        ));
+    }
+    Ok(entry.upload.clone())
 }
 
 /// `__r2_mp_chunk(bodyId, bytes)`. Take in the next chunk of a streamed part, and answer
@@ -520,8 +581,10 @@ pub(super) fn op_r2_mp_chunk(
     }
 }
 
-/// `__r2_mp_part(uploadId, partNumber, bytes)`, with the id of a body from
-/// [`op_r2_mp_chunk`] in the place of the bytes of a streamed part. A part that arrives before
+/// `__r2_mp_part(bucketName, key, uploadId, partNumber, bytes)`, with the id of a body
+/// from [`op_r2_mp_chunk`] in the place of the bytes of a streamed part.
+///
+/// On a node that holds the upload itself, a part that arrives before
 /// the one in front of it waits in memory: the object store concatenates
 /// parts in the order it is given them, so the order is restored here
 /// rather than left to the store. Uploading a part number again replaces
@@ -533,16 +596,18 @@ pub(super) fn op_r2_mp_part(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let upload_id = args.get(0).to_rust_string_lossy(scope);
-    let part_number = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u32;
+    let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let upload_id = args.get(2).to_rust_string_lossy(scope);
+    let part_number = args.get(3).integer_value(scope).unwrap_or(0).max(1) as u32;
     let context = event_context(scope);
-    let bytes = match args.get(2).is_number() {
+    let bytes = match args.get(4).is_number() {
         true => {
-            let body_id = args.get(2).integer_value(scope).unwrap_or(0).max(0) as u64;
+            let body_id = args.get(4).integer_value(scope).unwrap_or(0).max(0) as u64;
             let body = context.r2_parts.lock().unwrap().remove(&body_id);
             body.map(PutPayload::from_iter)
         }
-        false => view_bytes(args.get(2)).map(PutPayload::from),
+        false => view_bytes(args.get(4)).map(PutPayload::from),
     };
     let gate = egress_gate_request(&context, celld_logic::Channel::R2);
     let id = asyncrt::enqueue(async move {
@@ -552,55 +617,26 @@ pub(super) fn op_r2_mp_part(
             ));
         };
         await_egress_gate(gate).await?;
-        let entry = uploads()
-            .lock()
-            .unwrap()
-            .get(&upload_id)
-            .cloned()
-            .ok_or_else(|| format!("R2 multipart upload {upload_id} is not open"))?;
+        let store = store()?;
+        if let Some(uploads) = &store.uploads {
+            let upload = UploadName::parse(&upload_id)?;
+            let (blob, number) = (blob_key(&bucket_name, &key), part_number as usize);
+            let sent = store.put_upload_part(uploads.as_ref(), &blob, &upload, number, bytes);
+            let etag = sent.await?;
+            return Ok(serde_json::json!({ "partNumber": number, "etag": etag }).to_string());
+        }
+        let entry = held_upload(&bucket_name, &key, &upload_id)?;
         let mut entry = entry.lock().await;
         entry.touched = Instant::now();
-        let result = async {
-            if entry.flushed.contains(&part_number) {
-                return Err(format!(
-                    "R2 multipart part {part_number} of upload {upload_id} was already handed to \
-                     the object store, which appends parts and cannot rewrite one: celld \
-                     replaces a part that is still waiting its turn, not one already written. \
-                     Send the replacement before the part in front of it, or open the upload \
-                     again"
-                ));
-            }
-            // R2 replaces a part when its number is uploaded again. A part
-            // still waiting its turn is replaced in place, so the bytes it
-            // displaces leave the backlog with it: counting the replacement
-            // without discounting the replaced would grow `held` past what
-            // is actually held and refuse an upload well inside the limit.
-            let replaced = entry
-                .pending
-                .get(&part_number)
-                .map_or(0, PutPayload::content_length);
-            let held = entry.held - replaced + bytes.content_length();
-            if held > PART_BACKLOG {
-                return Err(format!(
-                    "R2 multipart upload {upload_id} is holding {} bytes of parts waiting for \
-                     part {}: celld hands parts to the object store in ascending order, so \
-                     upload the parts in front of the ones running ahead",
-                    entry.held,
-                    entry.next(),
-                ));
-            }
-            entry.held = held;
-            entry.pending.insert(part_number, bytes);
-            entry.drain().await
-        }
-        .await;
-        result?;
-        Ok(serde_json::json!({ "partNumber": part_number }).to_string())
+        entry.take(&upload_id, part_number, bytes).await?;
+        Ok(serde_json::json!({ "partNumber": part_number, "etag": "" }).to_string())
     });
     rv.set(promise_for(scope, id));
 }
 
-/// `__r2_mp_complete(uploadId, partNumbersJson)`. The object the store
+/// `__r2_mp_complete(bucketName, key, uploadId, partsJson)`.
+///
+/// On a node that holds the upload itself, the object the store
 /// assembles is the parts in the order it received them, so the caller's
 /// list decides the order of anything still held and is checked against
 /// what already went.
@@ -609,18 +645,24 @@ pub(super) fn op_r2_mp_complete(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let upload_id = args.get(0).to_rust_string_lossy(scope);
-    let claimed = serde_json::from_str::<Vec<u32>>(&args.get(1).to_rust_string_lossy(scope))
-        .map_err(|error| format!("invalid R2 multipart part list: {error}"));
+    let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let upload_id = args.get(2).to_rust_string_lossy(scope);
+    let claimed =
+        serde_json::from_str::<Vec<UploadedPart>>(&args.get(3).to_rust_string_lossy(scope))
+            .map_err(|error| format!("invalid R2 multipart part list: {error}"));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
     let id = asyncrt::enqueue(async move {
         let claimed = claimed?;
         // Keep the upload reachable until the proof succeeds, so a refused
         // completion leaves a handle that `reap_uploads` can abort.
         await_egress_gate(gate).await?;
-        let Some(entry) = uploads().lock().unwrap().remove(&upload_id) else {
-            return Err(format!("R2 multipart upload {upload_id} is not open"));
-        };
+        if store()?.uploads.is_some() {
+            return complete_in_store(&bucket_name, &key, &upload_id, claimed).await;
+        }
+        let claimed = claimed.iter().map(|part| part.part_number as u32).collect();
+        let entry = held_upload(&bucket_name, &key, &upload_id)?;
+        uploads().lock().unwrap().remove(&upload_id);
         let mut entry = entry.lock().await;
         let result = complete(&mut entry, &upload_id, claimed).await;
         if result.is_err() {
@@ -635,6 +677,43 @@ pub(super) fn op_r2_mp_complete(
         result
     });
     rv.set(promise_for(scope, id));
+}
+
+/// Complete an upload that lives in the store, and answer the record of the object.
+///
+/// The answer to a completion can get lost, and the next attempt then finds no upload.
+/// The mark on the object under the key says that it is the one of this upload, and that
+/// is a success. No node knows the size of the parts, so the record comes from the store
+/// in any case. A write that came right after the completion is there then, as for any
+/// reader.
+async fn complete_in_store(
+    bucket_name: &str,
+    key: &str,
+    upload_id: &str,
+    parts: Vec<UploadedPart>,
+) -> Result<String, String> {
+    let store = store()?;
+    let uploads = store.uploads.as_ref().expect("checked by the caller");
+    let upload = UploadName::parse(upload_id)?;
+    // A wrong list is wrong for a file that is there already, too.
+    let parts = part_ids(parts)?;
+    let blob = blob_key(bucket_name, key);
+    let done = store
+        .complete_upload(uploads.as_ref(), &blob, &upload, parts)
+        .await;
+    let found = store.head_blob(&blob).await;
+    let ours = |meta: &BlobMeta| Envelope::read(&meta.attributes).upload == Some(upload.mark);
+    match (done, found) {
+        (Ok(()), Ok(Some(meta))) => Ok(object_json(key, &meta, None).to_string()),
+        (Err(_), Ok(Some(meta))) if ours(&meta) => Ok(object_json(key, &meta, None).to_string()),
+        (Err(error), _) => Err(error),
+        (Ok(()), Ok(None)) => Err(format!(
+            "R2 multipart complete: {key} was deleted right after"
+        )),
+        (Ok(()), Err(error)) => Err(format!(
+            "R2 multipart complete: {key} is written, and its record cannot be read: {error:#}"
+        )),
+    }
 }
 
 /// The body of [`op_r2_mp_complete`], split out so a failure can abort the
@@ -682,35 +761,81 @@ async fn complete(
     Ok(object_json(&entry.key, &meta, None).to_string())
 }
 
-/// `__r2_mp_abort(uploadId)`. Aborting an upload the host no longer holds
+/// `__r2_mp_abort(bucketName, key, uploadId)`. Aborting an upload that is not there
 /// succeeds: the caller's intent is already the state of the world.
 pub(super) fn op_r2_mp_abort(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let upload_id = args.get(0).to_rust_string_lossy(scope);
-    let gate = uploads()
-        .lock()
-        .unwrap()
-        .contains_key(&upload_id)
-        .then(|| egress_gate_request(&event_context(scope), celld_logic::Channel::R2));
+    let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let upload_id = args.get(2).to_rust_string_lossy(scope);
+    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
     let id =
         asyncrt::enqueue(async move {
+            let store = store()?;
+            if let Some(uploads) = &store.uploads {
+                let upload = UploadName::parse(&upload_id)?;
+                await_egress_gate(gate).await?;
+                let blob = blob_key(&bucket_name, &key);
+                let ended = store.abort_upload(uploads.as_ref(), &blob, &upload);
+                return ended.await.map(|()| String::new());
+            }
             // An absent upload changes nothing. A live upload stays in the
             // registry until the proof succeeds, so a refusal cannot orphan
             // parts by dropping its only handle.
-            let Some(gate) = gate else {
+            let Ok(entry) = held_upload(&bucket_name, &key, &upload_id) else {
                 return Ok(String::new());
             };
             await_egress_gate(gate).await?;
-            let entry = uploads().lock().unwrap().remove(&upload_id);
-            if let Some(entry) = entry {
-                entry.lock().await.upload.abort().await.map_err(|error| {
+            if uploads().lock().unwrap().remove(&upload_id).is_some() {
+                let mut entry = entry.lock().await;
+                entry.upload.abort().await.map_err(|error| {
                     format!("R2 multipart abort of upload {upload_id}: {error}")
                 })?;
             }
             Ok(String::new())
         });
     rv.set(promise_for(scope, id));
+}
+
+#[cfg(test)]
+mod held_upload_tests {
+    use super::*;
+
+    /// The way of a store without upload ids.
+    #[tokio::test]
+    async fn an_upload_of_a_node_takes_parts_only_for_its_own_key() {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = crate::bucket::Bucket::open_dev(&root.path().join("store")).unwrap();
+        let envelope = Envelope::default();
+        let upload = bucket
+            .begin_multipart("r2/files/one", &envelope.write())
+            .await
+            .unwrap();
+        let id = new_upload_id();
+        assert_ne!(id, new_upload_id());
+        hold_upload(&id, "files".into(), "one".into(), upload, envelope);
+        let refused = |bucket: &str, key: &str, id: &str| held_upload(bucket, key, id).err();
+        let foreign = refused("files", "two", &id).unwrap();
+        assert!(foreign.contains("another key or binding"), "{foreign}");
+        assert!(refused("others", "one", &id).is_some());
+        let unknown = refused("files", "one", "1").unwrap();
+        assert!(unknown.contains("not open on this node"), "{unknown}");
+
+        let entry = held_upload("files", "one", &id).unwrap();
+        let mut entry = entry.lock().await;
+        let part = |text: &str| PutPayload::from(text.as_bytes().to_vec());
+        entry.take(&id, 2, part("old")).await.unwrap();
+        entry.take(&id, 2, part("b")).await.unwrap();
+        entry.take(&id, 1, part("aa")).await.unwrap();
+        assert_eq!((entry.held, entry.written), (0, 3));
+        let again = entry.take(&id, 1, part("x")).await.unwrap_err();
+        assert!(again.contains("already handed"), "{again}");
+        let done = complete(&mut entry, &id, vec![1, 2]).await.unwrap();
+        assert!(done.contains(r#""size":3"#), "{done}");
+        let read = bucket.get("r2/files/one").await.unwrap().unwrap();
+        assert_eq!(&read.0[..], b"aab");
+    }
 }

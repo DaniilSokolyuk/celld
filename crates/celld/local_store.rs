@@ -17,11 +17,12 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::TryStreamExt as _;
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
+use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::{Path, DELIMITER};
 use object_store::{
     Attribute, AttributeValue, Attributes, Error, GetOptions, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult,
+    ListResult, MultipartId, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OptionalExtension as _, TransactionBehavior};
@@ -90,8 +91,29 @@ impl LocalStore {
                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                    next_etag INTEGER NOT NULL
                  );
-                 INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);",
+                 INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);
+                 CREATE TABLE IF NOT EXISTS uploads (
+                   id TEXT PRIMARY KEY,
+                   key TEXT NOT NULL,
+                   opened_ms INTEGER NOT NULL,
+                   attributes TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS upload_parts (
+                   upload TEXT NOT NULL,
+                   number INTEGER NOT NULL,
+                   etag TEXT NOT NULL,
+                   body BLOB NOT NULL,
+                   PRIMARY KEY (upload, number)
+                 );",
             )
+            .map_err(db_error)?;
+        // R2 ends an upload after seven days.
+        let old = crate::asyncrt::wall_ms() - 7 * 24 * 3600 * 1000;
+        connection
+            .execute_batch(&format!(
+                "DELETE FROM uploads WHERE opened_ms < {old};
+                 DELETE FROM upload_parts WHERE upload NOT IN (SELECT id FROM uploads);"
+            ))
             .map_err(db_error)?;
         // `IF NOT EXISTS` would look at the table first. The tests put a broken view
         // in its place to make an outage, and a node has to start in one.
@@ -279,31 +301,9 @@ impl LocalStore {
                 }
             }
         }
-        let etag = transaction
-            .query_row(
-                "UPDATE store_sequence SET next_etag = next_etag + 1
-                 WHERE singleton = 1 RETURNING next_etag - 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(db_error)?;
-        transaction
-            .execute(
-                "INSERT INTO objects(key, body, etag, modified_ms, attributes)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(key) DO UPDATE SET
-                   body = excluded.body,
-                   etag = excluded.etag,
-                   modified_ms = excluded.modified_ms,
-                   attributes = excluded.attributes",
-                params![key, body.as_ref(), etag, modified_ms, attributes],
-            )
-            .map_err(db_error)?;
+        let result = store_object(&transaction, &key, &body, modified_ms, &attributes)?;
         transaction.commit().map_err(db_error)?;
-        Ok(PutResult {
-            e_tag: Some(etag.to_string()),
-            version: None,
-        })
+        Ok(result)
     }
 
     fn copy_sync(&self, from: &str, to: &str, create: bool) -> object_store::Result<()> {
@@ -324,6 +324,40 @@ impl LocalStore {
         )?;
         Ok(())
     }
+}
+
+/// Put an object under `key` and give it the next etag.
+fn store_object(
+    transaction: &rusqlite::Transaction<'_>,
+    key: &str,
+    body: &[u8],
+    modified_ms: i64,
+    attributes: &str,
+) -> object_store::Result<PutResult> {
+    let etag = transaction
+        .query_row(
+            "UPDATE store_sequence SET next_etag = next_etag + 1
+             WHERE singleton = 1 RETURNING next_etag - 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(db_error)?;
+    transaction
+        .execute(
+            "INSERT INTO objects(key, body, etag, modified_ms, attributes)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(key) DO UPDATE SET
+               body = excluded.body,
+               etag = excluded.etag,
+               modified_ms = excluded.modified_ms,
+               attributes = excluded.attributes",
+            params![key, body, etag, modified_ms, attributes],
+        )
+        .map_err(db_error)?;
+    Ok(PutResult {
+        e_tag: Some(etag.to_string()),
+        version: None,
+    })
 }
 
 /// Turn the write-ahead log on. SQLite does not wait here: when two processes
@@ -389,6 +423,9 @@ impl ObjectStore for LocalStore {
         location: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        if let Some(slot) = options.extensions.get::<crate::r2_upload::UploadIdSlot>() {
+            slot.fill(self.open_upload(location, &options.attributes).await?);
+        }
         Ok(Box::new(LocalUpload {
             store: self.clone(),
             location: location.clone(),
@@ -474,6 +511,146 @@ impl ObjectStore for LocalStore {
         crate::asyncrt::blocking(move || store.copy_sync(&from, &to, true))
             .await
             .map_err(db_error)?
+    }
+}
+
+/// Run `work` on the open upload `id` of `key`, in one transaction.
+fn with_upload<T>(
+    store: &LocalStore,
+    key: &str,
+    id: &str,
+    work: impl FnOnce(&rusqlite::Transaction<'_>, String) -> object_store::Result<T>,
+) -> object_store::Result<T> {
+    let mut connection = store.connect()?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let attributes = transaction
+        .query_row(
+            "SELECT attributes FROM uploads WHERE id = ?1 AND key = ?2",
+            [id, key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?
+        .ok_or_else(|| not_found(key))?;
+    let done = work(&transaction, attributes)?;
+    transaction.commit().map_err(db_error)?;
+    Ok(done)
+}
+
+fn end_upload(transaction: &rusqlite::Transaction<'_>, id: &str) -> object_store::Result<()> {
+    for sql in [
+        "DELETE FROM upload_parts WHERE upload = ?1",
+        "DELETE FROM uploads WHERE id = ?1",
+    ] {
+        transaction.execute(sql, [id]).map_err(db_error)?;
+    }
+    Ok(())
+}
+
+impl LocalStore {
+    async fn open_upload(
+        &self,
+        location: &Path,
+        attributes: &Attributes,
+    ) -> object_store::Result<MultipartId> {
+        let store = self.clone();
+        let key = location.to_string();
+        let attributes = encode_attributes(attributes)?;
+        crate::asyncrt::blocking(move || {
+            let id: String = store
+                .connect()?
+                .query_row(
+                    "INSERT INTO uploads(id, key, opened_ms, attributes)
+                     VALUES (lower(hex(randomblob(16))), ?1, ?2, ?3) RETURNING id",
+                    params![key, crate::asyncrt::wall_ms(), attributes],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            Ok(id)
+        })
+        .await
+        .map_err(db_error)?
+    }
+}
+
+/// Uploads that any process on the file can go on with.
+#[async_trait]
+impl MultipartStore for LocalStore {
+    async fn create_multipart(&self, path: &Path) -> object_store::Result<MultipartId> {
+        self.open_upload(path, &Attributes::default()).await
+    }
+
+    async fn put_part(
+        &self,
+        path: &Path,
+        id: &MultipartId,
+        part_idx: usize,
+        data: PutPayload,
+    ) -> object_store::Result<PartId> {
+        let (store, key, id) = (self.clone(), path.to_string(), id.clone());
+        let body: Bytes = data.into();
+        crate::asyncrt::blocking(move || {
+            use md5::Digest as _;
+            let etag = format!("\"{:x}\"", md5::Md5::digest(&body));
+            with_upload(&store, &key, &id, |transaction, _| {
+                transaction
+                    .execute(
+                        "INSERT OR REPLACE INTO upload_parts(upload, number, etag, body)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, part_idx as i64 + 1, etag, body.as_ref()],
+                    )
+                    .map_err(db_error)?;
+                Ok(())
+            })?;
+            Ok(PartId { content_id: etag })
+        })
+        .await
+        .map_err(db_error)?
+    }
+
+    async fn complete_multipart(
+        &self,
+        path: &Path,
+        id: &MultipartId,
+        parts: Vec<PartId>,
+    ) -> object_store::Result<PutResult> {
+        let (store, key, id) = (self.clone(), path.to_string(), id.clone());
+        crate::asyncrt::blocking(move || {
+            with_upload(&store, &key, &id, |transaction, attributes| {
+                let mut body = Vec::new();
+                for (number, part) in (1_i64..).zip(parts) {
+                    let bytes: Option<Vec<u8>> = transaction
+                        .query_row(
+                            "SELECT body FROM upload_parts
+                             WHERE upload = ?1 AND number = ?2 AND etag = ?3",
+                            params![id, number, part.content_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(db_error)?;
+                    let bytes = bytes.ok_or_else(|| message_error("<Code>InvalidPart</Code>"))?;
+                    body.extend_from_slice(&bytes);
+                }
+                end_upload(transaction, &id)?;
+                let now = crate::asyncrt::wall_ms();
+                store_object(transaction, &key, &body, now, &attributes)
+            })
+        })
+        .await
+        .map_err(db_error)?
+    }
+
+    async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> object_store::Result<()> {
+        let (store, key, id) = (self.clone(), path.to_string(), id.clone());
+        crate::asyncrt::blocking(move || {
+            with_upload(&store, &key, &id, |transaction, _| {
+                end_upload(transaction, &id)
+            })
+        })
+        .await
+        .map_err(db_error)?
     }
 }
 

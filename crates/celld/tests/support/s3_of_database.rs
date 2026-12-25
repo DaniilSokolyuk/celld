@@ -11,6 +11,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
+use md5::Digest as _;
 
 pub const BUCKET: &str = "test-bucket";
 
@@ -37,12 +38,17 @@ impl Call {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // Each suite uses some of them.
 pub enum Fault {
     None,
     /// Carry the request out, and answer after this time.
     Slow(Duration),
     /// Answer 503 and do nothing.
     Refuse,
+    /// Carry the request out, and answer 503.
+    Lose,
+    /// Do nothing, and answer 200 with this body.
+    Say(&'static str),
 }
 
 type Rule = Box<dyn Fn(&Call) -> Fault + Send>;
@@ -55,10 +61,17 @@ struct Object {
     metadata: Vec<(String, String)>,
 }
 
+/// An upload in parts. It belongs to its key, and has the metadata of the object.
+struct Upload {
+    key: String,
+    headers: HeaderMap,
+    parts: BTreeMap<u32, (String, Bytes)>,
+}
+
 #[derive(Default)]
 struct Inner {
     objects: BTreeMap<String, Object>,
-    uploads: BTreeMap<String, BTreeMap<u32, Bytes>>,
+    uploads: BTreeMap<String, Upload>,
     next: u64,
     calls: Vec<Call>,
 }
@@ -181,12 +194,16 @@ async fn answer(
         headers,
         body,
     };
-    let refused = matches!(fault, Fault::Refuse);
     let (status, extra, answer) = {
         let mut inner = s3.inner.lock().unwrap();
-        let answered = match refused {
-            true => plain(StatusCode::SERVICE_UNAVAILABLE),
-            false => inner.carry_out(&request),
+        let answered = match fault {
+            Fault::Refuse => plain(StatusCode::SERVICE_UNAVAILABLE),
+            Fault::Say(body) => xml(body.to_owned()),
+            Fault::Lose => {
+                inner.carry_out(&request);
+                plain(StatusCode::SERVICE_UNAVAILABLE)
+            }
+            Fault::None | Fault::Slow(_) => inner.carry_out(&request),
         };
         let mut call = request.call;
         call.bytes = call.bytes.max(answered.2.len() as u64);
@@ -213,6 +230,11 @@ fn xml(text: String) -> Answer {
     (StatusCode::OK, Vec::new(), text.into())
 }
 
+fn refuse(status: StatusCode, code: &str) -> Answer {
+    let body = format!("<Error><Code>{code}</Code></Error>");
+    (status, Vec::new(), body.into())
+}
+
 fn etag(object: u64) -> (String, String) {
     ("ETag".into(), format!("\"{object}\""))
 }
@@ -220,6 +242,12 @@ fn etag(object: u64) -> (String, String) {
 impl Inner {
     fn carry_out(&mut self, request: &Request) -> Answer {
         let key = &request.call.key;
+        // An upload is only there under its own key.
+        let upload = request.query.get("uploadId").cloned().unwrap_or_default();
+        let is_open = self.uploads.get(&upload).is_some_and(|u| u.key == *key);
+        if matches!(request.call.op, "PART" | "COMPLETE" | "ABORT") && !is_open {
+            return refuse(StatusCode::NOT_FOUND, "NoSuchUpload");
+        }
         match request.call.op {
             "LIST" => self.list(&request.query),
             "GET" | "HEAD" => self.read(key, &request.headers),
@@ -237,8 +265,13 @@ impl Inner {
             }
             "BEGIN" => {
                 self.next += 1;
-                let id = self.next.to_string();
-                self.uploads.insert(id.clone(), BTreeMap::new());
+                let id = format!("{}~x.Y_z-", self.next);
+                let upload = Upload {
+                    key: key.clone(),
+                    headers: request.headers.clone(),
+                    parts: BTreeMap::new(),
+                };
+                self.uploads.insert(id.clone(), upload);
                 xml(format!(
                     "<InitiateMultipartUploadResult><UploadId>{id}</UploadId>\
                      </InitiateMultipartUploadResult>"
@@ -246,25 +279,37 @@ impl Inner {
             }
             "PART" => {
                 let part: u32 = request.query["partNumber"].parse().unwrap();
-                let Some(upload) = self.uploads.get_mut(&request.query["uploadId"]) else {
-                    return plain(StatusCode::NOT_FOUND);
-                };
-                upload.insert(part, request.body.clone());
-                (StatusCode::OK, vec![etag(part.into())], Bytes::new())
+                let etag = format!("\"{:x}\"", md5::Md5::digest(&request.body));
+                let parts = &mut self.uploads.get_mut(&upload).unwrap().parts;
+                parts.insert(part, (etag.clone(), request.body.clone()));
+                let etag = ("ETag".to_owned(), etag);
+                (StatusCode::OK, vec![etag], Bytes::new())
             }
             "COMPLETE" => {
-                let Some(parts) = self.uploads.remove(&request.query["uploadId"]) else {
-                    return plain(StatusCode::NOT_FOUND);
+                let list = String::from_utf8_lossy(&request.body).replace("&quot;", "\"");
+                let named = |part: &str, name: &str| {
+                    let (_, rest) = part.split_once(&format!("<{name}>")).unwrap();
+                    rest.split_once('<').unwrap().0.to_owned()
                 };
-                let body: Vec<u8> = parts.into_values().flatten().collect();
-                let (_, etag) = self.put(key, body.into(), &request.headers);
+                let mut body = Vec::new();
+                for part in list.split("<Part>").skip(1) {
+                    let number: u32 = named(part, "PartNumber").parse().unwrap();
+                    match self.uploads[&upload].parts.get(&number) {
+                        Some((etag, bytes)) if *etag == named(part, "ETag") => {
+                            body.extend_from_slice(bytes);
+                        }
+                        _ => return refuse(StatusCode::BAD_REQUEST, "InvalidPart"),
+                    }
+                }
+                let upload = self.uploads.remove(&upload).unwrap();
+                let (_, etag) = self.put(key, body.into(), &upload.headers);
                 xml(format!(
                     "<CompleteMultipartUploadResult><ETag>{etag}</ETag>\
                      </CompleteMultipartUploadResult>"
                 ))
             }
             "ABORT" => {
-                self.uploads.remove(&request.query["uploadId"]);
+                self.uploads.remove(&upload);
                 plain(StatusCode::NO_CONTENT)
             }
             "DELETE" if request.query.contains_key("delete") => {
@@ -288,7 +333,7 @@ impl Inner {
         self.next += 1;
         let metadata = headers
             .iter()
-            .filter(|(name, _)| name.as_str().starts_with("x-amz-meta-"))
+            .filter(|(name, _)| name.as_str().starts_with("x-amz-meta-") || *name == "content-type")
             .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
             .collect();
         let object = Object {
