@@ -5,9 +5,10 @@
 //! at a time for all its cells: a long one ([`SimConfig::long_turns`]) holds up the
 //! handlers, the alarms, the starts and the stops of its neighbours.
 //!
-//! The code of an instance also outlives its stop. Nothing ends JavaScript that waits, so
-//! work that a request or an alarm left behind goes on when its runtime is gone. What it
-//! sends then names the epoch that it ran at, and the core must refuse it (`dead-call`).
+//! The code of an instance can outlive its stop: a promise of another object resumes it.
+//! The host knows such code by the serial of its instance and drops what it starts
+//! (`instances.rs`). The epoch would not tell, because a cell can start again at the same
+//! one. A call of it that the core lets go is a `dead-call`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -105,6 +106,25 @@ impl World {
         })
     }
 
+    /// `cell` is reset while the opening of a socket of it lies in the mailbox. The host
+    /// closes that socket too, and says so.
+    pub(super) fn close_unread_sockets(&mut self, node: usize, cell: &str) {
+        let mail = &mut self.machines[node].proc_mut().turns.mailbox;
+        let opened = mail.iter().filter_map(|event| match event {
+            Event::WebSocketOpened {
+                cell: of,
+                websocket,
+                ..
+            } if of == cell => Some(*websocket),
+            _ => None,
+        });
+        let opened: Vec<_> = opened.collect();
+        mail.extend(opened.into_iter().map(|websocket| Event::WebSocketClosed {
+            cell: cell.to_string(),
+            websocket,
+        }));
+    }
+
     /// How long the isolate of `cell` is still busy with a turn of a neighbour.
     pub(super) fn turn_wait(&self, node: usize, cell: &str) -> u64 {
         if self.config.long_turns == 0.0 {
@@ -180,7 +200,7 @@ impl World {
     }
 
     /// Work that an event left behind ends, with a last write if its instance still
-    /// runs. That of an instance that is gone calls a third party instead.
+    /// runs. The host refuses whatever that of an instance that is gone wants.
     pub(super) fn task_done(&mut self, node: usize, id: u64) {
         let Some(task) = self.machines[node].proc_mut().turns.tasks.remove(&id) else {
             return;
@@ -193,7 +213,13 @@ impl World {
                 self.commit_write(node, &cell, epoch);
                 self.touch(node, &cell);
             }
-            Some((since, seen)) => self.dead_call(node, &cell, epoch, since, seen),
+            Some((since, seen)) => {
+                self.stats.dead_calls += 1;
+                let calls = [Mutation::DeadCodeCalls, Mutation::DeadCallWithoutEpoch];
+                if self.config.mutation.is_some_and(|m| calls.contains(&m)) {
+                    self.dead_call(node, &cell, epoch, since, seen);
+                }
+            }
         }
         self.report_task(node, &cell, id, None);
     }
@@ -224,7 +250,6 @@ impl World {
         since: Time,
         seen: Vec<WriteId>,
     ) {
-        self.stats.dead_calls += 1;
         let position = seen.len() as u64;
         let reveal = Reveal {
             cell: cell.to_string(),

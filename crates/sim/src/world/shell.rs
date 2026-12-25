@@ -200,7 +200,9 @@ impl World {
                     p.watch.stopped.push(cell.clone());
                 }
                 if cause == StopCause::Reset {
-                    // The core has forgotten them, and hears of no close.
+                    // The core has forgotten them, and hears of no close, but for one
+                    // whose opening it has not read yet.
+                    self.close_unread_sockets(node, &cell);
                     let sockets = &mut self.machines[node].proc_mut().sockets;
                     sockets.retain(|_, socket| socket.cell != cell);
                 }

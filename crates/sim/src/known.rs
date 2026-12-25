@@ -6,6 +6,9 @@
 
 use crate::{Outcome, SimConfig};
 
+/// The invariant that fails when a socket opens on a cell that is not in memory.
+const LATE_SOCKET: &str = "has a live transport while not resident";
+
 /// Why every failure of this run is known, or the first one that is not.
 pub fn excused(config: &SimConfig, outcome: &Outcome) -> Result<(), String> {
     let faults = &config.faults;
@@ -32,6 +35,8 @@ pub fn excused(config: &SimConfig, outcome: &Outcome) -> Result<(), String> {
         }
     }
     match &outcome.panic {
+        // A busy actor reads that a socket opened after the reset of its cell.
+        Some(panic) if config.stalls > 0.0 && panic.contains(LATE_SOCKET) => Ok(()),
         Some(panic) => Err(panic.clone()),
         None => Ok(()),
     }

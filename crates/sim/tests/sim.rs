@@ -508,7 +508,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::SleepClosesSockets => &["socket-forgotten"],
         Mutation::DrainWindowOver => &["cut-in-window"],
         Mutation::BackgroundUnreported => &["work-cut-by-sleep"],
-        Mutation::DeadCallWithoutEpoch => &["dead-call"],
+        Mutation::DeadCodeCalls | Mutation::DeadCallWithoutEpoch => &["dead-call"],
         Mutation::MailboxLost => &["request-lost"],
         Mutation::StopGivesUp => &["request-lost"],
     };
@@ -753,6 +753,16 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             max_handler_ms: 10_000,
             operator: Operator {
                 drains: 4.0,
+                ..Operator::default()
+            },
+            ..sleeping()
+        },
+        // Only a swap starts a cell again at the same epoch.
+        Mutation::DeadCodeCalls => SimConfig {
+            long_tasks: 0.3,
+            max_task_ms: 15_000,
+            operator: Operator {
+                deploys: 6.0,
                 ..Operator::default()
             },
             ..sleeping()

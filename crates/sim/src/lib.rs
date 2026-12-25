@@ -381,8 +381,10 @@ pub enum Mutation {
     /// The shell does not say that work goes on after an answer. Caught by
     /// `work-cut-by-sleep`.
     BackgroundUnreported,
-    /// A call of code whose instance is gone does not name its epoch. Caught by
-    /// `dead-call`.
+    /// The host lets the code of an instance that is gone call a third party. Its call
+    /// names its epoch, which can be that of the next instance. Caught by `dead-call`.
+    DeadCodeCalls,
+    /// The same, and the call does not name its epoch. Caught by `dead-call`.
     DeadCallWithoutEpoch,
     /// The actor loses what came while it was busy. Caught by `request-lost`.
     MailboxLost,
@@ -392,7 +394,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 55] = [
+    pub const ALL: [Mutation; 56] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -445,6 +447,7 @@ impl Mutation {
         Mutation::SleepClosesSockets,
         Mutation::DrainWindowOver,
         Mutation::BackgroundUnreported,
+        Mutation::DeadCodeCalls,
         Mutation::DeadCallWithoutEpoch,
         Mutation::MailboxLost,
         Mutation::StopGivesUp,
@@ -1118,8 +1121,8 @@ pub struct Stats {
     pub shedding_samples: u64,
     /// Cells that slept and woke, with `SimConfig::idle_evict_ms`.
     pub sleep: SleepStats,
-    /// Requests and alarms that left long work behind, and calls that such work made
-    /// when its instance was gone.
+    /// Requests and alarms that left long work behind, and how often the host refused
+    /// what such work wanted when its instance was gone.
     pub long_tasks: u64,
     pub dead_calls: u64,
     /// Handlers that were one long turn, stops that waited for one, events that waited
