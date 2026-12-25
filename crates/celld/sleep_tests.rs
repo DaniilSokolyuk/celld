@@ -315,6 +315,12 @@ fn a_queue_that_sleeps_and_wakes_restores_to_the_same_rows() {
     sleeps_and_wakes(queue, 0x1405_7b7e_f767_814f);
 }
 
+#[test]
+fn a_facet_that_sleeps_and_wakes_restores_to_the_same_rows() {
+    sleeps_and_wakes(FACET, 0x5851_f42d_4c95_7f2d);
+    sleeps_and_wakes(FACET, 0x1405_7b7e_f767_814f);
+}
+
 /// `CELLD_SLEEP_SEEDS=40` for more of them.
 #[test]
 fn a_cell_that_sleeps_and_wakes_restores_to_the_same_rows_for_more_seeds() {
@@ -455,11 +461,10 @@ impl Node {
     }
 }
 
-/// The handler of a facet keeps a connection of its own, which can commit after the
-/// facet has stopped. So the copy of a facet proves nothing, and its rows come from the
-/// bucket.
+/// The handler of a facet has a connection of its own. Whatever writes to the copy after the
+/// close, the copy is not the end of the chain any more, and the rows come from the bucket.
 #[test]
-fn the_copy_of_a_facet_is_no_end_of_a_chain() {
+fn a_copy_of_a_facet_that_changed_is_not_used() {
     run(async {
         let mut node = Node::start("Room:a/facets/f").await;
         let whole = &node.ltx.whole_image_bytes;
@@ -471,7 +476,7 @@ fn the_copy_of_a_facet_is_no_end_of_a_chain() {
         node.ltx.release(&node.cell, node.epoch).await.unwrap();
         let copy = node.evicted_file();
         assert!(copy.exists());
-        assert!(node.ltx.preserved.lock().unwrap().end(&copy).is_none());
+        assert!(node.ltx.preserved.lock().unwrap().end(&copy).is_some());
         let late = rusqlite::Connection::open(&copy).unwrap();
         late.execute_batch("INSERT INTO t VALUES (99);").unwrap();
         drop(late);
@@ -720,6 +725,130 @@ fn a_facet_makes_its_chain_shorter_only_while_it_opens() {
             let left: Vec<_> = node.store.inner.list(None).try_collect().await.unwrap();
             assert_eq!(left.len(), 0, "{left:?}");
         }
+    });
+}
+
+/// `ctx.facets.delete()` and a facet that gets the same name again. The old one is not open
+/// in this epoch, and its copy is there.
+#[test]
+fn a_facet_made_again_does_not_begin_with_the_copy_of_the_deleted_one() {
+    run(async {
+        for (deleted, paged) in [(FACET, false), (FACET, true), ("Room:a/facets", false)] {
+            let mut node = Node::start_for_sleep_as(FACET).await;
+            if paged {
+                node.sleep().await;
+                node = node.elsewhere(true);
+                node.wake_as(true).await;
+            }
+            node.sleep().await;
+            assert!(node.part().exists() || node.evicted_file().exists());
+            // Below the first one another facet of a like name stays.
+            let other = "Room:a/facets/f2";
+            let one = std::mem::replace(&mut node.cell, other.into());
+            let epoch = std::mem::replace(&mut node.epoch, 1);
+            node.vfs = activate(&node.ltx, other, 1, true, false).await.vfs;
+            node.sql("CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE TABLE base (id INTEGER PRIMARY KEY, written, fill BLOB);
+                      INSERT INTO base VALUES (1, 0, zeroblob(100000));");
+            node.sleep().await;
+            let others = node.evicted_file();
+            assert!(others.exists());
+            (node.cell, node.epoch) = (one, epoch);
+
+            node.ltx.forget_copies(deleted, None);
+            // Before the first request to the bucket, so no opening comes in between.
+            assert!(!node.part().exists() && !node.evicted_file().exists());
+            assert_eq!(others.exists(), deleted == FACET);
+            node.ltx.delete_streams(FACET).await.unwrap();
+            node.wake().await;
+            let connection = node.connect();
+            let tables = "SELECT count(*) FROM sqlite_schema WHERE name NOT GLOB '_litestream*'";
+            let tables: u64 = connection.query_row(tables, [], |row| row.get(0)).unwrap();
+            assert_eq!(tables, 0, "the facet begins empty");
+        }
+    });
+}
+
+/// The handler of a facet can keep its connection when the turn that closes it fails. What
+/// it writes then is not in the bucket.
+#[test]
+fn a_facet_that_somebody_still_has_open_keeps_no_copy() {
+    run(async {
+        for writes in [false, true] {
+            let mut node = Node::start_for_sleep_as(FACET).await;
+            let left_open = node.connect();
+            let rows = |connection: &rusqlite::Connection| -> u64 {
+                let count = "SELECT count(*) FROM t";
+                connection.query_row(count, [], |row| row.get(0)).unwrap()
+            };
+            rows(&left_open);
+            let image = node.image();
+            node.sleep().await;
+            assert!(!node.evicted_file().exists());
+            if writes {
+                let _ = left_open.execute("INSERT INTO t VALUES (99)", []);
+            }
+            assert!(!node.wake().await, "it reads the bucket");
+            assert_eq!(node.image(), image);
+        }
+    });
+}
+
+/// Only a process that saw the close knows that nobody wrote since. And a facet that was
+/// not open in the last epoch has a copy that no epoch can use.
+#[test]
+fn a_facet_uses_only_a_copy_that_this_process_knows() {
+    run(async {
+        for small in [false, true] {
+            let node = Node::start_for_sleep_as(FACET).await;
+            node.sleep().await;
+            let copy = node.evicted_file();
+            let mut node = node.restarted();
+            assert!(copy.exists());
+            if small {
+                let limit = &node.ltx.whole_image_bytes;
+                limit.store(1 << 30, Ordering::Relaxed);
+            }
+            assert!(!node.wake().await);
+            node.sleep().await;
+            assert_eq!(
+                node.evicted_file().exists(),
+                !small,
+                "a small one leaves none"
+            );
+        }
+        let node = Node::start_for_sleep_as(FACET).await;
+        node.sleep().await;
+        activate(&node.ltx, "Room:a", 2, true, false).await;
+        assert!(node.evicted_file().exists(), "the epoch before");
+        node.ltx.evict("Room:a", 2, true, None).await.unwrap();
+        activate(&node.ltx, "Room:a", 3, false, false).await;
+        assert!(!node.evicted_file().exists());
+    });
+}
+
+/// A facet that goes on from its copy makes its chain shorter too, while it opens.
+#[test]
+fn a_facet_that_keeps_its_copy_has_a_short_chain() {
+    run(async {
+        let mut node = Node::start_for_sleep_as(FACET).await;
+        let (mut longest, mut local) = (0, 0);
+        for value in 4..44 {
+            node.write(value..=value);
+            let image = node.image();
+            node.sleep().await;
+            assert!(node.ltx.chain_folds.lock().unwrap().is_empty());
+            assert_eq!(node.restored().await, image);
+            local += u32::from(node.wake().await);
+            assert_eq!(node.image(), image);
+            let (epochs, _) = node.chain().await;
+            longest = longest.max(epochs.len());
+            assert_eq!(node.handle().below.size().epochs, epochs.len() as u64);
+            assert!(node.captured_bytes() < SMALL_IMAGE);
+        }
+        assert!((5..=8).contains(&longest), "{longest}");
+        // The others read the last epochs to join them, and not the database.
+        assert!(local >= 28, "{local}");
+        assert_eq!(node.store.bases.load(Ordering::SeqCst), 0);
     });
 }
 

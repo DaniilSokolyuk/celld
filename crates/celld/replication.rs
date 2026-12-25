@@ -481,12 +481,7 @@ impl PreservedCache {
             let Some(oldest) = oldest.filter(|_| held + bytes > self.parts_memory) else {
                 return;
             };
-            match self.filesystem.remove_file(&oldest) {
-                Ok(()) => self.forget(&oldest),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.forget(&oldest),
-                // It is garbage that still takes room, until a prune can remove it.
-                Err(_) => drop(self.left.remove(&oldest)),
-            }
+            self.give_up(&oldest);
         }
     }
 
@@ -516,6 +511,34 @@ impl PreservedCache {
             }
             Err(error) if part.is_some() => Err(error),
             Err(_) => Ok(None),
+        }
+    }
+
+    /// Delete what closes of this process left below `directory`, except at `kept`.
+    pub(crate) fn delete_below(
+        &mut self,
+        directory: &std::path::Path,
+        kept: impl Fn(&std::path::Path) -> bool,
+    ) {
+        let below = self.left.range(directory.to_path_buf()..);
+        let below = below.take_while(|(path, _)| path.starts_with(directory));
+        let gone: Vec<_> = below
+            .map(|(path, _)| path.clone())
+            .filter(|path| !kept(path))
+            .collect();
+        for path in gone {
+            self.give_up(&path);
+        }
+    }
+
+    /// Delete a file that a close of this process left. No later epoch uses it, whether
+    /// that succeeds or not.
+    fn give_up(&mut self, path: &std::path::Path) {
+        match self.filesystem.remove_file(path) {
+            Ok(()) => self.forget(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.forget(path),
+            // It is garbage that still takes room, until a prune can remove it.
+            Err(_) => drop(self.left.remove(path)),
         }
     }
 

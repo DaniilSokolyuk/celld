@@ -468,7 +468,10 @@ filled cell reads only its local file, and keeps it when it sleeps. A cell that 
 before that keeps the part that it has, and its next epoch on the same node goes on from
 there, so no page is read twice. The places of the other pages stay in memory meanwhile:
 16 bytes for each page, and a sixteenth of the memory of the node for all of these cells.
-Above that the one that has slept the longest begins anew at its next wake. A chain is
+Above that the one that has slept the longest begins anew at its next wake. A facet above
+4 MiB keeps its file too, when no other connection to it is left at the stop of its object.
+Its next epoch uses that only in the same process and right after the last one: a facet
+that a wake does not open is read from the bucket at the next. A chain is
 downloaded whole when it and its database are smaller than
 `CELLD_LTX_PAGED_MIN_MB`.
 

@@ -1653,13 +1653,12 @@ impl RuntimeManager {
                     return Ok(());
                 }
                 match mode {
-                    // A facet keeps no local file past an eviction: its handler
-                    // writes through a connection of its own, which can outlive
-                    // the root's stop, and a preserved file would become the
-                    // next activation's baseline. The root is gone by now, so
-                    // the eviction is not abandoned.
-                    StopMode::Evict { .. } => replication
-                        .evict(&facet, epoch, false, None)
+                    // The handler of a facet writes through a connection of its
+                    // own. When the turn that closes it fails, it outlives the
+                    // root's stop, and then the close keeps no file. The root is
+                    // gone by now, so the eviction is not abandoned.
+                    StopMode::Evict { preserve_local, .. } => replication
+                        .evict(&facet, epoch, *preserve_local, None)
                         .await
                         .map(|_| ()),
                     StopMode::Rebase => replication.release(&facet, epoch).await,

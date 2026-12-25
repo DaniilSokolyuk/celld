@@ -2928,7 +2928,8 @@ impl LtxRepl {
                     epoch, bytes, "a local snapshot changed since its close; reading the bucket"
                 );
             } else {
-                if bytes <= whole_image_bytes {
+                // Of a facet only this process can know that nobody wrote to the file.
+                if bytes <= whole_image_bytes && !is_facet(cell) {
                     return Some((path, None));
                 }
                 if let Some(end) = preserved.end(&path) {
@@ -2945,7 +2946,7 @@ impl LtxRepl {
         });
 
         // The part of a paged database that the last sleep can have left.
-        let part = (!fresh && !resume_local && local_snapshot.is_none() && !is_facet(cell))
+        let part = (!fresh && !resume_local && local_snapshot.is_none())
             .then(|| celld_logic::restore::previous_epoch_reusable(epoch, took_over))
             .filter(|reusable| *reusable)
             .map(|_| self.db_path(cell, epoch - 1).with_extension(PART));
@@ -2962,6 +2963,8 @@ impl LtxRepl {
         // the chain, page count at the cut, newest epoch of the chain).
         let mut continuation: Option<(TXID, u32, u64)> = None;
         let mut below = Below::Nothing;
+        // The end of the chain that a local copy continues, and its size.
+        let mut copied: Option<(TXID, BucketChain)> = None;
         // A facet activates on first use, so the root can leave this node before
         // its facet folds a tail of its own. The next owner recovers no node log
         // for a released record, and would open the facet without the rows. Fold
@@ -3002,6 +3005,11 @@ impl LtxRepl {
             }
             None => None,
         };
+        if !is_facet(cell) {
+            // A facet that was not open in the epoch before has a copy of an older one,
+            // which no epoch uses any more.
+            self.forget_copies(&format!("{cell}/facets"), Some(epoch - 1));
+        }
         if resume_local {
             anyhow::ensure!(
                 is_file(&dst),
@@ -3013,6 +3021,7 @@ impl LtxRepl {
             let continued = end.is_some();
             if let Some(end) = end {
                 continuation = Some((TXID(end.txid.0 + 1), end.commit, epoch - 1));
+                copied = Some((end.txid, end.chain.clone()));
                 below = Below::Chain(end.chain);
             }
             info!(cell, epoch, continued, "reused local eviction snapshot");
@@ -3022,6 +3031,7 @@ impl LtxRepl {
             // owner reads from them, and none of a cell that sleeps.
             let hydration = cut.hydration();
             continuation = Some((TXID(end.txid.0 + 1), end.commit, epoch - 1));
+            copied = Some((end.txid, end.chain.clone()));
             below = Below::Chain(end.chain);
             let name = celld_ltx::paged_vfs::next_registration_name();
             celld_ltx::paged_vfs::register_paged_vfs(&name, self.vfs_name.as_deref(), &dst, cut)
@@ -3257,10 +3267,23 @@ impl LtxRepl {
                     restored = true;
                 }
                 if let Some(plan) = joinable.filter(|_| is_facet(cell)) {
-                    let size = self.fold_opening(cell, epoch, chain, &plan).await;
+                    let listed = chain_end::Listed::new(chain, plan);
+                    let size = listed.size();
+                    let listed = async { Ok(listed) };
+                    let size = self.fold_opening(cell, epoch, size, listed).await;
                     below = Below::Chain(BucketChain::new(size));
                 }
             }
+        }
+
+        // A root that goes on from its copy has a shorter chain since it stopped.
+        if let Some((end, chain)) = copied.filter(|_| is_facet(cell)) {
+            let client = self.clients_of(cell);
+            let at = (epoch - 1, end);
+            let listed =
+                chain_end::Listed::read(self.store.as_ref(), &self.prefix, cell, at, &client);
+            let size = self.fold_opening(cell, epoch, chain.size(), listed).await;
+            below = Below::Chain(BucketChain::new(size));
         }
 
         let remote_seed = if !restored && dst_existed {
@@ -4521,13 +4544,26 @@ impl LtxRepl {
                 _ => preserve_local = false,
             }
         }
-        // The handler of a facet writes through a connection of its own, which can
-        // outlive this stop, so its file is never taken for the end of the chain.
-        let bytes = self.ltx_host.metadata(&self.db_path(cell, epoch));
-        let bytes = bytes.map_or(0, |file| file.len);
-        let end = closed
-            .end(chain.as_ref(), bytes)
-            .filter(|_| !is_facet(cell));
+        let db = self.db_path(cell, epoch);
+        let bytes = self.ltx_host.metadata(&db).map_or(0, |file| file.len);
+        let mut end = closed.end(chain.as_ref(), bytes);
+        if preserve_local && is_facet(cell) {
+            // The handler of a facet writes through a connection of its own, which can
+            // outlive this stop when the turn that closes it fails. A connection that has
+            // read keeps a lock, and SQLite then leaves the WAL there, if only an empty
+            // one. A small facet is cheap to read again, so it needs no proof.
+            let wal = self.ltx_host.metadata(&wal_of(&db));
+            let alone = wal.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if !alone {
+                warn!(
+                    cell,
+                    epoch, "a connection outlived its facet; discarding the local copy"
+                );
+            }
+            end = end.filter(|_| alone);
+            preserve_local =
+                end.is_some() && bytes > self.whole_image_bytes.load(Ordering::Relaxed);
+        }
         // Holes read as zeros, so a part is of use only where the chain is known.
         let preserve_local = preserve_local && (part.is_none() || end.is_some());
         self.finish_remove_local(cell, epoch, preserve_local, close_result, end, part);
@@ -4625,6 +4661,18 @@ impl LtxRepl {
         });
     }
 
+    /// Delete the copies that sleeps have left of this stream and of all below it, but
+    /// for those of the epoch `kept`.
+    pub(crate) fn forget_copies(&self, stream: &str, kept: Option<u64>) {
+        let kept = kept.map(|epoch| format!("e{epoch}"));
+        let kept = |path: &Path| {
+            let epoch = path.parent().and_then(Path::file_name);
+            kept.is_some() && epoch == kept.as_deref().map(std::ffi::OsStr::new)
+        };
+        let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
+        preserved.delete_below(&self.watch.join(stream), kept);
+    }
+
     /// Make the chain shorter that `epoch` of a facet is about to continue, under that
     /// epoch. Its root is here and waits, so a deletion comes later. The base stays: a
     /// request waits, and without it the chain has no more than twice the pages of the
@@ -4633,11 +4681,9 @@ impl LtxRepl {
         &self,
         cell: &str,
         epoch: u64,
-        chain: EpochChain<ObjectStoreClient>,
-        plan: &[celld_ltx::FileInfo],
+        size: ChainSize,
+        listed: impl std::future::Future<Output = anyhow::Result<chain_end::Listed>>,
     ) -> ChainSize {
-        let listed = chain_end::Listed::new(chain, plan.to_vec());
-        let size = listed.size();
         if !size.too_long(u64::MAX) {
             return size;
         }
@@ -4652,7 +4698,8 @@ impl LtxRepl {
         let started = asyncrt::mono_ms();
         let work = async {
             let client = self.clients_of(cell);
-            match listed.fold(rule, &client, &self.fold_room()).await? {
+            let (listed, room) = (listed.await?, self.fold_room());
+            match listed.fold(rule, &client, &room).await? {
                 Some(fold) => Ok(Some(fold.publish(client(epoch)).await?)),
                 None => anyhow::Ok(None),
             }
@@ -4778,11 +4825,9 @@ impl LtxRepl {
         let db = self.db_path(cell, epoch);
         // The last connection moves the WAL into the file and removes it. A WAL that is
         // still there holds rows that the file does not have.
-        let mut wal = db.clone().into_os_string();
-        wal.push("-wal");
         let whole = !self
             .ltx_host
-            .metadata(&PathBuf::from(wal))
+            .metadata(&wal_of(&db))
             .is_ok_and(|wal| wal.len > 0);
         if preserve_local && !whole {
             warn!(
@@ -7096,6 +7141,12 @@ fn database_pages(host: &LtxHost, path: &Path) -> anyhow::Result<u32> {
 /// and the facets of one object open one after another. Else a later opening does it.
 const OPENING_FOLDS: usize = 2;
 const OPENING_FOLD_MS: u64 = 1_500;
+
+fn wal_of(db: &Path) -> PathBuf {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
 
 /// The stream of a facet nests under that of its root.
 fn is_facet(cell: &str) -> bool {
