@@ -96,6 +96,9 @@ celld node disk node-a --bucket "$CELLD_BUCKET"
 | `known` | `false`: no record has this name. The node never had a lease, or the name is wrong |
 | `lease_ms` | How long the lease of the node lasts. Until its end a log can begin to need the disk, so ask again after it |
 
+**The disk can go only when `needed` is `false`, `known` is `true` and `lease_ms` is `0`,
+all three together.** `needed` alone is not enough: a wrong name gives `false` too.
+
 A living node brings such a log to the bucket by itself, some seconds after the lease of
 its owner ends when a request needs it, and otherwise within about 30 seconds more. So ask
 again before you give a disk up. If every node that has a copy is gone for good, waiting
