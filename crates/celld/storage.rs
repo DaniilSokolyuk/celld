@@ -4917,6 +4917,14 @@ pub fn finish_alarm_handler(scope: &str, succeeded: bool, now_ms: i64) {
     finish_alarm_handler_with_retry_policy(scope, succeeded, now_ms, true);
 }
 
+/// The row still says that the alarm is due, so the alarm runs again. The core
+/// sees the same row and lets it wait (`unrecorded_alarm`).
+fn warn_of_unrecorded_alarm(scope: &str, written: Option<rusqlite::Result<usize>>) {
+    if let Some(Err(error)) = written {
+        tracing::warn!(scope, %error, "the end of an alarm could not be recorded; it runs again");
+    }
+}
+
 pub fn finish_alarm_handler_with_retry_policy(
     scope: &str,
     succeeded: bool,
@@ -4932,12 +4940,13 @@ pub fn finish_alarm_handler_with_retry_policy(
         return;
     }
     if succeeded {
-        with(scope, |connection| {
+        let deleted = with(scope, |connection| {
             connection.execute(
                 "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
                 rusqlite::params![scope, active.fired_at_ms],
             )
         });
+        warn_of_unrecorded_alarm(scope, deleted);
         publish_alarm(scope);
     } else {
         bump_alarm_with_policy(scope, now_ms, retry_counts_against_limit);
@@ -4957,7 +4966,7 @@ pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
 }
 
 pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bool) {
-    with(scope, |c| {
+    let written = with(scope, |c| {
         let (retry, counted_retry): (i64, i64) = c
             .query_row(
                 "SELECT retry,counted_retry FROM _cf_ALARM WHERE scope=?1",
@@ -4968,18 +4977,15 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
         // The schedule is sans-IO (`celld_logic::alarm::alarm_retry`); this fn
         // is its executor, reading the counters and writing the new row.
         match celld_logic::alarm::alarm_retry(now_ms, retry, counted_retry, counts_against_limit) {
-            None => {
-                let _ = c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope]);
-            }
-            Some(at_ms) => {
-                let _ = c.execute(
-                    "UPDATE _cf_ALARM SET at_ms=?2, retry=retry+1, \
-                       counted_retry=counted_retry+?3 WHERE scope=?1",
-                    rusqlite::params![scope, at_ms, i64::from(counts_against_limit)],
-                );
-            }
+            None => c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope]),
+            Some(at_ms) => c.execute(
+                "UPDATE _cf_ALARM SET at_ms=?2, retry=retry+1, \
+                   counted_retry=counted_retry+?3 WHERE scope=?1",
+                rusqlite::params![scope, at_ms, i64::from(counts_against_limit)],
+            ),
         }
     });
+    warn_of_unrecorded_alarm(scope, written);
     publish_alarm(scope);
 }
 
