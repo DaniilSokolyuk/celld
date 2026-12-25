@@ -295,7 +295,7 @@ fn a_page_that_changed_since_the_scan_is_not_encoded() {
         .unwrap();
     let path = fixture.db().wal_path();
     let mut file = fixture.db().host.open(&path).unwrap();
-    let wal = WalPages::scan(&mut file, None).unwrap().unwrap();
+    let wal = WalPages::scan(&mut file, None, None).unwrap().unwrap();
     let pgnos = wal_page_numbers(4096, &wal, 0, wal.commit);
     let header = ltx::Header {
         version: ltx::VERSION,
