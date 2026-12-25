@@ -487,6 +487,8 @@ pub enum Message {
         cell: String,
         at_mono_ms: u64,
     },
+    /// See `Event::BackgroundWork`.
+    BackgroundWork(crate::host_channels::BackgroundWork),
     /// The node adopted a new application generation. Resident cells on an
     /// older one move to it at a safe point, or by force after `max_age_ms`;
     /// cells of an eager class move at once.
@@ -3100,6 +3102,14 @@ impl Actor {
             Message::RuntimeBroken { cell, at_mono_ms } => {
                 self.drive(Event::RuntimeBroken { cell, at_mono_ms }, out);
             }
+            Message::BackgroundWork(work) => self.drive(
+                Event::BackgroundWork {
+                    cell: work.cell,
+                    event: work.event,
+                    until_mono_ms: work.until_mono_ms,
+                },
+                out,
+            ),
             Message::GenerationChanged {
                 generation,
                 max_age_ms,

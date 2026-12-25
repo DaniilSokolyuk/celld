@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
 pub(crate) mod input_gate_lifecycle;
+mod instances;
 use input_gate_lifecycle::{CrossEntryGateClaim, CrossEntryGateClaims};
 
 pub use crate::engine_api::answer_ticket;
@@ -79,6 +80,7 @@ pub use crate::engine_api::{cut_by_stop, CutByStop};
 pub use crate::host_channels::install_outbound_ws_connector_for_test;
 pub(crate) use crate::host_channels::outbound_ws_tx;
 pub use crate::host_channels::set_asset_call_tx;
+pub use crate::host_channels::set_background_work;
 pub use crate::host_channels::set_broken_cell;
 pub use crate::host_channels::set_facet_tx;
 pub use crate::host_channels::set_gate_tx;
@@ -2565,7 +2567,11 @@ struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
+    /// When the interval began of each round that no event has taken yet, by the
+    /// operation of the round.
+    interval_starts: Mutex<HashMap<u64, u64>>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    instances: Mutex<instances::Instances>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -3456,6 +3462,10 @@ pub struct InFlight {
     /// The subset of `ops` that can run while referenced work is live but
     /// cannot keep this event alive by themselves.
     unrefed_ops: std::collections::HashSet<u64>,
+    /// When each operation that keeps the event alive began.
+    op_starts: HashMap<u64, u64>,
+    /// When the `waitUntil` work was first seen to outlive the handler.
+    background_start: Option<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -3880,6 +3890,31 @@ impl InFlight {
         self.context.seal_wait_until();
     }
 
+    /// Why the instance of this event has ended, once. Its driver ends the event then
+    /// with [`Self::end_with_instance`] and drops its operations.
+    pub(crate) fn take_instance_end(&mut self) -> Option<String> {
+        let mut end = self.context.instance_end.lock().unwrap();
+        let answered = self.reply.is_none() && self.gated_reply.is_none();
+        let now = end
+            .as_ref()
+            .is_some_and(|(_, answering)| !answering || answered);
+        now.then(|| end.take()).flatten().map(|(reason, _)| reason)
+    }
+
+    /// End the event with its instance, as workerd ends the contexts of an actor.
+    pub(crate) fn end_with_instance(&mut self, reason: String) {
+        self.fail(anyhow!(reason));
+        self.background = None;
+        self.completed_cell_event = false;
+        self.disconnected_cell_event = false;
+        self.context.seal_wait_until();
+        self.context.close_sockets();
+        if let Some(id) = self.context.continuation_id() {
+            let mut instances = self.runtime_state.instances.lock().unwrap();
+            instances.answered(id);
+        }
+    }
+
     /// Whether a nested `WorkerEntrypoint` call is still pending. When no
     /// native operation can resume JavaScript, the call itself must reject;
     /// failing the enclosing event would prevent its caller from catching the
@@ -3998,6 +4033,7 @@ impl InFlight {
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
+        self.op_starts.clear();
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -4055,9 +4091,37 @@ impl InFlight {
         if lifetime == asyncrt::OpLifetime::IoContext {
             self.io_context_ops.insert(id);
         }
+        let mut interval_starts = self.runtime_state.interval_starts.lock().unwrap();
+        let start = interval_starts.remove(&id);
+        drop(interval_starts);
         if lifetime == asyncrt::OpLifetime::Unrefed {
             self.unrefed_ops.insert(id);
+        } else {
+            let start = start.unwrap_or_else(asyncrt::mono_ms);
+            self.op_starts.insert(id, start);
         }
+    }
+
+    /// When the youngest work began that goes on after the answer of this event.
+    pub(crate) fn background_since(&mut self) -> Option<u64> {
+        if !self.answered() {
+            return None;
+        }
+        if self.background.is_none() {
+            self.background_start = None;
+        } else if self.background_start.is_none() {
+            self.background_start = Some(asyncrt::mono_ms());
+        }
+        let youngest = self.op_starts.values().copied().max();
+        youngest.max(self.background_start)
+    }
+
+    /// The object that this event keeps in memory: the root of a facet.
+    pub(crate) fn root_cell(&self) -> String {
+        let root = current_cell_event(&self.context).and_then(|frame| frame.root);
+        root.map(|root| root.cell)
+            .or_else(|| self.scope.clone())
+            .unwrap_or_default()
     }
 
     /// Take the ops another turn enqueued for this event, and record them as
@@ -4708,6 +4772,13 @@ fn adopt(entry: &mut InFlight) -> Vec<Op> {
     let mine = entry.context.continuation_id();
     let mut ops = Vec::with_capacity(spawns.len());
     for (id, future, lifetime, owner) in spawns {
+        // Code of an instance that has ended started it. Nothing resumes that code.
+        let acts = |owner| entry.runtime_state.instances.lock().unwrap().acts(owner);
+        if owner.is_some_and(|owner| !acts(owner)) {
+            let resolver = entry.runtime_state.promises.lock().unwrap().remove(&id);
+            drop((future, resolver));
+            continue;
+        }
         let future = match owner.filter(|owner| Some(*owner) != mine) {
             Some(owner) => match entry.hand_op(owner, id, future, lifetime) {
                 Ok(()) => continue,
@@ -4864,6 +4935,8 @@ fn begin<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -4971,6 +5044,8 @@ fn begin_entrypoint_rpc(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5216,6 +5291,8 @@ fn begin_queue(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5344,7 +5421,7 @@ fn start_cell_event<'s>(
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
-    let context = IoContext::tracked(&runtime_state);
+    let context = IoContext::of_object(&runtime_state, scope);
     if let Some(stream_id) = body_stream_id {
         context.own_body_stream(stream_id);
     }
@@ -5402,6 +5479,8 @@ fn start_cell_event<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                op_starts: HashMap::new(),
+                background_start: None,
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5458,6 +5537,8 @@ fn start_cell_event<'s>(
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
+                    op_starts: HashMap::new(),
+                    background_start: None,
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -5839,6 +5920,7 @@ fn deliver(
     entry.ops.remove(&op);
     entry.io_context_ops.remove(&op);
     entry.unrefed_ops.remove(&op);
+    entry.op_starts.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();
@@ -6774,6 +6856,10 @@ macro_rules! ops {
                     if call_op_patch(scope, $name, &args, &mut rv) {
                         return;
                     }
+                    const ACTS: bool = instances::acts_on_the_object($name);
+                    if ACTS && instances::refuses(scope, $name, &args) {
+                        return;
+                    }
                     let before = asyncrt::spawn_count();
                     $op(scope, args, rv);
                     if asyncrt::spawn_count() != before {
@@ -7095,6 +7181,8 @@ ops! { OP_NAMES, install_op_functions,
         "__storage_queue_put_serialized" => storage_ops::op_storage_queue_put_serialized,
         "__storage_flush_pending_puts" => storage_ops::op_storage_flush_pending_puts,
         "__storage_sync" => storage_ops::op_storage_sync,
+        "__instance_serial" => op_instance_serial,
+        "__instance_end" => op_instance_end,
         "__storage_cancel_pending_puts" => storage_ops::op_storage_cancel_pending_puts,
         "__actor_abort" => op_actor_abort,
         "__cron_plan" => op_cron_plan,
@@ -10071,12 +10159,20 @@ fn op_timer(
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    /// The timer can also end with its event.
+    struct Armed(u64);
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            timer_cancels().lock().unwrap().remove(&self.0);
+        }
+    }
+    let armed = Armed(timer_id);
     let timer = async move {
+        let _armed = armed;
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
-        timer_cancels().lock().unwrap().remove(&timer_id);
         Ok(String::new())
     };
     // A true third argument keeps the event alive after its handler ends, as
@@ -10086,6 +10182,12 @@ fn op_timer(
     } else {
         asyncrt::enqueue(timer)
     };
+    // A round of `setInterval` is as old as the interval.
+    if let Some(age_ms) = args.get(3).number_value(scope).filter(|age| *age > 0.0) {
+        let start = asyncrt::mono_ms().saturating_sub(age_ms as u64);
+        let state = actor_runtime_state(scope);
+        state.interval_starts.lock().unwrap().insert(id, start);
+    }
     let p = promise_for(scope, id);
     rv.set(p);
 }
@@ -10531,6 +10633,34 @@ pub use tcp::init_socket_tls;
 #[cfg(celld_internal_tests)]
 pub use tcp::test_extra_tls_root;
 mod zlib;
+
+/// `__instance_serial(scope)`: what names the running instance of `scope`.
+fn op_instance_serial(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let state = actor_runtime_state(scope);
+    let serial = state.instances.lock().unwrap().serial(&cell);
+    rv.set(v8::String::new(scope, &serial.to_string()).unwrap().into());
+}
+
+/// `__instance_end(scope, serial, reason)`: `scope` resets, and the instance of this
+/// serial is over. The running event answers for it.
+fn op_instance_end(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Ok(serial) = args.get(1).to_rust_string_lossy(scope).parse() else {
+        return;
+    };
+    let reason = args.get(2).to_rust_string_lossy(scope);
+    let answering = reaction_continuation_id(scope);
+    instances::end(scope, &cell, Some(serial), answering, &reason);
+}
 
 fn op_actor_abort(
     scope: &mut v8::PinScope,
@@ -11587,6 +11717,8 @@ pub struct IoContext {
     /// Wakes this event's driver when `handed` grows or a pending entrypoint
     /// starts. Both changes can make the driver's current wait obsolete.
     handed_wake: tokio::sync::Notify,
+    /// Why the instance of this event has ended, and whether the event still answers.
+    instance_end: Mutex<Option<(String, bool)>>,
     /// Ticks that `InFlight::background_look_due` has counted.
     background_ticks: AtomicU64,
     /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
@@ -11777,6 +11909,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            instance_end: Mutex::new(None),
             background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
@@ -11792,8 +11925,15 @@ impl IoContext {
         })
     }
 
+    #[cfg(celld_internal_tests)]
     fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
         Self::tracked_with_options(runtime_state, runtime_state.resource_limits, false)
+    }
+
+    /// The context of an event of the running instance of `scope`.
+    fn of_object(runtime_state: &Arc<ActorRuntimeState>, scope: &str) -> Arc<Self> {
+        let id = runtime_state.instances.lock().unwrap().next_event_id(scope);
+        Self::tracked_as(id, runtime_state, runtime_state.resource_limits, false)
     }
 
     /// A tracked context with the limits and the tail capture of one
@@ -11804,6 +11944,15 @@ impl IoContext {
         tail_reporting: bool,
     ) -> Arc<Self> {
         let id = allocate_io_context_id();
+        Self::tracked_as(id, runtime_state, limits, tail_reporting)
+    }
+
+    fn tracked_as(
+        id: u64,
+        runtime_state: &Arc<ActorRuntimeState>,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
         let context = Arc::new(Self {
             continuation: Some((id, Arc::downgrade(runtime_state))),
             call_chains: Mutex::new(CallChains::default()),
@@ -11822,6 +11971,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            instance_end: Mutex::new(None),
             background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
@@ -11918,6 +12068,13 @@ impl IoContext {
     /// state has to stay consistent with the queue.
     pub(crate) async fn handed_ready(&self) {
         self.handed_wake.notified().await;
+    }
+
+    /// The instance that this event ran for has ended, for `reason`. Its driver ends the
+    /// event, one that is `answering` only after its answer.
+    fn end_instance(&self, reason: &str, answering: bool) {
+        *self.instance_end.lock().unwrap() = Some((reason.to_string(), answering));
+        self.handed_wake.notify_one();
     }
 
     /// Hand this event's driver everything a foreign turn left for it.
@@ -12287,6 +12444,7 @@ impl Drop for IoContext {
         if let Some((id, runtime_state)) = &self.continuation {
             if let Some(runtime_state) = runtime_state.upgrade() {
                 runtime_state.io_contexts.lock().unwrap().remove(id);
+                runtime_state.instances.lock().unwrap().answered(*id);
             }
         }
         if let Some(payload) = first_panic {
