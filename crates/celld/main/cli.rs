@@ -43,6 +43,7 @@ pub(crate) enum Action {
     Discard(Vec<String>),
     Dev(Vec<String>),
     Cell(Vec<String>),
+    Node(Vec<String>),
     D1(Vec<String>),
     Kv(Vec<String>),
     Queue(Vec<String>),
@@ -82,6 +83,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             "discard" => return Ok(Action::Discard(arguments)),
             "dev" => return Ok(Action::Dev(arguments)),
             "cell" => return Ok(Action::Cell(arguments)),
+            "node" => return Ok(Action::Node(arguments)),
             "d1" => return Ok(Action::D1(arguments)),
             "kv" => return Ok(Action::Kv(arguments)),
             "queue" => return Ok(Action::Queue(arguments)),
@@ -284,6 +286,7 @@ USAGE:
   celld dev [PROJECT] [--host IP] [--port PORT] [--logs]
   celld cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld node disk NAME --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 execute DATABASE --command SQL [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld kv get|put|delete|list|info NAMESPACE --bucket [s3://|gs://|az://]NAME[/PREFIX]

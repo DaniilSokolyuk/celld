@@ -114,7 +114,10 @@ pub(crate) async fn handle(request: Request<Incoming>, _app: AppHandle) -> HttpR
         return answer(DOOR.stands());
     };
     match *request.method() {
-        hyper::Method::GET => answer(DOOR.stands()),
+        hyper::Method::GET => match request.uri().query() {
+            Some(query) => disk_of(node, query).await,
+            None => answer(DOOR.stands()),
+        },
         hyper::Method::POST => match options(request.uri().query().unwrap_or(""), node.within) {
             Ok((all, within)) => {
                 let begin = |wishes| tokio::spawn(run(node, wishes, Instant::now() + within));
@@ -125,6 +128,31 @@ pub(crate) async fn handle(request: Request<Incoming>, _app: AppHandle) -> HttpR
         },
         hyper::Method::DELETE => answer(DOOR.stay().await),
         _ => response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
+
+/// `?node=<name>`: whether a log needs the disk of another node, which is silent.
+async fn disk_of(node: &Node, query: &str) -> HttpReply {
+    let mut asked = url::form_urlencoded::parse(query.as_bytes());
+    let (Some((key, name)), None) = (asked.next(), asked.next()) else {
+        return refuse(StatusCode::BAD_REQUEST, State::NotRun, "node=<name>");
+    };
+    if key != "node" || name.is_empty() {
+        return refuse(StatusCode::BAD_REQUEST, State::NotRun, "node=<name>");
+    }
+    let Some(log) = &node.log else {
+        let error = "this node has no bucket";
+        return refuse(StatusCode::CONFLICT, State::NotRun, error);
+    };
+    match log.disk_of(&name).await {
+        Ok(disk) => response(
+            StatusCode::OK,
+            serde_json::to_string(&disk).expect("a disk serializes"),
+        ),
+        Err(error) => {
+            let error = format!("the bucket does not answer: {error:#}");
+            refuse(StatusCode::SERVICE_UNAVAILABLE, State::NotRun, error)
+        }
     }
 }
 

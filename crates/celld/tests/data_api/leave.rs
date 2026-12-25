@@ -487,3 +487,59 @@ async fn killed_after_the_yes(both_leave: bool) {
     eprintln!("the second log was closed after {:?}", killed.elapsed());
     assert_eq!(fleet.losses(), [""; 0]);
 }
+
+/// One node of a pair is killed with writes that only the disks have. The other one says
+/// so, and a command says the same, until the log is in the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_node_and_a_command_answer_for_a_silent_one() {
+    let fleet = Fleet::leaver().await;
+    let [a, b] = fleet.pair(&[("CELLD_TTL_MS", "5000")]).await;
+    let command = async |node: &str| -> Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
+        command.env_clear().envs(fleet.s3.env()).kill_on_drop(true);
+        let said = command.args(["node", "disk", node, "--bucket", s3::BUCKET]);
+        let said = said.output().await.unwrap();
+        let error = String::from_utf8_lossy(&said.stderr);
+        assert!(said.status.success(), "{error}");
+        serde_json::from_slice(&said.stdout).unwrap()
+    };
+    let asks = async |node: &str| {
+        let (status, body) = fleet.leave(&b, "GET", &format!("?node={node}")).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    fleet.s3.misbehave(|call| match writes(call) {
+        true if call.key.contains("cells/") || call.key.contains("/bundle/") => Fault::Refuse,
+        _ => Fault::None,
+    });
+    let rows = fleet.act_on(&a, "warm0/write?2").await;
+    signal(&a, "-KILL");
+    let said = asks("a").await;
+    assert_eq!(
+        (&said["needed"], &said["known"]),
+        (&json!(true), &json!(true))
+    );
+    let by = said["needed_by"].as_array().unwrap();
+    assert!(
+        by.iter().any(|by| by.as_str().unwrap().starts_with("a/")),
+        "{said}"
+    );
+    let same = command("a").await;
+    assert_eq!(
+        (&same["needed"], &same["needed_by"]),
+        (&said["needed"], &said["needed_by"])
+    );
+    assert_eq!(asks("nobody").await["known"], false);
+    assert_eq!(fleet.leave(&b, "GET", "?name=a").await.0, 400);
+
+    fleet.s3.behave();
+    let begun = Instant::now();
+    while asks("a").await["needed"] == true {
+        assert!(begun.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(command("a").await["needed"], false);
+    let within = Duration::from_secs(20);
+    fleet.rows_until(&b, "warm0/read", &rows, within).await;
+    assert_eq!(fleet.losses(), [""; 0]);
+}
