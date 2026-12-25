@@ -2103,6 +2103,11 @@ fn tee_buffer_bytes() -> usize {
 /// A body divided in two. The source is read when either half asks, as in workerd, and
 /// what the other half has not read waits in its queue. So a half can be read after the
 /// other, or never.
+///
+/// Only a chunk that does not fit in that queue is over the limit, and not a full queue:
+/// the source may have ended. So the tee takes the chunk to know it, and holds at most
+/// this one beside the queue. A chunk that is larger than the limit fits in an empty
+/// queue, or no half could ever have it.
 struct HttpTee {
     state: std::sync::Mutex<HttpTeeState>,
     /// Outside the lock, because the source can wake while a poll of it holds that.
@@ -2115,6 +2120,8 @@ struct HttpTeeState {
     source: Option<HttpTransferredStream>,
     /// The end of the source, and its error if it had one.
     end: Option<Option<String>>,
+    /// The chunk that did not fit. Neither half has it yet.
+    next: Option<Vec<u8>>,
     halves: [HttpTeeQueue; 2],
     stall: Option<asyncrt::Sleep>,
 }
@@ -2159,6 +2166,7 @@ impl HttpTee {
         let HttpTeeState {
             source,
             end,
+            next,
             halves,
             stall,
         } = &mut *state;
@@ -2181,34 +2189,40 @@ impl HttpTee {
             if let Some(end) = end {
                 break Poll::Ready(end.clone().map(Err));
             }
-            if other.bytes >= self.limit {
+            let chunk = match next.take() {
+                Some(chunk) => chunk,
+                None => {
+                    let source_now = source.as_mut().expect("it has not ended");
+                    match source_now.poll_next_unpin(&mut context) {
+                        Poll::Pending => break Poll::Pending,
+                        Poll::Ready(Some(Ok(chunk))) => chunk,
+                        Poll::Ready(last) => {
+                            *end = Some(last.and_then(Result::err));
+                            ended_source = source.take();
+                            continue;
+                        }
+                    }
+                }
+            };
+            if !chunk.is_empty() && other.bytes > 0 && other.bytes + chunk.len() > self.limit {
                 // A half that somebody reads holds this one back. One that nobody has
                 // touched, or not for a long time, is a copy that was forgotten.
                 if other.read {
                     let stall = stall.get_or_insert_with(|| asyncrt::sleep(self.stall));
                     if stall.as_mut().poll(&mut context).is_pending() {
+                        *next = Some(chunk);
                         break Poll::Pending;
                     }
                 }
-                *stall = None;
                 other.close();
                 other.cut = true;
             }
-            let next = source.as_mut().expect("it has not ended");
-            match next.poll_next_unpin(&mut context) {
-                Poll::Pending => break Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if !other.closed {
-                        other.bytes += chunk.len();
-                        other.chunks.push_back(chunk.clone());
-                    }
-                    break Poll::Ready(Some(Ok(chunk)));
-                }
-                Poll::Ready(last) => {
-                    *end = Some(last.and_then(Result::err));
-                    ended_source = source.take();
-                }
+            *stall = None;
+            if !other.closed {
+                other.bytes += chunk.len();
+                other.chunks.push_back(chunk.clone());
             }
+            break Poll::Ready(Some(Ok(chunk)));
         };
         drop(state);
         drop(ended_source);
@@ -2264,6 +2278,7 @@ fn tee_http_stream_within(
         state: std::sync::Mutex::new(HttpTeeState {
             source: Some(source),
             end: None,
+            next: None,
             halves: Default::default(),
             stall: None,
         }),
@@ -2362,6 +2377,111 @@ mod tee_tests {
             send(source, 10).await;
             assert_eq!(rest(&mut fast).await, Ok(400));
             assert_eq!(rest(&mut never).await, Err(TEE_BUFFER_EXCEEDED.into()));
+        });
+    }
+
+    /// One half reads all of a body of these chunks, and then the other one does. That one
+    /// has read the first chunk before, if it has `begun`.
+    async fn one_after_the_other(
+        chunks: &[usize],
+        begun: bool,
+        second_first: bool,
+    ) -> [Result<usize, String>; 2] {
+        let (source, mut one, mut two) = halves(Duration::from_millis(100));
+        if second_first {
+            std::mem::swap(&mut one, &mut two);
+        }
+        for size in chunks {
+            source.send(Ok(vec![7; *size])).await.unwrap();
+        }
+        drop(source);
+        let mut read = 0;
+        if begun {
+            read = two.next().await.unwrap().unwrap().len();
+        }
+        let first = rest(&mut one).await;
+        [first, rest(&mut two).await.map(|size| read + size)]
+    }
+
+    /// The end of the body is no more data, also when no byte more has room.
+    #[test]
+    fn a_body_of_exactly_the_limit_can_be_read_one_half_after_the_other() {
+        run(async {
+            for second_first in [false, true] {
+                for chunks in [&[60, 40][..], &[100], &[0, 100], &[60, 40, 0]] {
+                    let read = one_after_the_other(chunks, false, second_first).await;
+                    assert_eq!(read, [Ok(100), Ok(100)], "{chunks:?}, {second_first}");
+                }
+                // Of these the first chunk does not wait.
+                let read = one_after_the_other(&[30, 60, 40], true, second_first).await;
+                assert_eq!(read, [Ok(130), Ok(130)], "{second_first}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_half_is_cut_only_by_a_chunk_that_does_not_fit() {
+        run(async {
+            let cut = || Err(TEE_BUFFER_EXCEEDED.to_string());
+            for second_first in [false, true] {
+                for (chunks, begun, size) in [
+                    // One byte more, and a last chunk that goes over the limit.
+                    (&[60, 40, 1][..], false, 101),
+                    (&[60, 41], false, 101),
+                    (&[80, 40], false, 120),
+                    (&[30, 60, 40, 1], true, 131),
+                    (&[30, 80, 40], true, 150),
+                ] {
+                    let read = one_after_the_other(chunks, begun, second_first).await;
+                    assert_eq!(
+                        read,
+                        [Ok(size), cut()],
+                        "{chunks:?}, {begun}, {second_first}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// It would not fit however long the other half waits.
+    #[test]
+    fn a_chunk_above_the_limit_waits_alone() {
+        run(async {
+            for begun in [false, true] {
+                let read = one_after_the_other(&[10, 150][1 - usize::from(begun)..], begun, false);
+                let size = 150 + 10 * usize::from(begun);
+                assert_eq!(read.await, [Ok(size), Ok(size)], "{begun}");
+            }
+            // An empty chunk needs no room.
+            let read = one_after_the_other(&[150, 0], false, false);
+            assert_eq!(read.await, [Ok(150), Ok(150)]);
+        });
+    }
+
+    /// The chunk that did not fit is there for the half that stays, whichever goes.
+    #[test]
+    fn a_half_that_goes_takes_no_chunk_with_it() {
+        run(async {
+            for fast_goes in [false, true] {
+                let (source, mut fast, mut slow) = halves(Duration::from_secs(60));
+                send(source, 4).await;
+                slow.next().await.unwrap().unwrap();
+                for _ in 0..3 {
+                    fast.next().await.unwrap().unwrap();
+                }
+                assert!(futures_util::poll!(fast.next()).is_pending());
+                let left = match fast_goes {
+                    true => {
+                        drop(fast);
+                        rest(&mut slow).await
+                    }
+                    false => {
+                        drop(slow);
+                        rest(&mut fast).await
+                    }
+                };
+                assert_eq!(left, Ok(if fast_goes { 120 } else { 40 }), "{fast_goes}");
+            }
         });
     }
 
