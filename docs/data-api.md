@@ -342,6 +342,9 @@ database is as before, when:
 SQLite cannot be interrupted while it sorts for a `CREATE INDEX`, so such a statement ends
 before a limit is seen.
 
+For each GB of new rows the node holds about 10 MB of memory more until they are in the
+bucket.
+
 ## Find a point of a cell
 
 `GET /data/<cell>/history` gives the last point that the cell can go back to, and with
