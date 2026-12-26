@@ -7,7 +7,7 @@
 ** After a change here raise the number in the name of the symbol below and in
 ** crates/ltx/src/sql_stack.rs: cargo does not see that this file has changed.
 */
-#define CELLD_SQLITE_GUARD celld_sqlite_guard_v2_see_docs_building_md
+#define CELLD_SQLITE_GUARD celld_sqlite_guard_v3_see_docs_building_md
 
 /* 1. Statements inside a statement.
 **
@@ -16,14 +16,22 @@
 ** of views, but not of this: it ran until the stack ended.
 **
 ** The guard asks before each statement inside another one whether enough of
-** the stack is left, and interrupts if not. An ordinary error of the inner
-** statement is not enough: vec0 then leaves half a row in the transaction. An
-** interrupt undoes the whole transaction, like the time limit of a statement.
+** the stack is left, and interrupts if not. Then nothing of the transaction
+** may stay: vec0 leaves half a row in it after an ordinary error of the inner
+** statement. The interrupt alone does not see to that. SQLite undoes the whole
+** transaction for it only if the statement that it meets can write. The stack
+** can get short at a SELECT as well, and the virtual table makes an ordinary
+** error of that, or none at all.
+**
+** So the outermost statement ends what is left, when no other one runs inside
+** it any more: it fails, whatever it was about to say, and a transaction that
+** is still open is undone. Outside of a transaction it would commit by itself
+** before that, so until then the hook of the commit says no.
 **
 ** sqlite3_interrupt() holds for as long as a cursor is open anywhere on the
 ** connection, and healthy statements would fail. So the outermost statement
-** takes it back when it has ended. It also gets the text of the error, which
-** the virtual table has often replaced by its own.
+** takes it back too. It also gets the text of the error, which the virtual
+** table has often replaced by its own.
 **
 ** sqlite3Step has one definition, `(Vdbe *p)`, and one call, `(v)`. The first
 ** word of the argument tells them apart. */
@@ -34,6 +42,9 @@
   static int (*celldStackIsShort)(void) = 0;                                   \
   static const char *celldTooDeep = 0;                                         \
   static _Thread_local sqlite3 *celldInterrupted = 0;                          \
+  static _Thread_local int (*celldCommitHook)(void*) = 0;                      \
+  static _Thread_local void *celldCommitArg = 0;                               \
+  static int celldNoCommit(void *pArg){ (void)pArg; return 1; }                \
   void CELLD_SQLITE_GUARD(int (*xShort)(void), const char *zError){            \
     __atomic_store_n(&celldTooDeep, zError, __ATOMIC_RELEASE);                 \
     __atomic_store_n(&celldStackIsShort, xShort, __ATOMIC_RELEASE);            \
@@ -45,7 +56,12 @@
       int (*xShort)(void) =                                                    \
         __atomic_load_n(&celldStackIsShort, __ATOMIC_ACQUIRE);                 \
       if( xShort && xShort() ){                                                \
-        celldInterrupted = db;                                                 \
+        if( celldInterrupted!=db ){                                            \
+          celldInterrupted = db;                                               \
+          celldCommitHook = db->xCommitCallback;                               \
+          celldCommitArg = db->pCommitArg;                                     \
+          db->xCommitCallback = celldNoCommit;                                 \
+        }                                                                      \
         sqlite3_interrupt(db);                                                 \
       }                                                                        \
       return sqlite3StepUnguarded(p);                                          \
@@ -53,12 +69,22 @@
     rc = sqlite3StepUnguarded(p);                                              \
     if( celldInterrupted==db ){                                                \
       celldInterrupted = 0;                                                    \
+      db->xCommitCallback = celldCommitHook;                                   \
+      db->pCommitArg = celldCommitArg;                                         \
       AtomicStore(&db->u1.isInterrupted, 0);                                   \
-      if( rc!=SQLITE_ROW && rc!=SQLITE_DONE ){                                 \
-        p->rc = rc = SQLITE_INTERRUPT;                                         \
-        sqlite3VdbeError(p, "%s", celldTooDeep);                               \
-        sqlite3ErrorWithMsg(db, rc, "%s", celldTooDeep);                       \
+      if( rc==SQLITE_ROW ){                                                    \
+        p->rc = SQLITE_INTERRUPT;                                              \
+        sqlite3VdbeHalt(p);                                                    \
+        p->pResultRow = 0;                                                     \
       }                                                                        \
+      if( db->autoCommit==0 ){                                                 \
+        sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);                         \
+        sqlite3CloseSavepoints(db);                                            \
+        db->autoCommit = 1;                                                    \
+      }                                                                        \
+      p->rc = rc = SQLITE_INTERRUPT;                                           \
+      sqlite3VdbeError(p, "%s", celldTooDeep);                                 \
+      sqlite3ErrorWithMsg(db, rc, "%s", celldTooDeep);                         \
     }                                                                          \
     return rc;                                                                 \
   }                                                                            \

@@ -65,6 +65,10 @@ fn schema() -> String {
         );
         sql += &format!("CREATE VIRTUAL TABLE a{next} USING fts5(x, content=a{i});");
     }
+    sql += "CREATE VIRTUAL TABLE loop USING vec0(e float[2]);\
+            INSERT INTO loop(rowid, e) VALUES (1, '[1,2]'), (2, '[3,4]');\
+            CREATE TRIGGER again BEFORE DELETE ON loop_rowids BEGIN \
+            DELETE FROM loop WHERE rowid = 1; END;";
     sql
 }
 
@@ -128,8 +132,91 @@ fn chains_end() {
     assert_eq!(check.as_deref(), Some("ok"));
 }
 
+/// Runs `work` a little deeper in the stack each time. Which statement of a chain finds
+/// the stack short depends on that: one that writes, or one that reads.
+fn at_each_depth(steps: usize, work: &mut dyn FnMut()) {
+    let used = std::hint::black_box([0_u8; 48]);
+    work();
+    if steps > 0 {
+        at_each_depth(steps - 1, work);
+    }
+    std::hint::black_box(&used);
+}
+
+/// The application catches the error in its transaction and goes on. Nothing of the
+/// transaction is left, and what comes after it finds no transaction.
+fn transactions_end() {
+    let write = "INSERT INTO v0(e) VALUES ('[1,2]')";
+    let read = format!("SELECT x FROM a{CHAIN} WHERE rowid = 1");
+    let delete = "DELETE FROM loop WHERE rowid = 1";
+    let rows = || {
+        ["a0", "v0_rowids", "v0_chunks", "loop_rowids"]
+            .map(|table| count(&format!("SELECT count(*) FROM {table}")))
+    };
+    let before = rows();
+    let mut kept = Vec::new();
+    let mut depth = 0;
+    at_each_depth(40, &mut || {
+        for sql in [write, &read, delete] {
+            for savepoint in [false, true] {
+                let begin = match savepoint {
+                    false => "BEGIN; INSERT INTO a0 VALUES ('gone')",
+                    true => "BEGIN; INSERT INTO a0 VALUES ('gone'); SAVEPOINT inner",
+                };
+                with_mut("chain", |c| {
+                    // The application begins a transaction through celld, and not in SQL.
+                    let celld = |c: &mut Connection, sql| {
+                        without_sql_authorizer(c, |c| c.execute_batch(sql).unwrap());
+                    };
+                    celld(c, begin);
+                    let error = c.query_row(sql, [], |_| Ok(())).unwrap_err();
+                    assert!(error.to_string().contains(ERROR), "{depth} {sql}: {error}");
+                    if !c.is_autocommit() {
+                        kept.push(format!("{depth} {sql}"));
+                        celld(c, "ROLLBACK");
+                    }
+                })
+                .unwrap();
+                assert_eq!(rows(), before, "{depth} {sql}");
+            }
+            // Alone, in a statement that would commit by itself.
+            assert!(
+                both(sql).iter().all(|answer| answer.is_err()),
+                "{depth} {sql}"
+            );
+            assert_eq!(rows(), before, "{depth} {sql}");
+        }
+        // The connection takes writes again, and commits them.
+        with_mut("chain", |c| {
+            c.execute_batch("CREATE TABLE IF NOT EXISTS other (x); INSERT INTO other VALUES (1)")
+        })
+        .unwrap()
+        .unwrap();
+        depth += 1;
+    });
+    assert_eq!(count("SELECT count(*) FROM other"), depth);
+    assert_eq!(kept, Vec::<String>::new(), "the transaction is still open");
+    // Not all of it at once: that is out of memory with so many virtual tables.
+    for table in ["a0", "v0_rowids", "v0_chunks", "loop_rowids", "loop_chunks"] {
+        let check = with("chain", |c| {
+            let sql = format!("SELECT quick_check FROM pragma_quick_check('{table}')");
+            c.query_row(&sql, [], |row| row.get::<_, String>(0))
+        });
+        assert_eq!(check.unwrap().unwrap(), "ok", "{table}");
+    }
+}
+
+#[test]
+fn a_statement_that_is_too_deep_leaves_nothing_of_its_transaction() {
+    with_the_chain(transactions_end);
+}
+
 #[test]
 fn nested_chains_of_virtual_tables_end_with_an_error() {
+    with_the_chain(chains_end);
+}
+
+fn with_the_chain(work: fn()) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("chain");
     let path = path.to_str().unwrap().to_owned();
@@ -150,7 +237,7 @@ fn nested_chains_of_virtual_tables_end_with_an_error() {
         let cells = Cells::default();
         let _installed = cells.install();
         open_with_compat("chain", &path, true).unwrap();
-        with_short_stack(lowest_address(), chains_end);
+        with_short_stack(lowest_address(), work);
         close("chain");
     };
     std::thread::spawn(make).join().unwrap();

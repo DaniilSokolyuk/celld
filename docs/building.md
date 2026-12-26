@@ -32,7 +32,7 @@ repository, and a Dockerfile must copy `.cargo` too.
 A build without the guards never succeeds:
 
 - Without the flag, the link fails with the undefined symbol
-  `celld_sqlite_guard_v2_see_docs_building_md`.
+  `celld_sqlite_guard_v3_see_docs_building_md`.
 - With the flag and without the directory, the compiler does not find
   `celld_sqlite_guard.h`.
 - With another version of SQLite, a static assertion fails. The guards use

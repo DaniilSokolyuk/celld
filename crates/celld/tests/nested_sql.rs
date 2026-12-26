@@ -60,13 +60,18 @@ export class Room extends DurableObject {
     }
   }
   async fetch(request) {
-    const { pathname, search } = new URL(request.url);
+    const { pathname, search, searchParams } = new URL(request.url);
     const statements = await request.json();
     const { storage } = this.ctx;
     if (pathname.startsWith("/transaction")) {
       // The application catches the error and goes on, in a transaction.
       const answers = [];
-      try { storage.transactionSync(() => { for (const sql of statements) answers.push(this.one(sql)); }); }
+      const work = () => { for (const sql of statements) answers.push(this.one(sql)); };
+      const start = () => searchParams.has("async")
+        ? storage.transaction(async () => { await null; down(depth, work); })
+        : down(depth, () => storage.transactionSync(work));
+      const depth = Number(searchParams.get("depth") ?? 0);
+      try { await start(); }
       catch (error) { answers.push(`transaction: ${error.message}`); }
       return Response.json({ answers, born: this.born });
     }
@@ -244,37 +249,47 @@ async fn nested_statements_end_with_an_error_and_leave_nothing() {
 }
 
 /// In a transaction of the application the whole of it is undone and the object starts
-/// again, as after a statement that ran out of time.
+/// again, as after a statement that ran out of time. The depth of the call decides which
+/// statement of the circle finds the stack short, one that writes or one that reads, so
+/// it is asked at many.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nested_statements_in_a_transaction_reset_the_object() {
     let dev = Dev::start(CONFIG, WORKER, &[]).await;
-    for case in cases().into_iter().filter(|case| case.name != "view") {
-        let path = format!("transaction-{}", case.name);
-        let mut schema = texts(&["CREATE TABLE kept (value)"]);
-        schema.extend(case.schema.clone());
-        let made = run(&dev, &path, &schema).await;
-        let before = run(&dev, &path, std::slice::from_ref(&case.look)).await;
-        let failed = ask(
-            &dev,
-            &path,
-            &[
-                "INSERT INTO kept VALUES (1)".to_owned(),
-                case.falls.clone(),
-                "INSERT INTO kept VALUES (2)".to_owned(),
-            ],
-        )
-        .await;
-        assert!(failed.to_string().contains(TOO_DEEP), "{path}: {failed}");
-        let after = run(
-            &dev,
-            &path,
-            &[case.look.clone(), "SELECT count(*) FROM kept".to_owned()],
-        )
-        .await;
-        assert_eq!(after["answers"][0], before["answers"][0], "{path}");
-        assert_eq!(after["answers"][1], json!(["0"]), "{path}");
-        assert_ne!(after["born"], made["born"], "{path}: the object went on");
+    let mut wrong = Vec::new();
+    for case in cases() {
+        for step in 0..20 {
+            let path = format!("transaction-{}-{step}", case.name);
+            let mut schema = texts(&["CREATE TABLE kept (value)"]);
+            schema.extend(case.schema.clone());
+            let made = run(&dev, &path, &schema).await;
+            let before = run(&dev, &path, std::slice::from_ref(&case.look)).await;
+            let way = if step % 2 == 0 { "" } else { "&async" };
+            let failed = ask(
+                &dev,
+                &format!("{path}?depth={}{way}", step * 13),
+                &[
+                    "INSERT INTO kept VALUES (1)".to_owned(),
+                    case.falls.clone(),
+                    "INSERT INTO kept VALUES (2)".to_owned(),
+                ],
+            )
+            .await;
+            assert!(failed.to_string().contains(TOO_DEEP), "{path}: {failed}");
+            let after = run(
+                &dev,
+                &path,
+                &[case.look.clone(), "SELECT count(*) FROM kept".to_owned()],
+            )
+            .await;
+            if after["answers"] != json!([before["answers"][0], ["0"]]) {
+                wrong.push(format!("{path}: {} is left", after["answers"]));
+            }
+            if after["born"] == made["born"] {
+                wrong.push(format!("{path}: the object went on"));
+            }
+        }
     }
+    assert!(wrong.is_empty(), "{} of 160: {wrong:#?}", wrong.len());
 }
 
 /// SQLite keeps an interrupt for as long as any cursor is open. The guard takes it
