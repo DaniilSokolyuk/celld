@@ -130,7 +130,9 @@ async fn each_kind_of_work_shows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thousand_databases_cost_no_request_and_stay_open() {
     let fleet = Fleet::deployed_with(CONFIG, WORKER).await;
-    let node = fleet.node("node").await;
+    // The look for lost alarms asks the bucket each minute, and is none of the answers.
+    let env = [("CELLD_WAKER_TICK_MS", "3600000")];
+    let node = fleet.node_with("node", &env).await;
     for some in (0..1000).collect::<Vec<_>>().chunks(20) {
         let writes = some
             .iter()
