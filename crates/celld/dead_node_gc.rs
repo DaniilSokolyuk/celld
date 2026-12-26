@@ -31,9 +31,8 @@ struct NodeWire {
     /// state and the tombstone must carry it through unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     log: Option<serde_json::Value>,
-    /// Every other lease field, preserved verbatim: a crash between the
-    /// tombstone and the delete must never publish a record poorer than
-    /// the one it fences.
+    /// Every other lease field, preserved verbatim: the tombstone must never
+    /// be a record poorer than the one it fences.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
 }
@@ -61,11 +60,11 @@ struct DeadNode {
 
 /// What became of the record of a dead node.
 enum Retired {
-    Deleted,
+    Missing,
     /// A later pass looks at it again.
     NotYet,
-    /// The tombstone of a sealed log. It stays, and nothing changes it but a
-    /// new process of the same node.
+    /// The tombstone of a sealed log, or a lease without a log. It stays, and nothing
+    /// changes it but a new process of the same node.
     Over,
 }
 
@@ -253,7 +252,7 @@ impl DeadNodeGc {
                 self.swept.insert(node.clone());
             }
             match retire_dead_node(bucket, &node, observed_ms).await {
-                Ok(Retired::Deleted) => {
+                Ok(Retired::Missing) => {
                     self.swept.remove(&node);
                 }
                 Ok(Retired::NotYet) => {}
@@ -405,7 +404,7 @@ async fn gc_markers(
 async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::Result<Retired> {
     let key = format!("nodes/{node}.json");
     let Some((record, etag)) = read_node(bucket, &key).await? else {
-        return Ok(Retired::Deleted);
+        return Ok(Retired::Missing);
     };
     if !celld_logic::dead_node_reconciliation::node_record_is_dead(
         node,
@@ -415,49 +414,35 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
     ) {
         return Ok(Retired::NotYet);
     }
-    // A folded record is never deleted. Two reasons compose. An unsealed log
-    // is the fleet's only pointer to an unrecovered tail, so the record must outlive
-    // recovery — the dead-leader sweep seals it, and a later pass
-    // retires it here. And object_store has no conditional delete, so
-    // an unconditional delete can land arbitrarily late — after the
-    // node's successor generation reinstalled the key and activated its
-    // log — and erase an acked tail. So a dead folded record's terminal
-    // state is the tombstone: still dead, still sealed, expiry zero.
+    // The record is never deleted. An unsealed log is the fleet's only pointer to
+    // an unrecovered tail, so its record must outlive recovery: the dead-leader sweep
+    // seals it, and a later pass retires it here. And not every store has a delete
+    // with a condition, so a delete can land arbitrarily late: after the next process
+    // of the node installed its lease at this key and its followers confirmed writes.
+    // That holds for a process that never opened a log as well: one without a follower,
+    // one whose writes wait for the bucket, and one that died early. Its record stays as
+    // it is, because the grace of a dead follower counts from this expiry.
     // Where a node keeps its disk, its key is stable across restarts and
-    // the tombstones number the decommissioned nodes. Where the disk goes
+    // the records number the decommissioned nodes. Where the disk goes
     // with the node, as an `emptyDir` does, each start leaves one, so a
-    // pass reads a tombstone once. The dead-leader sweep can always find a
+    // pass reads it once. The dead-leader sweep can always find a
     // sealed session to GC its bundles. The marker latch stays held: the
-    // record remains listed, and only true deletion clears the latch.
-    if let Some(log) = record.log.as_ref() {
-        if log.get("state").and_then(|state| state.as_str()) != Some("sealed") {
-            return Ok(Retired::NotYet);
-        }
-        if record.expires_ms == 0 {
-            return Ok(Retired::Over);
-        }
-        let tombstone = serde_json::to_vec(&NodeWire {
-            expires_ms: 0,
-            ..record
-        })?;
-        bucket.put_cas(&key, tombstone, Some(&etag)).await?;
+    // record remains listed, and only a missing record clears the latch.
+    let Some(log) = record.log.as_ref() else {
+        return Ok(Retired::Over);
+    };
+    if log.get("state").and_then(|state| state.as_str()) != Some("sealed") {
         return Ok(Retired::NotYet);
     }
-    // No conditional delete in object_store: fence with a CAS tombstone
-    // (`expires_ms: 0`, still a dead record), then delete. A crash between
-    // the two leaves a record that still reads as dead and retires on the
-    // next pass.
+    if record.expires_ms == 0 {
+        return Ok(Retired::Over);
+    }
     let tombstone = serde_json::to_vec(&NodeWire {
         expires_ms: 0,
         ..record
     })?;
-    match bucket.put_cas(&key, tombstone, Some(&etag)).await? {
-        Some(_) => {
-            bucket.delete(&key).await?;
-            Ok(Retired::Deleted)
-        }
-        None => Ok(Retired::NotYet),
-    }
+    bucket.put_cas(&key, tombstone, Some(&etag)).await?;
+    Ok(Retired::NotYet)
 }
 
 /// Whether `node` has no valid lease. One that cannot be read says nothing.
