@@ -120,11 +120,7 @@ impl TailReader {
             .transport
             .post(&self.node, &self.addr, "/peer/log/tail", body, None)
             .await?;
-        let part = decode_tail_part(&answer).context(UndecodableTail);
-        let bytes = answer.len();
-        drop(answer);
-        crate::memory::large_buffers_freed(bytes);
-        part
+        decode_tail_part(&answer).context(UndecodableTail)
     }
 
     /// Take a part that continues the ones before it. The parts of a complete

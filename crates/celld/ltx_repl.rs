@@ -5959,9 +5959,7 @@ async fn upload_drain_window(
             Some(merged) => {
                 let (first, last) = (files[0].0, files[files.len() - 1].0);
                 // An upload can take long, and needs only one copy.
-                let read = files.iter().map(|(_, bytes)| bytes.len()).sum();
                 drop(files);
-                crate::memory::large_buffers_freed(read);
                 vec![(first, last, DrainObject::Bytes(merged))]
             }
             None => files
@@ -5985,9 +5983,7 @@ async fn upload_drain_window(
         let written = match object {
             DrainObject::Bytes(bytes) => {
                 let written = handle.client.write_ltx_file(0, min, max, &bytes).await;
-                let length = bytes.len();
                 drop(bytes);
-                crate::memory::large_buffers_freed(length);
                 written
             }
             DrainObject::File(file) => {

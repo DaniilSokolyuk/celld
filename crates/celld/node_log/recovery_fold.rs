@@ -165,7 +165,6 @@ impl TailSource {
         match kept {
             Ok(segments) => {
                 self.copied.extend(segments);
-                crate::memory::large_buffers_freed(2 * bytes as usize);
                 Ok(Ok(()))
             }
             Err(error) => {
@@ -361,7 +360,6 @@ impl<'a> RecoveryFold<'a> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let held = rows.values().map(Vec::len).sum::<usize>();
         let started = mono_ms();
         self.load_progress().await?;
         let claim = match (&mut self.claim, &mut self.progress) {
@@ -369,7 +367,6 @@ impl<'a> RecoveryFold<'a> {
             _ => None,
         };
         let uploaded = self.manager.upload_gathered(rows, claim).await?;
-        crate::memory::large_buffers_freed(2 * held);
         self.count += uploaded.count;
         self.upload_ms += mono_ms().saturating_sub(started);
         Ok(uploaded.stranded)
@@ -466,7 +463,6 @@ impl<'a> RecoveryFold<'a> {
         match written {
             Ok(()) => {
                 self.spooled_bytes += bytes as u64;
-                crate::memory::large_buffers_freed(2 * bytes);
             }
             Err(error) => {
                 warn!(%error, "the disk takes no rows of a recovery; each window goes to the bucket");
@@ -560,7 +556,6 @@ impl<'a> RecoveryFold<'a> {
             };
             let Some((size, uploaded)) = next else { break };
             on_the_way -= size;
-            crate::memory::large_buffers_freed(2 * size as usize);
             total.add(uploaded?);
             if let Some(progress) = &mut self.progress {
                 for cell in total.cells.drain(..) {
@@ -619,7 +614,6 @@ impl<'a> RecoveryFold<'a> {
                 let payload = bytes[at..at + row.len as usize].to_vec();
                 self.add(row.cell, row.cell_epoch, row.txid, payload);
             }
-            crate::memory::large_buffers_freed(bytes.len());
         }
         Ok(Some(lost))
     }

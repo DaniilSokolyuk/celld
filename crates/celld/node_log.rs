@@ -2159,8 +2159,6 @@ impl FollowerStore {
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
             let write = self.filesystem.write(&path, &encoded);
-            // The body of the request, its entries, and this copy.
-            crate::memory::large_buffers_freed(3 * encoded.len());
             drop(encoded);
             entry_write_us = mono_us().saturating_sub(write_started);
             let write = write.and_then(|()| {
@@ -3073,7 +3071,6 @@ async fn post_append_to(
         body_len,
         "append body encoded"
     );
-    crate::memory::large_buffers_freed(2 * body_len);
     match serde_json::from_slice(&bytes) {
         Ok(resp) => AppendSend::Answered(resp),
         // A 200 whose body is not an AppendResp is no celld follower.
@@ -8081,11 +8078,8 @@ impl NodeLogManager {
             }
         };
         let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
-        let bytes = body.len();
         let put = self.bucket.put(&key, body).await;
         self.ltx.direct.note_upload(put.is_ok());
-        // The rows and the bundle.
-        crate::memory::large_buffers_freed(2 * bytes);
         match put {
             Ok(()) => {
                 self.bundled_ms.store(mono_ms(), Ordering::SeqCst);

@@ -504,8 +504,7 @@ cache, active or not, so a node can have headroom while `pressured` is true.
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
 | `loaded_workers` | `loaded`: the [Dynamic Workers](services/dynamic-workers.md#the-places-of-a-node) that have an isolate or start one. `limit`: how many can |
 | `losses` | [Cases of lost data](losses.md) that this node has written since its start |
-| `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
-| `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
+| `allocator` | Bytes of the allocator, which SQLite and the buffers of V8 use too on Linux: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes`, `over_memory` |
 
 A `live_empty` count that persists for more than 30 seconds means that

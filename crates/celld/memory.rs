@@ -253,103 +253,6 @@ pub fn allocator_stats() -> Option<AllocatorStats> {
     })
 }
 
-/// The C allocator's own view of its heap, for `/state`, on Linux only.
-///
-/// Rust allocates through jemalloc, but SQLite and V8's C++ side allocate
-/// through the system allocator, and glibc keeps a freed chunk in its
-/// arena until the top of that arena is free. `in_use` is what those
-/// callers hold and `free` is what glibc keeps for them; RSS counts both.
-/// The residual a hibernated cell left on GCE (2026-09-03) survived
-/// every isolate being freed, so this is the counter that decides whether
-/// it is glibc retention.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct LibcMallocStats {
-    pub in_use_bytes: u64,
-    pub free_bytes: u64,
-    pub mmap_bytes: u64,
-    pub arena_bytes: u64,
-}
-
-#[cfg(target_os = "linux")]
-pub fn libc_malloc_stats() -> Option<LibcMallocStats> {
-    // `mallinfo2` exists from glibc 2.33, and the release binaries link
-    // against 2.31, so the symbol is resolved at run time: a node on an
-    // older libc reports null instead of the binary failing to link. The
-    // older `mallinfo` is not a fallback, because its fields are `int` and
-    // wrap above 2 GiB, which a 16 GB node reaches.
-    // SAFETY: `dlsym` on the default namespace takes a C string; the symbol
-    // has the documented signature, reads allocator statistics, and takes
-    // no pointer.
-    let info = unsafe {
-        let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"mallinfo2".as_ptr());
-        if symbol.is_null() {
-            return None;
-        }
-        let mallinfo2: unsafe extern "C" fn() -> libc::mallinfo2 = std::mem::transmute(symbol);
-        mallinfo2()
-    };
-    Some(LibcMallocStats {
-        in_use_bytes: info.uordblks as u64,
-        free_bytes: info.fordblks as u64,
-        mmap_bytes: info.hblkhd as u64,
-        arena_bytes: info.arena as u64,
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn libc_malloc_stats() -> Option<LibcMallocStats> {
-    None
-}
-
-/// Growth of the C allocator's free lists since the last trim that earns
-/// another one. A trim walks every free chunk of every arena, so it is not
-/// worth running for the churn of ordinary requests; 32 MiB is about a
-/// hundred evicted cells' storage caches, so a node hibernating cells
-/// trims within seconds of the first batch and a busy node with nothing
-/// freed never does.
-const C_HEAP_TRIM_THRESHOLD_BYTES: u64 = 32 << 20;
-
-/// The free-list size at the last trim, lowered whenever the lists shrink
-/// below it, so a trim answers memory freed since then and not the chunks a
-/// previous trim already gave back: `mallinfo2` keeps counting a trimmed
-/// chunk as free, because trimming decommits its pages and does not take it
-/// off the list.
-static C_HEAP_FREE_AT_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Give the kernel the pages the C allocator keeps for memory that SQLite
-/// and V8's C++ side freed, once enough has been freed since the last time.
-///
-/// glibc keeps a freed chunk in its arena until the top of that arena is
-/// free, and a cell's storage is freed in the middle of an arena when the
-/// cell stops. Every eviction therefore left about 300 KB on glibc's free
-/// lists: with 5,000 cells hibernated a node held 1.5 GB there and reported
-/// 1.6 GB of RSS, and one trim took it to 126 MB (GCE, 2026-09-04).
-/// jemalloc's background thread already does this for the Rust heap.
-///
-/// Returns the free-list size that earned the trim, for the log. The sample
-/// that follows sees the node without the retained pages, so the pressure
-/// classifier measures cells and not the allocator.
-pub fn trim_c_heap_if_retained() -> Option<u64> {
-    use std::sync::atomic::Ordering;
-    let free_bytes = libc_malloc_stats()?.free_bytes;
-    let floor = C_HEAP_FREE_AT_TRIM
-        .fetch_min(free_bytes, Ordering::Relaxed)
-        .min(free_bytes);
-    if free_bytes.saturating_sub(floor) < C_HEAP_TRIM_THRESHOLD_BYTES {
-        return None;
-    }
-    let started_ms = crate::asyncrt::mono_ms();
-    trim_c_heap();
-    C_HEAP_FREE_AT_TRIM.store(free_bytes, Ordering::Relaxed);
-    tracing::debug!(
-        event = "c_heap_trimmed",
-        free_bytes,
-        elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(started_ms),
-        "returned the C allocator's retained free pages to the kernel"
-    );
-    Some(free_bytes)
-}
-
 /// Keeps the page caches of SQLite below their common limit.
 pub struct PageCaches(celld_logic::page_cache::PageCache);
 
@@ -374,7 +277,7 @@ impl PageCaches {
         if !runtime.release_page_caches(cached - target).await {
             return false;
         }
-        let _ = crate::asyncrt::blocking(trim_c_heap).await;
+        let _ = crate::asyncrt::blocking(give_back_free_pages).await;
         let released = cached.saturating_sub(crate::storage::page_cache_bytes());
         tracing::debug!(
             event = "page_caches_released",
@@ -387,17 +290,11 @@ impl PageCaches {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn trim_c_heap() {
-    // SAFETY: `malloc_trim` takes a pad size and touches only the
-    // allocator's own bookkeeping.
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn trim_c_heap() {}
+/// The variable in which an operator sets options of jemalloc.
+const MALLOC_CONF_VAR: &str = match cfg!(target_os = "linux") {
+    true => "MALLOC_CONF",
+    false => "_RJEM_MALLOC_CONF",
+};
 
 /// The container size, in bytes, up to which freed pages go back after a second.
 const SHORT_DECAY_LIMIT_BYTES: u64 = 1 << 30;
@@ -405,7 +302,7 @@ const SHORT_DECAY_LIMIT_BYTES: u64 = 1 << 30;
 /// Does a node in a container of `limit` bytes give its freed pages back sooner?
 /// jemalloc keeps them for 10 seconds, and under steady writes that was 44 MB that
 /// nobody used in a container of 256 MiB. A larger node has the room and keeps the
-/// default. So does one whose operator set a decay in `_RJEM_MALLOC_CONF`.
+/// default. So does one whose operator set a decay in `MALLOC_CONF`.
 fn short_decay(limit: Option<u64>, configured: &str) -> bool {
     limit.is_some_and(|limit| limit <= SHORT_DECAY_LIMIT_BYTES) && !configured.contains("decay_ms")
 }
@@ -426,7 +323,14 @@ fn set_decay() {
             tracing::warn!(%error, name, "the allocator keeps its default decay");
         }
         for arena in 0..tikv_jemalloc_ctl::arenas::narenas::read().unwrap_or(0) {
-            let _ = set(format!("arena.{arena}.{name}"));
+            let key = format!("arena.{arena}.{name}");
+            // The arena of the large blocks keeps nothing already.
+            // SAFETY: the key ends in a NUL, and both controls are an `ssize_t`.
+            let now =
+                unsafe { tikv_jemalloc_ctl::raw::read::<isize>(format!("{key}\0").as_bytes()) };
+            if now.is_ok_and(|now| now != 0) {
+                let _ = set(key);
+            }
         }
     }
 }
@@ -440,7 +344,7 @@ fn set_decay() {
 /// retention is never purged, and the absolute cap in `PressureConfig` is the
 /// only thing between the process and a kill by the operating system.
 pub fn tune_allocator() {
-    let configured = std::env::var("_RJEM_MALLOC_CONF").unwrap_or_default();
+    let configured = std::env::var(MALLOC_CONF_VAR).unwrap_or_default();
     if short_decay(cgroup_limit_bytes(), &configured) {
         set_decay();
     }
@@ -473,55 +377,17 @@ pub(crate) fn drop_file_cache(path: &std::path::Path) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn drop_file_cache(_: &std::path::Path) {}
 
-/// Say that buffers of `bytes` together were freed, or are about to be, by code
-/// that goes through many large ones: the rows of a node log. When they add up to
-/// a window of a recovery, the pages that jemalloc keeps go back to the kernel.
-///
-/// jemalloc keeps a freed page for about 10 seconds. A recovery that reads 100 MB
-/// a second then holds far more in free pages than in rows: 158 MB with 22 MB in
-/// use. The kernel cannot reclaim them, and a container of 256 MiB is killed.
-pub(crate) fn large_buffers_freed(bytes: usize) {
-    static WINDOW: std::sync::LazyLock<u64> =
-        std::sync::LazyLock::new(crate::machine::recovery_window_bytes);
-    give_back_after(bytes as u64, *WINDOW);
-}
-
-fn give_back_after(bytes: u64, window: u64) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static FREED: AtomicU64 = AtomicU64::new(0);
-    if FREED.fetch_add(bytes, Ordering::Relaxed) + bytes < window {
-        return;
-    }
-    FREED.store(0, Ordering::Relaxed);
-    if allocator_slack_bytes() >= window {
-        purge_allocator();
-    }
-}
-
 /// Less than this is not worth a walk through every arena.
 const WORTH_A_PURGE: u64 = 4 << 20;
 
-/// Give the free pages of both allocators back before they close a node to new
-/// cells or evict one. It walks every arena, so it runs on a blocking thread,
-/// and only when enough would return.
-/// Returns what the allocators kept.
+/// Give the free pages of the allocator back before a sample closes the node to new
+/// cells or evicts one. It walks every arena, so it runs on a blocking thread, and only
+/// when enough would return. Returns what the allocator kept.
 ///
-/// [`trim_c_heap_if_retained`] is not enough for the C allocator. It waits until
-/// the free lists have grown, and pages that were given back, used and freed again
-/// count as free before and after. A pod of 256 MiB that read large values kept 80
-/// MB of them so, and opened no cell for them.
+/// The decay is not enough for it. The thread of jemalloc that runs it can go to sleep
+/// while the pages come, and then nobody wakes it before 4 MiB more are free: in 4 of 30
+/// runs of a test 98 MB stayed for as long as it looked.
 pub fn give_back_free_pages() -> Option<u64> {
-    let kept = purge_if_retained();
-    let c_free = libc_malloc_stats().map_or(0, |stats| stats.free_bytes);
-    if c_free < WORTH_A_PURGE {
-        return kept;
-    }
-    trim_c_heap();
-    Some(kept.unwrap_or(0) + c_free)
-}
-
-/// The part of jemalloc. Returns what it kept.
-fn purge_if_retained() -> Option<u64> {
     tikv_jemalloc_ctl::epoch::advance().ok()?;
     // Unlike `allocator_slack_bytes`, without metadata and the holes in pages
     // that are in use: no purge returns those. 4096 is `MALLCTL_ARENAS_ALL`.
@@ -572,7 +438,6 @@ mod decay_tests {
             // SAFETY: both controls return an `ssize_t`.
             unsafe { tikv_jemalloc_ctl::raw::read::<isize>(key.as_bytes()) }.unwrap()
         };
-        assert_eq!(read("arena.0.dirty_decay_ms\0"), 10_000);
         set_decay();
         for arenas in ["arena.0", "arenas"] {
             assert_eq!(read(&format!("{arenas}.dirty_decay_ms\0")), 1_000);
@@ -591,97 +456,178 @@ mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout};
 
-    /// The free lists of the C allocator are as long as at the last trim, but their
-    /// pages were used since then.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn pages_that_the_c_allocator_used_again_go_back_too() {
-        const BYTES: usize = 64 << 10;
-        const COUNT: usize = 2048;
-        // For the clock of the trim.
-        crate::asyncrt::unit_test_runtime();
-        // Every other one stays, so that no arena shrinks by itself.
-        // SAFETY: each buffer is written within its size, and freed once.
-        unsafe {
-            let fill = || -> Vec<*mut libc::c_void> {
-                let one = |_| {
-                    let buffer = libc::malloc(BYTES);
-                    assert!(!buffer.is_null());
-                    std::ptr::write_bytes(buffer.cast::<u8>(), 1, BYTES);
-                    buffer
-                };
-                (0..COUNT).map(one).collect()
-            };
-            let free = |buffers: &[*mut libc::c_void], odd: usize| {
-                let some = buffers.iter().skip(odd).step_by(2);
-                some.for_each(|buffer| libc::free(*buffer));
-            };
-            let first = fill();
-            free(&first, 0);
-            trim_c_heap_if_retained();
-            let second = fill();
-            free(&second, 0);
-            assert_eq!(trim_c_heap_if_retained(), None);
-            // Not the memory of the process: other tests allocate and free meanwhile.
-            let resident = || -> usize {
-                let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-                let freed = second.iter().step_by(2);
-                freed
-                    .map(|buffer| {
-                        let from = (*buffer as usize).next_multiple_of(page);
-                        let pages = (*buffer as usize + BYTES - from) / page;
-                        let mut resident = vec![0_u8; pages];
-                        // An error says that the pages are not even mapped any more.
-                        libc::mincore(from as *mut _, pages * page, resident.as_mut_ptr());
-                        resident.iter().filter(|page| **page & 1 == 1).count() * page
-                    })
-                    .sum()
-            };
-            let before = resident();
-            assert!(give_back_free_pages().is_some());
-            let after = resident();
-            assert!(after + (32 << 20) < before, "{before} {after}");
-            free(&first, 1);
-            free(&second, 1);
+    /// A block of one of the allocations that a node makes, with what frees it.
+    struct Block {
+        at: *mut u8,
+        free: Box<dyn FnOnce()>,
+    }
+
+    type Source = (&'static str, fn(usize) -> Block);
+
+    fn of_rust(bytes: usize) -> Block {
+        let layout = Layout::from_size_align(bytes, 16).unwrap();
+        // The unit tests run on the allocator of the system, so this asks jemalloc itself.
+        // SAFETY: the layout has a size, and the block is freed once, with the same one.
+        let at = unsafe { tikv_jemallocator::Jemalloc.alloc(layout) };
+        let free = move || unsafe { tikv_jemallocator::Jemalloc.dealloc(at, layout) };
+        Block {
+            at,
+            free: Box::new(free),
         }
     }
 
-    /// The unit tests run on the allocator of the system, so this one asks
-    /// jemalloc itself.
-    #[test]
-    fn freed_buffers_go_back_to_the_kernel_at_once() {
-        // jemalloc itself gives back 8 MiB and more in one piece, so every other
-        // buffer stays.
-        const BYTES: usize = 1 << 20;
-        const COUNT: usize = 256;
-        let layout = Layout::from_size_align(BYTES, 4096).unwrap();
-        // SAFETY: each buffer is written within its layout, and freed once.
-        let buffers = unsafe {
-            let buffers: Vec<*mut u8> = (0..2 * COUNT)
-                .map(|_| {
-                    let buffer = tikv_jemallocator::Jemalloc.alloc(layout);
-                    assert!(!buffer.is_null());
-                    buffer.write_bytes(1, BYTES);
-                    buffer
-                })
-                .collect();
-            for buffer in buffers.iter().step_by(2) {
-                tikv_jemallocator::Jemalloc.dealloc(*buffer, layout);
+    /// Who allocates in the process. On macOS only Rust uses jemalloc.
+    #[cfg(not(target_os = "linux"))]
+    const SOURCES: [Source; 1] = [("Rust", of_rust)];
+    #[cfg(target_os = "linux")]
+    const SOURCES: [Source; 4] = [
+        ("Rust", of_rust),
+        ("C", |bytes| {
+            // SAFETY: the block is freed once.
+            let at = unsafe { libc::malloc(bytes) };
+            let free = move || unsafe { libc::free(at) };
+            Block {
+                at: at.cast(),
+                free: Box::new(free),
             }
-            buffers
+        }),
+        ("SQLite", |bytes| {
+            // SAFETY: the block is freed once.
+            let at = unsafe { rusqlite::ffi::sqlite3_malloc64(bytes as u64) };
+            let free = move || unsafe { rusqlite::ffi::sqlite3_free(at) };
+            Block {
+                at: at.cast(),
+                free: Box::new(free),
+            }
+        }),
+        ("an ArrayBuffer", |bytes| {
+            crate::runtime::init_engine();
+            // One for the thread, because isolates have to end in the reverse order.
+            thread_local! {
+                static ISOLATE: std::cell::RefCell<v8::OwnedIsolate> =
+                    v8::Isolate::new(v8::CreateParams::default()).into();
+            }
+            let store = ISOLATE
+                .with_borrow_mut(|isolate| v8::ArrayBuffer::new_backing_store(isolate, bytes));
+            let at = store.data().unwrap().as_ptr().cast();
+            Block {
+                at,
+                free: Box::new(move || drop(store)),
+            }
+        }),
+    ];
+
+    /// One allocator serves the whole process. A second one keeps free pages by rules of
+    /// its own, and a node of 256 MiB dies of them.
+    #[test]
+    fn every_library_gets_its_memory_from_one_allocator() {
+        let allocated = || {
+            // SAFETY: this control returns a `u64`, and counts for this thread alone.
+            unsafe { tikv_jemalloc_ctl::raw::read::<u64>(b"thread.allocated\0") }.unwrap()
         };
-        let freed = (COUNT * BYTES) as u64;
-        let kept = allocator_slack_bytes();
-        assert!(kept >= freed / 2, "{kept}");
-        give_back_after(freed, freed / 16);
-        let kept = allocator_slack_bytes();
-        assert!(kept < freed / 8, "{kept}");
-        // Nothing is left that a purge before a decision would return.
-        assert!(purge_if_retained().is_none_or(|kept| kept < freed / 8));
-        for buffer in buffers.iter().skip(1).step_by(2) {
-            // SAFETY: these are the buffers that were not freed above.
-            unsafe { tikv_jemallocator::Jemalloc.dealloc(*buffer, layout) };
+        for (who, allocate) in SOURCES {
+            for bytes in [100 << 10, 3 << 20] {
+                let before = allocated();
+                let block = allocate(bytes);
+                let more = allocated() - before;
+                (block.free)();
+                assert!(more >= bytes as u64, "{who}: {more} of {bytes}");
+            }
         }
+    }
+
+    /// Two tests look at the free pages, which all of the process has together.
+    static FREE_PAGES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// macOS counts a freed page as resident until it needs it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn freed_memory_goes_back_to_the_kernel() {
+        const ALL: usize = 200 << 20;
+        let _alone = FREE_PAGES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set_decay();
+        let _ = tikv_jemalloc_ctl::background_thread::write(true);
+        // Not the memory of the process: other tests allocate and free meanwhile.
+        let resident = |blocks: &[usize], bytes: usize| -> usize {
+            // SAFETY: the call reads no memory. An error says that a page is not mapped.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let of_one = |at: &usize| {
+                    let from = at.next_multiple_of(page);
+                    let pages = (at + bytes - from) / page;
+                    let mut resident = vec![0; pages];
+                    libc::mincore(from as *mut _, pages * page, resident.as_mut_ptr());
+                    resident.iter().filter(|page| **page & 1 == 1).count() * page
+                };
+                blocks.iter().map(of_one).sum()
+            }
+        };
+        for (who, allocate) in SOURCES {
+            for bytes in [64 << 10, 1 << 20, 5 << 20, 10 << 20, 25 << 20] {
+                // An isolate for each small buffer takes too long.
+                let all = if who == "an ArrayBuffer" {
+                    ALL / 8
+                } else {
+                    ALL
+                };
+                let blocks = (0..(all / bytes).max(2)).map(|_| {
+                    let block = allocate(bytes);
+                    // SAFETY: the block is as large.
+                    unsafe { block.at.write_bytes(1, bytes) };
+                    block
+                });
+                let mut blocks: Vec<Block> = blocks.collect();
+                // Every other one stays for a while, so that no heap can shrink at its end.
+                let mut kept = Vec::new();
+                let mut freed = Vec::new();
+                for (n, block) in blocks.drain(..).enumerate() {
+                    match n % 2 {
+                        0 => {
+                            freed.push(block.at as usize);
+                            (block.free)();
+                        }
+                        _ => kept.push(block),
+                    }
+                }
+                let most = freed.len() * bytes / 8;
+                let mut left = resident(&freed, bytes);
+                // jemalloc gives a block of 8 MiB back at once. A smaller one waits for the
+                // decay, or for the node to ask.
+                if bytes < 8 << 20 {
+                    for _ in 0..30 {
+                        if left <= most {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        left = resident(&freed, bytes);
+                    }
+                    give_back_free_pages();
+                    left = resident(&freed, bytes);
+                }
+                kept.into_iter().for_each(|block| (block.free)());
+                assert!(left <= most, "{who}, {bytes}: {left} bytes stay");
+            }
+        }
+    }
+
+    #[test]
+    fn free_pages_go_back_before_a_decision() {
+        const BYTES: usize = 64 << 10;
+        let _alone = FREE_PAGES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let blocks: Vec<Block> = (0..2_048).map(|_| of_rust(BYTES)).collect();
+        for block in blocks {
+            // SAFETY: the block is as large.
+            unsafe { block.at.write_bytes(1, BYTES) };
+            (block.free)();
+        }
+        give_back_free_pages();
+        // Nothing is left that a second call would return.
+        let left = give_back_free_pages().unwrap_or(0);
+        assert!(left < 16 << 20, "{left}");
     }
 
     #[test]
