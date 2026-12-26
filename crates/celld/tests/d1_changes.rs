@@ -83,3 +83,24 @@ async fn changes_counts_the_rows_of_its_own_statement() {
     assert_eq!(wrong("one"), Vec::<String>::new());
     assert_eq!(wrong("batch"), Vec::<String>::new());
 }
+
+/// FTS5 writes three rows of its own tables with the row, and four more at the commit.
+/// workerd reads the counter before the commit, and so does a batch here. A statement on
+/// its own commits before it ends, which docs/cloudflare-compat.md names as a difference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changes_of_an_fts5_table_have_the_rows_of_its_index() {
+    let worker = r#"
+export default {
+  async fetch(request, { DB }) {
+    const insert = DB.prepare("INSERT INTO words VALUES ('a')");
+    await DB.exec("CREATE VIRTUAL TABLE words USING fts5 (word)");
+    const one = await insert.run();
+    const batch = await DB.batch([insert, insert]);
+    return Response.json([one, ...batch].map(({ meta }) => meta.changes));
+  },
+};
+"#;
+    let dev = Dev::start(CONFIG, worker, &[]).await;
+    let (status, body) = dev.get("/").await;
+    assert_eq!((status, body.as_str()), (200, "[7,3,3]"), "{}", dev.log());
+}

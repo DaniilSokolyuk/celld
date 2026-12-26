@@ -294,6 +294,11 @@ Differences from Cloudflare:
   writes of its other objects.
 - Reads go on in both. A database that is larger than the disk, or came to a node without
   room for it, is read from the bucket, each time again.
+- `meta.changes` of a D1 statement on its own that writes to an FTS5 table is higher: 7 for
+  one inserted row, and 3 in workerd. FTS5 writes a part of its index at the commit. workerd
+  reads the counter before the commit. In celld such a statement commits before it ends, and
+  a transaction around each write only for this number would cost every write. In a `batch()`
+  the number is the one of workerd.
 - SQL that leads back to itself through a virtual table, for example a trigger on a shadow
   table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
   too many statements inside each other and was undone`. The error is celld's own. In a
