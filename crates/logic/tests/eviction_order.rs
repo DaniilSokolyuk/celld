@@ -202,3 +202,76 @@ fn a_burst_of_new_cells_evicts_nobody() {
     shell.request("late");
     assert_eq!(evictions(&mut shell), 1);
 }
+
+/// Three new cells a second, each idle after its answer, as the runs of a Workflow. Twelve
+/// can leave in a second. The file cache fills the container, so the walk begins at the
+/// absolute cap, and nobody comes in before its end.
+#[test]
+fn a_walk_down_from_the_cap_ends_before_a_new_cell_is_refused() {
+    let mut shell = Shell::new(Config {
+        max_resident: 10_000,
+        max_evictions: 4,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        pressure: PressureConfig::from_limits(Some(256 << 20), None),
+        operation_deadline_ms: Some(15_000),
+        ..config()
+    });
+    for n in 0..650 {
+        used(&mut shell, &format!("c{n:04}"));
+    }
+    let mut open: Vec<(RequestId, u64)> = Vec::new();
+    let (mut walks, mut length, mut longest, mut wait) = (0, 0, 0, 0);
+    for second in 0..240_u64 {
+        shell.tick(1_000);
+        for n in 0..3 {
+            open.push((shell.request(&format!("new-{second:03}-{n}")), second));
+        }
+        let mut left = 0;
+        while left < 12 {
+            let next = shell.inbox.iter().find_map(|effect| match effect {
+                Effect::EnsureDurable { cell, .. } => Some(cell.clone()),
+                _ => None,
+            });
+            let Some(cell) = next else { break };
+            shell.finish_eviction(&cell);
+            left += 1;
+        }
+        let cells = shell.state.occupied();
+        let kept = (66 << 20) + cells as u64 * 215_000;
+        let load = Load {
+            resident_cells: cells,
+            rss_bytes: kept,
+            in_use_bytes: kept,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: Some(254 << 20),
+            cgroup_unreclaimable_bytes: Some(kept),
+            container_reserved_bytes: 0,
+            grown_bytes: 0,
+        };
+        let now_mono_ms = shell.now;
+        shell.send(Event::LoadSampled { load, now_mono_ms });
+        shell.settle();
+        while let Some(request) = shell.take(|effect| match effect {
+            Effect::Complete { request, result } => {
+                assert!(result.is_ok(), "second {second}: refused");
+                Some(*request)
+            }
+            _ => None,
+        }) {
+            if let Some(at) = open.iter().position(|(id, _)| *id == request) {
+                wait = wait.max(second - open.remove(at).1);
+                shell.finish(request);
+            }
+        }
+        if shell.state.shedding() {
+            walks += usize::from(length == 0);
+            length += 1;
+        } else {
+            length = 0;
+        }
+        longest = longest.max(length);
+    }
+    assert!(walks > 1, "{walks}");
+    assert!(longest <= 13, "a walk of {longest} s");
+    assert!(wait < 15, "waited {wait} s");
+}
