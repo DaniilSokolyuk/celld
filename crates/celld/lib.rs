@@ -87,6 +87,7 @@ pub mod js;
 pub mod kv_blob;
 pub mod kv_cli;
 pub(crate) mod local_store;
+mod lock_wait;
 mod long_turn;
 pub mod losses;
 pub mod ltx_repl;

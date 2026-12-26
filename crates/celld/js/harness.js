@@ -1732,10 +1732,22 @@ class SqlCursor {
     const first = this.next();
     if (first.done)
       throw new Error("Expected exactly one result from SQL query, but got no results");
-    if (!this.next().done)
+    if (this._prefetched !== null) {
+      this.close();
       throw new Error("Expected exactly one result from SQL query, but got multiple results");
+    }
+    // The next row can have failed.
+    this.next();
     return first.value;
   }
+  // As in workerd, a `break` in a loop does not come here, and the cursor can be read on.
+  close() {
+    if (this._cursorId) __sql_cursor_close(this._cursorId);
+    this._finishNative();
+    this._prefetched = null;
+    this._deferredError = null;
+  }
+  [Symbol.dispose]() { this.close(); }
   *raw() {
     while (true) {
       const result = this._nextRaw();

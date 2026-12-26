@@ -7,7 +7,7 @@
 //! of the database.
 
 use celld_ltx::ltx::{self, Header};
-use celld_ltx::{Db, TXID};
+use celld_ltx::{CheckpointMode, Db, TXID};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,6 @@ impl Fixture {
         let path = directory.path().join("db.sqlite");
         let mut db = Db::open(&path).unwrap();
         db.min_checkpoint_page_n = PAGES;
-        db.truncate_page_n = PAGES;
         app(&path)
             .execute_batch("CREATE TABLE kept(id INTEGER PRIMARY KEY, value BLOB)")
             .unwrap();
@@ -164,4 +163,46 @@ fn a_long_read_only_delays_the_end_of_the_wal() {
         last.checkpoint_wal_frames < 2 * u64::from(PAGES),
         "{last:?}"
     );
+}
+
+/// An object writes on the connection on which it has a cursor open, and the cursor keeps
+/// that connection at the state of the database that it began with. A commit of the node
+/// in between refused every write of the object from then on.
+#[test]
+fn an_open_statement_of_the_application_stops_no_write() {
+    // The cursor begins in a WAL with frames to move, or after all were moved.
+    for moved in [false, true] {
+        let mut fixture = Fixture::new();
+        let app = app(&fixture.path);
+        for _ in 0..3 {
+            insert(&app);
+        }
+        fixture.db.sync().unwrap();
+        if moved {
+            fixture.db.checkpoint(CheckpointMode::Passive).unwrap();
+        }
+        let mut statement = app.prepare("SELECT id FROM kept ORDER BY id").unwrap();
+        let mut cursor = statement.query([]).unwrap();
+        assert!(cursor.next().unwrap().is_some());
+        for _ in 0..600 {
+            insert(&app);
+            fixture.db.sync().unwrap();
+        }
+        // As in Cloudflare, the cursor sees what its own connection wrote meanwhile.
+        let mut left = 0;
+        while cursor.next().unwrap().is_some() {
+            left += 1;
+        }
+        assert_eq!(left, 602);
+        for _ in 0..300 {
+            insert(&app);
+            fixture.db.sync().unwrap();
+        }
+        fixture.l0_bytes();
+        let last = fixture.db.last_sync_timing();
+        assert!(
+            last.checkpoint_wal_frames < 2 * u64::from(PAGES),
+            "{last:?}"
+        );
+    }
 }

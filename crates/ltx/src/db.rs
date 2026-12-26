@@ -176,11 +176,6 @@ struct SyncInfo {
     reason: String,
 }
 
-/// A TRUNCATE checkpoint ends in a boundary image of the whole database, so it is
-/// the last resort for a WAL that no PASSIVE checkpoint could restart. The WAL has
-/// to outgrow this many pages (4 MiB at 4 KiB) and the database itself.
-const MIN_TRUNCATE_PAGES: u32 = 1024;
-
 /// A SQLite database managed for replication.
 ///
 /// Owns the connection (WAL mode, auto-checkpoint disabled) so litestream — not
@@ -356,8 +351,6 @@ pub struct Db {
     // ── Tunables (db.go:131-197) ────────────────────────────────────────────
     /// PASSIVE checkpoint threshold, in pages (db.go:34 default 1000).
     pub min_checkpoint_page_n: u32,
-    /// TRUNCATE checkpoint threshold, in pages; 0 disables (db.go:35 default).
-    pub truncate_page_n: u32,
     /// Time-based PASSIVE checkpoint interval; 0 disables (db.go:32 default 60s).
     pub checkpoint_interval: Duration,
     /// Busy timeout for SQLite locks (db.go:33 default 1s).
@@ -370,10 +363,6 @@ pub struct Db {
     /// from the last LTX (#997, db.go:96). Used for checkpoint thresholds
     /// instead of file size (stale post-checkpoint frames inflate file size).
     last_synced_wal_offset: i64,
-    /// The database's page count as the last capture saw it, for the
-    /// truncate guard: a second stat per sync would break the syscall
-    /// ledger, and the capture already read the size.
-    last_db_pages: u32,
     /// Logical WAL offset through which the last checkpoint backfilled the
     /// database, in the current WAL's coordinates; `WAL_HEADER_SIZE` after
     /// a restart and 0 before any checkpoint. The passive threshold counts
@@ -383,11 +372,6 @@ pub struct Db {
     /// kept counting, so a Queue owner paid a writer barrier, a sealing
     /// write, and a fresh LTX per round until a restart succeeded.
     checkpointed_wal_offset: i64,
-    /// The size of the WAL when a TRUNCATE of the policy was last refused, until the WAL
-    /// begins anew. The next one waits until the WAL has grown by its threshold again.
-    refused_truncate_at: Option<i64>,
-    /// Whether a RESTART or TRUNCATE waits for the reads that are open.
-    waits_for_readers: bool,
     /// The schema version `ensure_control_tables` last verified. The
     /// self-heal exists for a swept `sqlite_schema`, and any sweep bumps
     /// SQLite's schema version, so an unchanged version proves the tables
@@ -452,8 +436,6 @@ impl Db {
     /// Default minimum-checkpoint page count (`DefaultMinCheckpointPageN`,
     /// db.go:34).
     pub const DEFAULT_MIN_CHECKPOINT_PAGE_N: u32 = 1000;
-    /// Default truncate page count (`DefaultTruncatePageN`, db.go:35).
-    pub const DEFAULT_TRUNCATE_PAGE_N: u32 = 121_359;
 
     /// Default checkpoint interval (`DefaultCheckpointInterval`, db.go:32).
     pub const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
@@ -596,15 +578,11 @@ impl Db {
             whole_wal: None,
             last_sync_timing: SyncTiming::default(),
             min_checkpoint_page_n: Self::DEFAULT_MIN_CHECKPOINT_PAGE_N,
-            truncate_page_n: Self::DEFAULT_TRUNCATE_PAGE_N,
             checkpoint_interval: Self::DEFAULT_CHECKPOINT_INTERVAL,
             busy_timeout: Self::DEFAULT_BUSY_TIMEOUT,
             synced_since_checkpoint: false,
             last_synced_wal_offset: 0,
-            last_db_pages: 0,
             checkpointed_wal_offset: 0,
-            refused_truncate_at: None,
-            waits_for_readers: true,
             verified_schema_version: None,
             last_l0_header: None,
             pos_cache: None,
@@ -1280,7 +1258,7 @@ impl Db {
             crate::host::telemetry_us().saturating_sub(schema_done);
         self.last_sync_timing.prepare_us = crate::host::telemetry_us().saturating_sub(phase);
 
-        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook)?;
+        let (_, new_wal_size, synced) = self.verify_and_sync(hook)?;
 
         // Track that data was synced for time-based checkpoint decisions.
         if synced {
@@ -1288,7 +1266,7 @@ impl Db {
         }
 
         let phase = crate::host::telemetry_us();
-        self.checkpoint_if_needed(orig_wal_size, new_wal_size)?;
+        self.checkpoint_if_needed(new_wal_size)?;
         self.last_sync_timing.checkpoint_us = crate::host::telemetry_us().saturating_sub(phase);
 
         // Recompute the cached position (kept for parity with db.go:1037-1041).
@@ -1326,12 +1304,35 @@ impl Db {
         Ok((orig_wal_size, new_wal_size, synced))
     }
 
+    /// [`Self::verify_once`] beside an object that can begin the WAL anew at any moment and
+    /// cut its file. The header, the size and the last page then belong to different WALs:
+    /// the read fails, or a WAL that was captured to its end looks cut by somebody else,
+    /// which costs an image of the whole database. So look again when the header changed.
+    fn verify(&mut self) -> Result<SyncInfo> {
+        for _ in 0..CAPTURE_ATTEMPTS {
+            let mut header = None;
+            let verified = self.verify_once(&mut header);
+            let doubtful = match &verified {
+                Ok(info) => info.snapshotting,
+                Err(Error::Io(error)) => error.kind() == std::io::ErrorKind::UnexpectedEof,
+                Err(_) => false,
+            };
+            let Some(header) = header.filter(|_| doubtful) else {
+                return verified;
+            };
+            if self.wal_header_bytes()? == header {
+                return verified;
+            }
+        }
+        Err(wal_changed().into())
+    }
+
     /// Ensures the LTX state matches where it left off from the real WAL.
     ///
     /// Ported branch-for-branch from `DB.verify` (db.go:1296-1436).
     /// This is the snapshot-on-continuity-break brain — do not refactor for
     /// elegance on pass one.
-    fn verify(&mut self) -> Result<SyncInfo> {
+    fn verify_once(&mut self, header: &mut Option<[u8; WAL_HEADER_SIZE]>) -> Result<SyncInfo> {
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let mut info = SyncInfo {
             snapshotting: true,
@@ -1388,7 +1389,9 @@ impl Db {
 
         // SQLite counts the first salt up when it begins a WAL anew, so a WAL that came
         // and went in between shows.
-        let wal_hdr = self.wal_header_bytes()?;
+        let wal_hdr = *header.insert(self.wal_header_bytes()?);
+        #[cfg(test)]
+        capture_tests::in_verify(self, "after the header");
         let salt1 = be_u32(&wal_hdr[16..]);
         let salt2 = be_u32(&wal_hdr[20..]);
         let salt_match = salt1 == hdr.wal_salt1 && salt2 == hdr.wal_salt2;
@@ -1412,6 +1415,9 @@ impl Db {
             info.salt2 = salt2;
             return Ok(info);
         }
+
+        #[cfg(test)]
+        capture_tests::in_verify(self, "after the size");
 
         // Edge case: LTX represents the start of the WAL (WALOffset=32, WALSize=0).
         // Handle this before computing prev_wal_offset to avoid underflow
@@ -1566,7 +1572,6 @@ impl Db {
         // WAL would grow past that offset before its first checkpoint.
         if info.offset == WAL_HEADER_SIZE as i64 {
             self.checkpointed_wal_offset = WAL_HEADER_SIZE as i64;
-            self.refused_truncate_at = None;
         }
         let pos = self.pos()?;
         let tx_id = TXID(pos.txid.0 + 1);
@@ -1574,7 +1579,6 @@ impl Db {
 
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
-        self.last_db_pages = commit;
         self.last_sync_timing.pos_us = crate::host::telemetry_us().saturating_sub(phase);
         let phase = crate::host::telemetry_us();
 
@@ -1946,47 +1950,24 @@ impl Db {
 
     // ── Checkpointing ──────────────────────────────────────────────────────
 
-    /// Performs a checkpoint based on the configured thresholds (3-tier policy).
+    /// Performs a checkpoint based on the configured thresholds.
     ///
-    /// Ported from `DB.checkpointIfNeeded` (db.go:1092-1156). Checks
-    /// in priority order: TruncatePageN (TRUNCATE, blocking) → MinCheckpointPageN
-    /// (PASSIVE) → CheckpointInterval (PASSIVE, gated on `synced_since_checkpoint`).
-    fn checkpoint_if_needed(&mut self, orig_wal_size: i64, new_wal_size: i64) -> Result<()> {
+    /// Ported from `DB.checkpointIfNeeded` (db.go:1092-1156), without its TRUNCATE for a
+    /// WAL that got long behind a reader. That one ended in a commit of the replicator and
+    /// an image of the database, and an object that opened a cursor just before the commit
+    /// could not write any more. A PASSIVE moves the same frames as soon as the reader is
+    /// gone, the next write begins the WAL anew, and the object cuts the file then.
+    ///
+    /// A WAL begins anew when a checkpoint has moved all of it and the next write comes from
+    /// a connection that had no read open before that. An object that writes only beside its
+    /// cursors, one request after the other, gives such a moment only now and then. Its WAL
+    /// went up to 130 MB in a loop at full speed, and down again.
+    fn checkpoint_if_needed(&mut self, new_wal_size: i64) -> Result<()> {
         if self.page_size == 0 {
             return Ok(());
         }
 
-        // Priority 1: emergency TRUNCATE (blocking) on the *original* logical
-        // size. A truncate ends in a boundary image of the whole database
-        // (see `checkpoint`), which is read into memory, shipped to the
-        // followers and uploaded. The WAL must therefore have grown past the
-        // database: the image then costs at most what the WAL it replaces did,
-        // and the chain stays within 2x of the writes. A fixed threshold made
-        // every write of a large database pay an image, and the cells of a node
-        // that fill their WALs at one pace pay theirs in the same second.
-        // Below, a PASSIVE checkpoint restarts the WAL without an image.
-        //
-        // A read that stays open refuses it. The reader can be the object itself, whose next
-        // write waits for the lock of this checkpoint, so waiting for it here ends nothing,
-        // and it holds up all that wait for this capture. The PASSIVE below goes on
-        // meanwhile, and once the read has ended it lets the next write begin the WAL anew.
-        if self.truncate_page_n > 0 && self.checkpointed_wal_offset < new_wal_size {
-            let threshold = (self.truncate_page_n)
-                .max(MIN_TRUNCATE_PAGES)
-                .max(self.last_db_pages);
-            let threshold = calc_wal_size(self.page_size, threshold);
-            let due_at = self.refused_truncate_at.map_or(0, |at| at + threshold);
-            if orig_wal_size.min(new_wal_size) >= threshold.max(due_at) {
-                self.checkpoint_unless_busy(CheckpointMode::Truncate)?;
-                let took = &self.last_sync_timing;
-                if took.checkpoint_busy + took.checkpoint_busy_errors > 0 {
-                    self.refused_truncate_at = Some(new_wal_size);
-                }
-                return Ok(());
-            }
-        }
-
-        // Priority 2: PASSIVE once the frames appended since the last
+        // PASSIVE once the frames appended since the last
         // backfill reach the threshold. See `checkpointed_wal_offset` for why
         // this is not the whole logical size: a checkpoint whose sealing
         // write could not restart the WAL must cost one retry at the next
@@ -1998,17 +1979,17 @@ impl Db {
         let threshold =
             calc_wal_size(self.page_size, self.min_checkpoint_page_n) - WAL_HEADER_SIZE as i64;
         if new_wal_size - backfilled_through >= threshold {
-            return self.checkpoint_unless_busy(CheckpointMode::Passive);
+            return self.checkpoint_unless_busy();
         }
 
-        // Priority 3: time-based PASSIVE, gated on data synced since last
+        // Time-based PASSIVE, gated on data synced since last
         // checkpoint (#896). Uses the DB-file mtime and a logical-size guard so an
         // idle DB does not spin LTX files (db.go:1133-1153).
         if self.checkpoint_interval > Duration::ZERO && self.synced_since_checkpoint {
             let elapsed = self.host.file_age(&self.path)?;
             if elapsed > self.checkpoint_interval && new_wal_size > calc_wal_size(self.page_size, 1)
             {
-                return self.checkpoint_unless_busy(CheckpointMode::Passive);
+                return self.checkpoint_unless_busy();
             }
         }
 
@@ -2017,16 +1998,9 @@ impl Db {
 
     /// A checkpoint that the policy wants, and that can wait for the next capture when a
     /// long transaction has the write lock (db.go:1118-1124). The capture before it is
-    /// complete, and its rows must not wait for the lock. Litestream gives the error of
-    /// a TRUNCATE to its caller, whose capture then counts as failed.
-    ///
-    /// A TRUNCATE waits for no reader here. SQLite says so in the row of the PRAGMA and
-    /// gives no error, and has moved what it could.
-    fn checkpoint_unless_busy(&mut self, mode: CheckpointMode) -> Result<()> {
-        self.waits_for_readers = false;
-        let checkpoint = self.checkpoint(mode);
-        self.waits_for_readers = true;
-        match checkpoint {
+    /// complete, and its rows must not wait for the lock.
+    fn checkpoint_unless_busy(&mut self) -> Result<()> {
+        match self.checkpoint(CheckpointMode::Passive) {
             Ok(()) => Ok(()),
             Err(e) if is_sqlite_busy_error(&e) => {
                 self.last_sync_timing.checkpoint_runs = 1;
@@ -2048,7 +2022,7 @@ impl Db {
     /// the synchronous `Db`. `&mut self` serializes `sync`, `checkpoint`, and
     /// `snapshot`, and one blocking thread owns the `Db`.
     pub fn checkpoint(&mut self, mode: CheckpointMode) -> Result<()> {
-        self.checkpoint_with_passive_hooks(mode, None, None, None)
+        self.checkpoint_with_passive_hooks(mode, None, None)
     }
 
     fn checkpoint_with_passive_hooks(
@@ -2056,7 +2030,6 @@ impl Db {
         mode: CheckpointMode,
         passive_hook: Option<Box<dyn FnOnce() + Send>>,
         passive_unlocked_hook: Option<Box<dyn FnOnce() + Send>>,
-        post_barrier_hook: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<()> {
         // Self-heal, as in `sync`: `checkpoint` writes to both control tables
         // and re-acquires the read lock through `_litestream_seq`, and the
@@ -2112,8 +2085,16 @@ impl Db {
                 offset: self.last_synced_wal_offset,
             });
         }
-        if let Some(hook) = post_barrier_hook {
-            hook();
+        // Litestream writes to its own table here after every checkpoint. An object that
+        // has not read a cursor to its end keeps the state of the database that the cursor
+        // began with, and SQLite refuses each later write of a connection that is behind a
+        // commit of another one. So there is a commit only where the WAL went to nothing.
+        // The next writer can begin it anew only when all of it was moved, and `whole_wal`
+        // says whether the last capture had that. A TRUNCATE that is refused moved a part
+        // at most, or a reader keeps the WAL as it is.
+        if mode == CheckpointMode::Passive || pragma.busy != 0 {
+            self.synced_since_checkpoint = false;
+            return Ok(());
         }
 
         // Force a write so a restarted WAL has a new header and at least one
@@ -2236,15 +2217,7 @@ impl Db {
         self.whole_wal = None;
         self.release_read_lock()?;
 
-        let result = if self.waits_for_readers {
-            self.run_checkpoint_pragma(mode)
-        } else {
-            // The other statements of this connection wait for a writer, which is short.
-            let at_once = self.conn.busy_timeout(Duration::ZERO).map_err(sql_err);
-            let result = at_once.and_then(|()| self.run_checkpoint_pragma(mode));
-            let waits = self.conn.busy_timeout(self.busy_timeout).map_err(sql_err);
-            result.and_then(|pragma| waits.map(|()| pragma))
-        };
+        let result = self.run_checkpoint_pragma(mode);
 
         // Re-acquire the read lock immediately after the checkpoint (the deferred
         // re-acquire in Go). If the pragma succeeded, propagate any re-acquire
@@ -2790,24 +2763,14 @@ pub mod internal {
         db: &mut Db,
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, Some(hook), None, None)
+        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, Some(hook), None)
     }
 
     pub fn checkpoint_passive_with_unlocked_hook(
         db: &mut Db,
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, Some(hook), None)
-    }
-
-    /// Run a passive checkpoint with `hook` invoked after the writer barrier
-    /// dropped and before the sealing write: the window in which another
-    /// writer can take the lock and restart the WAL itself.
-    pub fn checkpoint_passive_with_post_barrier_hook(
-        db: &mut Db,
-        hook: Box<dyn FnOnce() + Send>,
-    ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, None, Some(hook))
+        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, Some(hook))
     }
 
     pub fn be_u32(bytes: &[u8]) -> u32 {

@@ -44,7 +44,6 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let mut db = Db::open(directory.path().join("db.sqlite")).unwrap();
         db.min_checkpoint_page_n = 128;
-        db.truncate_page_n = 128;
         let mut fixture = Self { directory, db };
         object(&fixture.path())
             .execute_batch(
@@ -179,6 +178,8 @@ fn beside_two_transactions(mode: CheckpointMode) {
             // It can have the lock in between, and then there is nothing to lose.
             given_up += usize::from(checkpoint.join().unwrap().is_err());
         });
+        // SQLite answers a forced one that it refuses, without an error.
+        given_up += fixture.db.last_sync_timing().checkpoint_busy as usize;
         object.execute_batch("COMMIT").unwrap();
         fixture.db.sync().unwrap();
     }
@@ -282,7 +283,7 @@ fn a_read_lock_that_was_lost_loses_no_page() {
     fixture.check();
 }
 
-/// A read that stays open refuses the TRUNCATE that a long WAL asks for. No capture waits
+/// A read that stays open lets no checkpoint end a long WAL. No capture waits
 /// for it, and not each one asks again. The WAL begins anew once the read has ended.
 #[test]
 fn a_capture_waits_for_no_reader() {
@@ -311,16 +312,19 @@ fn a_capture_waits_for_no_reader() {
         assert!(took < Duration::from_millis(700), "{took:?}");
         refused += fixture.db.last_sync_timing().checkpoint_busy;
     }
-    assert!(refused <= 1, "{refused} of 20 captures tried a TRUNCATE");
+    assert!(refused <= 1, "{refused} of 20 captures were refused");
 
     reader.execute_batch("COMMIT").unwrap();
-    let mut restarts = 0;
+    let before = fixture.wal_salts();
     for _ in 0..3 {
         write(1);
         fixture.db.sync().unwrap();
-        restarts += fixture.db.last_sync_timing().checkpoint_restarts;
     }
-    assert!(restarts > 0, "the WAL goes on after the read");
+    assert_ne!(
+        fixture.wal_salts(),
+        before,
+        "the WAL goes on after the read"
+    );
     // SQLite keeps the length of the file and writes over it.
     let long = wal_bytes();
     write(1500);

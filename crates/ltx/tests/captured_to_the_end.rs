@@ -6,7 +6,7 @@
 //! bucket. That is right only if no commit came after the last capture: a page that
 //! the chain lacks is never uploaded later, and no error tells.
 
-use celld_ltx::{CheckpointMode, Db, TXID};
+use celld_ltx::{CheckpointMode, Db};
 use rusqlite::Connection;
 
 struct Fixture {
@@ -85,10 +85,10 @@ fn a_rolled_back_transaction_is_no_commit() {
     assert_eq!(fixture.db.captured_to_the_end().unwrap(), end);
 }
 
-/// A checkpoint ends in a write to a control table. When the WAL could not start over,
-/// no capture has seen that write.
+/// A checkpoint that a reader holds up writes nothing of its own, so the capture before it
+/// is still the end.
 #[test]
-fn the_write_of_a_checkpoint_counts_until_it_is_captured() {
+fn a_checkpoint_beside_a_reader_adds_no_commit() {
     let mut fixture = start();
     for _ in 0..50 {
         insert(&fixture.app);
@@ -100,12 +100,11 @@ fn the_write_of_a_checkpoint_counts_until_it_is_captured() {
         .execute_batch("BEGIN; SELECT count(*) FROM kept;")
         .unwrap();
     insert(&fixture.app);
-    fixture.db.checkpoint(CheckpointMode::Passive).unwrap();
-    assert_eq!(fixture.db.captured_to_the_end().unwrap(), None);
-    drop(reader);
-    fixture.db.sync().unwrap();
-    let (txid, _) = fixture.db.captured_to_the_end().unwrap().unwrap();
-    assert_ne!(txid, TXID(0));
+    for mode in [CheckpointMode::Passive, CheckpointMode::Truncate] {
+        fixture.db.checkpoint(mode).unwrap();
+        let end = (fixture.db.pos().unwrap().txid, pages(&fixture));
+        assert_eq!(fixture.db.captured_to_the_end().unwrap(), Some(end));
+    }
 }
 
 /// A connection of the application that commits after the last look and then closes

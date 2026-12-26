@@ -14,11 +14,11 @@ use std::cell::Cell;
 use std::ffi::{c_char, c_int};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use celld_ltx::internal::db::{checkpoint_passive_with_post_barrier_hook, sync_with_verify_hook};
-use celld_ltx::Db;
+use celld_ltx::internal::db::sync_with_verify_hook;
+use celld_ltx::{CheckpointMode, Db};
 use rusqlite::{ffi, Connection, OpenFlags};
 
 type Stop = (u32, Sender<()>, Receiver<()>);
@@ -104,17 +104,9 @@ fn capture_meanwhile(barrier: u32, starts_over: bool) -> bool {
         .unwrap();
     db.sync().unwrap();
     if starts_over {
-        // A checkpoint moves the whole WAL into the database, and a transaction keeps
-        // the write out that begins it anew. The next commit does that.
-        let other = Arc::new(Mutex::new(object(&path)));
-        let holds = other.clone();
-        let hold = move || {
-            let holds = holds.lock().unwrap();
-            holds.execute_batch("BEGIN IMMEDIATE;").unwrap();
-        };
-        checkpoint_passive_with_post_barrier_hook(&mut db, Box::new(hold))
-            .expect_err("the transaction has the write lock");
-        other.lock().unwrap().execute_batch("ROLLBACK;").unwrap();
+        // A checkpoint moves the whole WAL into the database, and the next commit begins
+        // it anew.
+        db.checkpoint(CheckpointMode::Passive).unwrap();
     }
     let (reached, stands) = channel();
     let (go_on, wait) = channel();

@@ -203,8 +203,8 @@ fn an_overtaken_eviction_finishes_only_with_its_proof() {
 async fn break_the_snapshot(node: &Node) {
     let ltx = node.ltx();
     let path = ltx.db_path(ROOT, EPOCH);
-    rusqlite::Connection::open(&path)
-        .unwrap()
+    let object = rusqlite::Connection::open(&path).unwrap();
+    object
         .execute_batch("CREATE TABLE big (value); INSERT INTO big VALUES (randomblob(4000000));")
         .unwrap();
     let key = (ROOT.to_string(), EPOCH);
@@ -212,6 +212,8 @@ async fn break_the_snapshot(node: &Node) {
     let mut replica = handle.replica.lock().unwrap();
     let db = replica.as_mut().unwrap().db_mut().unwrap();
     db.sync().unwrap();
+    // The next write begins the WAL anew, and only the file has the rows then.
+    object.execute_batch("CREATE TABLE small (value);").unwrap();
     db.sync().unwrap();
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     assert!(file.metadata().unwrap().len() > 4_000_000);
