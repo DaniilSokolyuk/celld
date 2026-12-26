@@ -888,6 +888,17 @@ impl World {
         let key = (cell.to_string(), epoch);
         self.capture_begins(node, &key, len as usize);
         self.capture_ends(node, &key, len as usize);
+        self.upload_takes(node, &key, len as usize);
+        if let Some(parts) = self.direct_parts(node, &key) {
+            let refused = None;
+            let large = Large {
+                len,
+                parts,
+                refused,
+            };
+            self.replica_mut(node, cell, epoch).large = known.or(Some(large));
+            return self.next_part(node, cell, epoch, 1);
+        }
         if self.config.large_uploads > 0.0 {
             let large = known.or_else(|| self.draw_large(len));
             self.replica_mut(node, cell, epoch).large = large;
@@ -1085,6 +1096,9 @@ impl World {
             .get_mut(&(cell.clone(), epoch))
         {
             replica.uploading = false;
+            if self.packs_in_rounds() {
+                self.upload_refused(node);
+            }
             // A stop's attempt fails with it, and its next attempt uploads.
             if self.stop_upload_failed(node, &cell, epoch) {
                 return;
@@ -1118,7 +1132,7 @@ impl World {
             replica.uploaded = replica.uploaded.max(len);
             let stopping = replica.stop.is_some();
             if self.packs_in_rounds() {
-                self.went_up(node, &key);
+                self.went_up(node, &key, len);
             }
             self.settle_proofs(node, &cell, epoch);
             if self.upload_due(node, Upload::Landed { stopping }) {

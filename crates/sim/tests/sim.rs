@@ -835,7 +835,9 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::PlaceNotReturned | Mutation::IdleForgotten => &["idle-not-evicted"],
         Mutation::RepeatedPartMoves | Mutation::LaterWriteMoves => &["proof-without-progress"],
         Mutation::RoundWaitsForTheLargest => &["refused-beside-a-packing"],
-        Mutation::LaterWritesCredited => &["fleet-proof-unbacked"],
+        Mutation::LaterWritesCredited | Mutation::DirectCountsAsShipped => {
+            &["fleet-proof-unbacked"]
+        }
         Mutation::PassedOverCounts => &["bundle-credit-unheld"],
         Mutation::UploadCountsEarly => &["ack-before-durable"],
         Mutation::BundleWaitsForThePacking => &["only-on-the-nodes"],
@@ -1206,6 +1208,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::RepeatedPartMoves | Mutation::LaterWriteMoves => large_uploads(),
         Mutation::RoundWaitsForTheLargest
         | Mutation::LaterWritesCredited
+        | Mutation::DirectCountsAsShipped
         | Mutation::BundleWaitsForThePacking
         | Mutation::PassedOverCounts => packings(),
         // Without the known failure, which is about alarms.

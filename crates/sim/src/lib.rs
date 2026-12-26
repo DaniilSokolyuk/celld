@@ -433,6 +433,9 @@ pub enum Mutation {
     /// The round that sends a write which was packed beside it credits what the cell wrote
     /// since. Caught by `fleet-proof-unbacked`.
     LaterWritesCredited,
+    /// A round counts a large write, which it gives to the bucket alone, as sent to the
+    /// followers. Caught by `fleet-proof-unbacked`.
+    DirectCountsAsShipped,
     /// A bundle waits for a cell that is packed beside the round, and brings no row of the
     /// others meanwhile. Caught by `only-on-the-nodes`.
     BundleWaitsForThePacking,
@@ -466,7 +469,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 76] = [
+    pub const ALL: [Mutation; 77] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -534,6 +537,7 @@ impl Mutation {
         Mutation::UploadCountsEarly,
         Mutation::RoundWaitsForTheLargest,
         Mutation::LaterWritesCredited,
+        Mutation::DirectCountsAsShipped,
         Mutation::BundleWaitsForThePacking,
         Mutation::PassedOverCounts,
         Mutation::RepeatedPartMoves,
@@ -1175,6 +1179,8 @@ pub struct Stats {
     pub refused_parts: u64,
     /// Large writes that the log packed beside its rounds.
     pub packed_beside: u64,
+    /// And those that went to the bucket alone.
+    pub went_direct: u64,
     /// Cells that a bundle passed over, because they were packed.
     pub passed_over: u64,
     pub long_proofs: u64,

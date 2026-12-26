@@ -12,6 +12,11 @@
 //! write waits for a place. Until a bundle takes the cell only the followers have its writes,
 //! so after five in a row without it the cell gets an upload of its own.
 //!
+//! No follower gets a large write: the bucket alone proves it, by an upload in parts that
+//! begins when it is packed (`waits_for_bucket`). Until then the cell is in no round, because
+//! a follower would confirm a later write whose predecessor it does not have. A node whose
+//! last upload has failed gives the followers what fits.
+//!
 //! Only a run with `SimConfig::packings` has rounds. In others a write is packed at once.
 //!
 //! - `refused-beside-a-packing`: nothing is wrong with the fleet, and a small write is
@@ -44,6 +49,10 @@ const HUGE_MS: u64 = 4_000;
 const BROUGHT_MS: u64 = 8_000;
 /// So many bundles in a row can pass a cell over.
 const PASSED_OVER: u32 = 5;
+/// The upload of a large write has so many parts at most.
+const DIRECT_PARTS: u64 = 4;
+/// In how many cases a large write fits a follower while the bucket takes nothing.
+const FITS: f64 = 0.5;
 /// How often the packing of a large write fails. The round takes the cell then, so that its
 /// waiters learn the error. Here the round packs it in a short time: a disk that fails at
 /// the end of a long packing, and does not fail in the round, holds the others back once.
@@ -69,6 +78,8 @@ struct Cell {
     state: State,
     /// A large write is among them: its position, and how long its packing takes.
     large: Option<(usize, u64)>,
+    /// So many writes, with a large one at the end, are on their way to the bucket alone.
+    direct: Option<usize>,
     /// The bundles in a row that passed over the cell.
     passed_over: u32,
 }
@@ -78,6 +89,8 @@ struct Cell {
 pub(super) struct ProcPacks {
     cells: BTreeMap<Key, Cell>,
     in_round: bool,
+    /// The last upload has failed, and none has arrived since.
+    refused: bool,
     /// When a large write of a cell was last being packed, on the monotonic clock.
     large_at: BTreeMap<Key, u64>,
     /// The oldest write of each cell that the bucket does not have, and since when.
@@ -179,7 +192,8 @@ impl World {
         let mut late = Vec::new();
         for (key, len, held) in brought {
             // A large write comes to the bucket when it is packed and its upload is over.
-            let large = packs.cells.get(&key).is_some_and(|c| c.large.is_some())
+            let large = (packs.cells.get(&key))
+                .is_some_and(|cell| cell.large.is_some() || cell.direct.is_some())
                 || packs
                     .large_at
                     .get(&key)
@@ -214,7 +228,7 @@ impl World {
             let Some(cell) = packs.cells.get_mut(&(cell.clone(), *epoch)) else {
                 return true;
             };
-            let passes = cell.state == State::Runs || cell.large.is_some();
+            let passes = cell.state == State::Runs || cell.large.is_some() || cell.direct.is_some();
             cell.passed_over = if passes { cell.passed_over + 1 } else { 0 };
             !passes
         });
@@ -242,10 +256,38 @@ impl World {
         }
     }
 
-    /// An upload has taken all that the cell wrote, also a large write.
-    pub(super) fn went_up(&mut self, node: usize, key: &Key) {
-        if let Some(cell) = self.machines[node].proc_mut().packs.cells.get_mut(key) {
+    /// An upload has these writes. A large one among them is packed with it, and on its way
+    /// to the bucket.
+    pub(super) fn upload_takes(&mut self, node: usize, key: &Key, writes: usize) {
+        let packs = &mut self.machines[node].proc_mut().packs;
+        if let Some(cell) = packs.cells.get_mut(key) {
+            if let Some((at, _)) = cell.large.take_if(|(at, _)| *at <= writes) {
+                cell.direct = Some(cell.direct.map_or(at, |direct| direct.max(at)));
+            }
+        }
+    }
+
+    /// An upload has brought all that the cell wrote, also a large write.
+    pub(super) fn went_up(&mut self, node: usize, key: &Key, writes: usize) {
+        let packs = &mut self.machines[node].proc_mut().packs;
+        packs.refused = false;
+        if let Some(cell) = packs.cells.get_mut(key) {
             cell.passed_over = 0;
+            cell.direct = cell.direct.filter(|at| *at > writes);
+            cell.large = cell.large.filter(|(at, _)| *at > writes);
+        }
+        self.begin_round(node);
+    }
+
+    /// The bucket took nothing. What waits for it alone may go to the followers after all.
+    pub(super) fn upload_refused(&mut self, node: usize) {
+        let packs = &mut self.machines[node].proc_mut().packs;
+        packs.refused = true;
+        for cell in packs.cells.values_mut() {
+            if cell.direct.is_some() && self.pack_rng.chance(FITS) {
+                cell.direct = None;
+                cell.asked = true;
+            }
         }
         self.begin_round(node);
     }
@@ -274,6 +316,7 @@ impl World {
             let mut credited = len;
             let packed = match (cell.state, cell.large) {
                 (State::Runs, _) => continue,
+                _ if cell.direct.is_some() => continue,
                 (State::Packed(packed), _) => {
                     cell.state = State::Idle;
                     cell.asked = len > packed;
@@ -291,6 +334,10 @@ impl World {
                         cell.asked = false;
                         self.stats.packed_beside += 1;
                         self.capture_begins(node, &key, len);
+                        self.note(|| {
+                            let (cell, epoch) = &key;
+                            format!("n{node} packs {cell} epoch {epoch} to {len} in {takes_ms} ms")
+                        });
                         self.pack_on(node, key, len, 0, takes_ms);
                     }
                     continue;
@@ -336,6 +383,21 @@ impl World {
                     cell.state = State::Idle;
                 }
             }
+            if self.goes_direct(node, &key, packed) {
+                self.stats.went_direct += 1;
+                self.note(|| {
+                    let (cell, epoch) = &key;
+                    format!("n{node} gives {cell} epoch {epoch} to {packed} to the bucket alone")
+                });
+                // The planted bug takes it for sent.
+                if self.config.mutation == Some(Mutation::DirectCountsAsShipped)
+                    && self.log_ships(node)
+                {
+                    self.fleet_proof(node, &key.0, key.1, packed);
+                }
+                self.upload(node, &key.0, key.1);
+                continue;
+            }
             self.ship(node, &key.0, key.1, packed);
             // The planted bug counts the writes that came during the packing as sent.
             if credited > packed && self.log_ships(node) {
@@ -343,6 +405,28 @@ impl World {
             }
         }
         self.begin_round(node);
+    }
+
+    /// Whether a large write is among these, and the bucket alone gets it.
+    fn goes_direct(&mut self, node: usize, key: &Key, packed: usize) -> bool {
+        let packs = &mut self.machines[node].proc_mut().packs;
+        let refused = packs.refused;
+        let Some(cell) = packs.cells.get_mut(key) else {
+            return false;
+        };
+        let direct = cell.direct.is_some_and(|at| at <= packed);
+        if direct && refused && self.pack_rng.chance(FITS) {
+            cell.direct = None;
+            return false;
+        }
+        direct
+    }
+
+    /// In how many parts the upload goes that brings a large write to the bucket.
+    pub(super) fn direct_parts(&mut self, node: usize, key: &Key) -> Option<u64> {
+        let cell = self.machines[node].proc().packs.cells.get(key)?;
+        cell.direct?;
+        Some(self.pack_rng.range(1, DIRECT_PARTS))
     }
 
     /// The next step of a packing that has come to `done_ms` of `takes_ms`.
@@ -385,6 +469,7 @@ impl World {
         if let Some(cell) = packs.cells.get_mut(key) {
             if cell.large.is_some_and(|(at, _)| at <= writes) {
                 cell.large = None;
+                cell.direct = Some(writes);
                 packs.large_at.insert(key.clone(), mono);
             }
         }
