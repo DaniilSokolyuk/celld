@@ -1146,7 +1146,27 @@ impl Db {
     /// Ported from `DB.Sync` (db.go:994-1056). The public entry point of the
     /// capture loop. This function is synchronous as described in the module docs.
     pub fn sync(&mut self) -> Result<()> {
+        #[cfg(debug_assertions)]
+        self.hold_a_large_capture();
         self.sync_with_verify_hook(None)
+    }
+
+    /// Hold the capture of a WAL of 4 MiB or more until a file is there that
+    /// `CELLD_TEST_PACKING_BARRIER` names, and say so in one beside it. A test shows with it
+    /// what a node does while it packs a large transaction, which takes seconds only on a
+    /// small node.
+    #[cfg(debug_assertions)]
+    #[allow(clippy::disallowed_methods)] // The files belong to the test and not to the node.
+    fn hold_a_large_capture(&self) {
+        let Some(barrier) = std::env::var_os("CELLD_TEST_PACKING_BARRIER") else {
+            return;
+        };
+        let barrier = PathBuf::from(barrier);
+        let large = std::fs::metadata(self.wal_path()).is_ok_and(|wal| wal.len() >= 4 << 20);
+        while large && !barrier.exists() {
+            let _ = std::fs::write(barrier.with_extension("held"), "");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// `sync` with an optional hook that runs between `verify` and the
