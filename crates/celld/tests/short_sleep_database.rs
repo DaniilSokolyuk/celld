@@ -1012,8 +1012,19 @@ fn database_a_bucket_that_fails_at_random_loses_no_row_of_a_sleeper() {
         }
         assert!(slept > 24, "{slept}: the objects slept");
         for (room, _, written) in &mut rooms {
-            let reply = written.put(&node, room, 1_000_000).await;
-            written.is_in(room, &reply.expect("the bucket is well again").kept);
+            // A request that the bucket holds for 12 seconds can still be on its way, and a
+            // write of the same object waits behind it.
+            // A write without a proof can be there all the same, so each one has its own value.
+            let well = Instant::now();
+            let mut value = 1_000_000;
+            let reply = loop {
+                if let Some(reply) = written.put(&node, room, value).await {
+                    break reply;
+                }
+                value += 1;
+                assert!(well.elapsed().as_secs() < 40, "the bucket is well again");
+            };
+            written.is_in(room, &reply.kept);
         }
         node.all_sleep().await;
         node.stop().await;

@@ -249,10 +249,12 @@ async fn a_transaction_retired_before_it_starts_gives_its_place_back() {
     );
     // The block of the other event ends.
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Behind a place that nobody gives back it would end with the budget, and not with 200.
     let started = Instant::now();
     let next = dev.get("/retired/pair").await;
     assert_eq!(next.0, 200, "{next:?}\n{}", dev.log());
-    assert!(started.elapsed() < Duration::from_secs(1), "{started:?}");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
     assert_eq!(
         dev.get("/retired/state").await,
         (

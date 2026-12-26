@@ -1020,7 +1020,6 @@ fn no_cell_waits_for_the_packing_of_another() {
 /// One that failed leaves the cell to the round, and its rows still count as new.
 #[test]
 fn a_packing_tells_the_round_what_it_has() {
-    use std::os::unix::fs::PermissionsExt;
     run(async {
         let node = Node::start(CELL).await;
         let handle = node.handle();
@@ -1028,11 +1027,20 @@ fn a_packing_tells_the_round_what_it_has() {
         crate::commit_signal::watch(&connection, &handle.commits);
         let meta = Db::meta_path_for_path(node.ltx.db_path(CELL, 1));
         let packed = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
-        let may_write = |mode| {
-            std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(mode)).unwrap()
+        // A file in the place of the directory. No permission holds a test that runs as root.
+        let aside = format!("{packed}.aside");
+        let fails = |fails: bool| match fails {
+            true => {
+                std::fs::rename(&packed, &aside).unwrap();
+                std::fs::write(&packed, "").unwrap();
+            }
+            false => {
+                std::fs::remove_file(&packed).unwrap();
+                std::fs::rename(&aside, &packed).unwrap();
+            }
         };
         let places = Arc::new(Semaphore::new(1));
-        for mode in [0o700, 0o500] {
+        for failure in [false, true] {
             connection
                 .execute_batch("INSERT INTO t VALUES (randomblob(8000000))")
                 .unwrap();
@@ -1041,18 +1049,22 @@ fn a_packing_tells_the_round_what_it_has() {
             let Way::Beside(place) = handle.packing.way(new_pages, &places) else {
                 panic!("the cell is not packed beside the round");
             };
-            may_write(mode);
+            if failure {
+                fails(true);
+            }
             let ended = Arc::new(Notify::new());
             packing::pack_beside(handle.clone(), place, ended.clone());
             asyncrt::timeout(Duration::from_secs(20), ended.notified())
                 .await
                 .expect("the packing does not end");
-            may_write(0o700);
+            if failure {
+                fails(false);
+            }
             let new_pages = handle.commits.new_pages();
             let Way::Round(tickets) = handle.packing.way(new_pages, &places) else {
                 panic!("the round does not get the cell");
             };
-            if mode == 0o700 {
+            if !failure {
                 assert_eq!((tickets, new_pages), (Some(ticket), 0));
             } else {
                 assert_eq!(tickets, None);
