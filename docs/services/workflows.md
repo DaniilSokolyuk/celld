@@ -45,7 +45,9 @@ seconds while no step runs or waits.
 ## Sleeps, events, and retries
 
 `step.waitForEvent()` times out after 24 hours by default. An event that
-arrives before the instance reaches its wait step is buffered. A sleep, a wait,
+arrives before the instance reaches its wait step is buffered. An event that
+arrives before the deadline counts, also when the instance looks for it later,
+and one that arrives after it stays for a later wait. A sleep, a wait,
 and a pending retry each store their deadline, so a crash or a slow replay
 cannot move the deadline. `status()` reports `waiting` for all three.
 
