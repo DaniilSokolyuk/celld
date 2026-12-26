@@ -1891,6 +1891,10 @@ impl AppHandle {
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.
         if let Some(runtime) = &self.runtime {
+            let replication = runtime.replication();
+            state["oldest_confirmed_row_not_in_the_bucket_ms"] =
+                serde_json::json!(replication
+                    .and_then(|replication| replication.ltx().oldest_confirmed_alone_ms()));
             let generation = runtime.generation();
             state["deployment"] = serde_json::json!({
                 "version": generation.version(),

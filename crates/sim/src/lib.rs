@@ -453,6 +453,9 @@ pub enum Mutation {
     /// A bundle waits for a cell that is packed beside the round, and brings no row of the
     /// others meanwhile. Caught by `only-on-the-nodes`.
     BundleWaitsForThePacking,
+    /// A bundle has begun with a cell before it showed that its packing takes long, and brings
+    /// no row of the others until that is over. Caught by `only-on-the-nodes`.
+    BundleKeepsASlowCell,
     /// A bundle passed over a cell that was packed, and counts its rows as brought to the
     /// bucket. Caught by `bundle-credit-unheld`.
     PassedOverCounts,
@@ -483,7 +486,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 81] = [
+    pub const ALL: [Mutation; 82] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -557,6 +560,7 @@ impl Mutation {
         Mutation::CoveredWithPassedOver,
         Mutation::DirectCountsAsShipped,
         Mutation::BundleWaitsForThePacking,
+        Mutation::BundleKeepsASlowCell,
         Mutation::PassedOverCounts,
         Mutation::RepeatedPartMoves,
         Mutation::LaterWriteMoves,

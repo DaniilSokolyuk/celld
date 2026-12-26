@@ -1243,6 +1243,32 @@ impl Db {
         }
     }
 
+    #[cfg(debug_assertions)]
+    fn has_a_large_commit(&self) -> bool {
+        let index = self.wal_index().ok().flatten();
+        let committed = index.map_or(0, |index| u64::from(index.frames));
+        committed * u64::from(self.page_size) >= 4 << 20
+    }
+
+    /// A bundle has begun with this database, and 4 MiB of a transaction are in the WAL
+    /// without a commit. Wait for the commit and write the file that
+    /// `CELLD_TEST_BUNDLE_BEFORE_COMMIT` names. In a node this is a moment.
+    #[cfg(debug_assertions)]
+    #[allow(clippy::disallowed_methods)] // The file belongs to the test and not to the node.
+    pub fn hold_a_bundle_until_a_large_commit(&self) {
+        let Some(met) = std::env::var_os("CELLD_TEST_BUNDLE_BEFORE_COMMIT") else {
+            return;
+        };
+        let written = std::fs::metadata(self.wal_path()).map_or(0, |wal| wal.len());
+        if written < 4 << 20 || self.has_a_large_commit() {
+            return;
+        }
+        while !self.has_a_large_commit() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = std::fs::write(met, "");
+    }
+
     /// `sync` with an optional hook that runs between `verify` and the
     /// capture read — the window a concurrent WAL change would land in.
     /// Test-only through `internal::sync_with_verify_hook`; production
