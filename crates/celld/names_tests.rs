@@ -108,7 +108,14 @@ async fn an_error_goes_to_all_who_wait_and_is_not_kept() {
     let dns = Dns::new();
     dns.addresses.lock().unwrap().clear();
     let names = application(&dns, KEPT);
-    let (one, two) = tokio::join!(names.addresses("a.example"), names.addresses("a.example"));
+    // The answer comes when both wait for it. One that comes after it asks again.
+    dns.silence(true);
+    let speaks = async {
+        dns.asked_at_least(1).await;
+        dns.silence(false);
+    };
+    let ask = || names.addresses("a.example");
+    let (one, two, ()) = tokio::join!(ask(), ask(), speaks);
     assert_eq!(one.unwrap_err().to_string(), "no such name");
     assert_eq!(two.unwrap_err().to_string(), "no such name");
     assert_eq!(dns.asked(), 1);
