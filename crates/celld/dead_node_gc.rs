@@ -419,8 +419,9 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
     // seals it, and a later pass retires it here. And not every store has a delete
     // with a condition, so a delete can land arbitrarily late: after the next process
     // of the node installed its lease at this key and its followers confirmed writes.
-    // That holds for a process that never opened a log as well, so its record stays as
-    // it is: the grace of a dead follower counts from this expiry.
+    // That holds for a process that never opened a log as well: one without a follower,
+    // one whose writes wait for the bucket, and one that died early. Its record stays as
+    // it is, because the grace of a dead follower counts from this expiry.
     // Where a node keeps its disk, its key is stable across restarts and
     // the records number the decommissioned nodes. Where the disk goes
     // with the node, as an `emptyDir` does, each start leaves one, so a

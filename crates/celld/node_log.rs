@@ -7706,7 +7706,8 @@ impl NodeLogManager {
             // sorted after it.
             let folded = match read_record(&self.bucket, &node).await {
                 Ok(Some(folded)) => folded,
-                // It died before it opened a log, and its record stays.
+                // It never opened a log: it had no follower, or its writes wait for the
+                // bucket, or it died early. Its record stays.
                 Ok(None) => {
                     let lease = self.ownership.read_node_lease(&node).await;
                     let died = lease.is_ok_and(|lease| {
