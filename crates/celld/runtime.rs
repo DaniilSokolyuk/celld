@@ -3252,7 +3252,8 @@ static OPENED_WITHOUT_CLASS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Why no event reaches a cell on a node for data only.
-const NO_APPLICATION: &str = "the application does not load; this node serves data only";
+/// Why a node for data only refuses each call into an object.
+pub const NO_APPLICATION: &str = "the application does not load; this node serves data only";
 
 /// Build one isolate for a Worker script's cells.
 ///

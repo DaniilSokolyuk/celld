@@ -455,6 +455,7 @@ its messages, as `workflows.api.error.instance.not_found`:
 | `instance.cannot_resume`, `instance.cannot_terminate`, `instance.cannot_send_event` | 409 | the instance has a status that does not permit this. It is in `status` |
 | `instance.cannot_restart` | 409 | it has no step as in `from` |
 | `instance.invalid_id`, `body` | 400, 413 | what was sent is wrong. Of a batch nothing is created or deleted |
+| `no_application` | 503, or 200 in a batch | [the application does not load](#when-the-application-does-not-load), and nothing has run. The instances are kept |
 | `stopping` | 503 | the node stops. `state` says whether the request can have run |
 | `no_answer` | 502, or 200 in a batch | `state` says whether it can have run |
 
