@@ -1068,6 +1068,23 @@ impl World {
         (replicas.get(&(cell.to_string(), epoch))).map_or(0, |r| r.uploaded.max(r.bundled))
     }
 
+    /// How many writes of a cell epoch the bucket has for sure, also when its database is
+    /// closed here.
+    pub(super) fn durable_len(&self, node: usize, key: &(String, Epoch)) -> usize {
+        let p = self.machines[node].proc();
+        match (p.replicas.get(key), p.tails.get(key)) {
+            (Some(replica), _) => replica.uploaded.max(replica.bundled),
+            (None, Some(tail)) => tail.durable,
+            (None, None) => self.store.percell_len(&key.0, key.1),
+        }
+    }
+
+    /// Whether the epoch has more in its first `len` writes than it opened with.
+    pub(super) fn wrote(&self, node: usize, key: &(String, Epoch), len: usize) -> bool {
+        let replica = self.machines[node].proc().replicas.get(key);
+        replica.is_some_and(|replica| len > replica.start_len)
+    }
+
     /// Each open database: how many writes it has, and how many of them are in the bucket.
     pub(super) fn brought(&self, node: usize) -> Vec<((String, Epoch), usize, usize)> {
         let replicas = self.machines[node].proc().replicas.iter();

@@ -247,6 +247,11 @@ impl World {
         taken
     }
 
+    pub(super) fn is_passed_over(&self, node: usize, key: &Key) -> bool {
+        let cell = self.machines[node].proc().packs.cells.get(key);
+        cell.is_some_and(|cell| cell.passed_over > 0)
+    }
+
     /// What the planted bug takes for brought to the bucket besides the bundle.
     pub(super) fn passed_over(&mut self, node: usize) -> Vec<(String, Epoch, usize)> {
         let passed = std::mem::take(&mut self.machines[node].proc_mut().packs.passed_over);

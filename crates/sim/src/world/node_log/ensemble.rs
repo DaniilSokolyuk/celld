@@ -386,6 +386,7 @@ impl World {
         log.activation = Activation::Idle;
         log.confirmed.clear();
         log.floor = log.shipped.clone();
+        log.covered.clear();
         let session = log.session.clone();
         self.note(|| format!("n{node} reopens {session} at epoch {epoch} with {ensemble:?}"));
         self.checker.log_opened(&who, &ensemble);

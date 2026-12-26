@@ -839,6 +839,9 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             &["fleet-proof-unbacked"]
         }
         Mutation::PassedOverCounts => &["bundle-credit-unheld"],
+        Mutation::CoveredBeforeTheBundle | Mutation::CoveredWithPassedOver => {
+            &["dropped-before-the-bucket"]
+        }
         Mutation::UploadCountsEarly => &["ack-before-durable"],
         Mutation::BundleWaitsForThePacking => &["only-on-the-nodes"],
     };
@@ -866,6 +869,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         | Mutation::FollowerCorrupts
         | Mutation::LossWithoutWaiting
         | Mutation::GcUncovered
+        | Mutation::CoveredBeforeTheBundle
         | Mutation::UploadCountsEarly => SimConfig {
             fleet: true,
             ..crashing_and_pausing()
@@ -1206,9 +1210,14 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             ..sleeping()
         },
         Mutation::RepeatedPartMoves | Mutation::LaterWriteMoves => large_uploads(),
+        // A write is given to the bucket alone only once it is packed: more of them.
+        Mutation::DirectCountsAsShipped => SimConfig {
+            packings: 0.04,
+            ..packings()
+        },
         Mutation::RoundWaitsForTheLargest
         | Mutation::LaterWritesCredited
-        | Mutation::DirectCountsAsShipped
+        | Mutation::CoveredWithPassedOver
         | Mutation::BundleWaitsForThePacking
         | Mutation::PassedOverCounts => packings(),
         // Without the known failure, which is about alarms.
