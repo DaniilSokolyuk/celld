@@ -217,12 +217,17 @@ impl Node {
         }
     }
 
-    /// Send SIGTERM, and return after the node starts to drain.
+    /// Send SIGTERM, and return after the node starts to drain. It can be gone by then.
     async fn terminate(&self) {
         let pid = self.child.id().unwrap().to_string();
         let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
         assert!(kill.unwrap().success());
-        self.wait_for_health(503).await;
+        while let Ok((status, _)) = self.get("/.well-known/celld/health").await {
+            if status == 503 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Wait for the exit, and return the complete log.
@@ -240,7 +245,9 @@ impl Node {
 type Reply = reqwest::Result<(u16, String)>;
 
 async fn get(url: String) -> Reply {
-    let client = reqwest::Client::builder().no_proxy().build()?;
+    // Without them a client asks macOS for its certificates, which can take a second.
+    let client = reqwest::Client::builder().tls_built_in_root_certs(false);
+    let client = client.no_proxy().build()?;
     let response = client.get(url).send().await?;
     Ok((response.status().as_u16(), response.text().await?))
 }
