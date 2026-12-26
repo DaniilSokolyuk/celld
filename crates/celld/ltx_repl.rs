@@ -64,6 +64,9 @@ use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use celld_logic::durability::{Furthest, ProofProgress, ProofWait};
 
+mod packing;
+use packing::Way;
+
 #[cfg(test)]
 #[path = "facet_tail_tests.rs"]
 mod facet_tail_tests;
@@ -961,6 +964,7 @@ struct Cell {
     /// nobody asked about.
     awaited_seq: AtomicU64,
     commits: Arc<CommitSignal>,
+    packing: packing::Packing,
     /// When a failed upload that nobody waits for is tried again, on the monotonic
     /// clock, and the pause before that.
     background_retry_ms: AtomicU64,
@@ -1066,6 +1070,16 @@ impl Cell {
             self.commits.asked();
             self.req_seq.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Capture what the cell has committed, and note that it is no longer new. The capture
+    /// of another loop keeps the replica for as long as it lasts, so until its end the cell
+    /// still counts as large.
+    fn capture(&self, db: &mut celld_ltx::Db) -> celld_ltx::Result<()> {
+        let mark = self.commits.mark();
+        db.sync()?;
+        self.commits.captured(mark);
+        Ok(())
     }
 
     fn is_awaited(&self) -> bool {
@@ -3606,6 +3620,7 @@ impl LtxRepl {
             req_seq: AtomicU64::new(0),
             awaited_seq: AtomicU64::new(0),
             commits: Arc::default(),
+            packing: Default::default(),
             background_retry_ms: AtomicU64::new(0),
             background_pause_ms: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
@@ -4057,24 +4072,8 @@ impl LtxRepl {
         let key = (cell.to_string(), epoch);
         let handle = self.cells.lock().unwrap().get(&key).cloned();
         let handle = handle.ok_or_else(|| anyhow!("ltx cell not resident: {cell}"))?;
-        let packed = asyncrt::blocking(move || {
-            let mut replica = handle.replica.lock().unwrap();
-            let Some(db) = managed_db_mut(&mut replica) else {
-                return Ok(());
-            };
-            db.sync()?;
-            let took = db.last_sync_timing();
-            info!(
-                event = "cell_packed",
-                read_ms = took.wal_read_us / 1000,
-                encode_ms = took.ltx_encode_us / 1000,
-                write_ms = took.file_write_us / 1000,
-                fsync_ms = took.fsync_us / 1000,
-                checkpoint_ms = took.checkpoint_us / 1000,
-                "a cell was packed before its proof"
-            );
-            Ok::<_, celld_ltx::Error>(())
-        });
+        let dirty_ship = self.dirty_ship.clone();
+        let packed = asyncrt::blocking(move || packing::pack_for_a_caller(handle, dirty_ship));
         Ok(packed.await??)
     }
 
@@ -5579,7 +5578,7 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
         note_capture(&handle_, captured);
         let mut replica = handle_.replica.lock().unwrap();
         let db = replica.as_mut()?.db_mut()?;
-        if let Err(error) = db.sync() {
+        if let Err(error) = handle_.capture(db) {
             warn!(%error, "ltx wal capture failed");
             return Some(Err(anyhow::Error::new(error).context("ltx wal capture")));
         }
@@ -6515,7 +6514,7 @@ fn capture_bundle(
         let Some(db) = managed_db_mut(&mut replica) else {
             continue;
         };
-        let synced = db.sync();
+        let synced = handle.capture(db);
         let pos = synced.and_then(|_| db.pos());
         let Ok(pos) = pos else {
             note_capture_at(&handle, tickets, began_ms);
@@ -6731,6 +6730,7 @@ async fn ship_loop(
     let mut current: Option<Arc<dyn Shipper>> = None;
     let mut current_epoch = None;
     let mut last_submit = asyncrt::mono_ms();
+    let places = Arc::new(Semaphore::new(packing::PLACES));
     const CAPTURE_WORKERS: usize = 8;
     // The loop's own time ledger: idle (nothing to do), stall (admission
     // or depth closed, waiting on a round), apply, scan, capture wall,
@@ -6887,7 +6887,8 @@ async fn ship_loop(
             current_epoch = Some(capture_epoch);
         }
         ledger.observe_epoch(capture_epoch);
-        let work: Vec<((String, u64), CellHandle)> = {
+        type Work = Vec<((String, u64), CellHandle, Option<u64>)>;
+        let work: Work = {
             let map = cells.lock().unwrap();
             map.iter()
                 .filter(|(_, cell)| {
@@ -6897,7 +6898,16 @@ async fn ship_loop(
                         // An outage can begin while it waits.
                         && (!cell.waits_for_bucket() || direct.is_refused())
                 })
-                .map(|(key, cell)| (key.clone(), cell.clone()))
+                .filter_map(|(key, cell)| {
+                    match cell.packing.way(cell.commits.new_pages(), &places) {
+                        Way::Round(packed) => Some((key.clone(), cell.clone(), packed)),
+                        Way::Beside(place) => {
+                            packing::pack_beside(cell.clone(), place, dirty_ship.clone());
+                            None
+                        }
+                        Way::Wait => None,
+                    }
+                })
                 .collect()
         };
         scan_us += lap_us(&mut lap);
@@ -6911,8 +6921,7 @@ async fn ship_loop(
         // free — and the fan-out is what keeps a network disk's per-cell
         // sync latency out of the round's serial cost (#140, stage 2).
         let workers = work.len().clamp(1, CAPTURE_WORKERS);
-        let mut chunks: Vec<Vec<((String, u64), CellHandle)>> =
-            (0..workers).map(|_| Vec::new()).collect();
+        let mut chunks: Vec<Work> = (0..workers).map(|_| Vec::new()).collect();
         for (index, item) in work.into_iter().enumerate() {
             chunks[index % workers].push(item);
         }
@@ -6944,10 +6953,10 @@ async fn ship_loop(
                     std::hint::black_box(asyncrt::mono_us());
                 }
                 let probe_us = asyncrt::mono_us().saturating_sub(probe_started);
-                for ((cell, epoch), handle) in chunk {
+                for ((cell, epoch), handle, packed) in chunk {
                     // Tickets taken before the capture are covered by it —
                     // the same discipline as sync_cell.
-                    let tickets = handle.req_seq.load(Ordering::SeqCst);
+                    let tickets = packed.unwrap_or_else(|| handle.req_seq.load(Ordering::SeqCst));
                     note_capture(&handle, tickets);
                     let lock_started = asyncrt::mono_us();
                     let mut replica = handle.replica.lock().unwrap();
@@ -6956,9 +6965,16 @@ async fn ship_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    let synced = db.sync();
+                    let synced = match packed {
+                        None => handle.capture(db),
+                        Some(_) => Ok(()),
+                    };
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
-                    let cell_timing = db.last_sync_timing();
+                    // The work of a packing beside the round is not that of the round.
+                    let cell_timing = match packed {
+                        None => db.last_sync_timing(),
+                        Some(_) => Default::default(),
+                    };
                     timing.prepare_us += cell_timing.prepare_us;
                     timing.verify_us += cell_timing.verify_us;
                     timing.encode_write_us += cell_timing.encode_write_us;
