@@ -16,7 +16,7 @@ const TOO_DEEP: &CStr =
 
 extern "C" {
     /// Only a SQLite with `sqlite/celld_sqlite_guard.h` has this symbol.
-    fn celld_sqlite_guard_v2_see_docs_building_md(
+    fn celld_sqlite_guard_v3_see_docs_building_md(
         stack_is_short: extern "C" fn() -> c_int,
         error: *const c_char,
     );
@@ -34,7 +34,7 @@ thread_local! {
 /// missing in code which it drops, and this code stays.
 pub fn guard() {
     // SAFETY: both arguments live as long as the process.
-    unsafe { celld_sqlite_guard_v2_see_docs_building_md(stack_is_short, TOO_DEEP.as_ptr()) }
+    unsafe { celld_sqlite_guard_v3_see_docs_building_md(stack_is_short, TOO_DEEP.as_ptr()) }
 }
 
 /// Whether a statement of this thread was refused since the last [`forget`], and how
