@@ -549,10 +549,10 @@ This relies on list-after-write consistency.
 A fenced node can append an unacknowledged tail to an older prefix. After a
 snapshot successor, a later restore can expose that tail; this does not violate
 the contract, because a missing acknowledgement does not prove a write absent.
-A successor that only reads writes nothing to the bucket, so its epoch has no object.
-Until somebody writes, the next owner restores the last epoch that has one, with such
-a tail if it came late. A write whose caller got
-no answer, or an error, can therefore show up after a reader has not seen it. An
+A successor that took the object from an owner which had not released it therefore begins
+its epoch at once, also when nobody writes: with one object, which cuts the older epoch
+off. Until it is proven, such a tail can still come back. A write whose caller got
+no answer, or an error, can then show up after a reader has not seen it. An
 acknowledged write cannot come late: the recovery gate gathers all of them before the
 successor opens the database.
 After a paged successor, the chain clips the older prefix at the cut, and the

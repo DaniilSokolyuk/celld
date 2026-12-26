@@ -940,13 +940,25 @@ impl Db {
         if self.wal_index()?.is_some_and(|index| index.frames == 0) {
             return Ok(true);
         }
-        // Of a VFS without an index nobody knows, and the marker needs a WAL.
+        // Of a VFS without an index nobody knows.
+        self.begin()?;
+        Ok(false)
+    }
+
+    /// Begin the chain of a database from [`Self::open_unwritten`], also if nobody has
+    /// written to it. The next capture has then something to say of it: an image, or the
+    /// marker.
+    pub fn begin(&mut self) -> Result<()> {
+        let Some(goes_on) = self.unwritten else {
+            return Ok(());
+        };
+        // The marker needs a WAL.
         self.ensure_wal_exists()?;
         if let Some(goes_on) = goes_on {
             self.seed_continuation(goes_on.txid, goes_on.commit, goes_on.source)?;
         }
         self.unwritten = None;
-        Ok(false)
+        Ok(())
     }
 
     /// Size of the WAL file in bytes, 0 if absent. Ported from `walFileSize`

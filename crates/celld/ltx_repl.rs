@@ -3159,9 +3159,7 @@ impl LtxRepl {
             fresh,
             took_over,
             resume_local,
-            // Consumed by the interlock before the fold; the field stays
-            // on the options because the core's claim still names it.
-            prior: _,
+            prior,
         } = options;
         {
             let _close_gate = self.replica_close_gate.lock().unwrap();
@@ -3637,6 +3635,12 @@ impl LtxRepl {
         let captures = Arc::<Mutex<Furthest>>::default();
         let captures_ = captures.clone();
         let proven = began.is_some();
+        // The owner before did not release the cell, and the state is from the bucket. That
+        // owner can live and not know that it lost the cell, or an upload of it can be on
+        // the way. A row that arrives late in its epoch would follow the ones that this
+        // epoch began from, so this one says at once where it goes on, and does not wait
+        // for a write. After a release, or from the copy of an eviction, no row is left.
+        let cuts_off = prior.is_some() && remote_restore.is_some();
         let (db, mut seed) = asyncrt::blocking(move || {
             let open_db = |ltx_host: LtxHost| match vfs_name.as_deref() {
                 vfs if proven => Db::open_unwritten(&dst_, ltx_host, vfs, goes_on),
@@ -3658,6 +3662,9 @@ impl LtxRepl {
                 Some(goes_on) => Some(Pos::new(TXID(goes_on.txid.0 - 1), 0)),
                 None => db.pos().ok(),
             };
+            if cuts_off {
+                db.begin()?;
+            }
             anyhow::Ok((db, seed))
         })
         .await?
@@ -3715,7 +3722,8 @@ impl LtxRepl {
             hydration: hydration.clone(),
             replica: Mutex::new(Some(replica)),
             client: client.clone(),
-            req_seq: AtomicU64::new(0),
+            // A ticket for the beginning of the epoch. No answer waits for it.
+            req_seq: AtomicU64::new(u64::from(cuts_off)),
             awaited_seq: AtomicU64::new(0),
             commits: Arc::default(),
             packing: Default::default(),
@@ -3834,6 +3842,10 @@ impl LtxRepl {
                 anyhow::bail!("managed replica close is incomplete for {cell} epoch {epoch}");
             }
             anyhow::bail!("LTX replication stopped before activation installed");
+        }
+        if cuts_off {
+            self.dirty.notify_one();
+            self.dirty_ship.notify_one();
         }
         if let Some(pos) = seed {
             maybe_queue_compaction(&handle, pos.txid.0);

@@ -242,3 +242,85 @@ fn a_clean_reload_of_an_epoch_without_a_write_reads_the_bucket() {
         assert_eq!(node.puts(), puts);
     });
 }
+
+impl Node {
+    /// Open the cell after an owner that did not release it: another node, or this one.
+    async fn seize(&mut self, took_over: bool) {
+        self.epoch += 1;
+        let options = ActivationOptions {
+            cell: &self.cell,
+            epoch: self.epoch,
+            fresh: false,
+            took_over,
+            resume_local: false,
+            prior: Some("node".into()),
+        };
+        self.vfs = self.ltx.activate(options).await.unwrap().vfs;
+    }
+}
+
+/// An owner that lost the cell does not know it yet, and its last upload is on the way.
+/// Nobody confirmed that row. The new owner has answered without it, and so does the next.
+fn a_late_row_stays_out(cell: &'static str, kind: Kind) {
+    run(async move {
+        let before = Node::of_kind(cell, kind).await;
+        before.synced().await;
+        let image = before.image();
+        let mut owner = before.moved(kind);
+        owner.seize(true).await;
+        assert_eq!(owner.image(), image);
+        owner.synced().await;
+
+        before.write(99..=99);
+        before.synced().await;
+        assert_eq!(owner.restored().await, image, "{kind:?}, while it is open");
+        owner.sleep().await;
+        let mut next = owner.moved(kind);
+        next.wake_as(true).await;
+        assert_eq!(next.image(), image, "{kind:?}");
+    });
+}
+
+#[test]
+fn a_late_row_stays_out_of_a_small_database() {
+    a_late_row_stays_out(CELL, Kind::Small);
+}
+
+#[test]
+fn a_late_row_stays_out_of_a_large_database() {
+    a_late_row_stays_out(CELL, Kind::Large);
+}
+
+#[test]
+fn a_late_row_stays_out_of_a_paged_database() {
+    a_late_row_stays_out(CELL, Kind::Paged);
+}
+
+#[test]
+fn a_late_row_stays_out_of_a_facet() {
+    a_late_row_stays_out(FACET, Kind::Large);
+}
+
+/// This node threw its instance away, as after a write without a proof, and an upload of it
+/// is still on the way.
+#[test]
+fn a_late_row_of_a_discarded_instance_stays_out() {
+    run(async {
+        for kind in [Kind::Small, Kind::Large] {
+            let mut node = Node::of_kind(CELL, kind).await;
+            node.synced().await;
+            let (image, before) = (node.image(), node.epoch);
+            let late = node.ltx.client_for(CELL, before);
+            let txid = TXID(node.write(99..=99));
+            let row = node.rows(txid.0..=txid.0).remove(0).1;
+            node.ltx.discard(CELL, before);
+            let _ = node.store.inner.delete(&node.l0_key(txid.0)).await;
+
+            node.seize(false).await;
+            assert_eq!(node.image(), image);
+            node.synced().await;
+            (late.write_ltx_file(0, txid, txid, &row).await).unwrap();
+            assert_eq!(node.restored().await, image, "{kind:?}");
+        }
+    });
+}
