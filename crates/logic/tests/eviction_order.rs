@@ -108,3 +108,25 @@ fn a_database_is_in_use_for_ten_seconds() {
     shell.tick(10_000);
     assert_eq!(sheds(&mut shell, 4), ["database"]);
 }
+
+/// The proof of the only idle cell fails each time. The node has to give memory back, and
+/// takes the one in use then.
+#[test]
+fn a_cell_that_cannot_leave_does_not_keep_the_others() {
+    let mut shell = idle(&[("stuck", 1), ("busy", 2)]);
+    let mut tried = Vec::new();
+    for _ in 0..4 {
+        used(&mut shell, "busy");
+        for victim in sheds(&mut shell, 2) {
+            let op = shell.expect("a proof", |effect| match effect {
+                Effect::EnsureDurable { op, cell, .. } if *cell == victim => Some(*op),
+                _ => None,
+            });
+            tried.push(victim);
+            let result = Err(Failure::Definite);
+            shell.send(Event::DurabilityChecked { op, result });
+        }
+        shell.tick(1_000);
+    }
+    assert_eq!(tried, ["stuck", "busy", "stuck", "busy"]);
+}
