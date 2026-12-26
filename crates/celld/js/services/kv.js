@@ -1003,11 +1003,13 @@ function kvService(host) {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        // `__streamChunkBytes` of the V8 harness, which workerd does not have.
-        if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
+        // `__sentChunkBytes` of the V8 harness, which workerd does not have.
+        const text = typeof value === "string";
+        if (!text && !(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
           throw new TypeError("This ReadableStream did not return bytes.");
         }
-        const chunk = ArrayBuffer.isView(value)
+        const chunk = text ? new TextEncoder().encode(value)
+          : ArrayBuffer.isView(value)
           ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
           : new Uint8Array(value);
         size += chunk.byteLength;

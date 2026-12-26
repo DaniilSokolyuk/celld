@@ -457,13 +457,16 @@
             return;
           }
           if (done) break;
-          if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
+          // A string is its UTF-8, as in a body that goes out: `__sentChunkBytes`.
+          const text = typeof value === "string";
+          if (!text && !(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
             throw new TypeError("This ReadableStream did not return bytes.");
           }
           // It copies the chunk, and takes a view.
           __hr_write(
             state.id,
-            value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+            text ? new TextEncoder().encode(value)
+              : value instanceof ArrayBuffer ? new Uint8Array(value) : value,
           );
         }
         __hr_end(state.id);
