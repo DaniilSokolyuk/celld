@@ -451,6 +451,9 @@ TUNING:
                                   for more of its body (default: 120)
   CELLD_FETCH_WRITE_TIMEOUT_S     Outbound fetch on Linux: how long the server may
                                   take no data (default: 30; 0 for no limit)
+  CELLD_DNS_CACHE_S               How long the addresses of a host name are used
+                                  without a new question to the DNS (default: 5;
+                                  0: only for those who ask at the same time)
   CELLD_HANDLER_BUDGET_S          Time for an answer, and for JavaScript without a
                                   pause (default: 300)
   CELLD_SQL_STATEMENT_TIMEOUT_MS  Time limit of one SQL statement of an application

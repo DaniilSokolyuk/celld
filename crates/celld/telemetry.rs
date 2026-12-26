@@ -652,7 +652,7 @@ pub fn init(
                 "telemetry on; OTLP to the collector"
             );
             SinkRuntime::Otlp {
-                client: reqwest::Client::builder()
+                client: crate::names::of_node(reqwest::Client::builder())
                     .timeout(config.otlp_timeout)
                     .build()
                     .map_err(|error| anyhow!("otlp client: {error}"))?,

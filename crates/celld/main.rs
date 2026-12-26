@@ -5074,7 +5074,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     // Connect-only timeout: a peer request may legitimately run through a
     // restore, but a handshake that never completes provably ran nothing.
-    let peer_http = reqwest::Client::builder()
+    let peer_http = celld::names::of_node(reqwest::Client::builder())
         .connect_timeout(PEER_CONNECT_TIMEOUT)
         // Nagle against delayed ACKs costs tens of milliseconds on every
         // multi-segment peer body. Peer requests are latency-bound, so the

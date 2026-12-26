@@ -971,6 +971,7 @@ impl Bucket {
                     );
                 }
                 let builder = azure_builder_for(&azure_env, bucket)?
+                    .with_http_connector(ReadUploadId)
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);

@@ -64,6 +64,9 @@ x25519-dalek.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls", "stream", "json"] }
+humantime.workspace = true
+tower-layer.workspace = true
+tower-service.workspace = true
 rusqlite = { workspace = true, features = ["backup", "bundled", "fallible_uint", "hooks", "serialize"] }
 sqlite-vec.workspace = true
 rustls.workspace = true

@@ -2470,7 +2470,7 @@ struct SignedPeerTransport {
 impl SignedPeerTransport {
     fn new(auth: Arc<PeerAuth>) -> Self {
         Self {
-            http: reqwest::Client::builder()
+            http: crate::names::of_node(reqwest::Client::builder())
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .tcp_nodelay(true)
                 .build()
@@ -2552,7 +2552,7 @@ impl LogTransport for SignedPeerTransport {
             // peer HMAC, the 101 by the response validation — and the
             // upgraded byte channel inherits that establishment, which is
             // the same trust shape as every other authenticated connection.
-            let client = reqwest::Client::builder()
+            let client = crate::names::of_node(reqwest::Client::builder())
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .tcp_nodelay(true)
                 .build()?;
