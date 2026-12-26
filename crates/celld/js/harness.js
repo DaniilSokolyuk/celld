@@ -5984,6 +5984,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
         if (!socket._hibernatable)
           __ws_accept_regular(socket._id, scope);
         __sockets.set(socket._id, socket);
+        socket._sayHalfOpen();
         socket._flushPending();
       }
     }
@@ -6382,15 +6383,17 @@ const __wsStub = __celld.__wsStub = (wsId) => ({
     else
       __ws_send(wsId, String(data));
   },
-  close: (code = 1000, reason = "") => __ws_close(wsId, code, reason),
+  close: (code = 1005, reason = "") => __ws_close(wsId, code, reason),
 });
 __celld.__wsOpen = async (scope, wsId, protocol) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
     const socket = inst.__celldState._socket(wsId);
-    if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
+    // The socket of a `fetch()` upgrade opens with `accept()`.
+    if (!socket._dialed || socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
     socket.protocol = protocol;
+    socket._sayHalfOpen();
     socket.readyState = WebSocket.READY_STATE_OPEN;
     socket.dispatchEvent(new Event("open"));
   } finally {
@@ -11321,6 +11324,14 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // over a same-script service binding); frames route to it
     // directly instead of through the host connection.
     this._loopback = null;
+    this._dialed = dialed;
+    // Whether a close went out, one came, or the connection broke.
+    this._closeSent = false;
+    this._peerClosed = false;
+    this._lost = false;
+    // Whether the application answers the close of the peer itself. A dialed socket has no
+    // `accept()` to say so, and always follows the date.
+    this._halfOpen = !__cell.compat?.websocketAutoReplyToClose;
     this.readyState = outbound ? 0 : 1;
     this._binaryType = __cell.compat?.websocketStandardBinaryType
       ? "blob"
@@ -11393,6 +11404,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         }
         if (this.readyState !== WebSocket.READY_STATE_CONNECTING) return;
         this.protocol = protocol;
+        this._sayHalfOpen();
         this.readyState = WebSocket.READY_STATE_OPEN;
         this.dispatchEvent(new Event("open"));
       }, (error) => {
@@ -11440,6 +11452,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       } else if (tag === 2) {
         if (this.readyState === WebSocket.READY_STATE_CONNECTING) {
           this.protocol = new TextDecoder().decode(body);
+          this._sayHalfOpen();
           this.readyState = WebSocket.READY_STATE_OPEN;
           this.dispatchEvent(new Event("open"));
         }
@@ -11449,7 +11462,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         if (this.readyState === WebSocket.READY_STATE_CONNECTING)
           await this._connection?.catch(() => {});
         const info = JSON.parse(new TextDecoder().decode(body));
-        this._dispatchClose(info.code, info.reason, info.wasClean);
+        try {
+          this._dispatchClose(info.code, info.reason, info.wasClean);
+        } finally {
+          if (this._halfOpen && !this._outbound) await __ws_over(this._id);
+        }
         return;
       }
     }
@@ -11477,8 +11494,13 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   set binaryType(value) {
     if (value === "blob" || value === "arraybuffer") this._binaryType = value;
   }
-  accept() {
+  accept(options) {
+    if (!this._accepted) {
+      const wanted = options?.allowHalfOpen;
+      if (wanted !== undefined) this._halfOpen = Boolean(wanted);
+    }
     this._accepted = true;
+    if (this._target && !this._outbound) this._sayHalfOpen();
     const early = this._beforeAccept;
     if (early && !early.taken) {
       early.taken = true;
@@ -11514,13 +11536,24 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           __currentActorScope(),
         );
       }
+      this._sayHalfOpen();
       this.readyState = WebSocket.READY_STATE_OPEN;
       if (this._polled) this._startPump();
     }
   }
+  // The host answers the close of the peer, unless it hears this before.
+  _sayHalfOpen() {
+    if (this._halfOpen && (this._accepted || this._dialed) && !this._hibernatable)
+      __ws_half_open(this._id);
+  }
   send(data) {
-    if (this.readyState !== WebSocket.READY_STATE_OPEN)
-      throw new DOMException("WebSocket is not open", "InvalidStateError");
+    // As workerd (web-socket.c++, `send`): only its own close makes this throw. What an
+    // application sends to a peer that is lost goes nowhere, and one that has sent a
+    // close, and waits for the answer, still gets it.
+    if (this._closeSent)
+      throw new TypeError("Can't call WebSocket send() after close().");
+    if (this._lost) return;
+    this._requireAccepted();
     const binary = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
     const text = binary ? null : String(data);
     if (this._loopback) {
@@ -11573,21 +11606,21 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // Without a code the close frame is empty, and the peer hears 1005.
     code ??= 1005;
     reason ??= "";
-    // Outbound sockets follow the WebSocket spec: closing a closed socket is a
-    // no-op. Inbound sockets must NOT take that shortcut -- a Durable Object
-    // answers a peer-initiated close from inside `webSocketClose`, by which
-    // point `_dispatchClose` has already marked this side closed, and its
-    // reply carries the reason the client is entitled to see.
-    if (this._outbound && this.readyState === WebSocket.READY_STATE_CLOSED) {
-      return;
-    }
+    // The first close counts, and a lost connection has nobody to tell.
+    if (this._closeSent || this._lost) return;
+    if (!this._dialed) this._requireAccepted();
+    this._closeSent = true;
     const connecting = this.readyState === WebSocket.READY_STATE_CONNECTING;
     this.readyState = WebSocket.READY_STATE_CLOSING;
     if (this._outbound && connecting) {
       this._pendingClose = [code, reason];
+      // As in workerd, what it sends now goes nowhere, and nothing throws.
+      this._closeSent = false;
+      this._lost = true;
       return;
     }
     if (this._outbound) {
+      if (this._peerClosed) this.readyState = WebSocket.READY_STATE_CLOSED;
       __ws_close(this._id, code, reason);
       return;
     }
@@ -11602,6 +11635,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       return;
     }
     __ws_close(this._id, code, reason);
+  }
+  _requireAccepted() {
+    const accepted = this._outbound
+      ? this.readyState !== WebSocket.READY_STATE_CONNECTING
+      : this._accepted || this._hibernatable;
+    if (!accepted) {
+      throw new TypeError(
+        "You must call one of accept() or state.acceptWebSocket() on this WebSocket " +
+        "before sending messages.");
+    }
   }
   _flushPending() {
     const pending = this._pending.splice(0);
@@ -11664,13 +11707,15 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       this._beforeAccept.close = [code, reason, wasClean];
       return;
     }
-    this.readyState = WebSocket.READY_STATE_CLOSED;
-    // An abnormal closure fires `error` before `close`. Code written against
-    // the standard onerror never ran otherwise, which matters most for an
-    // outbound socket: its peer is a remote server that can simply vanish.
-    // An abnormal closure fires `error` before `close`. Code written against
-    // the standard onerror never ran otherwise, which matters most for an
-    // outbound socket: its peer is a remote server that can simply vanish.
+    this._peerClosed = wasClean;
+    if (!wasClean) this._lost = true;
+    if (wasClean && this._halfOpen && !this._closeSent) {
+      this.readyState = WebSocket.READY_STATE_CLOSING;
+    } else {
+      // The host has answered a close, or does it with the end of this event.
+      this._closeSent ||= wasClean;
+      this.readyState = WebSocket.READY_STATE_CLOSED;
+    }
     // An abnormal closure fires `error` before `close`. Code written against
     // the standard onerror never ran otherwise, which matters most for an
     // outbound socket: its peer is a remote server that can simply vanish.
@@ -12446,8 +12491,9 @@ const __relayUpgrade = (upstream) => {
   carry(server, upstream);
   // The host reads from one side only while the other one takes what came before.
   __ws_join(upstream._id, server._id);
-  server.accept();
-  upstream.accept();
+  // The host answers the close of each side, and passes it on.
+  server.accept({ allowHalfOpen: false });
+  upstream.accept({ allowHalfOpen: false });
   for (const data of early?.messages ?? []) upstream._dispatchMessage(data);
   if (early?.close) upstream._dispatchClose(...early.close);
   return client;
@@ -12490,6 +12536,7 @@ __celld.__readResponse = (r) => {
       server._target = { id: workerSocketId, scope: "" };
       server._polled = true;
       __sockets.set(workerSocketId, server);
+      server._sayHalfOpen();
       server._startPump();
       server._flushPending();
     }

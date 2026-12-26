@@ -594,6 +594,11 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     set_flag(scope, "sqlite_vec", compat.sqlite_vec);
     set_flag(
         scope,
+        "web_socket_auto_reply_to_close",
+        compat.websocket_auto_reply_to_close,
+    );
+    set_flag(
+        scope,
         "fetcher_no_get_put_delete",
         !compat.fetcher_get_put_delete,
     );
@@ -1058,11 +1063,13 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.jsRpc = {};\n\
          c.compat.fetcherGetPutDelete = {};\n\
          c.compat.websocketStandardBinaryType = {};\n\
+         c.compat.websocketAutoReplyToClose = {};\n\
          c.compat.queueJsonMessages = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
         compat.fetcher_get_put_delete,
         compat.websocket_standard_binary_type,
+        compat.websocket_auto_reply_to_close,
         compat.queue_json_messages,
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;

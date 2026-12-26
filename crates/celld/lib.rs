@@ -351,6 +351,11 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         ),
         sqlite_vec: has_flag("sqlite_vec"),
         websocket_standard_binary_type: has_flag("websocket_standard_binary_type"),
+        websocket_auto_reply_to_close: switch(
+            "web_socket_auto_reply_to_close",
+            "web_socket_manual_reply_to_close",
+            "2026-04-07",
+        ),
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
     }
 }

@@ -16,7 +16,7 @@ use support::Dev;
 
 const CONFIG: &str = r#"{
   "name":"joined", "main":"index.js", "no_bundle":true,
-  "compatibility_date":"2026-01-01",
+  "compatibility_date":"2026-04-07",
   "worker_loaders":[{"binding":"LOADER"}],
   "services":[{"binding":"ECHO","service":"joined","entrypoint":"Echo","props":{"a":1}}],
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
@@ -64,7 +64,7 @@ export class Room extends DurableObject {
 }
 
 const loaded = (env, ctx) => env.LOADER.get("echo", () => ({
-  compatibilityDate: "2026-01-01", mainModule: "m.js",
+  compatibilityDate: "2026-04-07", mainModule: "m.js",
   modules: { "m.js": ECHO + `export default { fetch(request, env) {
     const { pathname } = new URL(request.url);
     if (pathname === "/last-close") return new Response(globalThis.closes ?? "none");

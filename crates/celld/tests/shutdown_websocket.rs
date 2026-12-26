@@ -70,9 +70,22 @@ const run = async (request) => {
   }
 };
 
+// Its application answers a close itself. This one does so only when it is asked to.
+const half = (request) => {
+  const [client, server] = Object.values(new WebSocketPair());
+  server.accept({ allowHalfOpen: true });
+  server.addEventListener("close", () => {
+    if (!request.url.endsWith("?answers")) return;
+    server.send("after");
+    server.close(4010, "mine");
+  });
+  return new Response(null, { status: 101, webSocket: client });
+};
+
 export default {
   fetch(request, env) {
     const { pathname } = new URL(request.url);
+    if (pathname === "/half-worker") return half(request);
     if (pathname === "/worker") return run(request);
     if (pathname === "/keep") {
       const [client, server] = Object.values(new WebSocketPair());
@@ -89,6 +102,7 @@ export class Room {
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/object") return run(request);
+    if (pathname === "/half-object") return half(request);
     if (pathname === "/closed") return new Response(await this.state.storage.get("closed"));
     if (pathname === "/accept") {
       const at = new URL(request.url).searchParams.get("at");
@@ -474,5 +488,65 @@ fn a_socket_of_another_node_is_closed_cleanly() {
             owner.get("/closed").await.unwrap(),
             (200, "1012,service restart,true".into())
         );
+    });
+}
+
+/// The client has closed, and nobody answers that. This gives what comes after the close.
+async fn half_open(node: &Node, path: &str) -> JoinHandle<Vec<String>> {
+    let url = format!("ws://{}{path}", node.address);
+    let connected = ws_client::connect(&url, Default::default()).await;
+    let connected = connected.unwrap_or_else(|error| panic!("{path}: {error}"));
+    // A whole `WebSocket` refuses a message after its own close.
+    let (mut read, mut write) = connected.socket.split(tokio::io::split);
+    read.set_auto_close(false);
+    write.write_frame(Frame::close(4001, b"bye")).await.unwrap();
+    tokio::spawn(async move {
+        let _open = write;
+        let mut heard = Vec::new();
+        loop {
+            let mut unanswered = |_| async { Ok::<_, Infallible>(()) };
+            let Ok(frame) = read.read_frame(&mut unanswered).await else {
+                heard.push("the connection broke".into());
+                return heard;
+            };
+            let payload = frame.payload.to_vec();
+            if frame.opcode == OpCode::Close {
+                let code = u16::from_be_bytes([payload[0], payload[1]]);
+                let reason = String::from_utf8_lossy(&payload[2..]);
+                heard.push(format!("{code} {reason}"));
+                return heard;
+            }
+            heard.push(String::from_utf8(payload).unwrap());
+        }
+    })
+}
+
+/// A stop does not wait for an application that never answers a close. The client hears
+/// that the service restarts, from a Worker, from an object, and from one on another node.
+#[test]
+fn a_half_open_socket_does_not_hold_a_stop() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (owner, ingress) = nodes(root.path()).await;
+        for path in ["/half-object?answers", "/half-worker?answers"] {
+            let heard = half_open(&ingress, path).await.await.unwrap();
+            assert_eq!(heard, ["after", "4010 mine"], "{path}");
+        }
+        let waiting = [
+            half_open(&owner, "/half-worker").await,
+            half_open(&owner, "/half-object").await,
+            half_open(&ingress, "/half-object").await,
+        ];
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(waiting.iter().all(|heard| !heard.is_finished()));
+        let stop = Instant::now();
+        owner.terminate().await;
+        for (at, heard) in waiting.into_iter().enumerate() {
+            assert_eq!(heard.await.unwrap(), ["1012 service restart"], "{at}");
+        }
+        let log = owner.exit().await;
+        let took = stop.elapsed();
+        assert!(took < STOP_LIMIT, "the stop took {took:?}\n{log}");
+        eprintln!("the stop took {took:?}");
     });
 }

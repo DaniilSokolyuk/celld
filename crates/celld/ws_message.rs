@@ -32,8 +32,8 @@ pub enum WsRead {
 pub struct WsMessageReader<R> {
     stream: BufReader<Peer<R>>,
     account: Arc<WsAccount>,
-    /// Answer a close here, and not after the application.
-    auto_close: bool,
+    /// Whether to answer a close here, and not after the application.
+    auto_close: Box<dyn Fn() -> bool + Send>,
     /// The kind of the message whose fragments are in `buffer`.
     fragments: Option<OpCode>,
     buffer: Vec<u8>,
@@ -49,11 +49,15 @@ struct Header {
 }
 
 impl<R: AsyncRead + Unpin> WsMessageReader<R> {
-    pub fn new(stream: R, account: Arc<WsAccount>, auto_close: bool) -> Self {
+    pub fn new(
+        stream: R,
+        account: Arc<WsAccount>,
+        auto_close: impl Fn() -> bool + Send + 'static,
+    ) -> Self {
         Self {
             stream: BufReader::new(Peer::new(stream, account.clone())),
             account,
-            auto_close,
+            auto_close: Box::new(auto_close),
             fragments: None,
             buffer: Vec::new(),
             counted: 0,
@@ -87,7 +91,7 @@ impl<R: AsyncRead + Unpin> WsMessageReader<R> {
                     match header.opcode {
                         OpCode::Ping => reply(Frame::pong(payload.into())).await?,
                         OpCode::Close => {
-                            if self.auto_close {
+                            if (self.auto_close)() {
                                 let answer = close_answer(&payload)?;
                                 let valid = answer.is_some();
                                 let answer =
