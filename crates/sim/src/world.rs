@@ -525,6 +525,8 @@ impl AlarmWrites {
 pub struct World {
     seed: u64,
     config: SimConfig,
+    /// The core takes a leave back now, and the planted bug loses its answers.
+    loses_answers: bool,
     t: Time,
     seq: u64,
     /// The core configuration every process starts with.
@@ -688,6 +690,7 @@ impl World {
             next_look: 0,
             checker: Checker::default(),
             stats: Stats::default(),
+            loses_answers: false,
             was_ready: false,
             coverage: Coverage::new(),
             cell_names,

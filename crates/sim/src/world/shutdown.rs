@@ -206,7 +206,9 @@ impl World {
         self.release_token(node);
         self.follow_again(node);
         if self.config.mutation != Some(Mutation::StayUntold) {
+            self.loses_answers = self.config.mutation == Some(Mutation::StayForgetsParked);
             self.drive(node, Event::Stay);
+            self.loses_answers = false;
         }
         if self.config.mutation == Some(Mutation::StayForgetsAlarms) {
             let held = Event::HoldAlarms {

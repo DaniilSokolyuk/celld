@@ -476,6 +476,9 @@ pub enum Mutation {
     /// A node that stays goes on holding its alarms, so neither a timer nor a wake scan
     /// starts one. Caught by `alarm-not-fired`.
     StayForgetsAlarms,
+    /// A node that stays gives no answer to the requests that waited for a cell to move.
+    /// Caught by `request-lost`.
+    StayForgetsParked,
     /// A node goes back although it has begun to close its log. No follower
     /// acknowledges a write for it any more, until it starts again. Caught by
     /// `reopen-stuck`.
@@ -489,7 +492,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 82] = [
+    pub const ALL: [Mutation; 83] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -569,6 +572,7 @@ impl Mutation {
         Mutation::LaterWriteMoves,
         Mutation::StayUntold,
         Mutation::StayForgetsAlarms,
+        Mutation::StayForgetsParked,
         Mutation::StayAfterClose,
         Mutation::LeaveUnmarksEarly,
         Mutation::LeftForGood,
