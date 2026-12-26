@@ -163,7 +163,9 @@ impl World {
             }
             Effect::ReadNodeLease { op, cell, owner } => {
                 let (who, wall_ms) = (self.who(node), self.wall(node));
-                (self.checker).lease_asked(self.t, &who, &cell, op, wall_ms);
+                let of = self.machines.iter().position(|m| m.name == owner);
+                let owner_ms = of.map_or(wall_ms, |of| self.wall(of));
+                (self.checker).lease_asked(self.t, &who, &cell, op, wall_ms, owner_ms);
                 self.store_call(node, StoreReq::ReadLease { op, node: owner })
             }
             Effect::CasOwner {
@@ -298,6 +300,7 @@ impl World {
                 };
                 // Production inserts into its registry inside the same step.
                 if result.is_ok() && self.config.mutation != Some(Mutation::SkipPublish) {
+                    self.let_go.remove(&cell);
                     let p = self.machines[node].proc_mut();
                     p.watch.touched.insert(cell.clone(), self.t);
                     p.published.insert(cell, epoch);
@@ -438,8 +441,7 @@ impl World {
         }
         let (_, timer, _) = n.timers.remove(&slot).unwrap();
         if let Timer::CellAlarm { cell, .. } = &timer {
-            let lost = self.config.mutation == Some(Mutation::SleepingAlarmLost);
-            if lost && self.sleeps(node, cell) {
+            if self.alarm_lost(node, cell) {
                 return;
             }
         }
@@ -553,6 +555,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::NodeFenced
         | Event::ReleaseAll
         | Event::HoldAlarms { .. }
+        | Event::Stay
         | Event::HeapsCondemned { .. }
         | Event::Rebalance { .. } => {}
     }

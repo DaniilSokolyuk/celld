@@ -24,13 +24,16 @@ cargo build --profile sim -p celld-sim
 target/sim/celld-sim --swarm --seeds 0..1000
 target/sim/celld-sim --swarm --seed 42 --trace
 target/sim/celld-sim --short-sleep --seeds 0..100
+target/sim/celld-sim --short-sleep --releases 6 --seeds 0..100
 target/sim/celld-sim --rollout --killed 0.5 --pod-start 500..3000 --seeds 0..100
+target/sim/celld-sim --rollout --slow-store --asked 1 --seeds 0..100
 ```
 
 `--swarm` draws the fleet, its settings and its faults from the seed.
 `--short-sleep` is a fleet whose cells sleep after 1 to 10 seconds, and in which waking
 can take longer than that; a sweep of it prints how many slept and woke, and what came
-meanwhile (`src/world/sleep.rs`).
+meanwhile (`src/world/sleep.rs`). With `--releases` an operator takes the records of cells
+back at that rate, also of those whose alarm is near.
 `--rollout` is our production: a small fleet of pods without a disk, replaced
 one at a time, each once the readiness gate of the last one has opened. With
 `--memory ROOM --page-cache` the first database is larger than the memory. The profile `sim` checks `State::validate` after each event;
@@ -50,7 +53,8 @@ write. What it cannot explain is `NEW`.
 
 - `stale-read`: a read needs no look at the owner record, so an owner that lost a
   cell and does not know it answers from what it has. A peer takes the cell too
-  early when its clock is ahead of the owner's; a suspended owner answers too late.
+  early when its clock is ahead of the owner's, also because the owner's was set back
+  after it wrote the lease; a suspended owner answers too late.
   What ends it depends on the durability. With a fleet the takeover seals the log in
   the lease record of the owner, so the next renewal fails and the owner fences
   itself. With the bucket nothing tells the owner: it renews its lease and goes on
@@ -77,4 +81,7 @@ The code between the core and the outside: real SQLite and LTX files, HTTP,
 isolates and their memory, the readiness endpoint, Kubernetes. The simulated
 shell is a second description of `crates/celld`, and `src/chain.rs` a copy of the
 epoch link rule in `crates/ltx`: a change there belongs here too. The simulator
-does not model the sweep of dead sessions, facets, queues or D1.
+does not model the sweep of dead sessions, facets, queues or D1. The logs that keep a new
+pod unready are recovered beside its readiness gate, by the rollout
+(`src/world/replace.rs`), and no bound of the gate ends a recovery there: that one can cut
+it off is a matter for the tests of `crates/celld/node_log/gate_logs.rs`.

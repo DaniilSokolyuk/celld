@@ -128,6 +128,8 @@ pub(super) struct Log {
     closing: Option<Closing>,
     /// A lease write carrying `Sealed` landed.
     closed: bool,
+    /// The node leaves, so no epoch opens (`needs_no_follower`).
+    left: bool,
     posture: Posture,
     /// The longest database of each cell epoch each follower confirmed.
     confirmed: BTreeMap<(usize, String, Epoch), usize>,
@@ -154,6 +156,8 @@ pub(super) struct Log {
     suspect_self: bool,
     /// The followers whose last probe failed.
     silent: BTreeSet<usize>,
+    /// The followers that leave, and when each of them said so last (`Leaving`).
+    leaving: BTreeMap<usize, super::Time>,
     /// When a fold may give up on a follower without a lease record, by log
     /// epoch and follower, on the monotonic clock (`absent_followers`).
     absent: BTreeMap<(u64, usize), u64>,
@@ -302,6 +306,10 @@ pub(super) enum LogWork {
         follower: usize,
         started: u64,
     },
+    /// A follower says that it leaves.
+    Leaves {
+        follower: usize,
+    },
     /// An activation at `log_epoch` ran out of time.
     ActivationTimeout {
         log_epoch: u64,
@@ -393,6 +401,7 @@ impl World {
             | LogWork::ProbeRefused { follower, started } => {
                 self.probe_failed(node, follower, started);
             }
+            LogWork::Leaves { follower } => self.hear_leaving(node, follower),
             LogWork::Tick => self.tick(node),
             LogWork::PeersRead(peers) => self.peers_read(node, peers),
             LogWork::Reopened(record) => self.reopened(node, record),
@@ -538,10 +547,12 @@ impl World {
             activation: Activation::Idle,
             closing: None,
             closed: false,
+            left: false,
             health: FollowerHealth::default(),
             sent: BTreeMap::new(),
             suspect_self: false,
             silent: BTreeSet::new(),
+            leaving: BTreeMap::new(),
             absent: BTreeMap::new(),
             pass: None,
             repair_tried: 0,
@@ -568,6 +579,10 @@ impl World {
     }
 
     /// The process stops and closes its log.
+    pub(super) fn closes_log(&self, node: usize) -> bool {
+        self.closing(node)
+    }
+
     fn closing(&self, node: usize) -> bool {
         (self.machines[node].proc().log.as_ref()).is_some_and(|log| log.closing.is_some())
     }
@@ -721,6 +736,9 @@ impl World {
         from: usize,
         content: Vec<WriteId>,
     ) {
+        if self.has_left(node) {
+            return;
+        }
         let ignore_seal = self.config.mutation == Some(Mutation::FollowerIgnoresSeal);
         let disk = &mut self.machines[node].disk.log;
         if disk.sealed.contains(&session) && !ignore_seal {
@@ -929,7 +947,7 @@ impl World {
         if self.machines[node].leaving && !self.machines[node].retired {
             self.pod_gone(node);
         } else if !self.machines[node].retired {
-            self.schedule_restart(node);
+            self.schedule_restart(node, false);
         }
     }
 

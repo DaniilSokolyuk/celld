@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
+
+#[allow(dead_code)]
+#[path = "support/counting_s3.rs"]
+mod counting_s3;
 
 /// The deploy library runs in this process and takes one host runtime.
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -171,6 +175,9 @@ export class Room extends DurableObject {
   }
 }
 "#;
+
+/// The record of a loss beside a log, and a case of one for the operator.
+const ANY_LOSS: &str = "%loss%.json";
 
 /// The local bucket, whose objects are the rows of one SQLite table.
 struct Store(PathBuf);
@@ -564,6 +571,8 @@ fn a_donor_that_cannot_evict_does_not_release_its_cells() {
         for cell in 0..CELLS {
             third.assert_rows(cell, "a,b").await;
         }
+        // The log said that a stop did not finish, and nothing is lost.
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -712,7 +721,7 @@ fn nodes_that_come_back_one_by_one_after_an_outage_lose_nothing() {
             first.assert_rows(cell, "a").await;
             second.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -812,7 +821,7 @@ impl KilledPair {
             "lost {} of {promised}: {lost:?}",
             lost.len()
         );
-        assert_eq!(self.store.count("%.loss.json"), 0);
+        assert_eq!(self.store.count(ANY_LOSS), 0);
     }
 }
 
@@ -938,7 +947,7 @@ fn a_node_that_was_killed_needs_only_its_own_disk() {
         for cell in &pair.promised {
             first.assert_rows(*cell, "a").await;
         }
-        assert_eq!(pair.store.count("%.loss.json"), 0);
+        assert_eq!(pair.store.count(ANY_LOSS), 0);
     });
 }
 
@@ -1067,6 +1076,62 @@ fn a_node_that_lost_its_disk_waits_and_records_the_loss() {
         second.wait_for("copied lost rows to the bucket").await;
         assert!(pair.store.count("%log/first/%.late-second-%.ltxb") > 0);
         assert!(second.logged("this follower came back after a loss was recorded"));
+
+        // It had every row of the first node, so no case of that log is only possible any
+        // more. Its own log was given up too, and its disk cannot prove that it is complete.
+        let bucket = celld::dev::open_local_bucket(&pair.store.0).unwrap();
+        let started = Instant::now();
+        loop {
+            let cases = celld::losses::page(&bucket, None, 1000, false).await;
+            let mut cases = cases.unwrap().losses;
+            cases.retain(|case| case.source.starts_with("first/"));
+            let proven = Some(celld::losses::Certainty::Proven);
+            if !cases.is_empty() && cases.iter().all(|case| case.row.certainty == proven) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{cases:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
+
+/// Nobody has the last writes of the pair. The next node says of each cell that it can
+/// have lost some, before it opens one.
+#[test]
+fn a_pair_that_lost_both_disks_names_the_cells_that_lost_writes() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let env = short_lease();
+        let pair = KilledPair::new(root.path(), &env).await;
+        for name in ["first", "second"] {
+            std::fs::remove_dir_all(root.path().join(name)).unwrap();
+        }
+        let owned = pair.store.owned_by("first") + pair.store.owned_by("second");
+        let third = Node::start_with(root.path(), "third", &env).await;
+        assert_eq!(third.rows(pair.promised[0]).await, "");
+        let started = Instant::now();
+        while pair.store.count("%.loss.json") < 2 {
+            assert!(started.elapsed() < Duration::from_secs(90));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for cell in &pair.promised {
+            assert_eq!(third.rows(*cell).await, "", "cell {cell}");
+        }
+        let bucket = celld::dev::open_local_bucket(&pair.store.0).unwrap();
+        let cases = celld::losses::page(&bucket, None, 1000, false)
+            .await
+            .unwrap();
+        let named: std::collections::BTreeSet<_> = cases
+            .losses
+            .iter()
+            .filter_map(|case| case.row.cell.as_ref())
+            .collect();
+        assert_eq!(named.len(), owned, "{cases:?}");
+        assert_eq!(cases.losses.len(), owned, "{cases:?}");
+        for case in &cases.losses {
+            assert_eq!(case.row.certainty, Some(celld::losses::Certainty::Possible));
+            assert_eq!(case.reason, celld::losses::Reason::LogEpochLost);
+        }
     });
 }
 
@@ -1128,7 +1193,7 @@ fn a_pair_killed_under_writes_keeps_every_one_of_them() {
         for (cell, rows) in kept.iter().enumerate() {
             first.assert_rows(cell, rows).await;
         }
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -1148,7 +1213,7 @@ fn a_node_that_comes_back_leaves_the_cells_of_another_one_alone() {
         for cell in &promised {
             first.assert_rows(*cell, "a,b").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -1195,7 +1260,7 @@ fn a_node_that_waited_through_a_second_outage_has_not_waited_for_its_follower() 
             tokio::time::sleep(Duration::from_secs(8)).await;
             start("second").await
         });
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
         for cell in promised {
             first.assert_rows(cell, "a").await;
             second.assert_rows(cell, "a").await;
@@ -1443,7 +1508,7 @@ fn a_stop_that_recovers_a_dead_log_refuses_requests() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -1676,6 +1741,48 @@ fn a_donor_releases_every_record_behind_a_peer_that_does_not_answer() {
     });
 }
 
+/// Two nodes leave at once, and a new one is there. The first is gone, with its address,
+/// but its lease still lives and says that it leaves. The second one has no reason to ask
+/// it before the new one: it would wait five seconds for the answer.
+#[test]
+fn a_donor_offers_no_cell_to_a_node_that_has_left() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let start = |name| Node::start(root.path(), name);
+        let (donor, new) = tokio::join!(start("donor"), start("new"));
+        for cell in 0..CELLS {
+            let node = [&donor, &new][cell % 2];
+            let reply = node.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+        assert!(store.owned_by("donor") > 0);
+
+        // Nobody ever accepts a connection here, as at the address of a pod that is gone.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bucket = celld::dev::open_local_bucket(&store.0).unwrap();
+        let (lease, _) = bucket.get("nodes/new.json").await.unwrap().unwrap();
+        let mut lease: serde_json::Value = serde_json::from_slice(&lease).unwrap();
+        lease["node"] = "left".into();
+        lease["addr"] = silent.local_addr().unwrap().to_string().into();
+        let expires_ms = lease["expires_ms"].as_u64().unwrap();
+        lease["expires_ms"] = (expires_ms + 60_000).into();
+        lease["load"]["draining"] = true.into();
+        lease["load"]["resident_cells"] = 0.into();
+        lease.as_object_mut().unwrap().remove("log");
+        let lease = serde_json::to_vec(&lease).unwrap();
+        bucket.put("nodes/left.json", lease).await.unwrap();
+
+        let log = donor.stop().await;
+        assert!(!log.contains("cell_handoff_unanswered"), "{log}");
+        assert!(log.contains("cell_handoff_accepted"), "{log}");
+        assert_eq!(store.owned_by("donor"), 0, "{log}");
+        for cell in 0..CELLS {
+            new.assert_rows(cell, "a").await;
+        }
+    });
+}
+
 /// The host of a removed node answers nothing until its lease is over, and a
 /// node that starts in that time must not take it for a follower.
 #[test]
@@ -1832,7 +1939,7 @@ fn a_new_pod_is_not_ready_while_a_dead_log_needs_another_pod() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -1850,7 +1957,7 @@ fn a_pod_that_stops_recovers_the_dead_log_that_needs_it() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -1879,7 +1986,7 @@ fn a_pod_whose_request_hangs_still_recovers_the_dead_log() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -1912,7 +2019,7 @@ fn a_pod_whose_handoff_stalls_still_recovers_the_dead_log() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -1968,7 +2075,7 @@ fn a_pod_that_stops_waits_for_a_leader_that_restarts() {
         for cell in promised {
             first.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -2028,7 +2135,7 @@ fn a_pod_that_stops_during_its_start_recovers_the_dead_log() {
         for cell in promised {
             third.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -2050,7 +2157,7 @@ fn a_pod_that_stops_during_its_start_serves_a_leader_that_restarts() {
         for cell in promised {
             first.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -2344,7 +2451,7 @@ async fn stopped_behind_a_slow_store(holds: fn(&str, &str, &str) -> bool) {
     for cell in promised {
         third.assert_rows(cell, "a").await;
     }
-    assert_eq!(store.count("%.loss.json"), 0, "{log}");
+    assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
     assert!(took < Duration::from_secs(18), "{took:?}: {log}");
     assert!(answer.is_ok(), "{answer:?}: {log}");
@@ -2372,10 +2479,10 @@ fn a_pod_that_stops_while_its_first_lease_hangs_recovers_the_dead_log() {
     run(stopped_behind_a_slow_store(holds));
 }
 
-/// The leader lives and has its rows, so a pod that starts again beside it can
-/// leave at once.
+/// The leader lives and the bucket works, so a pod that starts again beside it can
+/// leave as soon as the leader has recorded that it goes on without this pod.
 #[test]
-fn a_pod_that_stops_during_its_start_does_not_wait_for_a_leader_that_lives() {
+fn a_pod_that_stops_during_its_start_leaves_a_leader_that_lives_soon() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
@@ -2414,13 +2521,70 @@ fn a_stop_that_leaves_the_last_copy_behind_says_so() {
         let (log, took) = stop_pod(root.path(), "second", second).await;
         assert!(took < Duration::from_secs(8), "{took:?}");
         let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
-        assert!(line.is_some_and(|line| line.contains("first/")), "{log}");
+        let names = |line: &str| line.contains("first/") && line.contains("Some(");
+        assert!(line.is_some_and(names), "{log}");
     });
 }
 
-/// A stop beside a leader that lives does not wait: the leader has its rows.
+/// The same for the log of the node itself: the bucket takes no rows until the end,
+/// so only its follower has them.
 #[test]
-fn a_pod_that_stops_does_not_wait_for_a_leader_that_lives() {
+fn a_stop_that_leaves_its_own_log_open_says_so() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let env = [POD[0], ("CELLD_SHUTDOWN_TOTAL_MS", "5000")];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (first, _second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        promise_through_the_log(&store, &first).await;
+        let log = first.stop().await;
+        let line = (log.lines()).find(|line| line.contains("shutdown_leaves_the_last_copy"));
+        let names = |line: &str| line.contains("first/") && line.contains("Some(");
+        assert!(line.is_some_and(names), "{log}");
+    });
+}
+
+/// A leader that lives has its rows only as long as it lives. While the bucket takes
+/// none, a pod that stops stays and follows on, and the leader goes on to answer.
+/// It leaves once the bucket has the rows, and then the leader can die too.
+#[test]
+fn a_pod_that_stops_waits_for_the_rows_of_a_leader_that_lives() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let start = |name| Node::start_with(root.path(), name, &POD);
+        let (first, second) = tokio::join!(start("first"), start("second"));
+        first.wait_for("fleet acks enabled").await;
+        let promised = promise_through_the_log(&store, &first).await;
+        let stop = tokio::spawn(second.stop());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(!stop.is_finished(), "the last copy went with the pod");
+        first.wait_for("log_ensemble_resumed").await;
+        let reply = first.get("/0?put=b").await.unwrap();
+        assert_eq!((reply.0, &*reply.1), (200, "a,b"));
+        assert_eq!(store.count("%.ltx%"), 0);
+
+        store.accept_rows();
+        let log = stop.await.unwrap();
+        assert!(!log.contains("shutdown_leaves_the_last_copy"), "{log}");
+        first.kill().await;
+        for name in ["first", "second"] {
+            std::fs::remove_dir_all(root.path().join(name)).unwrap();
+        }
+        let third = start("third").await;
+        for cell in promised {
+            let rows = if cell == 0 { "a,b" } else { "a" };
+            third.assert_rows(cell, rows).await;
+        }
+        assert_eq!(store.count("%.loss.json"), 0);
+    });
+}
+
+/// With a bucket that works, a stop beside a leader that lives takes no longer than
+/// one upload of the leader and one write of its record.
+#[test]
+fn a_pod_that_stops_beside_a_leader_that_lives_is_soon_gone() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let _store = deploy(root.path()).await;
@@ -2514,7 +2678,7 @@ fn a_pod_that_stops_waits_for_a_leader_that_answers_during_its_boot() {
         for cell in promised {
             first.assert_rows(cell, "a").await;
         }
-        assert_eq!(store.count("%.loss.json"), 0, "{log}");
+        assert_eq!(store.count(ANY_LOSS), 0, "{log}");
     });
 }
 
@@ -3898,7 +4062,7 @@ fn a_follower_that_was_replaced_is_no_loss_when_the_bucket_has_its_rows() {
         // A stop would end the statement and close the log.
         first.kill().await;
         third.assert_rows(0, "a").await;
-        assert_eq!(store.count("%.loss.json"), 0);
+        assert_eq!(store.count(ANY_LOSS), 0);
     });
 }
 
@@ -3972,6 +4136,33 @@ fn a_new_pod_waits_for_a_donor_that_lives() {
         assert_eq!(closed.len(), 1, "{log}");
         assert!(closed[0].contains("holder=\"first\""), "{log}");
         assert!(closed[0].contains("Drain"), "{log}");
+    });
+}
+
+/// The bucket never answers the first look at the drain token, and answers the next one
+/// at once. The client alone would wait 15 seconds for the first.
+#[test]
+fn a_look_at_the_bucket_that_hangs_does_not_keep_a_pod_unready() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let bucket = counting_s3::Bucket::serve(&root.path().join("objects.sqlite3"));
+        let looks = AtomicUsize::new(0);
+        bucket.slow_down(move |_, key| {
+            let token = key.ends_with("drain/token.json");
+            match token && looks.fetch_add(1, Ordering::SeqCst) == 0 {
+                true => Duration::from_secs(120),
+                false => Duration::ZERO,
+            }
+        });
+        let env = [&POD[..], &bucket.env()[..]].concat();
+        let node = Node::start_with(root.path(), "only", &env).await;
+        let log = node.log.lock().unwrap().clone();
+        let open = (log.lines()).find(|line| line.contains("ready_gate_open"));
+        let waited = open.and_then(|line| line.split("waited_ms=").nth(1));
+        let waited = waited.and_then(|rest| rest.split_whitespace().next());
+        let waited: u64 = waited.expect("a time").parse().unwrap();
+        assert!((5_000..12_000).contains(&waited), "{log}");
     });
 }
 

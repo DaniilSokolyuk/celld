@@ -22,13 +22,18 @@
 //! the queue when the write before it is durable, and only then it counts. A
 //! socket that is over gets no new one.
 //!
+//! A socket that the application only passed on has no `send()` that could not wait. The
+//! node reads from one side only while little waits for the other one, so a client that
+//! does not read holds back the server. What waits for the output gate, or for the client
+//! to have its connection, counts here too.
+//!
 //! The limits and their codes follow Cello (ryuzcorp/cello), and the queue that
 //! ends its socket follows finitecomputer/celld. The total is ours.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -45,6 +50,8 @@ const QUEUE_MAX_BYTES: usize = 32 << 20;
 const FRAME_BYTES: usize = 64;
 /// The largest frame that an ended socket may still send.
 const LAST_FRAME_MAX_BYTES: usize = (1 << 20) + FRAME_BYTES;
+/// The most that waits for one peer before the other side of a passed on socket is read.
+const PASSED_ON_BYTES: usize = 1 << 20;
 /// A peer that this node waited for this long is the first to go.
 const STALLED_MS: u64 = 10_000;
 
@@ -74,11 +81,47 @@ impl WsLimit {
     }
 }
 
+/// What a frame holds.
+fn cost(out: &WsOut) -> usize {
+    FRAME_BYTES
+        + match out {
+            WsOut::Text(text) => text.len(),
+            WsOut::Binary(data) => data.len(),
+            WsOut::Close(_, reason) => reason.len(),
+        }
+}
+
+/// One side of a socket that the application passed on.
+#[derive(Default)]
+struct Side {
+    /// What the application has sent and the peer has not taken, wherever it waits.
+    waiting: AtomicUsize,
+    /// The peer takes nothing any more.
+    gone: AtomicBool,
+    taken: tokio::sync::Notify,
+}
+
+impl Side {
+    fn take(&self, bytes: usize) {
+        // The host closes a socket without the application, and that was never added.
+        let less = |waiting: usize| Some(waiting.saturating_sub(bytes));
+        let _ = (self.waiting).fetch_update(Ordering::AcqRel, Ordering::Acquire, less);
+        self.taken.notify_waiters();
+    }
+
+    fn leave(&self) {
+        self.gone.store(true, Ordering::Release);
+        self.taken.notify_waiters();
+    }
+}
+
 /// The account of a node: every socket, and what they hold together.
 pub(crate) struct WsLedger {
     budget: usize,
     held: AtomicUsize,
     sockets: Mutex<HashMap<u64, Weak<WsAccount>>>,
+    /// The sides of the passed on sockets, each with the id of the other one.
+    sides: Mutex<HashMap<u64, (u64, Arc<Side>)>>,
     /// One at a time chooses who goes, or two would each end a socket for the
     /// same bytes.
     choosing: Mutex<()>,
@@ -90,8 +133,53 @@ impl WsLedger {
             budget,
             held: AtomicUsize::new(0),
             sockets: Mutex::default(),
+            sides: Mutex::default(),
             choosing: Mutex::new(()),
         })
+    }
+
+    /// What comes from one of these sockets goes to the other one, both ways.
+    pub(crate) fn join(&self, one: u64, other: u64) {
+        for (id, other) in [(one, other), (other, one)] {
+            let side = Arc::<Side>::default();
+            let entry = (other, side.clone());
+            self.sides.lock().unwrap().insert(id, entry);
+            let account = self
+                .sockets
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(Weak::upgrade);
+            if let Some(account) = account {
+                let _ = account.side.set(side);
+            }
+        }
+    }
+
+    /// The application has sent `out` to the peer of the socket `id`.
+    pub(crate) fn sent(&self, id: u64, out: &WsOut) {
+        if let Some((_, side)) = self.sides.lock().unwrap().get(&id) {
+            side.waiting.fetch_add(cost(out), Ordering::AcqRel);
+        }
+    }
+
+    /// The socket `id` is over.
+    pub(crate) fn leave(&self, id: u64) {
+        let side = self.sides.lock().unwrap().remove(&id);
+        if let Some((_, side)) = side {
+            side.leave();
+        }
+    }
+
+    /// The other end of the conversation of a passed on socket.
+    pub(crate) fn other_end(&self, id: u64) -> Option<u64> {
+        self.sides.lock().unwrap().get(&id).map(|(other, _)| *other)
+    }
+
+    fn other_side(&self, id: u64) -> Option<Arc<Side>> {
+        let sides = self.sides.lock().unwrap();
+        let (other, _) = sides.get(&id)?;
+        sides.get(other).map(|(_, side)| side.clone())
     }
 
     /// The queue of the messages for the peer of the socket `id`.
@@ -104,11 +192,15 @@ impl WsLedger {
             write_waits: AtomicU64::new(0),
             read_waits: AtomicU64::new(0),
             queued: tokio::sync::Notify::new(),
+            side: OnceLock::new(),
             ended: CancellationToken::new(),
             given_up: CancellationToken::new(),
         });
         let entry = Arc::downgrade(&account);
         self.sockets.lock().unwrap().insert(id, entry);
+        if let Some((_, side)) = self.sides.lock().unwrap().get(&id) {
+            let _ = account.side.set(side.clone());
+        }
         (WsSender(account.clone()), WsReceiver(account))
     }
 
@@ -184,6 +276,8 @@ pub struct WsAccount {
     write_waits: AtomicU64,
     read_waits: AtomicU64,
     queued: tokio::sync::Notify,
+    /// Set when the application passed the socket on.
+    side: OnceLock<Arc<Side>>,
     ended: CancellationToken,
     /// The frame on its way when the socket ended is not worth its memory.
     given_up: CancellationToken,
@@ -226,6 +320,9 @@ impl WsAccount {
         };
         self.ended.cancel();
         self.queued.notify_one();
+        if let Some(side) = self.side.get() {
+            side.leave();
+        }
         tracing::warn!(
             ws_id = self.id,
             scope = %self.scope,
@@ -238,6 +335,24 @@ impl WsAccount {
 
     pub fn limit(&self) -> Option<WsLimit> {
         self.held.lock().unwrap().limit
+    }
+
+    /// Wait until the other side of a passed on socket has room for one more message, or
+    /// is gone.
+    pub async fn other_side_has_room(&self) {
+        let Some(other) = self.ledger.other_side(self.id) else {
+            return;
+        };
+        loop {
+            let mut taken = std::pin::pin!(other.taken.notified());
+            // From here on no frame that is taken goes unheard.
+            taken.as_mut().enable();
+            let waiting = other.waiting.load(Ordering::Acquire);
+            if waiting <= PASSED_ON_BYTES || other.gone.load(Ordering::Acquire) {
+                return;
+            }
+            taken.await;
+        }
     }
 
     /// Wait until a limit ends the socket.
@@ -295,13 +410,18 @@ impl WsAccount {
         self.limit().is_none()
     }
 
+    /// The message that was read goes to the instance. When that only passes it on, it
+    /// comes back at once for the other side and counts there, and not twice.
+    pub fn hand_over(&self) {
+        if self.side.get().is_some() {
+            let bytes = std::mem::take(&mut self.held.lock().unwrap().reading);
+            self.ledger.held.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
     fn push(&self, out: WsOut) {
-        let (payload, close) = match &out {
-            WsOut::Text(text) => (text.len(), false),
-            WsOut::Binary(data) => (data.len(), false),
-            WsOut::Close(_, reason) => (reason.len(), true),
-        };
-        let bytes = FRAME_BYTES + payload;
+        let close = matches!(out, WsOut::Close(..));
+        let bytes = cost(&out);
         let full = {
             let mut held = self.held.lock().unwrap();
             if held.over() {
@@ -330,13 +450,11 @@ impl WsAccount {
         let mut held = self.held.lock().unwrap();
         let done = std::mem::take(&mut held.writing);
         self.ledger.held.fetch_sub(done, Ordering::AcqRel);
+        if let Some(side) = self.side.get() {
+            side.take(done);
+        }
         let out = held.queue.pop_front()?;
-        held.writing = FRAME_BYTES
-            + match &out {
-                WsOut::Text(text) => text.len(),
-                WsOut::Binary(data) => data.len(),
-                WsOut::Close(_, reason) => reason.len(),
-            };
+        held.writing = cost(&out);
         held.waiting -= held.writing;
         Some(out)
     }
@@ -418,6 +536,9 @@ impl Drop for WsReceiver {
             held.clear()
         };
         self.0.ledger.held.fetch_sub(bytes, Ordering::AcqRel);
+        if let Some(side) = self.0.side.get() {
+            side.leave();
+        }
     }
 }
 
@@ -560,5 +681,44 @@ mod tests {
             assert_eq!(held(&ledger), 0);
             receiver.account().abandoned().await;
         });
+    }
+
+    /// Whether the node would read the next message for the other side.
+    fn has_room(account: &WsAccount) -> bool {
+        let mut room = std::pin::pin!(account.other_side_has_room());
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(room.as_mut(), &mut context).is_ready()
+    }
+
+    /// What the gate holds, and what waits for the connection of the client, holds back
+    /// the server like what waits for the client itself.
+    #[test]
+    fn a_side_waits_for_all_that_the_other_one_has_not_taken() {
+        let ledger = WsLedger::new(64 * MIB);
+        let (_server, from_server) = ledger.queue(1, "");
+        ledger.join(1, 2);
+        let server = from_server.account();
+        ledger.sent(2, &frame(MIB / 2));
+        assert!(has_room(server));
+        ledger.sent(2, &frame(MIB));
+        assert!(!has_room(server), "no client is there yet");
+
+        let (client, mut to_client) = ledger.queue(2, "");
+        client.send(frame(MIB / 2));
+        client.send(frame(MIB));
+        assert!(to_client.try_recv().is_some());
+        assert!(!has_room(server), "the first one is on its way");
+        assert!(to_client.try_recv().is_some());
+        assert!(!has_room(server), "the second one alone is over the limit");
+        assert!(to_client.try_recv().is_none());
+        assert!(has_room(server));
+
+        ledger.sent(2, &frame(2 * MIB));
+        assert!(!has_room(server));
+        drop(to_client);
+        assert!(has_room(server), "nobody takes it any more");
+        ledger.leave(1);
+        ledger.leave(2);
+        assert!(ledger.sides.lock().unwrap().is_empty());
     }
 }

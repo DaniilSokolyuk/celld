@@ -1123,12 +1123,13 @@ impl RuntimeManager {
         entrypoint: String,
         props: Vec<u8>,
         operation: crate::WorkerRpcOperation,
+        console_id: Option<crate::console::RequestId>,
     ) -> anyhow::Result<Vec<u8>> {
         let generation = self.generation_by_id(generation);
         generation
             .service(script)
             .ok_or_else(|| anyhow!("no service Worker for script {script}"))?
-            .rpc(entrypoint, props, operation)
+            .rpc(entrypoint, props, operation, console_id)
             .await
     }
 
@@ -1364,8 +1365,18 @@ impl RuntimeManager {
             .map(|(class, _)| class)
             .ok_or_else(|| anyhow!("cell scope has no class: {cell}"))?;
         let generation = self.generation();
+        // The database of a class that is gone opens for the data API. It takes an
+        // isolate of the primary script, and no event.
+        let without_class = || {
+            let cron = celld_logic::cron::RESERVED_CLASS;
+            let config = crate::data_api::is_asked(&cell).then(|| generation.cell_config(cron));
+            let config = config.flatten()?;
+            OPENED_WITHOUT_CLASS.store(true, Ordering::Relaxed);
+            Some(config)
+        };
         let config = generation
             .cell_config(class)
+            .or_else(without_class)
             .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
         // The object's `running` is read synchronously, so the engine
         // answers it here, before the object exists. A container a previous
@@ -1607,6 +1618,13 @@ impl RuntimeManager {
         let handle = cells.published.get(cell);
         let handle = handle.filter(|handle| handle.epoch == epoch);
         handle.map(|handle| handle.residency.slot().clone())
+    }
+
+    /// Wait until the turns of `cell` that have begun are over.
+    pub(crate) async fn turns_over(&self, cell: &str, epoch: u64) {
+        if let Some(slot) = self.slot_of(cell, epoch) {
+            slot.turn_cell(cell, |_| ()).await;
+        }
     }
 
     /// Whether an eviction of `cell` would meet a long turn of its isolate.
@@ -1871,6 +1889,11 @@ impl RuntimeManager {
         cell: String,
         scheduled_ms: i64,
     ) -> anyhow::Result<(celld_logic::wake::AlarmSnapshot, bool, Option<u64>)> {
+        if let Err(error) = self.has_code(&cell) {
+            // The alarm stays in the database, and the core asks again at once.
+            crate::asyncrt::sleep(Duration::from_secs(10)).await;
+            return Err(error);
+        }
         let request_id = js::next_request_id();
         let cancel = self
             .alarm_requests
@@ -2049,7 +2072,9 @@ impl RuntimeManager {
         method: String,
         args: js::RpcData,
         request_id: Option<js::RequestId>,
+        console_id: Option<crate::console::RequestId>,
     ) -> anyhow::Result<js::RpcOutcome> {
+        unless_closed(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::Rpc {
             request_id,
@@ -2057,6 +2082,7 @@ impl RuntimeManager {
             name,
             method,
             args,
+            console_id,
             reply,
         };
         self.cell_event(&cell, job, receive, "cell isolate dropped RPC result")
@@ -2207,8 +2233,23 @@ impl RuntimeManager {
         run_cell_event(isolate, job, None, receive, dropped).await
     }
 
+    /// Whether the application has code for an event of this cell.
+    fn has_code(&self, cell: &str) -> anyhow::Result<()> {
+        let generation = self.generation();
+        anyhow::ensure!(!generation.is_data_only(), NO_APPLICATION);
+        if OPENED_WITHOUT_CLASS.load(Ordering::Relaxed) {
+            let class = cell.split(':').next().unwrap_or_default();
+            anyhow::ensure!(
+                generation.cell_config(class).is_some(),
+                "no Worker exports Durable Object class {class}"
+            );
+        }
+        Ok(())
+    }
+
     /// The isolate a published cell's events run in.
     fn cell_isolate(&self, cell: &str) -> anyhow::Result<crate::pool::Affiliation> {
+        self.has_code(cell)?;
         // The affiliation is taken UNDER the registry lock, while the
         // cell's Residency provably pins the slot, and it is held by the
         // driver for the event's entire async lifetime — including while
@@ -2231,6 +2272,10 @@ impl RuntimeManager {
     /// let a caller run work that the target did not admit or release the
     /// admission before the event's asynchronous lifetime ended.
     fn admit_cell_request(&self, cell: &str) -> anyhow::Result<Option<AdmittedCellRequest>> {
+        unless_closed(cell)?;
+        if OPENED_WITHOUT_CLASS.load(Ordering::Relaxed) {
+            self.has_code(cell)?;
+        }
         let cells = self.cells.lock().expect("cell registry poisoned");
         let handle = cells
             .published
@@ -2278,6 +2323,15 @@ impl RuntimeManager {
             dropped,
         )
         .await
+    }
+}
+
+/// A call to a database that an import has closed fails here, before it enters the cell:
+/// inside, its answer would wait for the proof of the rows of the import.
+fn unless_closed(cell: &str) -> anyhow::Result<()> {
+    match crate::data_api::import::closed_to_application(cell) {
+        Some(closed) => Err(anyhow!("D1_ERROR: {closed}")),
+        None => Ok(()),
     }
 }
 
@@ -2776,8 +2830,9 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
         // resolve inside the caller's own run loop, so there was nothing to
         // wait for; both are separate entries now.
         //
-        // So "waiting on nothing" is a verdict the budget reaches, not one
-        // an empty op set proves.
+        // So an empty op set of its own proves nothing. The look asks the
+        // whole isolate (`InFlight::can_never_answer`), and an event that it
+        // cannot judge, such as one of an object, waits for its budget.
         let context = entry.io_context();
         if ops.is_empty() {
             if left.is_zero() {
@@ -3149,12 +3204,14 @@ impl StatelessRuntime {
         entrypoint: String,
         props: Vec<u8>,
         operation: crate::WorkerRpcOperation,
+        console_id: Option<crate::console::RequestId>,
     ) -> anyhow::Result<Vec<u8>> {
         self.dispatch(StatelessVerb::Rpc, move |reply| crate::WorkerJob::Rpc {
             entrypoint,
             operation,
             props,
             invocation_limits: None,
+            console_id,
             reply,
         })
         .await
@@ -3217,6 +3274,14 @@ impl CellIsolateStartupTiming {
         total_us
     }
 }
+
+/// Whether this process has opened a cell without a class. Until then nothing looks for
+/// the class of an event.
+static OPENED_WITHOUT_CLASS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Why no event reaches a cell on a node for data only.
+const NO_APPLICATION: &str = "the application does not load; this node serves data only";
 
 /// Build one isolate for a Worker script's cells.
 ///

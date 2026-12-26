@@ -48,12 +48,16 @@ pub enum Fault {
     Slow(Duration),
     /// Answer 503 and do nothing.
     Refuse,
+    /// Answer 400 with this code, and do nothing.
+    Deny(&'static str),
     /// Carry the request out, and answer 503.
     Lose,
     /// Do nothing, and answer 200 with this body.
     Say(&'static str),
     /// Carry the request out, and answer once the rule says something else.
     Hold,
+    /// Carry the request out, and break the answer off after so many bytes of its body.
+    Break(usize),
 }
 
 type Rule = Box<dyn Fn(&Call) -> Fault + Send>;
@@ -86,15 +90,30 @@ pub struct S3 {
     inner: Arc<Mutex<Inner>>,
     rule: Arc<Mutex<Option<Rule>>>,
     pub endpoint: String,
+    client: celld::bucket::Bucket,
+}
+
+/// One for each store. On macOS a new client asks the system for its certificates, which
+/// can take a second beside other tests and blocks the thread: the time of a test runs out.
+fn client(endpoint: &str) -> celld::bucket::Bucket {
+    let credentials = celld::bucket::StaticCredentials {
+        access_key_id: "id".into(),
+        secret_access_key: "secret".into(),
+        session_token: None,
+    };
+    let credentials = Some(credentials);
+    celld::bucket::Bucket::open(BUCKET, Some(endpoint), "us-east-1", credentials, None).unwrap()
 }
 
 impl S3 {
     pub async fn serve() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let s3 = Self {
             inner: Arc::default(),
             rule: Arc::default(),
-            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            client: client(&endpoint),
+            endpoint,
         };
         let app = axum::Router::new()
             .fallback(answer)
@@ -114,13 +133,7 @@ impl S3 {
     }
 
     pub fn open(&self) -> celld::bucket::Bucket {
-        let credentials = celld::bucket::StaticCredentials {
-            access_key_id: "id".into(),
-            secret_access_key: "secret".into(),
-            session_token: None,
-        };
-        let endpoint = Some(self.endpoint.as_str());
-        celld::bucket::Bucket::open(BUCKET, endpoint, "us-east-1", Some(credentials), None).unwrap()
+        self.client.clone()
     }
 
     /// The requests since the last call of this.
@@ -211,12 +224,18 @@ async fn answer(
         let mut inner = s3.inner.lock().unwrap();
         let answered = match fault {
             Fault::Refuse => plain(StatusCode::SERVICE_UNAVAILABLE),
-            Fault::Say(body) => xml(body.to_owned()),
+            Fault::Say(body) => {
+                let (status, _, body) = xml(body.to_owned());
+                (status, vec![etag(0)], body)
+            }
+            Fault::Deny(code) => refuse(StatusCode::BAD_REQUEST, code),
             Fault::Lose => {
                 inner.carry_out(&request);
                 plain(StatusCode::SERVICE_UNAVAILABLE)
             }
-            Fault::None | Fault::Slow(_) | Fault::Hold => inner.carry_out(&request),
+            Fault::None | Fault::Slow(_) | Fault::Hold | Fault::Break(_) => {
+                inner.carry_out(&request)
+            }
         };
         let mut call = request.call;
         call.bytes = call.bytes.max(answered.2.len() as u64);
@@ -237,6 +256,18 @@ async fn answer(
     for (name, value) in extra {
         response = response.header(name, value);
     }
+    if let Fault::Break(at) = fault {
+        if at < answer.len() {
+            let cut = futures_util::stream::iter([
+                Ok(answer.slice(..at)),
+                Err(std::io::Error::other("cut")),
+            ]);
+            return response
+                .header("content-length", answer.len())
+                .body(axum::body::Body::from_stream(cut))
+                .unwrap();
+        }
+    }
     response.body(answer.into()).unwrap()
 }
 
@@ -253,6 +284,26 @@ fn xml(text: String) -> Answer {
 fn refuse(status: StatusCode, code: &str) -> Answer {
     let body = format!("<Error><Code>{code}</Code></Error>");
     (status, Vec::new(), body.into())
+}
+
+/// A key as XML has it, and back.
+fn escaped(key: &str) -> String {
+    let key = key.replace('&', "&amp;").replace('<', "&lt;");
+    key.replace('>', "&gt;")
+}
+
+fn unescaped(text: &str) -> String {
+    let marks = [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&apos;", "'"),
+        ("&#39;", "'"),
+    ];
+    let text = marks
+        .iter()
+        .fold(text.to_owned(), |text, (is, mark)| text.replace(is, mark));
+    text.replace("&amp;", "&")
 }
 
 fn etag(object: u64) -> (String, String) {
@@ -346,7 +397,7 @@ impl Inner {
                 let mut gone = String::new();
                 for part in body.split("<Key>").skip(1) {
                     let key = part.split("</Key>").next().unwrap();
-                    self.objects.remove(key);
+                    self.objects.remove(&unescaped(key));
                     gone += &format!("<Deleted><Key>{key}</Key></Deleted>");
                 }
                 xml(format!("<DeleteResult>{gone}</DeleteResult>"))
@@ -379,6 +430,10 @@ impl Inner {
         let Some(object) = self.objects.get(key) else {
             return plain(StatusCode::NOT_FOUND);
         };
+        let wanted = headers.get("if-match").and_then(|etag| etag.to_str().ok());
+        if wanted.is_some_and(|wanted| wanted != etag(object.etag).1) {
+            return plain(StatusCode::PRECONDITION_FAILED);
+        }
         let mut head = object.metadata.clone();
         head.push(etag(object.etag));
         let modified = httpdate::fmt_http_date(object.modified);
@@ -445,16 +500,21 @@ impl Inner {
             }
             let modified = chrono::DateTime::<chrono::Utc>::from(object.modified).to_rfc3339();
             let (etag, size) = (object.etag, object.body.len());
+            let key = escaped(key);
             listed += &format!(
                 "<Contents><Key>{key}</Key><LastModified>{modified}</LastModified>\
                  <ETag>\"{etag}\"</ETag><Size>{size}</Size></Contents>"
             );
         }
         for parent in parents {
+            let parent = escaped(&parent);
             listed += &format!("<CommonPrefixes><Prefix>{parent}</Prefix></CommonPrefixes>");
         }
         let next = match more {
-            true => format!("<NextContinuationToken>{last}</NextContinuationToken>"),
+            true => format!(
+                "<NextContinuationToken>{}</NextContinuationToken>",
+                escaped(&last)
+            ),
             false => String::new(),
         };
         xml(format!(

@@ -19,6 +19,7 @@
 //! whole ephemeral-port range into TIME_WAIT within seconds (~1k calls/s is
 //! the hard OS ceiling), which the pooled transport this replaces never hit.
 
+use celld::console::INNER_REQUEST_ID_HEADER;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
@@ -50,21 +51,27 @@ pub(crate) const HANDOFF_HEADER: &str = "x-cells-capacity-handoff";
 /// The `Expect` of the application, empty without one, because node A sets its own on a
 /// call whose body it sends only when the owner asks for it.
 const EXPECT_HEADER: &str = "x-cells-expect";
+/// The `TE` of the application, empty without one, because node A asks for a trailer.
+const TE_HEADER: &str = "x-cells-te";
+/// The trailer of an answer whose body broke off, with the cause.
+const CAUSE_TRAILER: &str = "x-cells-body-error";
 
 /// The inner headers node A owns. A overwrites them on the way in and B
 /// strips them on the way out, so an application header with a reserved name
 /// is dropped rather than obeyed.
-const CONTROL_HEADERS: [&str; 5] = [
+const CONTROL_HEADERS: [&str; 6] = [
     SCOPE_HEADER,
     NAME_HEADER,
     REQUEST_ID_HEADER,
     HANDOFF_HEADER,
     EXPECT_HEADER,
+    TE_HEADER,
 ];
 
 enum TunnelKind {
     Do,
     Rpc,
+    Data,
 }
 
 /// The control fields of one tunneled call, carried as inner-request headers
@@ -143,6 +150,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
     {
         Some(b"do") => TunnelKind::Do,
         Some(b"rpc") => TunnelKind::Rpc,
+        Some(b"data") => TunnelKind::Data,
         _ => {
             return peer_response(response(StatusCode::BAD_REQUEST, "unknown tunnel kind"));
         }
@@ -156,6 +164,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
         match kind {
             TunnelKind::Do => serve_do(upgraded, app).await,
             TunnelKind::Rpc => serve_rpc(upgraded, app).await,
+            TunnelKind::Data => serve_data(upgraded, app).await,
         }
     });
     let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, "");
@@ -246,7 +255,13 @@ pub(crate) async fn close() {
     }
 }
 
-fn old_route() -> HttpReply {
+/// The owner has given the cell away, and nothing of the call has run.
+pub(crate) fn is_old_route(headers: &hyper::HeaderMap) -> bool {
+    let mark = headers.get(STALE_ROUTE_HEADER);
+    mark.is_some_and(|value| value == STALE_ROUTE_VALUE)
+}
+
+pub(crate) fn old_route() -> HttpReply {
     let mut old = response(StatusCode::CONFLICT, "stale route");
     old.headers_mut().insert(
         hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
@@ -369,6 +384,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     inner.headers_mut().insert(hyper::header::EXPECT, expect);
                 }
             }
+            let tells = inner.method() != hyper::Method::HEAD && wants_cause(inner.headers_mut());
             let headers: Vec<_> = header_pairs(inner.headers())
                 .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
                 .collect();
@@ -410,7 +426,12 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 http_body_util::BodyStream::new(limited)
                     .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
                     .map_ok(|data: Bytes| data.to_vec())
-                    .map_err(|error| error.to_string()),
+                    .map_err(
+                        |error| match error.is::<http_body_util::LengthLimitError>() {
+                            true => error.to_string(),
+                            false => celld::engine_api::caller_gone(&error.to_string()),
+                        },
+                    ),
             );
             let stream_id = match celld::js::register_body_stream(read.watch(chunks)) {
                 Ok(stream_id) => stream_id,
@@ -431,28 +452,26 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 capacity_handoff: control.capacity_handoff,
             };
             let outcome = dispatch_forwarded_fetch(app.clone(), control.scope, fetch, body).await;
-            let (target, worker_headers) = match outcome {
-                ForwardedFetchOutcome::Reply(reply) => return Ok(read.mark(reply)),
-                ForwardedFetchOutcome::WebSocket { target, headers } => (target, headers),
+            let (websocket, worker_headers) = match outcome {
+                ForwardedFetchOutcome::Reply(reply) => {
+                    let reply = if tells { tell_cause(reply) } else { reply };
+                    return Ok(read.mark(reply));
+                }
+                ForwardedFetchOutcome::WebSocket { websocket, headers } => (websocket, headers),
             };
             let Some((accept, upgrade)) = tunnel_upgrade else {
-                let refusal = super::websocket::refuse_websocket_without_upgrade(
-                    &app,
-                    HttpResponseWebSocket::Cell(target),
-                )
-                .await;
+                let refusal =
+                    super::websocket::refuse_websocket_without_upgrade(&app, websocket).await;
                 return Ok(peer_response(refusal));
             };
             // The cell accepted: hand the inner stream to the same socket
             // task a local client gets, and answer with the real 101. The
             // Worker's application headers ride along; the sidecars and
             // the hop framing die here.
+            let served = super::websocket::serve_upgrade(app, upgrade, websocket);
             tokio::spawn(async move {
-                match upgrade.await {
-                    Ok(socket) => super::websocket::websocket_task(app, target, socket).await,
-                    Err(error) => {
-                        eprintln!("celld tunneled upgrade failed: {error}");
-                    }
+                if let Err(error) = served.await {
+                    eprintln!("celld tunneled upgrade failed: {error:#}");
                 }
             });
             let (accept_parts, _) = accept.into_parts();
@@ -895,10 +914,129 @@ pub(crate) async fn fetch(
     send_inner(
         peer,
         "do",
-        |body| inner_request(control, &url, &method, &headers, body),
+        |body| {
+            let mut request = inner_request(control, &url, &method, &headers, body)?;
+            ask_for_cause(&mut request);
+            Ok(request)
+        },
         body,
     )
     .await
+    .map(|mut response| {
+        drop_own_trailer(response.headers_mut());
+        response
+    })
+}
+
+/// Ask the owner for the cause when the body of its answer breaks off.
+///
+/// The end of the connection alone says only that it broke, and the caller could not tell an
+/// object that failed from a node that is gone. HTTP has trailers for what is known after
+/// the body has begun, and hyper sends them to a client that says `TE: trailers`.
+fn ask_for_cause<B>(request: &mut Request<B>) {
+    use hyper::header::{HeaderValue, TE};
+    let own = request
+        .headers_mut()
+        .insert(TE, HeaderValue::from_static("trailers"));
+    let own = own.unwrap_or(HeaderValue::from_static(""));
+    request.headers_mut().insert(TE_HEADER, own);
+}
+
+/// Whether the caller asked, which also gives the application its own `TE` back.
+fn wants_cause(headers: &mut hyper::HeaderMap) -> bool {
+    let Some(own) = headers.remove(TE_HEADER) else {
+        return false;
+    };
+    headers.remove(hyper::header::TE);
+    if !own.is_empty() {
+        headers.insert(hyper::header::TE, own);
+    }
+    true
+}
+
+/// The answer, whose body ends with the cause in a trailer where it would break off.
+///
+/// Only a chunked answer has room for a trailer. hyper leaves it out of any other without a
+/// word, and then a part would look like the whole, so any other breaks off as before.
+fn tell_cause(mut reply: HttpReply) -> HttpReply {
+    use hyper::header::{HeaderValue, CONTENT_LENGTH, TRAILER};
+    let status = reply.status();
+    let bodiless = status.is_informational()
+        || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+    if bodiless
+        || reply.headers().contains_key(CONTENT_LENGTH)
+        || reply.body().size_hint().exact().is_some()
+    {
+        return reply;
+    }
+    let trailer = HeaderValue::from_static(CAUSE_TRAILER);
+    reply.headers_mut().append(TRAILER, trailer);
+    reply.map(|body| BodyExt::boxed_unsync(TellingBody { body, told: false }))
+}
+
+struct TellingBody {
+    body: TunnelBody,
+    told: bool,
+}
+
+impl Body for TellingBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        use std::task::Poll;
+        if self.told {
+            return Poll::Ready(None);
+        }
+        match std::pin::Pin::new(&mut self.body).poll_frame(cx) {
+            Poll::Ready(Some(Err(error))) => {
+                self.told = true;
+                let trailers = hyper::HeaderMap::from_iter([(
+                    hyper::header::HeaderName::from_static(CAUSE_TRAILER),
+                    cause_value(&error.to_string()),
+                )]);
+                Poll::Ready(Some(Ok(hyper::body::Frame::trailers(trailers))))
+            }
+            other => other,
+        }
+    }
+}
+
+/// A cause as a header value: percent-encoded, and not longer than hyper takes.
+fn cause_value(cause: &str) -> hyper::header::HeaderValue {
+    const PLAIN: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS.add(b'%');
+    let cause: String = cause.chars().take(1000).collect();
+    let value = percent_encoding::utf8_percent_encode(&cause, PLAIN).to_string();
+    hyper::header::HeaderValue::from_str(&value).expect("percent-encoded text is ASCII")
+}
+
+fn cause_of(trailers: &hyper::HeaderMap) -> Option<String> {
+    let value = trailers.get(CAUSE_TRAILER)?.as_bytes();
+    let cause = percent_encoding::percent_decode(value).decode_utf8_lossy();
+    Some(cause.into_owned())
+}
+
+/// The announcement of the trailer is between the two nodes. One of the object stays, and
+/// hyper has joined the two into one line.
+fn drop_own_trailer(headers: &mut hyper::HeaderMap) {
+    use hyper::header::{HeaderValue, TRAILER};
+    let announced: Vec<_> = headers.get_all(TRAILER).iter().cloned().collect();
+    headers.remove(TRAILER);
+    for value in announced {
+        let Ok(names) = value.to_str() else {
+            headers.append(TRAILER, value);
+            continue;
+        };
+        let names = names.split(',').map(str::trim);
+        let names: Vec<_> = names.filter(|name| *name != CAUSE_TRAILER).collect();
+        if !names.is_empty() {
+            let names = HeaderValue::from_str(&names.join(", ")).expect("parts of a value");
+            headers.append(TRAILER, names);
+        }
+    }
 }
 
 pub(crate) const METHOD_HEADER: &str = "x-cells-rpc-method";
@@ -929,6 +1067,8 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 .headers()
                 .get(hyper::header::CONTENT_TYPE)
                 .is_some_and(|value| value.as_bytes() == b"application/octet-stream");
+            let console_id = text(inner.headers(), INNER_REQUEST_ID_HEADER)
+                .and_then(|id| celld::console::request_id(&id));
             let Some(method) = text(inner.headers(), METHOD_HEADER) else {
                 return Ok::<_, Infallible>(peer_response(response(
                     StatusCode::BAD_REQUEST,
@@ -955,8 +1095,16 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     }
                 }
             };
-            let reply =
-                dispatch_forwarded_rpc(app, scope, name, method, args, capacity_handoff).await;
+            let reply = dispatch_forwarded_rpc(
+                app,
+                scope,
+                name,
+                method,
+                args,
+                console_id,
+                capacity_handoff,
+            )
+            .await;
             Ok(reply)
         };
         async move { call.await.map(|reply| answering.until_written(reply)) }
@@ -971,6 +1119,7 @@ pub(crate) async fn rpc(
     name: Option<&str>,
     method: &str,
     args: &celld::js::RpcData,
+    console_id: Option<&str>,
     capacity_handoff: bool,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
     let (content_type, payload) = match args {
@@ -990,12 +1139,64 @@ pub(crate) async fn rpc(
             if let Some(name) = name {
                 inner = inner.header(NAME_HEADER, name);
             }
+            if let Some(id) = console_id {
+                inner = inner.header(INNER_REQUEST_ID_HEADER, id);
+            }
             if capacity_handoff {
                 inner = inner.header(HANDOFF_HEADER, "1");
             }
             Ok(inner.body(body)?)
         },
         celld::js::RequestBody::Bytes(payload),
+    )
+    .await
+}
+
+/// One inner request, one request of a control plane for the data of a cell. Node A has
+/// checked its token, and the signature of the tunnel vouches for node A.
+async fn serve_data(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
+    let service = service_fn(move |inner: Request<Incoming>| {
+        let app = app.clone();
+        let answering = Answering::start();
+        async move {
+            let scope = text(inner.headers(), SCOPE_HEADER)
+                .filter(|scope| celld_logic::cell::valid_cell_scope(scope));
+            let capacity_handoff = inner.headers().contains_key(HANDOFF_HEADER);
+            let reply = match scope {
+                _ if refuses() => old_route(),
+                None => malformed_scope(),
+                Some(scope) => data_api::from_peer(&app, &scope, inner, capacity_handoff).await,
+            };
+            Ok::<_, Infallible>(answering.until_written(peer_response(reply)))
+        }
+    });
+    serve(upgraded, service).await;
+}
+
+/// Node A: one request for the data of a cell.
+pub(crate) async fn data(
+    peer: &Peer<'_>,
+    scope: &str,
+    uri: &hyper::Uri,
+    body: celld::js::RequestBody,
+    capacity_handoff: bool,
+) -> anyhow::Result<Response<PooledResponseBody>> {
+    let method = match body {
+        celld::js::RequestBody::Bytes(_) => "GET",
+        celld::js::RequestBody::Stream(_) => "POST",
+    };
+    let control = TunnelControl {
+        scope: scope.to_owned(),
+        name: None,
+        request_id: None,
+        capacity_handoff,
+    };
+    let url = uri.to_string();
+    send_inner(
+        peer,
+        "data",
+        |body| inner_request(&control, &url, method, &[], body),
+        body,
     )
     .await
 }
@@ -1204,10 +1405,18 @@ fn stream_body(payload: HttpChunkStream) -> TunnelBody {
 /// speaks.
 pub(crate) fn response_stream(body: PooledResponseBody) -> HttpChunkStream {
     Box::pin(
-        http_body_util::BodyStream::new(body)
-            .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
-            .map_ok(|data: Bytes| data.to_vec())
-            .map_err(|error| error.to_string()),
+        TryStreamExt::map_err(http_body_util::BodyStream::new(body), |error| {
+            error.to_string()
+        })
+        .try_filter_map(|frame| async move {
+            match frame.into_data() {
+                Ok(data) => Ok(Some(data.to_vec())),
+                Err(frame) => match frame.trailers_ref().and_then(cause_of) {
+                    Some(cause) => Err(cause),
+                    None => Ok(None),
+                },
+            }
+        }),
     )
 }
 
@@ -1283,5 +1492,93 @@ mod tests {
         assert!(error.is::<AnswerLost>());
         let attempt = classify_remote_attempt(&error);
         assert_eq!(attempt, celld_logic::routing::Attempt::Ambiguous);
+    }
+
+    /// What the caller gets of `reply` through a tunnel, and what the object got as `TE`.
+    async fn through_a_tunnel(
+        reply: impl Fn() -> HttpReply + Send + 'static,
+        te: Option<&'static str>,
+    ) -> (
+        hyper::HeaderMap,
+        Vec<Result<Vec<u8>, String>>,
+        Option<String>,
+    ) {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let (seen, saw) = std::sync::mpsc::channel();
+        let service = service_fn(move |mut request: Request<Incoming>| {
+            assert!(wants_cause(request.headers_mut()));
+            seen.send(text(request.headers(), "te")).unwrap();
+            std::future::ready(Ok::<_, Infallible>(tell_cause(reply())))
+        });
+        tokio::spawn(
+            hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(far), service),
+        );
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(near))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut request = call(full_body(Bytes::new()));
+        if let Some(te) = te {
+            let te = hyper::header::HeaderValue::from_static(te);
+            request.headers_mut().insert(hyper::header::TE, te);
+        }
+        ask_for_cause(&mut request);
+        let mut response = send_on_tunnel("cause", sender, request).await.unwrap();
+        drop_own_trailer(response.headers_mut());
+        let headers = response.headers().clone();
+        let parts = response_stream(response.into_body()).collect().await;
+        (headers, parts, saw.recv().unwrap())
+    }
+
+    fn breaks(cause: &'static str) -> TunnelBody {
+        // The pause lets the head go out before the end.
+        let end = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Err(cause.to_owned())
+        };
+        let part = futures_util::stream::iter([Ok(b"part".to_vec())]);
+        stream_body(Box::pin(part.chain(futures_util::stream::once(end))))
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_breaks_off_tells_the_cause() {
+        const CAUSE: &str = "TypeError: 100% \u{43d}\u{435}\u{442}\r\nx: y";
+        let reply = || {
+            Response::builder()
+                .header("trailer", "x-own")
+                .body(breaks(CAUSE))
+        };
+        let (headers, parts, te) = through_a_tunnel(move || reply().unwrap(), Some("gzip")).await;
+        assert_eq!(parts, [Ok(b"part".to_vec()), Err(CAUSE.to_owned())]);
+        let trailers: Vec<_> = headers.get_all("trailer").iter().collect();
+        assert_eq!(trailers, ["x-own"]);
+        assert_eq!(te.as_deref(), Some("gzip"));
+
+        // One that is too long for a header.
+        let long = || breaks(Box::leak("\u{43d}".repeat(100_000).into_boxed_str()));
+        let (_, parts, te) = through_a_tunnel(move || Response::new(long()), None).await;
+        assert_eq!(parts.last().unwrap(), &Err("\u{43d}".repeat(1000)));
+        assert_eq!(te, None);
+    }
+
+    /// An answer with a length has no room for the cause, and it must not look whole.
+    #[tokio::test]
+    async fn an_answer_with_a_length_still_breaks_off() {
+        let reply = || {
+            Response::builder()
+                .header("content-length", "9")
+                .body(breaks("cause"))
+        };
+        let (_, parts, _) = through_a_tunnel(move || reply().unwrap(), None).await;
+        assert!(parts.last().unwrap().is_err(), "{parts:?}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_answer_stays_as_it_is() {
+        let chunks = || futures_util::stream::iter([Ok(b"all".to_vec())]);
+        let reply = move || Response::new(stream_body(Box::pin(chunks())));
+        let (headers, parts, _) = through_a_tunnel(reply, None).await;
+        assert_eq!(parts, [Ok(b"all".to_vec())]);
+        assert!(!headers.contains_key("trailer"));
     }
 }

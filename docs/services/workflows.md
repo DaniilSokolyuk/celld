@@ -22,8 +22,12 @@ the result of a durable step.
 - `step.sleep(name, duration)` and `step.sleepUntil(name, timestamp)` stop the
   instance until a deadline.
 - `step.waitForEvent(name, options)` stops the instance until a matching event.
-- `env.MY_WORKFLOW.create()`, `createBatch()`, and `get(id)` return an
-  instance. `deleteBatch()` deletes several instances.
+- `env.MY_WORKFLOW.create()` and `get(id)` return an instance. An error of
+  `create()` begins with `(instance.already_exists)`, `(instance.invalid_id)`
+  or `(body)`.
+- `createBatch({ instances })` and `createBatch({ count })` return `created` and
+  `errors`. The older form with an array returns the created instances only.
+  `deleteBatch()` deletes several instances.
 - An instance has `status()`, `sendEvent()`, `pause()`, `resume()`,
   `restart()`, `terminate()`, and `delete()`.
 
@@ -45,7 +49,9 @@ seconds while no step runs or waits.
 ## Sleeps, events, and retries
 
 `step.waitForEvent()` times out after 24 hours by default. An event that
-arrives before the instance reaches its wait step is buffered. A sleep, a wait,
+arrives before the instance reaches its wait step is buffered. An event that
+arrives before the deadline counts, also when the instance looks for it later,
+and one that arrives after it stays for a later wait. A sleep, a wait,
 and a pending retry each store their deadline, so a crash or a slow replay
 cannot move the deadline. `status()` reports `waiting` for all three.
 
@@ -62,13 +68,18 @@ That `timeout` is the only limit of a step, as on Cloudflare:
 deployment can end a step that runs, and the step then starts again from its
 beginning. The attempt that was ended does not count.
 
+A control plane can [list, inspect and drive the instances](../data-api.md#workflows) from
+outside.
+
 celld sets no limit on the number of concurrent instances. Fleet memory and the
 resident-cell cap bound it.
 
 ## Differences from Cloudflare
 
 - celld retains a successful or failed instance for 30 days by default. Each
-  duration in the `retention` option can be at most 30 days.
+  duration in the `retention` option can be at most 30 days. On Cloudflare the
+  default is 3 days on the free plan and 7 days on the paid one, with
+  [the same maximum](https://developers.cloudflare.com/workflows/reference/limits/).
 - `locationHint` accepts the Cloudflare values, but fleet ownership selects the
   cell location.
 - Non-step work cannot remain pending for more than 60 seconds.
@@ -78,8 +89,10 @@ resident-cell cap bound it.
   unavailable.
 - A `workflows` entry cannot carry `schedules`, `limits`, or a `script_name`
   that names another script.
-- The Workflows REST API and the `wrangler workflows` commands are
-  unavailable. Drive an instance through the binding.
+- The `wrangler workflows` commands are unavailable, because they need the API of an
+  account. The internal listener has [its requests for
+  instances](../data-api.md#workflows), with the differences
+  [here](../cloudflare-compat.md#workflows).
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page lists
 the runtime APIs and the unsupported services.

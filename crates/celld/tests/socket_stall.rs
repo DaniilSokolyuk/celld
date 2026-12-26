@@ -42,7 +42,7 @@ fn reader(receiver: &WsReceiver, bytes: usize) -> (WsMessageReader<DuplexStream>
     let written = futures_util::FutureExt::now_or_never(peer.write_all(&frame));
     written.expect("the pipe has room").unwrap();
     let account = receiver.account().clone();
-    (WsMessageReader::new(stream, account, false), peer)
+    (WsMessageReader::new(stream, account, || false), peer)
 }
 
 fn no_answer(_: Frame<'static>) -> std::future::Ready<Result<(), fastwebsockets::WebSocketError>> {

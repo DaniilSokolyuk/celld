@@ -1,6 +1,6 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm | --rollout]
 //! [--killed SHARE] [--pod-start LO..HI] [--nodes N] [--surge true|false] [--fleet] [--memory ROOM] [--page-cache] [--mutation NAME] [--coverage] [--trace]
-//! [--strict] [--slow-store] [--short-sleep]`
+//! [--strict] [--stays SHARE] [--slow-store] [--short-sleep] [--releases PER_MINUTE]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
 //! with its first violation or panic, and one line per watched property a
@@ -28,8 +28,11 @@ fn main() {
     let mut config = SimConfig::calm();
     let (mut swarm, mut trace, mut fleet) = (false, false, false);
     let mut rollout = false;
+    let mut releases = None;
     let (mut killed, mut pod_start) = (None::<f64>, None);
     let mut mutation = None;
+    let mut stays = None;
+    let mut asked = None;
     let mut coverage = false;
     let mut memory = None;
     let (mut nodes, mut surge, mut page_cache) = (None, None, false);
@@ -81,6 +84,10 @@ fn main() {
             "--nodes" => nodes = args.next().and_then(|s| s.parse().ok()),
             "--surge" => surge = args.next().and_then(|s| s.parse().ok()),
             "--strict" => strict = true,
+            "--asked" => asked = args.next().and_then(|s| s.parse().ok()),
+            "--stays" => stays = args.next().and_then(|s| s.parse().ok()),
+            // An operator evicts cells and releases their records.
+            "--releases" => releases = args.next().and_then(|s| s.parse().ok()),
             // Objects that sleep after 1 to 10 seconds; each seed draws the rest.
             "--short-sleep" => short_sleep = true,
             // Some requests to the store take seconds.
@@ -106,8 +113,18 @@ fn main() {
             config.clone()
         };
         let base = if slow_store { base.slow_store() } else { base };
+        let base = match releases {
+            Some(per_minute) => base.releases(seed, per_minute),
+            None => base,
+        };
         let mut operator = base.operator.clone();
+        // A rollout has no other shutdown that could be taken back.
+        if let (Some(share), true) = (stays, rollout) {
+            (operator.stays, operator.drains) = (share, 6.0);
+        }
+        operator.stays = stays.unwrap_or(operator.stays);
         operator.surge = surge.unwrap_or(operator.surge);
+        operator.asked = asked.unwrap_or(operator.asked);
         operator.killed = killed.unwrap_or(operator.killed);
         operator.pod_start_ms = pod_start.unwrap_or(operator.pod_start_ms);
         SimConfig {
@@ -148,6 +165,8 @@ fn main() {
             sum.longest_gate_ms = sum.longest_gate_ms.max(s.longest_gate_ms);
             halts += outcome.halts.len();
             sum.sleep.add(&s.sleep);
+            sum.releases += s.releases;
+            sum.near_releases += s.near_releases;
             sum.long_tasks += s.long_tasks;
             sum.dead_calls += s.dead_calls;
             sum.long_turns += s.long_turns;
@@ -235,6 +254,12 @@ fn main() {
                 sum.longest_stop_pause_ms
             );
         }
+        if sum.releases > 0 {
+            println!(
+                "records asked for {}, given back beside a near alarm {}",
+                sum.releases, sum.near_releases
+            );
+        }
         println!("{failed} of {total} seeds failed");
         println!("{unexpected} of {total} seeds failed in a way that is not known");
         let bad = if strict { unexpected } else { failed };
@@ -285,7 +310,7 @@ fn main() {
         stats.ready
     );
     println!(
-        "evictions asked {}, evicted {}, drains {}, cells handed off {}, preserves {}, \
+        "evictions asked {}, evicted {}, drains {} ({} taken back, {} too late), cells handed off {}, preserves {}, \
          databases resumed {}, websockets {}\n\
          handler calls released {}, worker requests {} ({} on a resident), deploys {}\n\
          alarms set {}, alarms fired {} ({} proven), wake hints {}\n\
@@ -296,6 +321,8 @@ fn main() {
         stats.evictions,
         stats.evicted,
         stats.drains,
+        stats.stays,
+        stats.late_stays,
         stats.handed_off,
         stats.preserves,
         stats.resumed,

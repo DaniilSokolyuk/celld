@@ -98,11 +98,11 @@ impl World {
         }
         self.probe_followers(node);
         self.evict_gray_followers(node);
-        let t = self.t;
+        let (t, leaves) = (self.t, self.a_member_leaves(node));
         let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
             return;
         };
-        if log.posture == Posture::Shipping {
+        if log.posture == Posture::Shipping && !leaves {
             log.repair_ms = REPAIR_MS;
             return;
         }
@@ -119,12 +119,17 @@ impl World {
     /// `peers_read`.
     pub(super) fn maintain(&mut self, node: usize, from_watch: bool) {
         let p = self.machines[node].proc();
-        // A process shutting down repairs nothing (`task_stop`).
-        let Some(log) = p.log.as_ref().filter(|_| p.shutdown.is_none()) else {
+        // A log that closes repairs nothing (`task_stop`).
+        let Some(log) = p
+            .log
+            .as_ref()
+            .filter(|log| !self.closing(node) && !log.left)
+        else {
             return;
         };
         let ensemble = &self.session(&log.session).ensemble;
         let full = ensemble.len() >= FOLLOWERS && ensemble.iter().all(|m| !log.silent.contains(m));
+        let full = full && !self.a_member_leaves(node);
         if log.pass.is_some() || (log.posture == Posture::Shipping && full) {
             return;
         }
@@ -154,6 +159,7 @@ impl World {
         let now = self.wall(node);
         let mut members: Vec<usize> = (peers.into_iter())
             .filter(|&(peer, expires_ms)| peer != node && expires_ms > now)
+            .filter(|&(peer, _)| !self.leaves(node, peer))
             .map(|(peer, _)| peer)
             .collect();
         let suspects = &self.session(&log.session).ensemble;
@@ -175,7 +181,8 @@ impl World {
         }
         let log = (self.machines[node].proc().log.as_ref()).expect("checked");
         let ensemble = &self.session(&log.session).ensemble;
-        let gone = (ensemble.iter()).any(|m| log.silent.contains(m) && !members.contains(m));
+        let gone = self.a_member_leaves(node)
+            || (ensemble.iter()).any(|m| log.silent.contains(m) && !members.contains(m));
         members.sort_by_key(|member| !ensemble.contains(member));
         members.truncate(FOLLOWERS);
         if log.posture == Posture::Shipping {
@@ -187,7 +194,8 @@ impl World {
         let untiered = self.config.mutation == Some(Mutation::ReopenUntiered);
         let barrier = !self.outstanding(node) && (untiered || self.all_shipped_tiered(node));
         // The write needs a running log (`transition.is_running()`).
-        let stopping = self.machines[node].proc().shutdown.is_some();
+        let left = self.machines[node].proc().log.as_ref();
+        let stopping = self.closing(node) || left.is_some_and(|log| log.left);
         if members.is_empty() && !stopping {
             let untiered = self.config.mutation == Some(Mutation::UnmarkUntiered);
             return self.unmark(node, barrier || untiered);
@@ -220,6 +228,42 @@ impl World {
         log.activation = Activation::Idle;
         let (session, log_epoch) = (log.session.clone(), log.epoch);
         self.store_call(node, StoreReq::Unmark { session, log_epoch });
+    }
+
+    /// `needs_no_follower`: the bucket has every row, no follower acknowledges another
+    /// one, and then the record says so.
+    pub(in crate::world) fn needs_no_follower(&mut self, node: usize) -> bool {
+        let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
+            return true;
+        };
+        log.left = true;
+        // A reopen that is out ends first (the lock of the transitions).
+        if log.pass.is_some() {
+            return false;
+        }
+        self.degrade(node, "the node leaves");
+        let barrier = !self.outstanding(node) && self.all_shipped_tiered(node);
+        if !barrier && self.config.mutation != Some(Mutation::LeaveUnmarksEarly) {
+            return false;
+        }
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("checked");
+        log.activation = Activation::Idle;
+        let (session, log_epoch) = (log.session.clone(), log.epoch);
+        if !self.session(&session).proved {
+            return true;
+        }
+        self.store_call(node, StoreReq::Unmark { session, log_epoch });
+        false
+    }
+
+    pub(in crate::world) fn follow_again(&mut self, node: usize) {
+        if self.config.mutation == Some(Mutation::LeftForGood) {
+            return;
+        }
+        if let Some(log) = self.machines[node].proc_mut().log.as_mut() {
+            log.left = false;
+        }
     }
 
     /// The lease write of `unmark` applies, if the lease is still this

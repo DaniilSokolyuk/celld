@@ -9,6 +9,10 @@
 //! `celld_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+/// `test_s3` names this crate as the tests outside of it do.
+#[cfg(test)]
+extern crate self as celld;
+
 mod tokio_select;
 #[doc(hidden)]
 pub use tokio_select::__asyncrt_select_support;
@@ -44,6 +48,7 @@ pub mod body_budget;
 pub mod bucket;
 pub mod cell_cli;
 pub mod cell_dispatch;
+pub mod cell_history;
 mod cell_host;
 pub mod cell_restore;
 pub mod cell_runtime;
@@ -56,6 +61,7 @@ pub mod console;
 pub mod container;
 pub mod control_plane;
 pub mod d1_cli;
+pub mod data_api;
 pub mod dead_node_gc;
 pub mod deploy;
 pub mod dev;
@@ -63,6 +69,7 @@ pub mod docker;
 pub mod drain_token;
 pub mod engine_api;
 pub mod env_vars;
+pub mod node_cli;
 #[cfg(celld_internal_tests)]
 #[allow(clippy::disallowed_methods)]
 #[doc(hidden)]
@@ -80,6 +87,7 @@ pub mod kv_blob;
 pub mod kv_cli;
 pub(crate) mod local_store;
 mod long_turn;
+pub mod losses;
 pub mod ltx_repl;
 pub mod ltx_replication;
 pub mod machine;
@@ -110,6 +118,12 @@ pub mod startup;
 pub mod statement_limit;
 pub mod storage;
 pub mod telemetry;
+/// The bucket of the tests in `tests/`, for a test in here that counts requests or holds
+/// one back. It names this crate as they do.
+#[cfg(test)]
+#[allow(dead_code, clippy::disallowed_methods)]
+#[path = "tests/support/s3_of_database.rs"]
+mod test_s3;
 pub mod wake;
 pub mod wake_entry;
 pub mod wake_format;
@@ -274,6 +288,7 @@ pub enum WorkerJob {
         /// Service Binding can set it.
         props: Vec<u8>,
         invocation_limits: Option<WorkerInvocationLimits>,
+        console_id: Option<console::RequestId>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
     },
     Queue {
@@ -336,6 +351,11 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         ),
         sqlite_vec: has_flag("sqlite_vec"),
         websocket_standard_binary_type: has_flag("websocket_standard_binary_type"),
+        websocket_auto_reply_to_close: switch(
+            "web_socket_auto_reply_to_close",
+            "web_socket_manual_reply_to_close",
+            "2026-04-07",
+        ),
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
     }
 }

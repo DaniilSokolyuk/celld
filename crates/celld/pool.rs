@@ -399,6 +399,11 @@ impl Slot {
         }
     }
 
+    /// The events that hold this isolate, also those that have not begun.
+    pub(crate) fn admitted_events(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
+
     /// Enter the isolate for one turn and run `f` inside it.
     ///
     /// Only the gate is awaited; `f` is synchronous by type, so holding the
@@ -690,6 +695,11 @@ impl Slot {
         }
         reclaim.notify_one();
         true
+    }
+
+    /// Whether no event lives in the isolate and no turn runs or waits.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.requests.load(Ordering::Relaxed) == 0 && self.turns.load(Ordering::Relaxed) == 0
     }
 
     /// See [`js::HeapLimitState::full`].
@@ -1195,6 +1205,12 @@ impl Pool {
             .iter()
             .filter(|slot| !slot.is_retiring())
             .count()
+    }
+
+    /// The requests that live in the isolates of this pool.
+    pub(crate) fn requests(&self) -> usize {
+        let slots = self.slots.read().expect("pool poisoned");
+        slots.iter().map(|slot| slot.observe().requests).sum()
     }
 
     /// What the pool holds right now, for `/state`.

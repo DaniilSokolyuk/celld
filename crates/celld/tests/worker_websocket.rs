@@ -66,11 +66,13 @@ export default {
       heard++;
       last = event.data;
       if (last === "throw") throw new Error("stop");
+      if (last === "empty") server.close();
       if (last === "leave") {
         const codes = [];
         for (const code of [999, 1004, 1005, 1006, 1015, 5000]) {
           try { server.close(code); codes.push(code); } catch (error) { codes.push(error.name); }
         }
+        try { server.close(undefined, "why"); } catch (error) { codes.push(error.message); }
         server.close(1011, [...new Set(codes)].join());
       }
     });
@@ -168,7 +170,7 @@ async fn deploy(root: &Path) {
         root.join("wrangler.json"),
         r#"{
           "name":"socket", "main":"index.js", "no_bundle":true,
-          "compatibility_date":"2026-01-01",
+          "compatibility_date":"2026-04-07",
           "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
           "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
         }"#,
@@ -271,7 +273,15 @@ async fn before_the_close() {
         "{told}"
     );
 
-    // The Worker closes with a code of a server; those that no frame carries throw.
+    // Without a code the close frame is empty.
+    let mut socket = open("empty").await;
+    let empty = Frame::text(b"empty".to_vec().into());
+    socket.write_frame(empty).await.unwrap();
+    let frame = socket.read_frame().await.unwrap();
+    assert_eq!((frame.opcode, frame.payload.len()), (OpCode::Close, 0));
+
+    // The Worker closes with a code of a server; those that no frame carries throw, and
+    // so does a reason without a code.
     let mut socket = open("left").await;
     socket
         .write_frame(Frame::text(b"leave".to_vec().into()))
@@ -281,7 +291,10 @@ async fn before_the_close() {
     assert_eq!(frame.opcode, OpCode::Close);
     assert_eq!(
         (&frame.payload[..2], &frame.payload[2..]),
-        (&1011u16.to_be_bytes()[..], &b"InvalidAccessError"[..])
+        (
+            &1011u16.to_be_bytes()[..],
+            &b"InvalidAccessError,If you specify a WebSocket close reason, you must also specify a code."[..]
+        )
     );
 }
 

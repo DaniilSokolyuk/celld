@@ -43,8 +43,10 @@ pub(crate) enum Action {
     Discard(Vec<String>),
     Dev(Vec<String>),
     Cell(Vec<String>),
+    Node(Vec<String>),
     D1(Vec<String>),
     Kv(Vec<String>),
+    Losses(Vec<String>),
     Queue(Vec<String>),
     R2(Vec<String>),
     Connect(Vec<String>),
@@ -82,7 +84,9 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             "discard" => return Ok(Action::Discard(arguments)),
             "dev" => return Ok(Action::Dev(arguments)),
             "cell" => return Ok(Action::Cell(arguments)),
+            "node" => return Ok(Action::Node(arguments)),
             "d1" => return Ok(Action::D1(arguments)),
+            "losses" => return Ok(Action::Losses(arguments)),
             "kv" => return Ok(Action::Kv(arguments)),
             "queue" => return Ok(Action::Queue(arguments)),
             "r2" => return Ok(Action::R2(arguments)),
@@ -284,9 +288,13 @@ USAGE:
   celld dev [PROJECT] [--host IP] [--port PORT] [--logs]
   celld cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell history SCOPE [--timestamp TIME] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell restore SCOPE --bookmark BOOKMARK --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld node disk NAME --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 execute DATABASE --command SQL [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld kv get|put|delete|list|info NAMESPACE --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  celld losses [--all] [--json] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld queue info|peek|purge|pause|resume|redrive QUEUE --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld r2 get|head|put|delete|list BUCKET [KEY] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld diagnose --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
@@ -341,6 +349,22 @@ ENVIRONMENT:
   CELLD_ADDR                      Public Worker listener; same as --listen
   CELLD_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
+  CELLD_DATA_TOKEN_FILE           File with the token of /data/ on the internal
+                                  listener (default: no such paths)
+  CELLD_DATA_IMPORT_IDLE_S        How long an import waits for the next piece of
+                                  its file (default: 60)
+  CELLD_DATA_IMPORT_TIMEOUT_S     How long an import into D1 may take
+                                  (default: 3600)
+  CELLD_DATA_READ_TIMEOUT_S       How long one read under /data/ may take
+                                  (default: 3600)
+  CELLD_DATA_READ_WAL_MB          How much a WAL may grow beside one read under
+                                  /data/ (default: 512)
+  CELLD_LEAVE_HOLD_S              How long a node that has left (/leave) stays
+                                  closed when nobody stops it (default: 60)
+  CELLD_DATA_SERVICES_MEMORY_MB   Memory of all large requests to /data/kv and
+                                  /data/r2 together (default: 64)
+  CELLD_DATA_SERVICES_WAIT_MS     How long such a request waits for memory, and
+                                  how long its body may pause (default: 30000)
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
                                   CELLD_ADVERTISE; it does not resolve hostnames
                                   or restrict CELLD_INTERNAL_ADDR
@@ -387,6 +411,11 @@ TUNING:
   CELLD_FOLLOWER_GRACE_S          Longer wait for a silent follower of a dead node
                                   before its writes are given up (default: three
                                   lease lifetimes, at least 20 s)
+  CELLD_LOSS_NAMES_MS             How long the cells of a dead node wait until each one
+                                  that can have lost rows has its case (default: 5000)
+  CELLD_LOSS_UNAVAILABLE_MS       How long a cell fails to open before that is a case
+                                  (default: 120000)
+  CELLD_LOSS_KEEP_RESOLVED_DAYS   When a resolved case is deleted (default: 7)
   CELLD_RECOVERY_SCRATCH_MB       Disk for the recoveries of dead nodes (default: 2048;
                                   0 uses none; 512 MiB always stay free)
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0: no limit)
@@ -412,6 +441,7 @@ TUNING:
                                   the answer (default: 1000; 0 closes at once)
   CELLD_MAX_ASSET_FILE_BYTES      Per-file asset limit (default: 25 MiB)
   CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES  Loaded module total (default: 64 MiB)
+  CELLD_MAX_LOADED_WORKERS        Dynamic Workers loaded at once (default: 256)
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
   CELLD_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
   CELLD_SQLITE_CACHE_MAX_MB       Page caches of all databases together
@@ -467,6 +497,9 @@ TUNING:
   CELLD_LTX_PAGED_MEMORY_MB       Memory for its pages while the disk is almost full
                                   (default: 16; 0: none)
   CELLD_CONSOLE_JSON              Worker console as JSON lines (1) or text (0, default)
+  CELLD_REQUEST_ID_HEADER         With CELLD_CONSOLE_JSON: the request header whose
+                                  value goes into the lines of that request
+                                  (default: none)
   RUST_LOG                        Runtime log filter (default: info)
 
 Documentation: https://celld.dev/docs"#,

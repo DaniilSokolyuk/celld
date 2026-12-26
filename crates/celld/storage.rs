@@ -217,9 +217,9 @@ static SQL_PREPARES: AtomicU64 = AtomicU64::new(0);
 /// the fleet profile put ~7% of a node's CPU in `sqlite3Prepare` for these
 /// three texts alone.
 const KV_GET_SQL: &str = "SELECT v FROM _cf_KV WHERE scope=?1 AND k=?2";
-const KV_PUT_SQL: &str = "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
+pub(crate) const KV_PUT_SQL: &str = "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
      ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v";
-const KV_DELETE_SQL: &str = "DELETE FROM _cf_KV WHERE scope=?1 AND k=?2";
+pub(crate) const KV_DELETE_SQL: &str = "DELETE FROM _cf_KV WHERE scope=?1 AND k=?2";
 
 /// The number of SQL compilations so far, for a test assertion: a
 /// warm cell's gets and puts must not move it.
@@ -518,7 +518,7 @@ thread_local! {
 }
 
 /// Run `callback` with application-SQL restrictions in force.
-fn as_user_sql<T>(callback: impl FnOnce() -> T) -> T {
+pub(crate) fn as_user_sql<T>(callback: impl FnOnce() -> T) -> T {
     USER_SQL.with(|flag| flag.set(true));
     let result = callback();
     USER_SQL.with(|flag| flag.set(false));
@@ -567,8 +567,23 @@ fn valid_sql_i32(value: &str) -> bool {
             .is_some_and(|number| number <= i32::MAX as u32)
 }
 
+/// The pragmas that application SQL can set. SQLite keeps each of them on the connection
+/// until it is set again, so D1 puts them back: see [`d1_run`].
+const SQL_SETTINGS: [&str; 7] = [
+    "case_sensitive_like",
+    "foreign_keys",
+    "defer_foreign_keys",
+    "ignore_check_constraints",
+    "legacy_alter_table",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+];
+
 fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
     let name = name.to_ascii_lowercase();
+    if SQL_SETTINGS.contains(&name.as_str()) {
+        return value.is_none_or(valid_sql_boolean);
+    }
     match name.as_str() {
         // `schema_version` (read-only) is a deliberate one-pragma divergence
         // from workerd's list: `write_position` reads the schema cookie on
@@ -580,13 +595,6 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
         "data_version" | "schema_version" => value.is_none(),
         // The table-valued form accepts a name; both forms only inspect the schema.
         "table_list" => true,
-        "case_sensitive_like"
-        | "foreign_keys"
-        | "defer_foreign_keys"
-        | "ignore_check_constraints"
-        | "legacy_alter_table"
-        | "recursive_triggers"
-        | "reverse_unordered_selects" => value.is_none_or(valid_sql_boolean),
         "table_info" | "table_xinfo" | "foreign_key_list" | "index_info" | "index_list"
         | "index_xinfo" => value.is_some_and(|name| !is_reserved_sql_name(name)),
         "foreign_key_check" => value.is_none_or(|name| !is_reserved_sql_name(name)),
@@ -754,6 +762,37 @@ mod pragma_tests {
             Ok::<_, rusqlite::Error>(rows)
         });
         assert_eq!(rows.unwrap(), vec![1]);
+    }
+
+    /// `tests/d1_pragmas.rs` has the ways of a Worker. This one is of `celld d1`.
+    #[test]
+    fn a_migration_leaves_the_connection_as_it_was() {
+        crate::asyncrt::unit_test_runtime();
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let directory = tempfile::tempdir().unwrap();
+        open("db", directory.path().join("db").to_str().unwrap()).unwrap();
+        let settings = || with("db", |c| sql_settings(c).unwrap()).unwrap();
+        let before = settings();
+        for (number, end) in [
+            "CREATE TABLE t (n CHECK (n > 0)); INSERT INTO t VALUES (-1)",
+            "x",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut sql = String::new();
+            for (name, on) in SQL_SETTINGS.iter().zip(before) {
+                sql += &format!("PRAGMA {name} = {};", !on);
+            }
+            let request = serde_json::json!({
+                "mode": "migrate", "name": number.to_string(), "table": "done", "sql": sql + end,
+            });
+            let reply = d1_run_json("db", &request.to_string());
+            assert_eq!(reply.starts_with(r#"{"ok""#), number == 0, "{reply}");
+            assert_eq!(settings(), before, "{reply}");
+        }
+        close("db");
     }
 }
 
@@ -995,7 +1034,7 @@ fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
 /// Install sqlite-vec on one cell connection. Other SQLite users in the
 /// process do not need the module and must not inherit it through a global
 /// `sqlite3_auto_extension` hook.
-fn register_vec0_extension(connection: &Connection) -> anyhow::Result<()> {
+pub(crate) fn register_vec0_extension(connection: &Connection) -> anyhow::Result<()> {
     type ExtensionInit = unsafe extern "C" fn(
         *mut rusqlite::ffi::sqlite3,
         *mut *mut std::os::raw::c_char,
@@ -1163,14 +1202,9 @@ mod real_text_tests {
     }
 }
 
-fn finish_open(
-    scope: &str,
-    mut c: Connection,
-    epoch: u64,
-    replicated_wake: bool,
-    sqlite_vec: bool,
-    backing: StorageBacking,
-) -> anyhow::Result<()> {
+/// What a connection needs before its first statement. Each one that runs the SQL of an
+/// application goes through this and [`guard_sql`].
+pub(crate) fn guard_engine(c: &Connection, sqlite_vec: bool) -> anyhow::Result<()> {
     // SQLite's default lookaside arena reserves 48 KiB for every connection.
     // A worker keeps one connection for every resident cell, so the arenas
     // consume 48 MiB per 1,024 cells even when the application does no SQL.
@@ -1193,14 +1227,16 @@ fn finish_open(
         "failed to disable SQLite lookaside"
     );
     celld_ltx::sql_stack::guard();
-    keep_real_text(&c)?;
+    keep_real_text(c)?;
     if sqlite_vec {
-        register_vec0_extension(&c)?;
+        register_vec0_extension(c)?;
     }
-    schema(&c)?;
-    if replicated_wake {
-        wake_record::initialize(&c, scope, epoch)?;
-    }
+    Ok(())
+}
+
+/// The limits and the authorizer of the SQL of an application. The statements of celld
+/// on this connection come before it, or take the authorizer away.
+pub(crate) fn guard_sql(c: &mut Connection) -> anyhow::Result<()> {
     // Match Workerd's SQLite security budgets. Applying native connection
     // limits once here avoids request-path parsing and keeps rejected queries
     // from consuming unbounded parser, VDBE, or expression resources.
@@ -1224,7 +1260,58 @@ fn finish_open(
             rusqlite::ffi::sqlite3_limit(database, category, limit);
         }
     }
-    install_sql_authorizer(&mut c)?;
+    install_sql_authorizer(c)?;
+    Ok(())
+}
+
+/// As [`guard_sql`], for a connection that only reads.
+///
+/// SQLite says what a statement does while it prepares it, and a PRAGMA can act already
+/// then, also behind EXPLAIN. So only what is known to read is allowed.
+pub(crate) fn guard_reads(c: &mut Connection) -> anyhow::Result<()> {
+    guard_sql(c)?;
+    c.authorizer(Some(authorize_read))?;
+    Ok(())
+}
+
+fn authorize_read(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    let reads = match context.action {
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Recursive
+        | AuthAction::Function { .. } => true,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => match pragma_name.to_ascii_lowercase().as_str() {
+            "optimize" => false,
+            // Without a value these say how the connection is set.
+            name if SQL_SETTINGS.contains(&name) => pragma_value.is_none(),
+            _ => true,
+        },
+        _ => false,
+    };
+    match reads {
+        true => authorize_sql(context),
+        false => Authorization::Deny,
+    }
+}
+
+fn finish_open(
+    scope: &str,
+    mut c: Connection,
+    epoch: u64,
+    replicated_wake: bool,
+    sqlite_vec: bool,
+    backing: StorageBacking,
+) -> anyhow::Result<()> {
+    guard_engine(&c, sqlite_vec)?;
+    schema(&c)?;
+    if replicated_wake {
+        wake_record::initialize(&c, scope, epoch)?;
+    }
+    guard_sql(&mut c)?;
     statement_limit::install(&mut c)?;
     // rusqlite's default holds 16 statements; the KV texts plus a cell's
     // few hot user statements fit in 64 without evicting each other.
@@ -3539,11 +3626,85 @@ pub fn set_d1_rollback_fault_for_test(result_code: i32) {
     D1_ROLLBACK_FAULT.with(|fault| fault.set(Some(result_code)));
 }
 
+/// What the connection has for each of [`SQL_SETTINGS`], in their order.
+fn sql_settings(connection: &Connection) -> rusqlite::Result<[bool; SQL_SETTINGS.len()]> {
+    let mut settings = [false; SQL_SETTINGS.len()];
+    for (name, setting) in SQL_SETTINGS.iter().zip(&mut settings) {
+        *setting = match *name {
+            // SQLite tells the value of this one only by what LIKE does.
+            "case_sensitive_like" => {
+                connection.query_row("SELECT 'a' NOT LIKE 'A'", [], |row| row.get(0))?
+            }
+            name => connection.pragma_query_value(None, name, |row| row.get(0))?,
+        };
+    }
+    Ok(settings)
+}
+
+impl D1Request {
+    /// Whether the request can hold a PRAGMA. SQL has no other way to write the word, and
+    /// one that is only text or a name costs no more than reading the settings.
+    fn names_a_pragma(&self) -> bool {
+        let named = |sql: &str| {
+            let mut words = sql.as_bytes().windows(6);
+            words.any(|word| word.eq_ignore_ascii_case(b"pragma"))
+        };
+        match self {
+            Self::Prepared { sql, .. } | Self::Exec { sql, .. } | Self::Migrate { sql, .. } => {
+                named(sql)
+            }
+            Self::Batch { statements } => statements.iter().any(|one| named(&one.sql)),
+        }
+    }
+}
+
 /// Run one D1 request against a cell's SQLite: the binding's single seam
-/// into the engine. Everything a statement's `meta` needs is read here,
-/// inside the same execution, on the same connection.
+/// into the engine.
+///
+/// All requests share one connection, and a PRAGMA of D1 applies to its own transaction
+/// only (developers.cloudflare.com/d1/sql-api/sql-statements/). So what the request sets
+/// is put back here, where each one ends, also one that failed: SQLite sets most of them
+/// while it prepares the statement. `foreign_keys` then never changes anything, as on
+/// Cloudflare: SQLite ignores it inside a transaction, and a statement alone has nothing
+/// after it.
 pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure> {
+    if !request.names_a_pragma() {
+        return d1_run_request(scope, request);
+    }
     require_sql_healthy(scope).map_err(d1_error)?;
+    let settings = |connection: &mut Connection| {
+        without_sql_authorizer(connection, |connection| sql_settings(connection))
+    };
+    let before = with_mut(scope, settings)
+        .unwrap_or(Err(rusqlite::Error::InvalidQuery))
+        .map_err(|error| d1_error(format!("read the settings of the connection: {error}")))?;
+    let response = d1_run_request(scope, request);
+    let put_back = with_mut(scope, |connection| {
+        without_sql_authorizer(connection, |connection| {
+            let after = sql_settings(connection)?;
+            for (name, (before, after)) in SQL_SETTINGS.iter().zip(before.iter().zip(after)) {
+                if *before != after {
+                    connection.pragma_update(None, name, before)?;
+                }
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+    });
+    if let Some(Err(error)) = put_back {
+        // The next request must not run with them. The database starts again instead.
+        let error = format!("put back what a PRAGMA of D1 had set: {error}");
+        latch_critical_error(scope, &error);
+    }
+    response
+}
+
+/// Everything a statement's `meta` needs is read here, inside the same execution, on the
+/// same connection.
+fn d1_run_request(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure> {
+    require_sql_healthy(scope).map_err(d1_error)?;
+    if let Some(closed) = crate::data_api::import::closed_to_application(scope) {
+        return Err(d1_error(closed));
+    }
     let started = std::time::Instant::now();
     match request {
         D1Request::Prepared { sql, params, first } => {
@@ -4316,7 +4477,7 @@ pub fn list_stored_with_options(
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-fn list_query(
+pub(crate) fn list_query(
     scope: &str,
     begin: Option<&str>,
     end: Option<&str>,

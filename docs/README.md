@@ -117,6 +117,11 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [What celld guarantees](guarantees.md)
 - [Limitations](limitations.md)
 - [Security](security.md)
+- [Data of cells for a control plane](data-api.md)
+- [KV, Queues and R2 for a control plane](data-services.md)
+- [Ask a node whether it works](idle.md)
+- [Ask a node to leave, and let it stay after all](leave.md)
+- [Lost data, and databases that do not open](losses.md)
 - [Telemetry](telemetry.md)
 - [Testing](testing.md)
 - [Build celld](building.md)
@@ -497,6 +502,8 @@ cache, active or not, so a node can have headroom while `pressured` is true.
 | `owned_cells`, `occupied`, `shedding` | Ownership, residency, and pressure shedding |
 | `handed_off`, `rebalanced`, `rebalance_failed` | Cells given to peers, the part balancing moved, and the balancing moves no peer took |
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
+| `loaded_workers` | `loaded`: the [Dynamic Workers](services/dynamic-workers.md#the-places-of-a-node) that have an isolate or start one. `limit`: how many can |
+| `losses` | [Cases of lost data](losses.md) that this node has written since its start |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes`, `over_memory` |
@@ -547,6 +554,7 @@ without the snapshot. Busy cells move first.
 | variable | default | effect |
 | --- | --- | --- |
 | `CELLD_SHUTDOWN_TOTAL_MS` | 40000 | The complete stop bound. The drain-token wait is 3/4 of it (30000) and the handoff no-progress interval is 5/8 (25000) |
+| `CELLD_LEAVE_HOLD_S` | 60 | How long a node that [has left](leave.md) stays closed when nobody stops it. Then it opens again |
 | `CELLD_RELEASES` | 128 | Concurrent complete handoffs |
 | `CELLD_ACTIVATIONS` | see [table](#environment-variables) | Demand-driven restores and startup work |
 | `CELLD_READY_FLEET_GATE_MS` | 120000 | The first-readiness gate deadline; `0` disables the gate |
@@ -587,14 +595,17 @@ within three minutes.
 
 A new process does not report healthy until the fleet settles: no node
 drains, every node has memory headroom, the restore backlogs are small, and
-ownership is balanced. In a fleet of two live nodes the new process looks at
+ownership is balanced, up to the `CELLD_ACTIVATIONS` cells that a node can
+restore at once. In a fleet of two live nodes the new process looks at
 its own memory only: the other node is the next one to stop, and it can stay
 full until then. In a larger fleet it does not wait for a node that only file
 cache fills, if it can take that node's cells itself. An update that starts the
 new process before it stops an old one has three live nodes in a fleet of two,
 and waits for both old ones. A process that is not ready after one lease
 lifetime logs `ready_gate_closed` with the reason, and again when the reason
-is another one. At `CELLD_READY_FLEET_GATE_MS`,
+is another one. It asks the bucket once a second, and gives up on a request that
+has no answer in 5 seconds: the next one gets twice that time, up to 30
+seconds. At `CELLD_READY_FLEET_GATE_MS`,
 celld logs `ready_gate_expired` once, but readiness stays closed, so set
 an orchestrator rollout deadline. After the first healthy response, fleet
 state does not remove readiness.
@@ -602,15 +613,32 @@ state does not remove readiness.
 A node that dies without a drain leaves its last acknowledged writes on the
 disks of its followers. Where a disk goes away with its pod, two rules keep
 the last copy. A new process also stays unready while the log of a dead node
-is open and another live node follows it, usually for one lease lifetime; at
-`CELLD_READY_FLEET_GATE_MS` this reason ends with the error
-`ready_with_an_open_log`. And a node that stops first recovers the logs of
+is open and another live node follows it, usually for one lease lifetime. It
+recovers that log itself, and stays unready until this first recovery ends,
+however long it takes (`RecoversTheLogOf` in `ready_gate_closed`). If the log
+is still open then, this reason ends at `CELLD_READY_FLEET_GATE_MS` with the
+error `ready_with_an_open_log`. And a node that stops first waits until no log needs
+its disk. It tells each live leader that it follows that it leaves. The leader
+uploads what only its followers have, and goes on with another follower or with
+none. It does not choose the leaving node again. If the bucket takes nothing,
+the leader goes on with the leaving node after three seconds, so that writes
+are still answered, and the leaving node waits on. It recovers the logs of
 dead nodes that it follows, also when a request that hangs keeps it from
 handing off its cells, or when the stop comes while the node still starts on
 a disk that it used before. A node that starts with no such log on its disk
 exits at once. If `CELLD_SHUTDOWN_TOTAL_MS` ends the recovery, the node logs
-the error `shutdown_leaves_the_last_copy` with the sessions: keep the disk
-of that node until another node has recovered them.
+the error `shutdown_leaves_the_last_copy` with the sessions and the number of
+their rows: keep the disk of that node until another node has recovered them.
+It logs the same error with `own=true` if its own log stays open and the bucket
+lacks rows of it. Then its followers have them, and must stay until a node has
+recovered that log.
+
+In a fleet of two nodes the leader has nobody else to follow it. From the
+moment its partner says that it leaves until the partner is back, each write
+waits for the bucket. With 20 writes a second and a bucket that adds 50 ms to
+each request, a write took 122 ms instead of 12 ms at the median, and the node
+sent about 21 PUTs and 27 reads a second instead of 1.5 and 2. A fleet of three
+or more nodes takes another follower instead.
 
 A cut handoff can leave the log of the stopped process for its
 replacement to recover. Another process can replace a recovery that does
@@ -747,15 +775,50 @@ activation has a write and, if paged, after its local file is complete.
 With `CELLD_LTX_COMPACTION=0`, a cell on a fleet node waits for a handoff
 snapshot. One pass deletes at most 64 epochs of a cell.
 
-`celld cell restore` puts the database of one cell back to an earlier
-transaction. A point is an epoch and a transaction, as they stand in the names
-of the objects under `cells/SCOPE/ltx/`: `e2/0000/…-0000000000000007.ltx` ends
-with transaction 7 of epoch 2.
+`celld cell history` prints a point that a cell can go back to: the last one,
+or with `--timestamp` the last one that is not later than a time. It reads the bucket
+alone, so no node has to run, and it writes nothing.
+
+```sh
+celld cell history "$SCOPE" --timestamp 2026-01-31T12:00:00Z --json --bucket "$CELLD_BUCKET"
+```
+
+```json
+{"earliest":{"at":"2026-01-01T09:00:00.000Z","at_ms":1767258000000,"bookmark":"0000000000000001-0000000000000002","bytes":8192,"epoch":1,"txid":2},"has_facets":false,"history_bytes":73400320,"point":{"at":"2026-01-31T11:59:58.120Z","at_ms":1769860798120,"bookmark":"0000000000000002-0000000000000007","bytes":20480,"epoch":2,"txid":7},"scope":"Room:d99d…"}
+```
+
+- `bookmark` names the point. Of two bookmarks of a cell, the smaller text is the
+  earlier point.
+- `at` is when its last transaction was made, by the clock of the node that made
+  it. If a clock was set back, `--timestamp` can find a point that is wrong by about that
+  much, and `at` shows it.
+- `point` is `null` if the history begins after the time. `earliest` is the first
+  point that is left.
+- `bytes` is the size of the database at the point, and `history_bytes` that of all
+  objects of the history.
+
+A point is the end of an object under `cells/SCOPE/ltx/`. A node that proves its
+writes in the bucket has about one for each write. Nodes that prove them to each
+other write such an object at the latest after `CELLD_LTX_COMPACTION_MIN_TXIDS`
+transactions, and when the cell leaves its node. So their points are further
+apart, and an open cell can have writes that are newer than its last point. The
+`at` of the point says how far it is from the time that you asked for.
+
+The command costs a few
+`LIST` requests, one or more for each 1000 objects, and about ten small `GET`
+requests.
+
+`celld cell restore` puts the database of one cell back to such a point. In place
+of `--bookmark` it takes `--epoch` and `--txid`, as they stand in the names of the
+objects: `e2/0000/…-0000000000000007.ltx` ends with transaction 7 of epoch 2.
 
 ```sh
 curl -X POST "http://$NODE_INTERNAL/evict/$SCOPE?release"
-celld cell restore "$SCOPE" --epoch 2 --txid 7 --bucket "$CELLD_BUCKET"
+celld cell restore "$SCOPE" --bookmark "$BOOKMARK" --bucket "$CELLD_BUCKET"
 ```
+
+A node can do both while the application goes on: see
+[put a cell back to a point](data-api.md#put-a-cell-back-to-a-point).
 
 The eviction must release the ownership record, so ask the node that has the
 cell; an ordinary eviction keeps it. The command merges the history up to the
@@ -820,6 +883,13 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_ADDR` | The public Worker listener. The same as `--listen` |
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
+| `CELLD_DATA_TOKEN_FILE` | A file with the token that opens [the data of cells](data-api.md) on the internal listener, under `/data/`, and [`/idle`](idle.md). The node reads it again on `POST /reload`. Without this setting the paths do not exist |
+| `CELLD_DATA_IMPORT_IDLE_S` | How long an import into D1 waits for the next piece of its file, in seconds (default: 60). After that it is undone |
+| `CELLD_DATA_IMPORT_TIMEOUT_S` | How long an import into D1 may take, in seconds (default: 3600). After that it is undone. If only the bucket is missing, its end is then `unknown` |
+| `CELLD_DATA_READ_TIMEOUT_S` | How long one read under `/data/` may take, in seconds (default: 3600). After that it ends as not complete |
+| `CELLD_DATA_READ_WAL_MB` | How many MiB the WAL of a database may grow on the disk while one read under `/data/` holds its snapshot (default: 512). Above that the read ends as not complete, because the disk belongs to all cells of the node |
+| `CELLD_DATA_SERVICES_MEMORY_MB` | The memory that the large requests to [KV and R2 from outside](data-services.md#memory) may take together (default: 64). A part of an upload cannot be larger |
+| `CELLD_DATA_SERVICES_WAIT_MS` | How long such a request waits for its memory before it gets 503, and how long its body may pause (default: 30000) |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
 | `CELLD_TRUST_FORWARDED_HEADERS` | Set to `1` only behind a proxy that replaces `X-Forwarded-Host` and `X-Forwarded-Proto` ([Security](security.md)). The same as `--trust-forwarded-headers` |
 | `CELLD_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |
@@ -844,6 +914,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_UPLOAD_GRACE_MS` | How long the node goes on reading, and throws away, what a client still sends after the last answer on its connection (default: 1000, as workerd; 0 closes at once). A client whose upload nobody reads gets its answer that way, and not a connection reset |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES` | The most bytes that all modules of one [Dynamic Worker](services/dynamic-workers.md) may have together (default: 67108864, 64 MiB) |
+| `CELLD_MAX_LOADED_WORKERS` | How many [Dynamic Workers](services/dynamic-workers.md#the-places-of-a-node) can be loaded on the node at once (default: 256). One version of a script can have all of them but one. A load above that unloads the Worker without work that was not called for the longest time. Each one is a V8 isolate, so a small node needs a smaller value |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_FETCH_WRITE_TIMEOUT_S` | On Linux, how long the server of a `fetch()` may take no data of the request before the kernel ends the connection, in seconds (default: 30; 0 for no limit). The `fetch()` then fails with `Connection timed out`. This also ends the upload to a server that is alive and only reads nothing for so long. A larger value lets such an upload go on, and a server that vanished is then noticed later by as much, also while the Worker only waits for the answer. With 0, keepalive notices that one after about 60 seconds, and an upload that does not move ends with `CELLD_FETCH_TIMEOUT_S` (120). Cloudflare documents [30 seconds for a write to an origin](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for the traffic that it proxies, and does not say whether it holds for the `fetch()` of a Worker |
 | `CELLD_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
@@ -853,6 +924,9 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_REBALANCE_INTERVAL_MS` | The fleet sample interval and maximum age (default: 5000; 0 disables balancing) |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the cgroup charge without file cache (default: 80% of the available memory; 0 disables the threshold and the absolute cap). File cache does not close a node: beside a database larger than its memory a pod of 256 MiB opens other objects, and large transactions at once can end it. A quarter of it is for the [messages of WebSockets](cloudflare-compat.md#websockets); 0 does not change this share |
 | `CELLD_FOLLOWER_GRACE_S` | How long the recovery of a dead node waits for a follower that does not answer before it gives up the writes that only that follower has and records the loss. The default is three times `CELLD_TTL_MS`, at least 20 seconds; a smaller value has no effect. Raise it when a follower can be away for longer and come back with its disk, for example while the kubelet holds back a container that crashed several times. The price: until this time is over, the cells of the dead node do not open, also when the follower is gone for good |
+| `CELLD_LOSS_NAMES_MS` | How long the cells of a dead node stay closed after a [loss](losses.md) until each one that can have lost writes has its case. Then the cells open, and the names go on. The default is 5000 |
+| `CELLD_LOSS_UNAVAILABLE_MS` | How long a cell has to fail to open before that is a [case](losses.md). The default is 120000 |
+| `CELLD_LOSS_KEEP_RESOLVED_DAYS` | How many days a resolved [case](losses.md) stays in the bucket. The default is 7 |
 | `CELLD_RECOVERY_RETRY_MS` | The wait before a cell tries again to [recover the log of its dead owner](guarantees.md#the-takeover-recovery-gate) (default: 1000) |
 | `CELLD_RECOVERY_RETRIES` | The attempts after which the requests that wait for this recovery fail (default: 240) |
 | `CELLD_WAKER_TICK_MS` | How often one node of the fleet looks for due alarms whose owner is gone, and cleans up old wake entries (default: 60000). A smaller value finds such an alarm earlier and costs more lists of the bucket |
@@ -908,6 +982,5 @@ empty value or the former default, unless the table says otherwise:
 | `CELLD_QUEUE_PRODUCER_GROUP_MS` | A Queue owner groups producer calls with a 4 ms timer |
 | `CELLD_LOG_GROUP_COMMIT_MS` | A node waits 1 ms before a fleet log capture when Queue writes are pending |
 | `CELLD_PACED_HANDOFF` | A node always attempts the handoff within `CELLD_SHUTDOWN_TOTAL_MS` |
-| `CELLD_MAX_LOADED_WORKERS` | celld manages the admission of Dynamic Workers |
 | `CELLD_WORKER_LOADER` | Declare [`worker_loaders`](services/dynamic-workers.md) in the Wrangler configuration. An empty value is permitted |
 | `CELLD_VARS_FILE`, `CELLD_VAR_<NAME>` | Set `vars` in the Wrangler configuration, or use `.dev.vars` for `celld dev` |

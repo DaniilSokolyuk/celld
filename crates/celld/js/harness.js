@@ -288,6 +288,25 @@ class CelldBodyStream extends ReadableStream {
 // somebody has read from has fewer than its length says.
 const __remainingLength = (stream) =>
   stream._disturbed === true ? undefined : stream._expectedLength;
+// The Content-Length in the JSON of a header list. A quote in a value is escaped there,
+// so no value can look like this.
+const __declaredLength = (headersJson) => {
+  const found = /"content-length","(\d+)"/i.exec(headersJson);
+  return found === null ? undefined : Number(found[1]);
+};
+// The body decides about its Content-Length, as in workerd, and not a header that the
+// application set. One that is too small would cut the body, and nobody would know.
+const __dropWrongLength = (req) => {
+  if (req.body === null) return;
+  const length = req._bodyBytes !== null
+    ? req._bodyBytes.byteLength : __remainingLength(req.body);
+  // The header list of an incoming request can still be JSON, and stays so if it is right.
+  const given = req._headersJson !== undefined
+    ? __declaredLength(req._headersJson) : req.headers.get("content-length");
+  if (given === undefined || given === null) return;
+  if (length === undefined || String(given) !== String(length))
+    req.headers.delete("content-length");
+};
 class CelldHttpBodyStream extends ReadableStream {
   #id;
   // The host stream behind `body`, if there is one. The ids are numbers in a
@@ -298,19 +317,28 @@ class CelldHttpBodyStream extends ReadableStream {
     return body !== null && typeof body === "object" && #id in body
       ? body.#id : undefined;
   }
-  constructor(streamId, length = undefined) {
+  #signal;
+  // `signal` is the one that can end this body: see `__callResponseBody`.
+  constructor(streamId, length = undefined, signal = undefined) {
     const id = Number(streamId);
     super({
       async pull(controller) {
         // A chunk arrives as a Uint8Array. The host moves it in without
         // a copy. The end of the stream arrives as a string.
-        const chunk = await __http_stream_read(id);
+        let chunk;
+        try {
+          chunk = await __http_stream_read(id);
+        } catch (error) {
+          throw signal?.aborted && error?.message === __BODY_ABORTED
+            ? signal.reason : error;
+        }
         if (typeof chunk === "string") controller.close();
         else controller.enqueue(chunk);
       },
       cancel() { __http_stream_cancel(id); },
     }, { highWaterMark: 0 });
     this.#id = id;
+    this.#signal = signal;
     this.__celldStreamId = id;
     if (length !== undefined) this._expectedLength = length;
   }
@@ -323,11 +351,54 @@ class CelldHttpBodyStream extends ReadableStream {
       __http_stream_tee(this.#id),
     );
     return [
-      new CelldHttpBodyStream(left, length),
-      new CelldHttpBodyStream(right, length),
+      new CelldHttpBodyStream(left, length, this.#signal),
+      new CelldHttpBodyStream(right, length, this.#signal),
     ];
   }
 }
+// The text of `BODY_ABORTED` in http_streams.rs.
+const __BODY_ABORTED = "the body was ended by an AbortSignal";
+// What an abort has to end, by its signal: the ids of host bodies, and functions
+// for bodies that JavaScript makes. A signal can outlive many calls, and nothing
+// tells it when a body that went to the client is through. So the ids of bodies
+// that are gone leave when the set has doubled.
+const __bodiesOfSignal = new WeakMap();
+const __endWithSignal = (signal, body) => {
+  let bodies = __bodiesOfSignal.get(signal);
+  if (bodies === undefined)
+    __bodiesOfSignal.set(signal, bodies = { all: new Set(), limit: 64 });
+  if (bodies.all.size >= bodies.limit) {
+    for (const one of bodies.all)
+      if (typeof one === "number" && !__http_stream_is_abortable(one))
+        bodies.all.delete(one);
+    bodies.limit = Math.max(64, 2 * bodies.all.size);
+  }
+  bodies.all.add(body);
+  return () => bodies.all.delete(body);
+};
+const __endBodiesOfSignal = (signal) => {
+  const bodies = __bodiesOfSignal.get(signal);
+  if (bodies === undefined) return;
+  __bodiesOfSignal.delete(signal);
+  for (const body of bodies.all) {
+    if (typeof body === "number") __http_stream_abort(body);
+    else body(signal.reason);
+  }
+};
+// The body of the answer `r` to a call with `signal`. As in workerd, the signal
+// goes on to hold for the body after the head has come.
+const __callResponseBody = (r, signal, length = undefined) => {
+  if (r.streamId === undefined)
+    return r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+  if (!signal) return new CelldHttpBodyStream(r.streamId, length);
+  if (signal.aborted) {
+    __http_stream_cancel(r.streamId);
+    throw signal.reason;
+  }
+  const id = __http_stream_abortable(r.streamId);
+  __endWithSignal(signal, id);
+  return new CelldHttpBodyStream(id, length, signal);
+};
 // The body for the clone of a Request or Response. A stream is divided: the owner
 // keeps one half. A body that somebody has read from, or holds a reader of, has no
 // clone, and the words are workerd's.
@@ -664,6 +735,14 @@ const __fmt = (a) => a.map((x) => {
   if (x instanceof Error) return x.stack || (x.name + ": " + x.message);
   try { return JSON.stringify(x); } catch { return String(x); }
 }).join(" ");
+// What a handler of the application threw and the harness caught, once. The stop of the
+// node is nothing that the application did.
+const __failed = (what, error) => {
+  if (__is_cut(error)) return;
+  let remote = false;
+  try { remote = error?.remote === true; } catch {}
+  __console_failure(__fmt([what, error]), remote);
+};
 const __consoleNoop = () => {};
 globalThis.console = {
   debug: (...a) => __log("debug", __fmt(a)),
@@ -920,6 +999,7 @@ const __outboundFetch = async (input, init, keepHost) => {
   // A JavaScript stream goes out as it is read. One over bytes that are in
   // memory anyway goes as those bytes.
   const absent = ["GET", "HEAD"].includes(req.method);
+  __dropWrongLength(req);
   const streams = !absent && req._bodyBytes === null &&
     req.body.__celldBodyBytes === undefined;
   // As workerd does: a known length is a Content-Length, any other body is
@@ -971,9 +1051,7 @@ const __outboundFetch = async (input, init, keepHost) => {
   // Direct network responses always carry a stream id. A transferred
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
-  const responseBody = r.streamId !== undefined
-    ? new CelldHttpBodyStream(r.streamId, r.length ?? undefined)
-    : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+  const responseBody = __callResponseBody(r, signal, r.length ?? undefined);
   const response = new Response(
     responseBody,
     { status: r.status, headers: r.headers, __received: true },
@@ -2582,7 +2660,13 @@ class DurableObjectFacets {
       });
     const invoke = async (operation) => {
       if (record.aborted) throw record.error;
-      const loaded = await start();
+      let loaded = await start();
+      // The host has forgotten the code of the Worker that was unloaded with the facet. The
+      // facet starts again from its callback, which asks the loader for it.
+      if (loaded[0] !== 0 && !__loader_has(loaded[0])) {
+        if (record.loaded === loaded) record.started = record.loaded = null;
+        loaded = await start();
+      }
       // The operation opens the database. A run that was aborted while its
       // startup callback ran has none yet, and must not get one.
       if (record.aborted) throw record.error;
@@ -2609,6 +2693,7 @@ class DurableObjectFacets {
     target.fetch = async function(input, init) {
       return invoke(async ([loader, className, id, propsSc]) => {
         const req = new Request(input, init);
+        __dropWrongLength(req);
         const headers = JSON.stringify(req.headers.__celldHeaderList);
         const sent = await __subrequestBody(req);
         const response = JSON.parse(await __callWithBody(sent, null, () =>
@@ -3383,6 +3468,8 @@ const __abortSignal = (signal, reason) => {
   if (signal.aborted) return;
   signal.aborted = true;
   signal.reason = reason;
+  // Before the listeners, as in workerd: one that throws keeps no connection.
+  __endBodiesOfSignal(signal);
   signal.dispatchEvent(new Event("abort"));
 };
 const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
@@ -3723,6 +3810,7 @@ __celld.__makeLoader = () => {
         // service binding.
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
+        __dropWrongLength(req);
         // The verbatim header list; see the note on the outbound `fetch`.
         // The loaded worker rebuilds a `Headers` from these pairs, so a
         // repeat and its casing survive the isolate boundary.
@@ -3756,9 +3844,7 @@ __celld.__makeLoader = () => {
           __registerWaitUntil(delivery);
         }
         const r = JSON.parse(await response);
-        const responseBody = r.streamId !== undefined
-          ? new CelldHttpBodyStream(r.streamId)
-          : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+        const responseBody = __callResponseBody(r, signal);
         return __wrapServiceResponse(
           new Response(responseBody, {
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
@@ -3806,7 +3892,13 @@ __celld.__makeLoader = () => {
     // Register before settlement, so failed loads also release their names.
     const held = { id: undefined, name, ref };
     finalizer.register(loadPromise, held, loadPromise);
-    loadPromise.then(({ id }) => { held.id = id; }, () => {});
+    loadPromise.then(({ id }) => {
+      held.id = id;
+      if (ref !== undefined) ref.id = id;
+    }, () => {
+      // The next `get()` tries again: the places can be free by then.
+      if (ref !== undefined && byName.get(name) === ref) byName.delete(name);
+    });
     return loadPromise;
   };
   const makeStub = (loadPromise, name, ref) => {
@@ -3994,7 +4086,10 @@ __celld.__makeLoader = () => {
     load(code) { return makeStub(track(loadFrom(() => code))); },
     get(name, getCode) {
       let ref = byName.get(name);
-      let loadPromise = ref?.deref();
+      // The host unloads a Worker without work when it needs the place, and keeps the
+      // code of some of them only. It asks for the code again, as Cloudflare does.
+      let loadPromise = ref?.id === undefined || __loader_has(ref.id)
+        ? ref?.deref() : undefined;
       if (loadPromise === undefined) {
         loadPromise = loadFrom(getCode);
         ref = new WeakRef(loadPromise);
@@ -4021,6 +4116,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     const req = new Request(input, init);
     const signal = req._signalForSubrequests;
     if (signal?.aborted) throw signal.reason;
+    __dropWrongLength(req);
     // A stream body advertises its length the way the HTTP layer
     // would: known length -> Content-Length, unknown -> chunked.
     if (req._bodyBytes === null &&
@@ -4057,23 +4153,27 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
               new Error("The client has disconnected")))
         : await dispatch;
       __attachResponseRequestCancellation(
-        response, requestController, true);
+        response, requestController, true, signal);
       return __finishServiceFetch(response, req, redirectState);
     }
     if (script === __cell.script && entrypoint === null &&
         typeof __cell.selfFetch === "function") {
-      if (__cell.svcDepth >= 8)
+      const depth = __als_get()?.get(__svcDepthKey) ?? 0;
+      if (depth >= 8)
         throw new Error(
           "Service binding recursion limit exceeded (8)");
-      __cell.svcDepth = (__cell.svcDepth || 0) + 1;
       const ctx = __beginEvent();
       try {
-        const response = await __ctxRun(undefined,
-          () => __cell.selfFetch(req, __cell.env, ctx));
-        if (response instanceof Response) __crossInIsolate(response);
+        const response = await __ctxRun(undefined, () => {
+          __als_get().set(__svcDepthKey, depth + 1);
+          return __cell.selfFetch(req, __cell.env, ctx);
+        });
+        if (signal)
+          __attachResponseRequestCancellation(
+            response, new AbortController(), true, signal);
+        else if (response instanceof Response) __crossInIsolate(response);
         return __finishServiceFetch(response, req, redirectState);
       } finally {
-        __cell.svcDepth--;
         __endEvent();
       }
     }
@@ -4091,11 +4191,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       : __svc_call(
         script, req.url, req.method, sent.body, headers, sent.streamId,
         entrypoint, propsSc)));
-    const responseBody = r.streamId !== undefined
-      ? new CelldHttpBodyStream(r.streamId)
-      : r.body !== undefined
-        ? r.body
-        : Uint8Array.from(r.bodyBytes || []);
+    const responseBody = __callResponseBody(r, signal);
     return __finishServiceFetch(
       new Response(responseBody, {
         status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
@@ -4295,6 +4391,9 @@ const __tagged = (tag, sc) => {
 // foreign awaits and calls -- each with Workerd's exact error.
 let __nextCtxId = 1;
 const __ctxKey = Symbol("celld.ctx");
+// How many calls of a Worker to itself this one is inside of. It goes along with the
+// frame, so calls that are open side by side do not count for each other.
+const __svcDepthKey = Symbol("celld.svcDepth");
 const __ctxNow = () => {
   const frame = __als_get();
   return frame === undefined ? undefined : frame.get(__ctxKey);
@@ -5681,6 +5780,7 @@ class DurableObjectNamespace {
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
         if (brokenReason !== null) throw new Error(brokenReason);
+        __dropWrongLength(req);
         // A stream costs a chunk of memory and not the whole body (#156),
         // also when the cell is on another node: the tunnel carries it in
         // parts. No wait for a held body, so that calls keep their order.
@@ -5713,11 +5813,7 @@ class DurableObjectNamespace {
             signal,
           );
         })));
-        const body = r.streamId !== undefined
-          ? new CelldHttpBodyStream(r.streamId)
-          : r.body !== undefined
-            ? r.body
-            : Uint8Array.from(r.bodyBytes || []);
+        const body = __callResponseBody(r, signal);
         // An upgrade the cell answered with. The pair straddles two isolates,
         // so the client end cannot be the peer object itself -- it is a new
         // socket the host joins to the cell's on `accept()`. A caller that
@@ -5759,6 +5855,8 @@ const __attachResponseRequestCancellation = (
   response,
   requestController,
   wrapBody,
+  // The caller's: its abort ends the body.
+  signal = undefined,
 ) => {
   if (!(response instanceof Response) ||
       response._bodyBytes !== null ||
@@ -5777,22 +5875,46 @@ const __attachResponseRequestCancellation = (
   } else {
     requestControllers.push(requestController);
   }
-  if (!wrapBody || response.__celldCancellationWrapped) return;
+  if (!wrapBody || response.__celldCancellationWrapped && !signal) return;
   const reader = response.body.getReader();
+  const abandon = async () => {
+    const reason = new Error("The client has disconnected");
+    for (const controller of requestControllers) {
+      if (!controller.signal.aborted) controller.abort(reason);
+    }
+    try {
+      await reader.cancel(reason);
+    } catch {}
+  };
+  let through = () => {};
   response.body = new ReadableStream({
-    async pull(controller) {
-      const bytes = await __nextSentBytes(reader);
-      if (bytes === undefined) controller.close();
-      else controller.enqueue(bytes);
+    start(controller) {
+      if (!signal) return;
+      const end = (reason) => {
+        controller.error(reason);
+        abandon();
+      };
+      if (signal.aborted) end(signal.reason);
+      else through = __endWithSignal(signal, end);
     },
-    async cancel() {
-      const reason = new Error("The client has disconnected");
-      for (const controller of requestControllers) {
-        if (!controller.signal.aborted) controller.abort(reason);
-      }
+    async pull(controller) {
+      let bytes;
       try {
-        await reader.cancel(reason);
-      } catch {}
+        bytes = await __nextSentBytes(reader);
+      } catch (error) {
+        through();
+        throw error;
+      }
+      // The abort has given the stream its error while this read waited.
+      if (signal?.aborted) return;
+      if (bytes === undefined) {
+        through();
+        controller.close();
+      } else controller.enqueue(bytes);
+    },
+    cancel() {
+      through();
+      return abandon();
     },
   }, { highWaterMark: 0 });
   Object.defineProperty(response, "__celldCancellationWrapped", {
@@ -5812,14 +5934,17 @@ __celld.__makeIncomingRequest = (
   url, method, body, headersJson, streamId,
 ) => __makeRequest(
   url, method,
-  streamId === undefined ? body : new CelldHttpBodyStream(streamId),
+  streamId === undefined ? body
+    // The host has framed the body by this header, so it is right.
+    : new CelldHttpBodyStream(streamId, __declaredLength(headersJson)),
   headersJson, undefined, true);
 const __dispatchTo = __celld.__dispatchTo = async (
   scope, url, method, body, headersJson, requestId = null, bodyStreamId = null,
 ) => {
   // A routed body that must not be collected crosses as a host stream id; the
   // handler here reads it in parts. A held body arrives as its bytes.
-  if (bodyStreamId !== null) body = new CelldHttpBodyStream(bodyStreamId);
+  if (bodyStreamId !== null)
+    body = new CelldHttpBodyStream(bodyStreamId, __declaredLength(headersJson));
   // Request already allocates a default controller for an absent signal.
   // Retain that same allocation so a streamed response can report reader
   // cancellation after the handler has returned.
@@ -5859,6 +5984,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
         if (!socket._hibernatable)
           __ws_accept_regular(socket._id, scope);
         __sockets.set(socket._id, socket);
+        socket._sayHalfOpen();
         socket._flushPending();
       }
     }
@@ -6089,6 +6215,7 @@ __celld.__dispatchEntrypointQueue = async (name, incoming) => {
     // A handler exception retries the batch but keeps explicit acks that the
     // handler made before it threw. The caller needs both facts together.
     outcome = "exception";
+    __failed("Uncaught", error);
     try {
       errorText = String(error);
     } catch {
@@ -6256,15 +6383,17 @@ const __wsStub = __celld.__wsStub = (wsId) => ({
     else
       __ws_send(wsId, String(data));
   },
-  close: (code = 1000, reason = "") => __ws_close(wsId, code, reason),
+  close: (code = 1005, reason = "") => __ws_close(wsId, code, reason),
 });
 __celld.__wsOpen = async (scope, wsId, protocol) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
     const socket = inst.__celldState._socket(wsId);
-    if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
+    // The socket of a `fetch()` upgrade opens with `accept()`.
+    if (!socket._dialed || socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
     socket.protocol = protocol;
+    socket._sayHalfOpen();
     socket.readyState = WebSocket.READY_STATE_OPEN;
     socket.dispatchEvent(new Event("open"));
   } finally {
@@ -6447,6 +6576,7 @@ class CelldCronSchedule {
         noRetry() { noRetry = true; },
       };
       const ctx = __beginEvent();
+      __console_cron(cron);
       try {
         if (typeof __cell.selfScheduled !== "function")
           throw new Error(
@@ -6456,9 +6586,7 @@ class CelldCronSchedule {
         // Swallowed on purpose: this handler owns the re-arm below, so
         // throwing would hand the deadline to the generic alarm retry and
         // lose the next occurrence with it.
-        console.error(
-          `scheduled handler for cron ${JSON.stringify(cron)} failed:`,
-          error);
+        __failed(`scheduled handler for cron ${JSON.stringify(cron)} failed:`, error);
         if (!noRetry) failed.push(cron);
       } finally {
         const drain = __endEvent();
@@ -7950,7 +8078,17 @@ class __QueueCell {
     return limit;
   }
 
-  _peek(limit) {
+  // The first messages of a query with `seq`, `visible_at` and `size`, up to a number of
+  // bytes and at least one.
+  _within(rows) {
+    return `SELECT seq FROM (
+              SELECT seq, SUM(size) OVER (ORDER BY visible_at, seq
+                                          ROWS UNBOUNDED PRECEDING) - size AS before
+                FROM (${rows}))
+             WHERE before < ?`;
+  }
+
+  _peek(limit, maxBytes) {
     const now = Date.now();
     const cutoff = now - __queueLimits().retentionMs;
     const rows = this._open().exec(
@@ -7958,11 +8096,16 @@ class __QueueCell {
               lease_id, leased_until, purge_on_settle, dlq_target,
               dead_letter_source
          FROM ${__QUEUE_MESSAGES}
-        WHERE enqueued_at > ?
-        ORDER BY visible_at, seq
-        LIMIT ?`,
+        WHERE seq IN (${this._within(
+          `SELECT seq, visible_at, size FROM ${__QUEUE_MESSAGES}
+            WHERE enqueued_at > ?
+            ORDER BY visible_at, seq
+            LIMIT ?`,
+        )})
+        ORDER BY visible_at, seq`,
       cutoff,
       limit,
+      maxBytes ?? Number.MAX_SAFE_INTEGER,
     ).toArray();
     return {
       messages: rows.map((row) => ({
@@ -7991,6 +8134,115 @@ class __QueueCell {
         deadLetterSource: row.dead_letter_source,
       })),
     };
+  }
+
+  async _sendFromOutside(messages) {
+    const entries = messages.map(({ bodyBase64, contentType, delaySeconds }) => {
+      const body = $$atob(bodyBase64, true);
+      return { body, contentType, size: body.byteLength, delaySeconds };
+    });
+    const metrics = await this.__queueSend({ entries });
+    return { sent: entries.length, ...metrics };
+  }
+
+  // Lease messages to a caller outside, as a pull consumer of Cloudflare gets them. Only
+  // a queue without a Worker consumer comes here, so no batch and no retry limit is
+  // concerned. A lease that ran out is one attempt, and the message comes again.
+  _pull(limit, visibilityMs, maxBytes) {
+    const now = Date.now();
+    if (this._paused()) return { messages: [], ...this._metrics(now) };
+    const sql = this._open();
+    const leaseId = crypto.randomUUID();
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(
+        `DELETE FROM ${__QUEUE_MESSAGES}
+          WHERE purge_on_settle = 1 AND lease_id IS NOT NULL AND leased_until <= ?`,
+        now,
+      );
+      sql.exec(
+        `UPDATE ${__QUEUE_MESSAGES}
+            SET attempts = attempts + (lease_id IS NOT NULL),
+                lease_id = ?, lease_generation = lease_generation + 1, leased_until = ?
+          WHERE seq IN (${this._within(
+            `SELECT seq, visible_at, size FROM ${__QUEUE_MESSAGES}
+              WHERE purge_on_settle = 0 AND dlq_target IS NULL AND visible_at <= ?
+                AND (lease_id IS NULL OR leased_until <= ?) AND enqueued_at > ?
+              ORDER BY visible_at, seq
+              LIMIT ?`,
+          )})`,
+        leaseId,
+        now + visibilityMs,
+        now,
+        now,
+        now - __queueLimits().retentionMs,
+        limit,
+        maxBytes,
+      );
+    });
+    const rows = sql.exec(
+      `SELECT id, body, content_type, enqueued_at, attempts, lease_generation
+         FROM ${__QUEUE_MESSAGES} WHERE lease_id = ? ORDER BY visible_at, seq`,
+      leaseId,
+    ).toArray();
+    return {
+      messages: rows.map((row) => ({
+        id: row.id,
+        leaseId: `${row.id}.${row.lease_generation}`,
+        bodyBase64: $$btoa(
+          row.body instanceof Uint8Array ? row.body : new Uint8Array(row.body),
+        ),
+        contentType: row.content_type,
+        enqueuedAt: row.enqueued_at,
+        attempts: row.attempts + 1,
+      })),
+      ...this._metrics(now),
+    };
+  }
+
+  // As at Cloudflare, an acknowledgement counts also after the lease ran out. It does not
+  // when another caller has the message by then.
+  async _ackFromOutside({ acks, retries }) {
+    const now = Date.now();
+    const sql = this._open();
+    let acked = 0;
+    let retried = 0;
+    const stale = [];
+    this.ctx.storage.transactionSync(() => {
+      for (const { id, generation } of acks) {
+        const gone = sql.exec(
+          `DELETE FROM ${__QUEUE_MESSAGES}
+            WHERE id = ? AND lease_generation = ? AND dlq_target IS NULL
+            RETURNING seq`,
+          id,
+          generation,
+        ).toArray().length;
+        acked += gone;
+        if (gone === 0) stale.push(`${id}.${generation}`);
+      }
+      for (const { id, generation, delaySeconds } of retries) {
+        sql.exec(
+          `DELETE FROM ${__QUEUE_MESSAGES}
+            WHERE id = ? AND lease_generation = ? AND purge_on_settle = 1`,
+          id,
+          generation,
+        );
+        const given = sql.exec(
+          `UPDATE ${__QUEUE_MESSAGES}
+              SET attempts = attempts + 1, visible_at = ?,
+                  lease_id = NULL, leased_until = NULL
+            WHERE id = ? AND lease_generation = ? AND lease_id IS NOT NULL
+              AND dlq_target IS NULL
+            RETURNING seq`,
+          now + delaySeconds * 1000,
+          id,
+          generation,
+        ).toArray().length;
+        retried += given;
+        if (given === 0) stale.push(`${id}.${generation}`);
+      }
+    });
+    await this._rearm(now);
+    return { acked, retried, stale };
   }
 
   async _redrive(limit) {
@@ -8087,8 +8339,17 @@ class __QueueCell {
       }
       if (body.op === "peek") {
         return Response.json({
-          result: this._peek(this._operatorLimit(body.limit, 10)),
+          result: this._peek(this._operatorLimit(body.limit, 10), body.maxBytes),
         });
+      }
+      if (body.op === "send") {
+        return Response.json({ result: await this._sendFromOutside(body.messages) });
+      }
+      if (body.op === "pull") {
+        return Response.json({ result: this._pull(body.limit, body.visibilityMs, body.maxBytes) });
+      }
+      if (body.op === "ack") {
+        return Response.json({ result: await this._ackFromOutside(body) });
       }
       if (body.op === "redrive") {
         return Response.json({
@@ -8579,7 +8840,22 @@ const __WF_VALUE_CAP = 1 << 20;
 // `/` is outside it, which is what makes the `<name>/<id>` cell-name join
 // unambiguous.
 const __WF_NAME_RE = /^[a-zA-Z0-9_][a-zA-Z0-9-_]*$/;
-const __wfError = (message) => new Error("WORKFLOW_ERROR: " + message);
+// What went wrong for a caller from outside, by its error. The application sees the text only.
+const __wfCodes = new WeakMap();
+const __wfError = (message, code = "body", status = undefined) => {
+  const error = new Error("WORKFLOW_ERROR: " + message);
+  __wfCodes.set(error, { code, status });
+  return error;
+};
+// The same with the code in the text, as Cloudflare documents it for create(). Applications
+// look for `(instance.already_exists)` there.
+const __wfCodedError = (message, code) => {
+  const error = new Error(`(${code}) ${message}`);
+  __wfCodes.set(error, { code });
+  return error;
+};
+const __wfPlainText = (error) =>
+  String(error && error.message || error).replace(/^(WORKFLOW_ERROR: |\([a-z_.]+\) )/, "");
 // The suspension primitive: a blocked step returns a promise that never
 // settles in this invocation, so user code simply stops progressing. A
 // sentinel thrown through user code was rejected because `Promise.all` in
@@ -8587,13 +8863,13 @@ const __wfError = (message) => new Error("WORKFLOW_ERROR: " + message);
 const __wfNever = new Promise(() => {});
 const __wfTerminal = (status) =>
   status === "complete" || status === "errored" || status === "terminated";
-// Upstream's hard bounds: 10,000 retries per step, 365 days for any sleep or
+// Upstream's hard bounds: 10,000 retries per step, 5 years for any sleep or
 // event wait, one second under a waitForEvent timeout. Enforced loudly at the
 // call site -- a config outside them would otherwise misbehave only after
 // the instance is minutes or days into its run.
 const __WF_RETRY_LIMIT_CAP = 10000;
 const __WF_STEP_NAME_LIMIT = 256;
-const __WF_MAX_WAIT_MS = 365 * 86400000;
+const __WF_MAX_WAIT_MS = 5 * 365.25 * 86400000;
 const __WF_MIN_EVENT_TIMEOUT_MS = 1000;
 // celld has no account plans, so it exposes the larger published retention
 // ceiling as one stable application limit. Both an omitted policy and an
@@ -8617,11 +8893,9 @@ const __WF_UNITS = {
   hour: 3600000,
   day: 86400000,
   week: 604800000,
-  // Upstream does not document its month/year arithmetic; fixed 30/365-day
-  // units are used so one expression cannot mean two durations depending on
-  // when it runs.
+  // As in itty-time, with which Cloudflare reads a duration.
   month: 30 * 86400000,
-  year: 365 * 86400000,
+  year: 365.25 * 86400000,
 };
 const __wfDuration = (value, what) => {
   if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
@@ -8685,7 +8959,7 @@ const __wfSleepDuration = (duration, name) => {
   if (durationMs > __WF_MAX_WAIT_MS) {
     throw __wfError(
       `sleep ${JSON.stringify(name)} is ${durationMs} ms, above the upstream ` +
-        "limit of 365 days",
+        "limit of 5 years",
     );
   }
   return durationMs;
@@ -8702,7 +8976,7 @@ const __wfSleepUntil = (timestamp, name) => {
   if (delay > __WF_MAX_WAIT_MS) {
     throw __wfError(
       `sleepUntil ${JSON.stringify(name)} is ${delay} ms away, above the ` +
-        "upstream limit of 365 days",
+        "upstream limit of 5 years",
     );
   }
   return at;
@@ -8720,7 +8994,7 @@ const __wfWaitOptions = (options, name) => {
   if (timeoutMs < __WF_MIN_EVENT_TIMEOUT_MS || timeoutMs > __WF_MAX_WAIT_MS) {
     throw __wfError(
       `the timeout of waitForEvent ${JSON.stringify(name)} is ${timeoutMs} ms; ` +
-        "upstream allows 1 second to 365 days",
+        "upstream allows 1 second to 5 years",
     );
   }
   return { type: options.type, timeout, timeoutMs };
@@ -8919,6 +9193,12 @@ const __wfEventPrefix = (generation) =>
   __wfLedgerPrefix(generation) + "event.";
 const __wfEventKey = (generation, sequence) =>
   __wfEventPrefix(generation) + String(sequence).padStart(9, "0");
+// The steps in the order in which they began: a record of an ordinal has the key of its
+// step. So a page of them reads the results of no other step. It is not the ordinal of the
+// record, which is the number of a call in one replay: another replay can give it again.
+const __wfOrderKey = (prefix, order) =>
+  prefix + "order." + String(order).padStart(9, "0");
+const __wfOrderOf = (orderKey) => Number(orderKey.slice(-9));
 const __wfRetentionMs = (meta, status) =>
   status === "complete"
     ? (meta.retention?.successMs ?? __WF_RETENTION_MAX_MS)
@@ -9017,6 +9297,15 @@ const __wfTrackStorageFailures = (storage, driver) => {
 // distinct keys in call order, and a repeated name in a loop cannot collide.
 const __wfMakeStep = (driver) => {
   const storage = driver.storage;
+  // The first record of a step.
+  const begin = (key, record) => storage.transactionSync(() => {
+    const [last] = storage.kv.list({
+      prefix: driver.ledgerPrefix + "order.", reverse: true, limit: 1,
+    });
+    const order = last === undefined ? 1 : __wfOrderOf(last[0]) + 1;
+    storage.kv.put(key, record);
+    storage.kv.put(__wfOrderKey(driver.ledgerPrefix, order), key);
+  });
   // The shared step frame. `body` resolves to {value} or {block: at, kind};
   // a blocked step leaves its promise unsettled forever in this invocation.
   // The running counter covers the whole body, ledger reads included, so
@@ -9123,6 +9412,7 @@ const __wfMakeStep = (driver) => {
       }
       const attempt = (record === undefined ? 0 : record.attempt) + 1;
       const historyOrdinal = record?.ordinal ?? ordinal;
+      const startedMs = record?.startedMs ?? Date.now();
       const retries = config.retries ??
         { limit: 5, delay: 10000, backoff: "exponential" };
       const timeout = config.timeout ?? "10 minutes";
@@ -9143,19 +9433,40 @@ const __wfMakeStep = (driver) => {
         attempt,
         config: { retries: contextRetries, timeout },
       };
+      // The attempts before, and the one that a node or a limit has ended, if there is one.
+      const attempts = (record?.attempts ?? []).slice(1 - __WF_ATTEMPTS_KEPT);
+      let current = attempts.at(-1)?.endedMs === undefined ? attempts.pop() : undefined;
+      const ended = (error) => [...attempts, {
+        startedMs: current?.startedMs ?? startedMs,
+        endedMs: Date.now(),
+        ...(error === undefined ? {} : { error: __wfErrorShown(__wfErrorRecord(error), 1024) }),
+      }];
+      const shownConfig = {
+        retries: {
+          ...contextRetries,
+          delay: typeof retries.delay === "function" ? "[dynamic]" : retries.delay,
+        },
+        timeout,
+      };
       try {
         if (record?.status === "running" && driver.lastRun !== undefined) {
           throw driver.lastRun;
         }
+        current = { startedMs: Date.now() };
         // Persist the history entry before the callback starts. A concurrent
         // selected restart can therefore name an in-flight occurrence, and
         // its new generation fences the callback's eventual old-ledger write.
-        await storage.put(key, {
+        const running = {
           kind: "do",
           status: "running",
           attempt: attempt - 1,
           ordinal: historyOrdinal,
-        });
+          startedMs,
+          attempts: [...attempts, current],
+          config: shownConfig,
+        };
+        if (record === undefined) await begin(key, running);
+        else await storage.put(key, running);
         const value = await __wfTimeout(
           __wfEnterStep(name, async () => callback(context)),
           timeoutMs,
@@ -9170,6 +9481,11 @@ const __wfMakeStep = (driver) => {
           status: "completed",
           value,
           ordinal: historyOrdinal,
+          attempt,
+          attempts: ended(),
+          config: shownConfig,
+          startedMs,
+          endedMs: Date.now(),
         });
         return { value };
       } catch (error) {
@@ -9186,6 +9502,11 @@ const __wfMakeStep = (driver) => {
             status: "failed",
             error: __wfErrorRecord(error),
             ordinal: historyOrdinal,
+            attempt,
+            attempts: ended(error),
+            config: shownConfig,
+            startedMs,
+            endedMs: Date.now(),
           });
           throw error;
         }
@@ -9214,8 +9535,12 @@ const __wfMakeStep = (driver) => {
           kind: "do",
           status: "retrying",
           attempt,
+          attempts: ended(error),
+          config: shownConfig,
           nextAt,
           ordinal: historyOrdinal,
+          startedMs,
+          error: __wfErrorRecord(error),
         });
         return { block: nextAt, kind: "retry" };
       }
@@ -9236,14 +9561,15 @@ const __wfMakeStep = (driver) => {
       if (at - Date.now() > __WF_MAX_WAIT_MS) {
         throw __wfError(
           `sleep ${JSON.stringify(name)} ends ${at - Date.now()} ms from now, ` +
-            "above the upstream limit of 365 days",
+            "above the upstream limit of 5 years",
         );
       }
-      await storage.put(key, {
+      await begin(key, {
         kind: "sleep",
         status: "sleeping",
         deadline: at,
         ordinal: historyOrdinal,
+        startedMs: Date.now(),
       });
     }
     if (at <= Date.now()) {
@@ -9251,6 +9577,8 @@ const __wfMakeStep = (driver) => {
         kind: "sleep",
         status: "completed",
         ordinal: historyOrdinal,
+        startedMs: record?.startedMs,
+        endedMs: Date.now(),
       });
       return { value: undefined };
     }
@@ -9318,29 +9646,17 @@ const __wfMakeStep = (driver) => {
             type: checked.type,
             deadline: Date.now() + checked.timeoutMs,
             ordinal,
+            startedMs: Date.now(),
           };
-          await storage.put(key, record);
-        }
-        // The deadline is checked before the buffer: an event that arrived
-        // after the persisted deadline must time the step out, not succeed
-        // because the replay that noticed it ran late.
-        if (record.deadline <= Date.now()) {
-          const error = new Error(
-            `waitForEvent ${JSON.stringify(name)} timed out waiting for an event ` +
-              `of type ${JSON.stringify(record.type)}`,
-          );
-          await storage.put(key, {
-            kind: "event",
-            status: "failed",
-            error: __wfErrorRecord(error),
-            ordinal: record.ordinal,
-          });
-          throw error;
+          await begin(key, record);
         }
         // Delivered events persist until a matching step consumes one, in
         // arrival order -- the zero-padded sequence key makes list order
         // arrival order -- so an event sent before the step is reached is
         // buffered, not lost.
+        // Before the look at the events: one that comes just after it can be in time,
+        // and the step then looks again at the deadline.
+        const over = record.deadline <= Date.now();
         const consumed = storage.transactionSync(() => {
           const current = __wfKindCheck(storage.kv.get(key), "event", name);
           if (current !== undefined && current.status === "completed") {
@@ -9353,6 +9669,10 @@ const __wfMakeStep = (driver) => {
             prefix: __wfEventPrefix(driver.generation),
           })) {
             if (event.type !== current.type) continue;
+            // One that came after the deadline is for a later wait. One that came
+            // before it counts, however late this replay looks for it: Cloudflare
+            // gives it to the step when it arrives.
+            if (event.timestampMs >= current.deadline) continue;
             const value = {
               payload: event.payload,
               timestamp: new Date(event.timestampMs),
@@ -9368,28 +9688,248 @@ const __wfMakeStep = (driver) => {
               status: "completed",
               value,
               ordinal: current.ordinal,
+              startedMs: current.startedMs,
+              endedMs: Date.now(),
             });
             return { value };
           }
         });
         if (consumed !== undefined) return consumed;
+        if (over) {
+          const error = new Error(
+            `waitForEvent ${JSON.stringify(name)} timed out waiting for an event ` +
+              `of type ${JSON.stringify(record.type)}`,
+          );
+          await storage.put(key, {
+            kind: "event",
+            status: "failed",
+            type: record.type,
+            error: __wfErrorRecord(error),
+            ordinal: record.ordinal,
+            startedMs: record.startedMs,
+            endedMs: Date.now(),
+          });
+          throw error;
+        }
         return { block: record.deadline, kind: "event" };
       });
     },
   };
 };
 
+// The list of the runs of one Workflow. It is the cell of the class of the runs that has
+// the name of the Workflow alone; the name of a run has its id after a "/".
+//
+// A run writes its row. So nobody who creates a run can forget it. The run is the truth, and
+// the list follows it:
+//
+// - A drive writes the row before the commit that it tells of, so no second commit notes that
+//   it is listed. If the commit is lost, its alarm is still there, and drives the run again.
+// - What a person does to a run can leave it at rest, where nothing would repair a row that
+//   tells of a lost commit. So the commit comes first and owes the row, which goes out when
+//   the commit is proven, and a second commit notes that.
+//
+// No run depends on the list: when it does not answer soon, the row stays in `__WF_OWED`, and
+// an alarm brings it later, without a replay of the run.
+const __WF_LIST_AFTER_MS = 500;
+const __WF_LIST_WAIT_MS = 1000;
+const __WF_LIST_SILENT_MS = 5000;
+// A list that was only slow has the row after five to ten seconds. One that stays silent is
+// asked less and less often, up to every one to two minutes, because each time is a write of
+// the run. The chance keeps many runs from coming at once.
+const __wfListAgain = (tries) =>
+  Date.now() + Math.min(5000 * 2 ** tries, 60000) * (1 + Math.random());
+const __WF_PAGE_BYTES = 4 << 20;
+// A row whose run is gone stays hidden for so long, or a late one would bring it back.
+const __WF_LATE_MS = 86400000;
+// Outside "__wf.", which goes with the run. `rows` are of this id, one for each life of it.
+// `runAt` is when the run itself wants to wake, `at` when the rows are told again.
+const __WF_OWED = "__wfowed";
+// As many attempts of a step are kept, the last ones, because all are in one record.
+const __WF_ATTEMPTS_KEPT = 100;
+const __wfDate = (ms) => typeof ms === "number" ? new Date(ms).toISOString() : null;
+const __wfTime = (text, what) => {
+  if (text === undefined) return undefined;
+  const ms = Date.parse(text);
+  if (Number.isNaN(ms)) throw __wfError(`${what} is no time as 2026-01-01T00:00:00Z`);
+  return ms;
+};
+const __wfErrorShown = (error, room = 65536) => error === undefined ? null
+  : { name: error.name.slice(0, 256), message: error.message.slice(0, room) };
+const __wfSuccess = (status) => status === "complete" || status === "completed" ? true
+  : __wfTerminal(status) || status === "failed" ? false : null;
+class __WfList {
+  constructor(storage) {
+    this._storage = storage;
+    this._sql = storage.sql;
+  }
+  get _began() {
+    return this._storage.kv.get("__wf.list");
+  }
+  // Each row of a run has a higher `seq` than the one before it, or it is late. Gives the
+  // one that is there.
+  tell({ id, createdMs, seq, status, modifiedMs, startedMs = null, expiresMs = null }) {
+    return this._storage.transactionSync(() => {
+      if (this._began === undefined) {
+        this._sql.exec(`CREATE TABLE runs (
+          created_ms INTEGER NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
+          status TEXT NOT NULL, modified_ms INTEGER NOT NULL, started_ms INTEGER,
+          expires_ms INTEGER,
+          PRIMARY KEY (created_ms, id)) WITHOUT ROWID`);
+        this._sql.exec("CREATE INDEX runs_status ON runs (status, created_ms, id)");
+        this._sql.exec(
+          "CREATE INDEX runs_expires ON runs (expires_ms) WHERE expires_ms IS NOT NULL");
+        this._storage.kv.put("__wf.list", { sinceMs: Date.now() });
+      }
+      const [row] = this._sql.exec(
+        "SELECT seq FROM runs WHERE created_ms = ? AND id = ?", createdMs, id).toArray();
+      if (row !== undefined && row.seq >= seq) return row.seq;
+      this._sql.exec(
+        "INSERT OR REPLACE INTO runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+        createdMs, id, seq, status, modifiedMs, startedMs, expiresMs);
+      this._sql.exec(
+        `DELETE FROM runs WHERE (created_ms, id) IN (
+          SELECT created_ms, id FROM runs WHERE expires_ms <= ? LIMIT 100)`,
+        Date.now() - __WF_LATE_MS);
+      return undefined;
+    });
+  }
+  // Newest first, if not asked otherwise. The cursor is the last row of the page before.
+  // What has expired is hidden, because it leaves only with the next row that comes.
+  page({ per_page: limit, status, date_start, date_end, cursor, direction = "desc" }) {
+    const from = __wfTime(date_start, "date_start");
+    const to = __wfTime(date_end, "date_end");
+    if (from > to) throw __wfError("date_start must not be after date_end");
+    const list = this._began;
+    if (list === undefined) return { instances: [], cursor: null, complete_since: null };
+    const where = ["(expires_ms IS NULL OR expires_ms > ?)"];
+    const values = [Date.now()];
+    const only = (condition, ...added) => {
+      where.push(condition);
+      values.push(...added);
+    };
+    const [after, order] = direction === "asc" ? [">", "ASC"] : ["<", "DESC"];
+    if (status !== undefined) only("status = ?", status);
+    if (from !== undefined) only("created_ms >= ?", from);
+    if (to !== undefined) only("created_ms <= ?", to);
+    if (cursor !== undefined) only(`(created_ms, id) ${after} (?, ?)`, cursor[0], cursor[1]);
+    const rows = this._sql.exec(
+      `SELECT id, status, created_ms, modified_ms, started_ms FROM runs
+        WHERE ${where.join(" AND ")} ORDER BY created_ms ${order}, id ${order} LIMIT ?`,
+      ...values, limit + 1).toArray();
+    const more = rows.length > limit;
+    if (more) rows.pop();
+    const last = rows[rows.length - 1];
+    return {
+      instances: rows.map((row) => ({
+        id: row.id,
+        status: row.status,
+        created_on: __wfDate(row.created_ms),
+        modified_on: __wfDate(row.modified_ms),
+        started_on: __wfDate(row.started_ms),
+        // The last change of a run that has ended is its end.
+        ended_on: __wfTerminal(row.status) ? __wfDate(row.modified_ms) : null,
+      })),
+      cursor: more ? [last.created_ms, last.id] : null,
+      complete_since: __wfDate(list.sinceMs),
+    };
+  }
+}
+// Until when a list that did not answer is not asked, by its Workflow. Without it each run
+// of the isolate would wait for it.
+const __wfListSilent = new Map();
+// The JSON of an answer to the outside, as text, so that only one copy of a result is made
+// for it. A value of structured clone can be small and its JSON endless: one object can be
+// in it many times, or in itself, and a sparse array has no size. So this throws above
+// `__WF_JSON_MAX`, which the JSON of a value of 1 MiB does not reach.
+const __WF_JSON_MAX = 8 << 20;
+const __wfText = (answer) => {
+  let room = __WF_JSON_MAX;
+  const text = JSON.stringify(answer, function (key, item) {
+    if (typeof item === "bigint") item = String(item);
+    else if (ArrayBuffer.isView(item) || item instanceof ArrayBuffer) {
+      const bytes = ArrayBuffer.isView(item)
+        ? new Uint8Array(item.buffer, item.byteOffset, item.byteLength) : new Uint8Array(item);
+      item = { type: item.constructor.name, base64: bytes.toBase64() };
+    }
+    room -= typeof item === "string" ? JSON.stringify(item).length
+      : typeof item === "number" ? String(item).length
+      : typeof item === "object" && item !== null ? 2 : 4;
+    room -= 1 + (Array.isArray(this) ? 0 : key.length + 3);
+    if (room < 0) throw new RangeError(`its JSON is over ${__WF_JSON_MAX} bytes`);
+    return item;
+  });
+  // Half of a surrogate pair is no text, and readers of JSON refuse all of an answer for it.
+  // stringify() escapes such a half, and never a whole pair.
+  if (!/\\ud[89a-f]/.test(text)) return text;
+  return text.replace(/\\(ud[89a-f][0-9a-f]{2}|[^])/g, (escape, what) =>
+    what.length > 1 ? "\ufffd" : escape);
+};
+// The text of `answer` with `values` of the application. One without JSON is null, and
+// `<name>_omitted` says why, so that it does not hide the rest.
+const __wfTextWith = (answer, values) => {
+  let text = __wfText(answer).slice(0, -1);
+  for (const [name, value] of Object.entries(values)) {
+    let json;
+    try {
+      json = __wfText(value) ?? "null";
+    } catch (failure) {
+      const why = String(failure?.message ?? failure).split("\n")[0];
+      json = `null,"${name}_omitted":${__wfText(why)}`;
+    }
+    text += `,"${name}":${json}`;
+  }
+  return text + "}";
+};
+
 const __WorkflowCell = (() => {
+  // The one alarm of the object serves the run and the rows that it owes.
   class StorageTransaction {
     constructor(storage) {
       this.kv = storage.kv;
       this._scope = storage._scope;
     }
+    _wakeAt(runAt) {
+      const owed = this.kv.get(__WF_OWED);
+      if (owed !== undefined) {
+        this.kv.put(__WF_OWED, { ...owed, runAt });
+        __alarm_set(this._scope, runAt === null ? owed.at : Math.min(runAt, owed.at));
+      } else if (runAt === null) {
+        __alarm_delete(this._scope);
+      } else {
+        __alarm_set(this._scope, runAt);
+      }
+    }
     setAlarm(t) {
-      __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
+      this._wakeAt(t instanceof Date ? t.getTime() : Number(t));
     }
     deleteAlarm() {
-      __alarm_delete(this._scope);
+      this._wakeAt(null);
+    }
+    // When the run wants to wake, without the alarm `fired` that drives it now.
+    runAlarm(fired) {
+      const owed = this.kv.get(__WF_OWED);
+      if (owed === undefined) return __alarm_get(this._scope);
+      return owed.runAt === fired ? null : owed.runAt;
+    }
+    owe(row, at = __wfListAgain(0)) {
+      const owed = this.kv.get(__WF_OWED);
+      const runAt = owed === undefined ? __alarm_get(this._scope) : owed.runAt;
+      const others = (owed?.rows ?? []).filter((other) => other.createdMs !== row.createdMs);
+      this.kv.put(__WF_OWED, { rows: [...others, row], at, runAt, tries: 0 });
+      this._wakeAt(runAt);
+    }
+    // The list has a row of this life of the run that is newer than what is owed.
+    paid({ createdMs }) {
+      const owed = this.kv.get(__WF_OWED);
+      if (!owed?.rows.some((row) => row.createdMs === createdMs)) return;
+      const rows = owed.rows.filter((row) => row.createdMs !== createdMs);
+      if (rows.length > 0) {
+        this.kv.put(__WF_OWED, { ...owed, rows });
+        return;
+      }
+      this.kv.delete(__WF_OWED);
+      this._wakeAt(owed.runAt);
     }
   }
   const transactionSync = (storage, callback) =>
@@ -9419,6 +9959,177 @@ const __WorkflowCell = (() => {
   return class __WorkflowCell {
   constructor(state) {
     this._state = state;
+    // The changes of the status, one after the other.
+    this._wfTurn = Promise.resolve();
+    // The number of the last row that went to the list from here.
+    this._wfSeq = 0;
+    // The status that the list has for certain, null when that is not known. Undefined
+    // until it is read from the metadata.
+    this._wfListed = undefined;
+    // The alarm that drives the run now, if its record says when it wanted that.
+    this._wfFired = undefined;
+  }
+  async __wfListTell(row) {
+    return new __WfList(this._state.storage).tell(row);
+  }
+  // Whether the list has the row. A run waits for it for a second, and not again while the
+  // list is silent.
+  async _tellList(workflowName, row) {
+    if (__wfListSilent.get(workflowName) > Date.now()) return false;
+    const list = __cell.makeNamespace("__Workflow." + __cell.script).getByName(workflowName);
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("no answer in time")), __WF_LIST_WAIT_MS);
+    });
+    try {
+      for (;;) {
+        // The clock comes first: what a node had sent when it died has a lower number,
+        // though no commit knows of it.
+        const seq = this._wfSeq = Math.max(this._wfSeq + 1, Date.now());
+        const there = await Promise.race([list.__wfListTell({ ...row, seq }), late]);
+        if (there === undefined) return true;
+        this._wfSeq = Math.max(this._wfSeq, there);
+      }
+    } catch (error) {
+      __wfListSilent.set(workflowName, Date.now() + __WF_LIST_SILENT_MS);
+      console.warn(`the list of the workflow ${workflowName} gets its rows later:`, error);
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  _inTurn(work) {
+    const done = this._wfTurn.then(work);
+    this._wfTurn = done.then(() => {}, () => {});
+    return done;
+  }
+  // The metadata, the status that it gets by `next(meta)`, and the row that tells of it, if
+  // the list does not have that yet.
+  _next(next) {
+    const meta = this._state.storage.kv.get("__wf.meta");
+    const status = meta === undefined ? undefined : next(meta);
+    this._wfSeq = Math.max(this._wfSeq, meta?.listSeq ?? 0);
+    if (this._wfListed === undefined) this._wfListed = meta?.listed ?? null;
+    if (status === undefined || status === this._wfListed) return { meta, status };
+    const modifiedMs = Date.now();
+    const expiresMs = status === "deleted" ? modifiedMs
+      : __wfTerminal(status) ? modifiedMs + __wfRetentionMs(meta, status) : undefined;
+    const { instanceId: id, createdMs, startedMs } = meta;
+    return {
+      meta, status, row: { id, createdMs, status, modifiedMs, startedMs, expiresMs },
+    };
+  }
+  // Tell the list what the status becomes, `next(meta)`, and then `commit`. The commit
+  // calls `note(meta, transaction)` on the metadata that it stores, after its alarm.
+  // Without a `next` status nothing is told. `next` refuses what cannot be done, because
+  // after it the list knows.
+  _change(next, commit) {
+    return this._inTurn(async () => {
+      const { meta, status, row } = this._next(next);
+      let told;
+      if (row !== undefined) {
+        told = await this._tellList(meta.workflowName, row);
+        this._wfListed = told ? status : null;
+      }
+      return commit((current, transaction) => {
+        current.listSeq = this._wfSeq;
+        if (row === undefined) {
+          if (status !== undefined) current.listed = status;
+          return;
+        }
+        current.listed = told ? status : undefined;
+        if (told) transaction.paid(row);
+        else transaction.owe({ ...row, workflowName: meta.workflowName });
+      });
+    });
+  }
+  // The same for what a person does: `commit` first, and then the list.
+  _act(next, commit) {
+    return this._inTurn(async () => {
+      const { meta, status, row } = this._next(next);
+      const deletes = status === "deleted";
+      let owes = false;
+      const done = commit((current, transaction) => {
+        current.listSeq = this._wfSeq;
+        if (row === undefined) {
+          if (status !== undefined) current.listed = status;
+          return;
+        }
+        owes = true;
+        row.startedMs = current.startedMs;
+        current.listed = undefined;
+        const { workflowName } = meta;
+        transaction.owe({ ...row, workflowName }, deletes ? Date.now() : undefined);
+      });
+      if (!owes) return done;
+      this._wfListed = null;
+      // The object of a deleted run resets now, and its alarm brings the row.
+      if (deletes || !(await this._tellList(meta.workflowName, row))) return done;
+      transactionSync(this._state.storage, (transaction) => {
+        const current = transaction.kv.get("__wf.meta");
+        transaction.paid(row);
+        if (current?.createdMs !== row.createdMs) return;
+        transaction.kv.put("__wf.meta", { ...current, listed: status, listSeq: this._wfSeq });
+        this._wfListed = status;
+      });
+      return done;
+    });
+  }
+  // A run at rest whose row is not known to be right, as of an older celld, owes it.
+  _putListRight(meta) {
+    if (meta.listed === meta.status) return;
+    if (meta.status !== "paused" && !__wfTerminal(meta.status)) return;
+    const { storage } = this._state;
+    if (storage.kv.get(__WF_OWED) !== undefined) return;
+    const { instanceId: id, workflowName, createdMs, startedMs, status, expiresMs } = meta;
+    const modifiedMs = meta.endedMs ?? meta.pausedMs ?? Date.now();
+    transactionSync(storage, (transaction) => transaction.owe(
+      { id, workflowName, createdMs, startedMs, status, modifiedMs, expiresMs }, Date.now()));
+  }
+  // Bring the rows that are owed, if their time has come. Gives whether the run is due.
+  async _payOwed() {
+    const { storage } = this._state;
+    this._wfFired = undefined;
+    if (storage.kv.get(__WF_OWED) === undefined) return true;
+    return await this._inTurn(async () => {
+      const heard = [];
+      const before = storage.kv.get(__WF_OWED);
+      if (before === undefined) return true;
+      if (before.at <= Date.now()) {
+        for (const { workflowName, ...row } of before.rows) {
+          if (!(await this._tellList(workflowName, row))) break;
+          heard.push(row);
+        }
+      }
+      return transactionSync(storage, (transaction) => {
+        // An event can have moved the alarm of the run meanwhile, but no other row came.
+        const owed = transaction.kv.get(__WF_OWED);
+        const rows = owed.rows.filter((row) =>
+          !heard.some((other) => other.createdMs === row.createdMs));
+        const meta = transaction.kv.get("__wf.meta");
+        const own = heard.find((row) => row.createdMs === meta?.createdMs);
+        if (own !== undefined) {
+          this._wfListed = own.status;
+          transaction.kv.put("__wf.meta", {
+            ...meta, listed: own.status, listSeq: this._wfSeq,
+          });
+        }
+        const due = owed.runAt !== null && owed.runAt <= Date.now();
+        if (rows.length === 0) transaction.kv.delete(__WF_OWED);
+        else {
+          const again = owed.at <= Date.now();
+          const tries = owed.tries + (again ? 1 : 0);
+          const at = again ? __wfListAgain(tries) : owed.at;
+          transaction.kv.put(__WF_OWED, { ...owed, rows, at, tries });
+        }
+        // The alarm that rings stays as it is for a run that is due: if the drive is cut,
+        // it rings again.
+        if (due) this._wfFired = rows.length === 0 ? undefined : owed.runAt;
+        else transaction._wakeAt(owed.runAt);
+        return due;
+      });
+    });
   }
   async __wfCreate({
     workflowName,
@@ -9427,6 +10138,7 @@ const __WorkflowCell = (() => {
     retention,
     locationHint,
     skipExisting = false,
+    trigger = "binding",
   }) {
     const storage = this._state.storage;
     if (params !== undefined) __wfCheckValue(params, "the workflow params");
@@ -9437,9 +10149,10 @@ const __WorkflowCell = (() => {
       }
       if (meta !== undefined && skipExisting) return { id: instanceId, created: false };
       if (meta !== undefined) {
-        throw __wfError(
+        throw __wfCodedError(
           `instance ${JSON.stringify(instanceId)} already exists with status ` +
             JSON.stringify(meta.status),
+          "instance.already_exists",
         );
       }
       const generation = crypto.randomUUID();
@@ -9449,9 +10162,12 @@ const __WorkflowCell = (() => {
         params,
         retention,
         ...(locationHint === undefined ? {} : { locationHint }),
+        trigger,
         generation,
         createdMs: Date.now(),
         status: "queued",
+        // Each step has a record of its order. A run from before has none.
+        ordered: true,
       });
       // The metadata and alarm are one SQLite commit. A committed creation
       // therefore always has the wake that can start or recover its drive.
@@ -9461,45 +10177,188 @@ const __WorkflowCell = (() => {
     });
     return result;
   }
-  async __wfStatus() {
+  _current() {
     const meta = transactionSync(this._state.storage, (transaction) => {
       const current = transaction.kv.get("__wf.meta");
       if (current === undefined) return undefined;
       return expireTerminal(transaction, current, Date.now()) ? undefined : current;
     });
+    if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
+    return meta;
+  }
+  async __wfStatus() {
+    const meta = this._current();
     // A cell exists on first address like any cell, so an absent ledger is
     // the only honest "no such instance" signal. Inventing an instance here
     // would turn every typo into an empty workflow.
-    if (meta === undefined) throw __wfError("instance does not exist");
     const status = { status: meta.status, rollback: null };
     if (meta.error !== undefined) status.error = meta.error;
     if (meta.output !== undefined) status.output = meta.output;
     return status;
   }
+  // One run, or the list, for a caller that is not the application, with the names that the
+  // REST API of Cloudflare has. It gives a code for what it refuses, because an error keeps
+  // only its text on the way out.
+  async __wfOutside(action, options) {
+    try {
+      let run;
+      switch (action) {
+        case "page": return new __WfList(this._state.storage).page(options);
+        case "steps": return this._steps(options);
+        case "status": return this._describe();
+        // No run of a batch begins when the options of one are wrong.
+        case "check":
+          for (const run of options) __wfCreateOptions(run, "create()", false);
+          return {};
+        case "create": {
+          const checked = __wfCreateOptions(options, "create()");
+          await this.__wfCreate({
+            ...checked, instanceId: checked.id,
+            workflowName: options.workflowName, trigger: "api",
+          });
+          return { id: checked.id, status: "queued" };
+        }
+        case "delete": return await this.__wfDelete();
+        // After a delete, so that its caller does not see the run in the list any more.
+        case "told":
+          if (this._state.storage.kv.get("__wf.meta") === undefined) await this._payOwed();
+          return {};
+        case "pause": run = await this._pause(); break;
+        case "resume": run = await this._resume(); break;
+        case "terminate":
+          if (options?.rollback) throw __wfNoRollback();
+          run = await this._terminate();
+          break;
+        case "restart": run = await this._restart(options); break;
+        case "event":
+          run = await this._sendEvent(options);
+          return { instanceId: run.instanceId, timestamp: __wfDate(Date.now()) };
+        default: throw __wfError(`there is no action ${action}`);
+      }
+      return { status: run.status, timestamp: __wfDate(Date.now()) };
+    } catch (error) {
+      const refused = __wfCodes.get(error);
+      if (refused === undefined) throw error;
+      return { ...refused, error: __wfPlainText(error) };
+    }
+  }
+  _describe() {
+    const { kv } = this._state.storage;
+    const run = this._current();
+    this._putListRight(run);
+    // The steps are numbered from one on.
+    const prefix = __wfLedgerPrefix(run.generation) + "order.";
+    const [last] = kv.list({ prefix, reverse: true, limit: 1 });
+    return __wfTextWith({
+      id: run.instanceId,
+      status: run.status,
+      queued: __wfDate(run.createdMs),
+      start: __wfDate(run.startedMs),
+      end: __wfDate(run.endedMs),
+      success: __wfSuccess(run.status),
+      error: __wfErrorShown(run.error),
+      rollback: null,
+      trigger: { source: run.trigger ?? "unknown" },
+      step_count: last === undefined ? 0 : __wfOrderOf(last[0]),
+    }, { params: run.params, output: run.output });
+  }
+  // The steps of the run in the order in which they began, or the other way round. A page
+  // ends with `per_page` steps or before 4 MiB of JSON, but has one step at least; the
+  // cursor is the last one in it.
+  _steps({ per_page: limit, cursor, order = "asc" }) {
+    const { kv } = this._state.storage;
+    const meta = this._current();
+    const ledger = __wfLedgerPrefix(meta.generation);
+    const last = cursor === undefined ? undefined : __wfOrderKey(ledger, cursor);
+    const orders = [...kv.list({
+      prefix: ledger + "order.",
+      limit: limit + 1,
+      ...(order === "desc" ? { reverse: true, end: last } : { startAfter: last }),
+    })];
+    const steps = [];
+    let bytes = 0;
+    let next = null;
+    const page = (cursor) =>
+      `{"steps":[${steps.join()}],"cursor":${cursor},"complete":${meta.ordered === true}}`;
+    for (const [orderKey, key] of orders) {
+      if (steps.length === limit) return page(next);
+      const step = this._step(key.slice((ledger + "step.").length), kv.get(key));
+      bytes += step.length;
+      if (steps.length > 0 && bytes > __WF_PAGE_BYTES) return page(next);
+      steps.push(step);
+      next = __wfOrderOf(orderKey);
+    }
+    return page(null);
+  }
+  // `suffix` is `<count>.<name>`; the name in the answer has the count behind it.
+  _step(suffix, record) {
+    const dot = suffix.indexOf(".");
+    const { kind, status, error } = record;
+    const step = {
+      name: `${suffix.slice(dot + 1)}-${suffix.slice(0, dot)}`,
+      type: kind === "do" ? "step" : kind === "event" ? "waitForEvent" : kind,
+      start: __wfDate(record.startedMs),
+      end: __wfDate(record.endedMs),
+    };
+    if (kind === "do") {
+      // The records of an older celld have the last error only.
+      const attempts = (record.attempts ?? []).map((attempt) => ({
+        start: __wfDate(attempt.startedMs),
+        end: __wfDate(attempt.endedMs),
+        success: attempt.endedMs === undefined ? null : attempt.error === undefined,
+        error: attempt.error ?? null,
+      }));
+      if (status === "failed" && attempts.length > 0) {
+        attempts.at(-1).error = __wfErrorShown(error);
+      }
+      return __wfTextWith(
+        { ...step, success: __wfSuccess(status), config: record.config ?? null, attempts },
+        { output: record.value });
+    }
+    step.finished = record.endedMs !== undefined;
+    step.error = __wfErrorShown(error);
+    if (kind === "sleep") {
+      // When it will end, as long as it sleeps.
+      step.end ??= __wfDate(record.deadline);
+      return __wfText(step);
+    }
+    return __wfTextWith(
+      { ...step, event_type: record.type ?? record.value?.type }, { output: record.value });
+  }
   async __wfDelete() {
     const storage = this._state.storage;
-    const deleted = transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) return false;
-      if (expireTerminal(transaction, meta, Date.now())) return false;
-      clearInstance(transaction);
-      return true;
-    });
+    const deleted = await this._act(() => "deleted", (note) =>
+      transactionSync(storage, (transaction) => {
+        const meta = transaction.kv.get("__wf.meta");
+        if (meta === undefined) return false;
+        if (expireTerminal(transaction, meta, Date.now())) return false;
+        note(meta, transaction);
+        clearInstance(transaction);
+        return true;
+      }));
     // Throw after the transaction commits. An expiry discovered here must
     // keep its cleanup even though delete() reports that the instance is gone.
-    if (!deleted) throw __wfError("instance does not exist");
+    if (!deleted) throw __wfError("instance does not exist", "instance.not_found");
     // A callback can still be awaiting application I/O when deletion lands.
     // Reset the object after the deletion commit so that callback cannot
     // recreate an old-generation ledger entry after delete() reports success.
     this._state.abort(new Error("WORKFLOW_INSTANCE_DELETED"));
   }
   async __wfPause() {
+    await this._pause();
+  }
+  // Gives the metadata of its commit, as those below.
+  async _pause() {
     const storage = this._state.storage;
-    transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
+    return await this._act((meta) => {
       if (__wfTerminal(meta.status) || meta.status === "paused" ||
-          meta.status === "waitingForPause") return;
+          meta.status === "waitingForPause") return undefined;
+      return meta.status === "running" ? "waitingForPause" : "paused";
+    }, (note) => transactionSync(storage, (transaction) => {
+      const meta = transaction.kv.get("__wf.meta");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
+      if (__wfTerminal(meta.status) || meta.status === "paused" ||
+          meta.status === "waitingForPause") return meta;
       if (meta.status === "running") {
         meta.status = "waitingForPause";
         // A drive lost after this commit must re-enter and finish the pause.
@@ -9509,23 +10368,32 @@ const __WorkflowCell = (() => {
         meta.pausedMs = Date.now();
         transaction.deleteAlarm();
       }
+      note(meta, transaction);
       transaction.kv.put("__wf.meta", meta);
-    });
+      return meta;
+    }));
   }
   async __wfResume() {
+    await this._resume();
+  }
+  async _resume() {
     const storage = this._state.storage;
-    transactionSync(storage, (transaction) => {
+    return await this._act((meta) => meta.status === "waitingForPause" ? "running"
+      : meta.status === "paused" ? "queued" : undefined,
+    (note) => transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
       if (meta.status === "waitingForPause") {
         meta.status = "running";
-        transaction.kv.put("__wf.meta", meta);
         transaction.setAlarm(Date.now());
-        return;
+        note(meta, transaction);
+        transaction.kv.put("__wf.meta", meta);
+        return meta;
       }
       if (meta.status !== "paused") {
         throw __wfError(
           `cannot resume an instance with status ${JSON.stringify(meta.status)}`,
+          "instance.cannot_resume", meta.status,
         );
       }
       const offset = Math.max(0, Date.now() - (meta.pausedMs ?? Date.now()));
@@ -9540,24 +10408,27 @@ const __WorkflowCell = (() => {
       }
       delete meta.pausedMs;
       meta.status = "queued";
-      transaction.kv.put("__wf.meta", meta);
       transaction.setAlarm(Date.now());
-    });
+      note(meta, transaction);
+      transaction.kv.put("__wf.meta", meta);
+      return meta;
+    }));
   }
   async __wfRestart(options) {
+    await this._restart(options);
+  }
+  async _restart(options) {
     const checked = __wfRestartOptions(options);
     const storage = this._state.storage;
-    transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
+    let targetOrdinal;
+    return await this._act((meta) => {
       const oldPrefix = __wfLedgerPrefix(meta.generation);
-      let targetOrdinal;
       if (checked.from !== undefined) {
         const expectedKind = checked.from.type === "waitForEvent"
           ? "event"
           : checked.from.type;
         let occurrence = 0;
-        const history = [...transaction.kv.list({ prefix: oldPrefix + "step." })]
+        const history = [...storage.kv.list({ prefix: oldPrefix + "step." })]
           .filter(([, record]) => Number.isInteger(record.ordinal))
           .sort((left, right) => left[1].ordinal - right[1].ordinal);
         // The ledger key is `<prefix>step.<per-name-count>.<name>`. Derive
@@ -9578,15 +10449,30 @@ const __WorkflowCell = (() => {
           throw __wfError(
             `restart() could not find ${checked.from.type} step ` +
               `${JSON.stringify(checked.from.name)} occurrence ${checked.from.count}`,
+            "instance.cannot_restart",
           );
         }
       }
+      return "queued";
+    }, (note) => transactionSync(storage, (transaction) => {
+      const meta = transaction.kv.get("__wf.meta");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
+      const oldPrefix = __wfLedgerPrefix(meta.generation);
       const generation = crypto.randomUUID();
       const newPrefix = __wfLedgerPrefix(generation);
       if (targetOrdinal !== undefined) {
-        for (const [key, record] of transaction.kv.list({ prefix: oldPrefix + "step." })) {
+        const keys = meta.ordered
+          ? [...transaction.kv.list({ prefix: oldPrefix + "order." })].map(([, key]) => key)
+          : [...transaction.kv.list({ prefix: oldPrefix + "step." })]
+            .sort(([, left], [, right]) => left.ordinal - right.ordinal)
+            .map(([key]) => key);
+        let order = 0;
+        for (const key of keys) {
+          const record = transaction.kv.get(key);
           if (Number.isInteger(record.ordinal) && record.ordinal < targetOrdinal) {
-            transaction.kv.put(newPrefix + key.slice(oldPrefix.length), record);
+            const copy = newPrefix + key.slice(oldPrefix.length);
+            transaction.kv.put(copy, record);
+            transaction.kv.put(__wfOrderKey(newPrefix, ++order), copy);
           }
         }
       }
@@ -9594,42 +10480,59 @@ const __WorkflowCell = (() => {
         transaction.kv.delete(key);
       }
       meta.generation = generation;
+      meta.ordered = true;
       meta.status = "queued";
       delete meta.pausedMs;
+      delete meta.startedMs;
+      delete meta.endedMs;
+      delete meta.expiresMs;
       delete meta.output;
       delete meta.error;
-      transaction.kv.put("__wf.meta", meta);
       transaction.setAlarm(Date.now());
-    });
+      note(meta, transaction);
+      transaction.kv.put("__wf.meta", meta);
+      return meta;
+    }));
   }
   async __wfTerminate() {
+    await this._terminate();
+  }
+  async _terminate() {
     const storage = this._state.storage;
-    transactionSync(storage, (transaction) => {
+    return await this._act((meta) => __wfTerminal(meta.status) ? undefined : "terminated",
+    (note) => transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
       if (__wfTerminal(meta.status)) {
         throw __wfError(
           `cannot terminate an instance with status ${JSON.stringify(meta.status)}`,
+          "instance.cannot_terminate", meta.status,
         );
       }
       meta.status = "terminated";
       __wfFinishRetention(meta, transaction);
+      note(meta, transaction);
       transaction.kv.put("__wf.meta", meta);
       /*__CELLD_TEST_WORKFLOW_TERMINAL_ALARM_SET__*/
-    });
+      return meta;
+    }));
   }
   async __wfSendEvent(options) {
+    await this._sendEvent(options);
+  }
+  async _sendEvent(options) {
     const storage = this._state.storage;
     // The binding validates first to avoid an unnecessary cell call. Repeat
     // the check here because this RPC owns the durable event invariant: no
     // current or future internal caller can bypass validation before storage.
     const { type, payload } = __wfEventOptions(options);
-    transactionSync(storage, (transaction) => {
+    return transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
+      if (meta === undefined) throw __wfError("instance does not exist", "instance.not_found");
       if (__wfTerminal(meta.status)) {
         throw __wfError(
           `cannot send an event to an instance with status ${JSON.stringify(meta.status)}`,
+          "instance.cannot_send_event", meta.status,
         );
       }
       const sequenceKey = __wfLedgerPrefix(meta.generation) + "eventSeq";
@@ -9646,6 +10549,7 @@ const __WorkflowCell = (() => {
       if (meta.status !== "paused" && meta.status !== "waitingForPause") {
         transaction.setAlarm(Date.now());
       }
+      return meta;
     });
   }
   async alarm() {
@@ -9672,16 +10576,17 @@ const __WorkflowCell = (() => {
           meta !== undefined && !__wfTerminal(meta.status) &&
           meta.status !== "paused" && meta.status !== "waitingForPause"
         ) {
-          await storage.setAlarm(Date.now());
+          transactionSync(storage, (transaction) => transaction.setAlarm(Date.now()));
         }
       }
       return;
     }
+    if (!(await this._payOwed())) return;
     const meta = await storage.get("__wf.meta");
     // A terminal instance's pending alarm can still fire. It owns retention:
     // remove expired state, or restore the expiry wake after a stale nudge.
     if (meta === undefined) {
-      await storage.deleteAlarm();
+      transactionSync(storage, (transaction) => transaction.deleteAlarm());
       return;
     }
     if (__wfTerminal(meta.status)) {
@@ -9698,19 +10603,23 @@ const __WorkflowCell = (() => {
       return;
     }
     if (meta.status === "paused") {
-      await storage.deleteAlarm();
+      transactionSync(storage, (transaction) => transaction.deleteAlarm());
       return;
     }
     if (meta.status === "waitingForPause") {
-      transactionSync(storage, (transaction) => {
+      await this._change((current) =>
+        current.generation === meta.generation && current.status === "waitingForPause"
+          ? "paused" : undefined,
+      (note) => transactionSync(storage, (transaction) => {
         const current = transaction.kv.get("__wf.meta");
         if (current === undefined || current.generation !== meta.generation ||
             current.status !== "waitingForPause") return;
         current.status = "paused";
         current.pausedMs = Date.now();
-        transaction.kv.put("__wf.meta", current);
         transaction.deleteAlarm();
-      });
+        note(current, transaction);
+        transaction.kv.put("__wf.meta", current);
+      }));
       return;
     }
     // The fired alarm stays armed while the drive runs. The engine consumes
@@ -9721,6 +10630,9 @@ const __WorkflowCell = (() => {
     // the suspend-time re-arm would strand a "running" instance with no
     // alarm and no wake entry. The suspend path re-arms explicitly, and a
     // terminal drive deletes.
+    //
+    // Another alarm can have begun a drive since the look above, because there were waits.
+    if (this._wfDriving !== undefined) return await this.alarm();
     const driving = this._drive(meta);
     this._wfDriving = driving;
     try {
@@ -9747,13 +10659,21 @@ const __WorkflowCell = (() => {
       transaction.kv.put("__wf.meta", current);
       return true;
     });
+    // The same for a new status, of which the list hears before.
+    const settleAs = (status, mutate, from) => this._change(
+      (current) => __wfTerminal(current.status) || current.generation !== meta.generation ||
+        (from !== undefined && current.status !== from) ? undefined : status,
+      (note) => settle((current, transaction) => {
+        mutate(current, transaction);
+        note(current, transaction);
+      }));
     const className = __cell.workflows[meta.workflowName];
     const cls = className === undefined ? undefined : __cf.exports[className];
     if (typeof cls !== "function" ||
         typeof (cls.prototype && cls.prototype.run) !== "function") {
       // Deploy cannot see inside the bundle, so a missing export fails
       // here, loudly, with the class and the config key named.
-      settle((current, transaction) => {
+      await settleAs("errored", (current, transaction) => {
         current.status = "errored";
         current.error = {
           name: "Error",
@@ -9850,6 +10770,9 @@ const __WorkflowCell = (() => {
       meta.status !== "running" &&
       !(await settle((current) => {
         current.status = "running";
+        current.startedMs ??= Date.now();
+        // The list can hear "running" from now on, and no commit will say so.
+        delete current.listed;
       }))
     ) {
       return;
@@ -9884,7 +10807,20 @@ const __WorkflowCell = (() => {
       (error) => driver.finish({ kind: "error", error }),
     );
     /*__CELLD_TEST_WORKFLOW_AFTER_RUN_STARTED__*/
+    // A run that ends or sleeps before this costs the list one row and not two.
+    let listing;
+    const listAsRunning = (ms) => {
+      listing = setTimeout(async () => {
+        const there = await this._change(
+          (current) => current.status === "running" &&
+            current.generation === meta.generation ? "running" : undefined,
+          () => this._wfListed === "running");
+        if (!there && !driver.finished) listAsRunning(60000);
+      }, ms);
+    };
+    listAsRunning(__WF_LIST_AFTER_MS);
     let result = await outcome;
+    clearTimeout(listing);
     // The workflow can catch a rejected step promise, but it cannot turn an
     // engine storage failure into a successful run. Preserve the alarm so
     // the runtime retries over the last committed ledger prefix.
@@ -9899,7 +10835,7 @@ const __WorkflowCell = (() => {
         currentMeta.status === "waitingForPause")
     ) {
       /*__CELLD_TEST_WORKFLOW_BEFORE_PAUSE_SETTLE__*/
-      settle((current, transaction) => {
+      await settleAs("paused", (current, transaction) => {
         // A resume can cancel waitingForPause after this drive selected its
         // pause result. Preserve that newer running state and its alarm, or
         // this stale settlement strands an acknowledged resume as paused.
@@ -9907,24 +10843,25 @@ const __WorkflowCell = (() => {
         current.status = "paused";
         current.pausedMs = Date.now();
         transaction.deleteAlarm();
-      });
+      }, "waitingForPause");
       return;
     }
     if (result.kind === "suspend") {
-      let at = Math.min(...driver.blocked.map((entry) => entry.at));
       // A nudge that landed mid-drive must not wait out the pending
       // deadline. It is visible in one of two places: getAlarm(), when the
       // nudge re-armed and no second alarm dispatched yet, or `_wfNudge`,
       // when a second alarm() already entered and parked on the drive
       // guard -- its dispatch consumed the armed alarm, so getAlarm()
-      // alone would miss it.
-      const nudge = await storage.getAlarm();
-      if (nudge !== null) at = Math.min(at, nudge);
-      if (this._wfNudge !== undefined) {
-        at = Math.min(at, this._wfNudge);
-        this._wfNudge = undefined;
-      }
-      settle((current, transaction) => {
+      // alone would miss it. Both are read in the commit, because a nudge can
+      // land while the list is told.
+      await settleAs("waiting", (current, transaction) => {
+        let at = Math.min(...driver.blocked.map((entry) => entry.at));
+        const nudge = transaction.runAlarm(this._wfFired);
+        if (nudge !== null) at = Math.min(at, nudge);
+        if (this._wfNudge !== undefined) {
+          at = Math.min(at, this._wfNudge);
+          this._wfNudge = undefined;
+        }
         current.status = "waiting";
         transaction.setAlarm(at);
       });
@@ -9949,7 +10886,7 @@ const __WorkflowCell = (() => {
         // failure must escape the alarm handler so the engine retries the
         // still-armed drive; converting it to a user error would consume the
         // alarm and make a transient commit failure terminal.
-        settle((current, transaction) => {
+        await settleAs("complete", (current, transaction) => {
           current.status = "complete";
           if (result.value !== undefined) current.output = result.value;
           // The terminal commit installs the expiry wake with the retained
@@ -9960,7 +10897,7 @@ const __WorkflowCell = (() => {
         return;
       }
     }
-    settle((current, transaction) => {
+    await settleAs("errored", (current, transaction) => {
       current.status = "errored";
       current.error = __wfErrorRecord(result.error);
       __wfFinishRetention(current, transaction);
@@ -9984,28 +10921,76 @@ __celld.__pythonHost = {
   condemnIsolate: (reason) => __isolate_condemn(String(reason)),
 };
 
+const __wfNoRollback = () => __wfError(
+  "terminate({rollback: true}) is not implemented in celld; step " +
+    "rollbackOptions are not implemented, so no handler could run",
+);
 const __wfValidInstanceId = (id) =>
   typeof id === "string" && id.length >= 1 && id.length <= 100 &&
   __WF_NAME_RE.test(id);
+const __wfInvalidId = (id) => __wfCodedError(
+  `invalid instance id ${JSON.stringify(id)}: use letters, digits, ` +
+    "\"-\" and \"_\" (not starting with \"-\"), at most 100 characters",
+  "instance.invalid_id",
+);
+const __wfAsBody = (check) => {
+  try {
+    return check();
+  } catch (error) {
+    throw __wfCodedError(__wfPlainText(error), "body");
+  }
+};
 const __wfCreateOptions = (options, what, validateParams = true) => {
-  if (!__wfOwnObject(options)) {
-    throw __wfError(`${what} needs an object`);
-  }
-  const retention = __wfRetentionOptions(options.retention, what);
-  const locationHint = __wfLocationHint(options.locationHint, what);
+  const { retention, locationHint } = __wfAsBody(() => {
+    if (!__wfOwnObject(options)) throw __wfError(`${what} needs an object`);
+    if (options.id !== undefined && typeof options.id !== "string") {
+      throw __wfError(`${what} option id must be a string`);
+    }
+    return {
+      retention: __wfRetentionOptions(options.retention, what),
+      locationHint: __wfLocationHint(options.locationHint, what),
+    };
+  });
   const id = options.id === undefined ? crypto.randomUUID() : options.id;
-  if (!__wfValidInstanceId(id)) {
-    throw __wfError(
-      `invalid instance id ${JSON.stringify(id)}: use letters, digits, ` +
-        "\"-\" and \"_\" (not starting with \"-\"), at most 100 characters",
-    );
-  }
-  if (validateParams && options.params !== undefined) {
+  if (!__wfValidInstanceId(id)) throw __wfInvalidId(id);
+  // run() gets an object without parameters too.
+  const params = options.params === undefined ? {} : options.params;
+  if (validateParams) {
     // The cell repeats this serialization check because it owns the durable
     // create invariant. A single create rejects before it addresses the cell.
-    __wfCheckValue(options.params, "the workflow params");
+    __wfAsBody(() => __wfCheckValue(params, "the workflow params"));
   }
-  return { id, params: options.params, retention, locationHint };
+  return { id, params, retention, locationHint };
+};
+
+// The entries of createBatch(), and whether they are only counted.
+const __wfBatch = (options) => {
+  let batch = options;
+  let counted = false;
+  if (!Array.isArray(options)) {
+    if (!__wfOwnObject(options) ||
+        (options.count === undefined) === (options.instances === undefined)) {
+      throw __wfError("createBatch() needs { instances }, { count } or an array of create options");
+    }
+    if (options.count !== undefined) {
+      const { count, params, retention, locationHint } = options;
+      if (!Number.isInteger(count) || count < 1) {
+        throw __wfError("createBatch() option count must be a positive integer");
+      }
+      counted = true;
+      batch = { length: count };
+      if (count <= 100) {
+        batch = Array.from(batch, () => ({ params, retention, locationHint }));
+      }
+    } else if (!Array.isArray(options.instances)) {
+      throw __wfError("createBatch() option instances must be an array");
+    } else batch = options.instances;
+  }
+  if (batch.length > 100) {
+    throw __wfError(`createBatch() accepts at most 100 instances, got ${batch.length}`);
+  }
+  if (batch.length === 0) throw __wfError("createBatch() needs at least one instance");
+  return { batch, counted };
 };
 
 // Named so SDKs that sniff a binding by `constructor.name` recognise it.
@@ -10028,10 +11013,7 @@ class WorkflowInstance {
   }
   async terminate(options) {
     if (options && options.rollback) {
-      throw __wfError(
-        "terminate({rollback: true}) is not implemented in celld; step " +
-          "rollbackOptions are not implemented, so no handler could run",
-      );
+      throw __wfNoRollback();
     }
     await this._stub.__wfTerminate();
   }
@@ -10054,7 +11036,9 @@ class WorkflowInstance {
       // The deletion commit resets an active Workflow cell so an in-flight
       // callback cannot put old ledger state back. That reset rejects this
       // RPC with its private completion marker; it is the successful path.
-      if (!String(error && error.message || error).includes("WORKFLOW_INSTANCE_DELETED")) {
+      // But not when nobody knows whether that commit is kept.
+      const text = String(error && error.message || error);
+      if (!text.includes("WORKFLOW_INSTANCE_DELETED") || text.includes("durability unproven")) {
         throw error;
       }
     }
@@ -10078,52 +11062,86 @@ class Workflow {
     });
     return result.created ? instance : undefined;
   }
-  async create(options = {}) {
-    return await this._create(__wfCreateOptions(options, "create()"), false);
+  async create(options) {
+    // Neither is one of the two that is null an error, as on Cloudflare.
+    const own = __wfOwnObject(options ?? {}) ? { ...options } : options;
+    if (own?.params === null) own.params = {};
+    return await this._create(__wfCreateOptions(own, "create()"), false);
   }
-  async createBatch(batch) {
-    if (!Array.isArray(batch)) {
-      throw __wfError("createBatch() needs an array of create options");
-    }
-    if (batch.length > 100) {
-      throw __wfError(
-        `createBatch() accepts at most 100 instances, got ${batch.length}`,
-      );
-    }
-    if (batch.length === 0) {
-      throw __wfError("createBatch() needs at least one instance");
-    }
+  // With `{ instances }` or `{ count }` it says what it did not create. The array is the old
+  // form, which leaves that out.
+  async createBatch(options) {
+    const { batch, counted } = __wfAsBody(() => __wfBatch(options));
     // Cloudflare rejects a structural error in any item before it creates the
-    // first instance, but it filters a params clone failure per item. Keep
-    // these two gates separate so a bad ID stays atomic while a clone failure
-    // does not suppress the valid items around it.
-    const optionsList = batch.map((options, index) =>
-      __wfCreateOptions(options, `createBatch() item ${index}`, false));
-    const creatable = [];
-    for (const options of optionsList) {
+    // first instance, and it looks at the ids after the other options. A params
+    // clone failure is one of its entry, so a bad ID stays atomic while a clone
+    // failure does not suppress the valid items around it.
+    for (const [index, item] of batch.entries()) {
+      __wfAsBody(() => {
+        if (!__wfOwnObject(item)) throw __wfError(`createBatch() item ${index} needs an object`);
+      });
+      __wfCreateOptions({ ...item, id: typeof item.id === "string" ? undefined : item.id },
+        `createBatch() item ${index}`, false);
+    }
+    const checked = batch.map((item, index) =>
+      __wfCreateOptions(item, `createBatch() item ${index}`, false));
+    // The array form creates nothing when the parameters of one are too large.
+    const storable = checked.map(({ params }) => {
       let encoded;
       try {
-        if (options.params !== undefined) {
-          encoded = __wfEncodeValue(options.params, "the workflow params");
-        }
+        encoded = __wfEncodeValue(params, "the workflow params");
       } catch {
+        return false;
+      }
+      try {
+        __wfAsBody(() => __wfCheckEncodedValue(encoded, "the workflow params"));
+        return true;
+      } catch (error) {
+        if (Array.isArray(options)) throw error;
+        return false;
+      }
+    });
+    const result = { created: [], errors: [] };
+    const seen = new Set();
+    for (const [index, item] of checked.entries()) {
+      const { id } = item;
+      const failed = (code, name) =>
+        result.errors.push({ index, id, code, message: "workflows.api.error." + name });
+      if (seen.has(id)) {
+        failed(10415, "instance.duplicate_in_batch");
         continue;
       }
-      if (encoded !== undefined) {
-        __wfCheckEncodedValue(encoded, "the workflow params");
+      seen.add(id);
+      if (!storable[index]) {
+        // An id that is taken says more.
+        const own = !counted && batch[index].id !== undefined;
+        if (own && await this._exists(id)) failed(10405, "instance.already_exists");
+        else failed(10002, "body");
+        continue;
       }
-      creatable.push(options);
+      try {
+        const instance = await this._create(item, true);
+        if (instance === undefined) failed(10405, "instance.already_exists");
+        else result.created.push(instance);
+      } catch (error) {
+        if (Array.isArray(options)) throw error;
+        failed(10001, "internal_server");
+      }
     }
-    const created = [];
-    for (const options of creatable) {
-      const instance = await this._create(options, true);
-      if (instance !== undefined) created.push(instance);
+    return Array.isArray(options) ? result.created : result;
+  }
+  async _exists(id) {
+    try {
+      await new WorkflowInstance(this._workflowName, id)._stub.__wfStatus();
+      return true;
+    } catch (error) {
+      if (String(error?.message ?? error).includes("instance does not exist")) return false;
+      throw error;
     }
-    return created;
   }
   async get(id) {
     if (!__wfValidInstanceId(id)) {
-      throw __wfError(`invalid instance id ${JSON.stringify(id)}`);
+      throw __wfInvalidId(id);
     }
     const instance = new WorkflowInstance(this._workflowName, id);
     // The cell exists on first address like any cell, but get() must not
@@ -10142,7 +11160,7 @@ class Workflow {
     }
     for (const id of instanceIds) {
       if (!__wfValidInstanceId(id)) {
-        throw __wfError(`invalid instance id ${JSON.stringify(id)}`);
+        throw __wfInvalidId(id);
       }
     }
     const uniqueIds = [...new Set(instanceIds)];
@@ -11059,6 +12077,14 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // over a same-script service binding); frames route to it
     // directly instead of through the host connection.
     this._loopback = null;
+    this._dialed = dialed;
+    // Whether a close went out, one came, or the connection broke.
+    this._closeSent = false;
+    this._peerClosed = false;
+    this._lost = false;
+    // Whether the application answers the close of the peer itself. A dialed socket has no
+    // `accept()` to say so, and always follows the date.
+    this._halfOpen = !__cell.compat?.websocketAutoReplyToClose;
     this.readyState = outbound ? 0 : 1;
     this._binaryType = __cell.compat?.websocketStandardBinaryType
       ? "blob"
@@ -11131,6 +12157,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         }
         if (this.readyState !== WebSocket.READY_STATE_CONNECTING) return;
         this.protocol = protocol;
+        this._sayHalfOpen();
         this.readyState = WebSocket.READY_STATE_OPEN;
         this.dispatchEvent(new Event("open"));
       }, (error) => {
@@ -11178,6 +12205,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       } else if (tag === 2) {
         if (this.readyState === WebSocket.READY_STATE_CONNECTING) {
           this.protocol = new TextDecoder().decode(body);
+          this._sayHalfOpen();
           this.readyState = WebSocket.READY_STATE_OPEN;
           this.dispatchEvent(new Event("open"));
         }
@@ -11187,7 +12215,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         if (this.readyState === WebSocket.READY_STATE_CONNECTING)
           await this._connection?.catch(() => {});
         const info = JSON.parse(new TextDecoder().decode(body));
-        this._dispatchClose(info.code, info.reason, info.wasClean);
+        try {
+          this._dispatchClose(info.code, info.reason, info.wasClean);
+        } finally {
+          if (this._halfOpen && !this._outbound) await __ws_over(this._id);
+        }
         return;
       }
     }
@@ -11215,8 +12247,13 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   set binaryType(value) {
     if (value === "blob" || value === "arraybuffer") this._binaryType = value;
   }
-  accept() {
+  accept(options) {
+    if (!this._accepted) {
+      const wanted = options?.allowHalfOpen;
+      if (wanted !== undefined) this._halfOpen = Boolean(wanted);
+    }
     this._accepted = true;
+    if (this._target && !this._outbound) this._sayHalfOpen();
     const early = this._beforeAccept;
     if (early && !early.taken) {
       early.taken = true;
@@ -11252,13 +12289,24 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           __currentActorScope(),
         );
       }
+      this._sayHalfOpen();
       this.readyState = WebSocket.READY_STATE_OPEN;
       if (this._polled) this._startPump();
     }
   }
+  // The host answers the close of the peer, unless it hears this before.
+  _sayHalfOpen() {
+    if (this._halfOpen && (this._accepted || this._dialed) && !this._hibernatable)
+      __ws_half_open(this._id);
+  }
   send(data) {
-    if (this.readyState !== WebSocket.READY_STATE_OPEN)
-      throw new DOMException("WebSocket is not open", "InvalidStateError");
+    // As workerd (web-socket.c++, `send`): only its own close makes this throw. What an
+    // application sends to a peer that is lost goes nowhere, and one that has sent a
+    // close, and waits for the answer, still gets it.
+    if (this._closeSent)
+      throw new TypeError("Can't call WebSocket send() after close().");
+    if (this._lost) return;
+    this._requireAccepted();
     const binary = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
     const text = binary ? null : String(data);
     if (this._loopback) {
@@ -11285,11 +12333,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       __ws_send(this._id, text);
     }
   }
-  close(code = 1000, reason = "") {
+  close(code, reason) {
     // As workerd: 1000-4999, but for the codes that no close frame may carry.
     // This is wider than WHATWG (1000 or 3000-4999), because a server says
     // 1001, 1011 or 1012 to its client.
-    const wanted = Number(code);
+    const wanted = code === undefined ? 1000 : Number(code);
     if (!(wanted >= 1000 && wanted <= 4999) || [1004, 1005, 1006, 1015].includes(wanted)) {
       throw new DOMException(
         `WebSocket close code ${code} is not permitted`,
@@ -11298,26 +12346,34 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // RFC 6455 5.5: the close frame body is at most 125 bytes, two of which
     // are the code. Measured in UTF-8, so a multibyte reason can exceed the
     // cap at well under 123 characters.
-    if (new TextEncoder().encode(String(reason)).length > 123) {
+    if (reason !== undefined && new TextEncoder().encode(String(reason)).length > 123) {
       throw new DOMException(
         "WebSocket close reason must not exceed 123 bytes",
         "SyntaxError");
     }
-    // Outbound sockets follow the WebSocket spec: closing a closed socket is a
-    // no-op. Inbound sockets must NOT take that shortcut -- a Durable Object
-    // answers a peer-initiated close from inside `webSocketClose`, by which
-    // point `_dispatchClose` has already marked this side closed, and its
-    // reply carries the reason the client is entitled to see.
-    if (this._outbound && this.readyState === WebSocket.READY_STATE_CLOSED) {
-      return;
+    if (code === undefined && reason !== undefined) {
+      throw new DOMException(
+        "If you specify a WebSocket close reason, you must also specify a code.",
+        "InvalidAccessError");
     }
+    // Without a code the close frame is empty, and the peer hears 1005.
+    code ??= 1005;
+    reason ??= "";
+    // The first close counts, and a lost connection has nobody to tell.
+    if (this._closeSent || this._lost) return;
+    if (!this._dialed) this._requireAccepted();
+    this._closeSent = true;
     const connecting = this.readyState === WebSocket.READY_STATE_CONNECTING;
     this.readyState = WebSocket.READY_STATE_CLOSING;
     if (this._outbound && connecting) {
       this._pendingClose = [code, reason];
+      // As in workerd, what it sends now goes nowhere, and nothing throws.
+      this._closeSent = false;
+      this._lost = true;
       return;
     }
     if (this._outbound) {
+      if (this._peerClosed) this.readyState = WebSocket.READY_STATE_CLOSED;
       __ws_close(this._id, code, reason);
       return;
     }
@@ -11332,6 +12388,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       return;
     }
     __ws_close(this._id, code, reason);
+  }
+  _requireAccepted() {
+    const accepted = this._outbound
+      ? this.readyState !== WebSocket.READY_STATE_CONNECTING
+      : this._accepted || this._hibernatable;
+    if (!accepted) {
+      throw new TypeError(
+        "You must call one of accept() or state.acceptWebSocket() on this WebSocket " +
+        "before sending messages.");
+    }
   }
   _flushPending() {
     const pending = this._pending.splice(0);
@@ -11394,13 +12460,15 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       this._beforeAccept.close = [code, reason, wasClean];
       return;
     }
-    this.readyState = WebSocket.READY_STATE_CLOSED;
-    // An abnormal closure fires `error` before `close`. Code written against
-    // the standard onerror never ran otherwise, which matters most for an
-    // outbound socket: its peer is a remote server that can simply vanish.
-    // An abnormal closure fires `error` before `close`. Code written against
-    // the standard onerror never ran otherwise, which matters most for an
-    // outbound socket: its peer is a remote server that can simply vanish.
+    this._peerClosed = wasClean;
+    if (!wasClean) this._lost = true;
+    if (wasClean && this._halfOpen && !this._closeSent) {
+      this.readyState = WebSocket.READY_STATE_CLOSING;
+    } else {
+      // The host has answered a close, or does it with the end of this event.
+      this._closeSent ||= wasClean;
+      this.readyState = WebSocket.READY_STATE_CLOSED;
+    }
     // An abnormal closure fires `error` before `close`. Code written against
     // the standard onerror never ran otherwise, which matters most for an
     // outbound socket: its peer is a remote server that can simply vanish.
@@ -11700,7 +12768,7 @@ if (!globalThis.global) globalThis.global = globalThis;
 // two requests sharing an isolate cannot pop each other's events.
 const __registerWaitUntil = __celld.__registerWaitUntil = (promise) => {
   const tracked = Promise.resolve(promise).catch((error) => {
-    console.error("waitUntil rejected", error);
+    __failed("waitUntil rejected", error);
   });
   __wait_until(tracked);
 };
@@ -12165,14 +13233,20 @@ const __relayUpgrade = (upstream) => {
       from.readyState = WebSocket.READY_STATE_CLOSED;
       __sockets.delete(from._id);
       if (to.readyState !== WebSocket.READY_STATE_OPEN) return;
-      // No Close frame carries these.
-      to.close(code === 1005 ? 1000 : [1006, 1015].includes(code) ? 1011 : code, reason);
+      // Not close(): that refuses 1005 and 1006, and here they say how it ended. The host
+      // passes on a close without a code, and a connection that is lost.
+      to.readyState = WebSocket.READY_STATE_CLOSED;
+      if (to._outbound || to._target) __ws_close(to._id, code, reason);
+      else to._pending.push(["close", code, reason]);
     };
   };
   carry(upstream, server);
   carry(server, upstream);
-  server.accept();
-  upstream.accept();
+  // The host reads from one side only while the other one takes what came before.
+  __ws_join(upstream._id, server._id);
+  // The host answers the close of each side, and passes it on.
+  server.accept({ allowHalfOpen: false });
+  upstream.accept({ allowHalfOpen: false });
   for (const data of early?.messages ?? []) upstream._dispatchMessage(data);
   if (early?.close) upstream._dispatchClose(...early.close);
   return client;
@@ -12193,8 +13267,15 @@ __celld.__readResponse = (r) => {
   // only a generic invalid status instead of the Worker contract failure.
   if (r.type === "error" || r.status === 0)
     return { error: __ERROR_RESPONSE_MESSAGE };
-  if (r.status === 101 && r.webSocket?._fromUpgrade && !r.webSocket._accepted)
+  if (r.status === 101 && r.webSocket?._fromUpgrade) {
+    // Its client would get a socket on which nobody ever says anything.
+    if (r.webSocket._accepted) {
+      return {
+        error: "TypeError: Can't return WebSocket in a Response after calling accept().",
+      };
+    }
     r.webSocket = __relayUpgrade(r.webSocket);
+  }
   let workerSocketId = 0;
   let wsTarget = r._wsTarget || (r.webSocket && r.webSocket._target) || null;
   if (r.status === 101 && r.webSocket && wsTarget === null) {
@@ -12208,6 +13289,7 @@ __celld.__readResponse = (r) => {
       server._target = { id: workerSocketId, scope: "" };
       server._polled = true;
       __sockets.set(workerSocketId, server);
+      server._sayHalfOpen();
       server._startPump();
       server._flushPending();
     }

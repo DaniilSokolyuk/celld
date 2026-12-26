@@ -16,7 +16,7 @@ use support::Dev;
 
 const CONFIG: &str = r#"{
   "name":"closes", "main":"index.js", "no_bundle":true,
-  "compatibility_date":"2026-01-01",
+  "compatibility_date":"2026-04-07",
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
   "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
 }"#;

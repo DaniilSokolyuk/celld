@@ -155,6 +155,7 @@ impl Core {
             | Event::NodeFenced
             | Event::ReleaseAll
             | Event::HoldAlarms { .. }
+            | Event::Stay
             | Event::HeapsCondemned { .. }
             | Event::Rebalance { .. } => {}
         }

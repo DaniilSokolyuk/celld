@@ -434,6 +434,7 @@ pub struct BucketOwnership {
     /// Each cell whose record this node found lost, with the monotonic time
     /// at which its hold ends. See [`LOST_RECORD_RECHECK_MS`].
     lost_records: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    loss_watch: crate::losses::Watch,
 }
 
 /// What this node currently looks like, for peers deciding where to place a
@@ -494,6 +495,15 @@ pub struct LiveLoad {
     /// Set for the rest of the process once a drain begins, so a peer never
     /// hands a cell to a node that is giving its own away.
     pub draining: AtomicBool,
+    /// The application does not load here. The peers read it as draining: such a node
+    /// takes no cells and follows no log.
+    pub data_only: AtomicBool,
+}
+
+impl LiveLoad {
+    fn leaves(&self) -> bool {
+        self.draining.load(Ordering::Relaxed) || self.data_only.load(Ordering::Relaxed)
+    }
 }
 
 impl LiveLoad {
@@ -534,6 +544,7 @@ impl BucketOwnership {
             own_log: std::sync::Mutex::new((0, None)),
             applied: tokio::sync::watch::channel((String::new(), 0)).0,
             lost_records: std::sync::Mutex::default(),
+            loss_watch: Default::default(),
         }
     }
 
@@ -575,6 +586,14 @@ impl BucketOwnership {
 
     pub(crate) fn bucket_ref(&self) -> &Bucket {
         &self.bucket
+    }
+
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub(crate) fn watch(&self) -> &crate::losses::Watch {
+        &self.loss_watch
     }
 
     /// The counters this node publishes to its peers.
@@ -1168,7 +1187,7 @@ impl BucketOwnership {
                 shed_cells: self.live.shed_cells.load(Ordering::Relaxed),
                 restoring: self.live.restoring.load(Ordering::Relaxed),
                 rebalance_paused: Some(self.live.rebalance_paused.load(Ordering::Relaxed)),
-                draining: Some(self.live.draining.load(Ordering::Relaxed)),
+                draining: Some(self.live.leaves()),
                 container_instances: Default::default(),
             };
         }
@@ -1194,6 +1213,20 @@ impl BucketOwnership {
 
     pub(crate) fn own_log(&self) -> Option<NodeLogWire> {
         self.own_log.lock().unwrap().1.clone()
+    }
+
+    /// Whether the bucket has the record that [`Self::own_log`] gives. A write that
+    /// failed leaves it ahead of the bucket.
+    pub(crate) fn own_log_applied(&self) -> bool {
+        let seq = self.own_log.lock().unwrap().0;
+        self.applied.borrow().1 >= seq
+    }
+
+    /// A lease write has carried what [`Self::own_log`] gives.
+    #[cfg(test)]
+    pub(crate) fn carry_own_log(&self) {
+        let seq = self.own_log.lock().unwrap().0;
+        self.applied.send_modify(|applied| applied.1 = seq);
     }
 
     pub(crate) fn applied_log(&self) -> tokio::sync::watch::Receiver<(String, u64)> {
@@ -1365,18 +1398,20 @@ pub(crate) async fn read_free_owner(bucket: &Bucket, cell: &str) -> anyhow::Resu
     })
 }
 
-/// Takes `epoch` for the caller and leaves the cell free, if the record is
-/// still the one that `etag` names. A claim never uses an epoch at or below the
+/// Takes `epoch` for the caller, if the record is still the one that `etag` names. The
+/// cell belongs to `node` then, or to nobody if that is
+/// empty. The answer is the etag of the new record. A claim never uses an epoch at or below the
 /// record's, so no owner writes in this one.
 pub(crate) async fn take_free_epoch(
     bucket: &Bucket,
     cell: &str,
+    node: &str,
     epoch: u64,
     etag: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<String>> {
     let key = format!("cells/{cell}/own.json");
-    let body = serde_json::to_vec(&OwnerWire { node: "", epoch })?;
-    Ok(bucket.put_cas(&key, body, Some(etag)).await?.is_some())
+    let body = serde_json::to_vec(&OwnerWire { node, epoch })?;
+    bucket.put_cas(&key, body, Some(etag)).await
 }
 
 async fn load_json<T: for<'de> Deserialize<'de>>(
@@ -1434,7 +1469,7 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
         shed_cells: live.shed_cells.load(Ordering::Relaxed),
         restoring: live.restoring.load(Ordering::Relaxed),
         rebalance_paused: Some(live.rebalance_paused.load(Ordering::Relaxed)),
-        draining: Some(live.draining.load(Ordering::Relaxed)),
+        draining: Some(live.leaves()),
         // Published each renewal, so a peer sees a start or stop within a
         // renewal and a sample refresh. Empty on a node with no engine.
         container_instances: crate::container::running_instances_by_class(),

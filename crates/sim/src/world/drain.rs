@@ -25,7 +25,7 @@
 use celld_logic::drain::{self, DrainToken, RestorationBaseline, TOKEN_TTL_MS};
 use celld_logic::{CapacityPeer, Event};
 
-use super::bucket::StoreReq;
+use super::bucket::{StoreReq, STORE_TIMEOUT_MS};
 use super::{Time, Work, World};
 use crate::Mutation;
 
@@ -40,6 +40,10 @@ const GATE_TICK_MS: u64 = 1_000;
 pub(super) struct ProcDrain {
     ready: bool,
     started: Time,
+    /// When the gate asked the bucket last, and how many looks in a row before that had
+    /// no answer in time.
+    asked: Time,
+    missed: u32,
     donor: Option<Donor>,
 }
 
@@ -227,8 +231,12 @@ impl World {
             DrainWork::Claimed(None) => self.claim_failed(node),
             DrainWork::Retry => self.read_token(node),
             DrainWork::GateTick => {
-                if !self.machines[node].proc().drain.ready {
-                    self.store_call(node, StoreReq::Drain(DrainReq::Gate));
+                let t = self.t;
+                let gate = &mut self.machines[node].proc_mut().drain;
+                if !gate.ready {
+                    gate.asked = t;
+                    let bound = drain::gate_look_ms(gate.missed).min(STORE_TIMEOUT_MS);
+                    self.store_call_within(node, StoreReq::Drain(DrainReq::Gate), bound);
                 }
             }
             DrainWork::GateRead(read) => self.gate_read(node, read),
@@ -294,6 +302,13 @@ impl World {
         let max_restoring = self.config.max_activations as u64;
         // Judged after the I/O, as production does.
         let now_ms = self.wall(node);
+        let t = self.t;
+        let gate = &mut self.machines[node].proc_mut().drain;
+        let bound = drain::gate_look_ms(gate.missed).min(STORE_TIMEOUT_MS);
+        gate.missed = match read.is_none() && t - gate.asked >= bound {
+            true => gate.missed + 1,
+            false => 0,
+        };
         let status = match &read {
             Some((token, peers)) => {
                 let mut token = token.clone();

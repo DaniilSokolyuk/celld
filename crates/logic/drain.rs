@@ -85,6 +85,24 @@ pub fn baseline_of_claim(
         .map_or(measured, |token| token.restoration_baseline.clone())
 }
 
+/// How long the first look of the readiness gate into the bucket may take.
+const GATE_LOOK_MS: u64 = 5_000;
+/// And the longest one, as long as one call of the bucket client.
+const GATE_LOOK_MOST_MS: u64 = 30_000;
+
+/// How long the readiness gate waits for its next look into the bucket, after
+/// `missed` of them in a row that had no answer in time.
+///
+/// A request that hangs, for example because the network was cut, must not keep a
+/// node unready for as long as the client waits: the next one can be answered at
+/// once. On a bucket that is slow for long each look gets twice the time of the last,
+/// so that one is answered in the end.
+pub fn gate_look_ms(missed: u32) -> u64 {
+    GATE_LOOK_MS
+        .saturating_mul(2_u64.saturating_pow(missed))
+        .min(GATE_LOOK_MOST_MS)
+}
+
 /// Why the first-readiness gate cannot open yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FleetUnsettled {
@@ -104,6 +122,10 @@ pub enum FleetUnsettled {
     },
     /// The log of a dead session is open, and a live node still follows it.
     LastCopy {
+        session: String,
+    },
+    /// The same, and the joining node recovers it now.
+    RecoversTheLogOf {
         session: String,
     },
 }
@@ -166,7 +188,8 @@ fn waits_for_memory(
 /// leases. The joining node must publish itself and have memory headroom, no
 /// live peer may hold it back for its own memory (`waits_for_memory`), each live
 /// node must return to its pre-donor restore baseline, and incumbent ownership
-/// must fit the successor-share envelope.
+/// must fit the successor-share envelope and one activation budget
+/// (`max_restoring`).
 pub fn fleet_status(
     existing: Option<&DrainToken>,
     node: &str,
@@ -231,7 +254,10 @@ pub fn fleet_status(
     //
     // An unpaced or already-full joining node cannot repair ownership during
     // the next drain. Its incumbents must therefore remain within one equal
-    // successor share above their mean.
+    // successor share above their mean, and one activation budget: what the fleet
+    // restores in one go is no reason to wait, as for the restores above. With a few
+    // cells the share is one or two, and an idle fleet moves none, so a node restarted
+    // in place beside one that holds a cell too many would never become ready.
     let incumbents = live
         .iter()
         .filter(|peer| peer.node != node)
@@ -254,6 +280,8 @@ pub fn fleet_status(
             .map(|peer| peer.resident_cells)
             .max()
             .unwrap_or_default();
+        let slack = usize::try_from(max_restoring).unwrap_or(usize::MAX);
+        let maximum = maximum.saturating_add(slack);
         if current > maximum && !joining_can_absorb {
             return Err(FleetUnsettled::OwnershipSkew { current, maximum });
         }

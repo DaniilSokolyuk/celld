@@ -15,7 +15,8 @@ use crate::WriteId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// The clocks are to blame. A peer took the cell over because the lease was
-    /// past by its own clock, and by true time it was not; or the machine of the
+    /// past by its own clock, and it was not by true time, or by the clock of the
+    /// owner, which was set back after it wrote the lease; or the machine of the
     /// old owner was suspended until after the end of its lease, and its monotonic
     /// clock did not count that.
     Clocks,
@@ -31,8 +32,10 @@ pub struct Judged {
     owner: String,
     /// By the clock of the node that read it, the lease was over.
     past: bool,
-    /// When the node asked, and from when to when the lease ran, by true time.
-    asked: u64,
+    /// When the node asked, the lease still ran: by true time, or by the clock that
+    /// the owner had then.
+    early: bool,
+    /// From when to when the lease ran, by true time.
     lease: (u64, u64),
 }
 
@@ -41,6 +44,8 @@ struct Look {
     op: u64,
     asked: u64,
     wall_ms: u64,
+    /// What the clock of the owner showed then.
+    owner_ms: u64,
     found: Option<Judged>,
 }
 
@@ -66,12 +71,22 @@ impl Checker {
         self.takeovers.leases.insert(key, (t, ends));
     }
 
-    /// `who` asks for the lease of the owner of `cell`, at `wall_ms` by its clock.
-    pub fn lease_asked(&mut self, t: u64, who: &str, cell: &str, op: u64, wall_ms: u64) {
+    /// `who` asks for the lease of the owner of `cell`, at `wall_ms` by its clock and
+    /// at `owner_ms` by that of the owner.
+    pub fn lease_asked(
+        &mut self,
+        t: u64,
+        who: &str,
+        cell: &str,
+        op: u64,
+        wall_ms: u64,
+        owner_ms: u64,
+    ) {
         let look = Look {
             op,
             asked: t,
             wall_ms,
+            owner_ms,
             found: None,
         };
         let key = (who.to_string(), cell.to_string());
@@ -90,7 +105,7 @@ impl Checker {
             look.found = Some(Judged {
                 owner: owner.to_string(),
                 past: lease.expires_ms <= look.wall_ms,
-                asked: look.asked,
+                early: look.asked < ran.1 || look.owner_ms < lease.expires_ms,
                 lease: ran,
             });
         }
@@ -159,11 +174,10 @@ impl Checker {
             return None;
         }
         let (from, ends) = judged.lease;
-        let early = judged.asked < ends;
         let stood: u64 = (self.takeovers.stood.get(who).into_iter().flatten())
             .map(|(a, b)| b.saturating_sub(*a.max(&from)))
             .sum();
-        (early || t.saturating_sub(stood) < ends).then_some(Cause::Clocks)
+        (judged.early || t.saturating_sub(stood) < ends).then_some(Cause::Clocks)
     }
 
     /// Whether `write` is one that a replacement in place committed to an epoch
@@ -213,10 +227,20 @@ mod tests {
     /// clock reads `wall_ms`, asks for that lease at `asked` and takes epoch 2. A
     /// client hears of write 7 there. Then `n0#1` answers at 1500 without it.
     fn stale(asked: u64, wall_ms: u64, stood: Option<(u64, u64)>) -> Option<Cause> {
+        stale_by(asked, wall_ms, asked, stood)
+    }
+
+    /// The same, and the clock of `n0` reads `owner_ms` when the peer asks.
+    fn stale_by(
+        asked: u64,
+        wall_ms: u64,
+        owner_ms: u64,
+        stood: Option<(u64, u64)>,
+    ) -> Option<Cause> {
         let mut checker = Checker::default();
         checker.claim_applied(100, "c0", 1, "n0");
         checker.lease_written(100, "n0#1", 1_100, 1_100);
-        take(&mut checker, asked, wall_ms);
+        take_by(&mut checker, asked, wall_ms, owner_ms);
         if let Some((from, to)) = stood {
             checker.clock_stood("n0#1", from, to);
         }
@@ -226,6 +250,10 @@ mod tests {
 
     /// `n1#1` takes epoch 2 of `c0` on the lease of `n0#1`.
     fn take(checker: &mut Checker, asked: u64, wall_ms: u64) {
+        take_by(checker, asked, wall_ms, asked);
+    }
+
+    fn take_by(checker: &mut Checker, asked: u64, wall_ms: u64, owner_ms: u64) {
         let lease = NodeLeaseRecord {
             node: "n0".into(),
             addr: "n0".into(),
@@ -235,7 +263,7 @@ mod tests {
             log_state: None,
             etag: "1".into(),
         };
-        checker.lease_asked(asked, "n1#1", "c0", 5, wall_ms);
+        checker.lease_asked(asked, "n1#1", "c0", 5, wall_ms, owner_ms);
         checker.lease_found("n1#1", 5, "n0#1", &lease);
         let judged = checker.lease_judged("n1#1", "c0").expect("a lease");
         checker.claim_applied(asked + 10, "c0", 2, "n1");
@@ -253,6 +281,17 @@ mod tests {
         assert_eq!(stale(1_200, 1_200, None), None);
         // The peer saw a lease that was not past, and took the cell all the same.
         assert_eq!(stale(800, 1_000, None), None);
+    }
+
+    #[test]
+    fn a_lease_runs_on_by_the_clock_of_an_owner_that_was_set_back() {
+        // The true end was at 1100, and the clock of the owner is 300 ms behind now.
+        let clocks = Some(Cause::Clocks);
+        assert_eq!(stale_by(1_200, 1_200, 900, None), clocks);
+        // It was set back by less than the peer is late.
+        assert_eq!(stale_by(1_200, 1_200, 1_100, None), None);
+        // By the clock of the peer the lease was not past: no clock explains the claim.
+        assert_eq!(stale_by(1_050, 1_050, 750, None), None);
     }
 
     #[test]

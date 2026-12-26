@@ -2396,6 +2396,27 @@ impl LtxRepl {
             })
     }
 
+    /// How many rows a follower acknowledged and the bucket lacks, of open cells and
+    /// of stopped ones.
+    pub(crate) fn rows_not_tiered(&self) -> u64 {
+        let of = |shipped: u64, durable: &AtomicU64| {
+            shipped.saturating_sub(durable.load(Ordering::SeqCst))
+        };
+        let cells = self.cells.lock().unwrap();
+        let open = (cells.values())
+            .map(|cell| of(cell.shipped_txid.load(Ordering::SeqCst), &cell.durable_txid));
+        let tails = self.dirty_tails.lock().unwrap();
+        // The tail of a cell that is open too shares its marks.
+        let stopped = (tails.iter())
+            .flat_map(|(cell, epochs)| epochs.iter().map(move |(epoch, tail)| (cell, epoch, tail)))
+            .filter(|(cell, epoch, _)| !cells.contains_key(&((*cell).clone(), **epoch)))
+            .map(|(_, _, tail)| {
+                let shipped = tail.shipped_txid.load(Ordering::SeqCst);
+                of(tail.acked_txid.max(shipped), &tail.durable_txid)
+            });
+        open.chain(stopped).sum()
+    }
+
     /// The final process-seal barrier. A cell that leaves the active map can
     /// still have fleet-acked rows outside the per-cell layout. Ending a cell
     /// installs that fact in `dirty_tails` before it removes the active handle,
@@ -4048,6 +4069,34 @@ impl LtxRepl {
             .wait_for_durability_ticket(&handle, cell, epoch, ticket, false)
             .await?;
         Ok((position, source))
+    }
+
+    /// Pack what a cell has committed, before a proof is asked for. The log packs all cells
+    /// that wait for a proof in one round, so a large transaction in it makes the writes of
+    /// the other cells wait. Packed already, it takes the round no time.
+    pub(crate) async fn pack(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let key = (cell.to_string(), epoch);
+        let handle = self.cells.lock().unwrap().get(&key).cloned();
+        let handle = handle.ok_or_else(|| anyhow!("ltx cell not resident: {cell}"))?;
+        let packed = asyncrt::blocking(move || {
+            let mut replica = handle.replica.lock().unwrap();
+            let Some(db) = managed_db_mut(&mut replica) else {
+                return Ok(());
+            };
+            db.sync()?;
+            let took = db.last_sync_timing();
+            info!(
+                event = "cell_packed",
+                read_ms = took.wal_read_us / 1000,
+                encode_ms = took.ltx_encode_us / 1000,
+                write_ms = took.file_write_us / 1000,
+                fsync_ms = took.fsync_us / 1000,
+                checkpoint_ms = took.checkpoint_us / 1000,
+                "a cell was packed before its proof"
+            );
+            Ok::<_, celld_ltx::Error>(())
+        });
+        Ok(packed.await??)
     }
 
     /// Prove that every write before handoff nomination reached either the

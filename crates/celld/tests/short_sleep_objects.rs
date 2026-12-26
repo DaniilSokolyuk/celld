@@ -44,7 +44,7 @@ fn run(test: impl std::future::Future<Output = ()>) {
 
 const CONFIG: &str = r#"{
   "name":"sleep", "main":"index.js", "no_bundle":true,
-  "compatibility_date":"2026-01-01",
+  "compatibility_date":"2026-04-07",
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
   "worker_loaders":[{"binding":"LOADER"}],
   "migrations":[{"tag":"v1","new_sqlite_classes":["Room", "Child"]}]

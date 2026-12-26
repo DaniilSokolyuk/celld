@@ -440,7 +440,45 @@ fn dependencies_of(loaded: &LoadedDeployment) -> VecDeque<Dependency> {
         .collect()
 }
 
+/// The names of the KV namespaces, the queues and the R2 buckets that the scripts of a
+/// deployment have in their configuration.
+#[derive(Default)]
+pub struct ServiceNames {
+    pub kv: BTreeSet<String>,
+    pub queues: BTreeSet<String>,
+    pub r2: BTreeSet<String>,
+    /// The queues that a script consumes.
+    pub consumed: BTreeSet<String>,
+}
+
+impl ServiceNames {
+    fn of<'a>(deployments: impl IntoIterator<Item = &'a LoadedDeployment>) -> Self {
+        let mut names = Self::default();
+        for deployment in deployments {
+            names.add(&deployment.options);
+        }
+        names
+    }
+
+    fn add(&mut self, options: &WorkerConfigOptions) {
+        let second = |bindings: &[(String, String)]| {
+            let names = bindings.iter().map(|(_, name)| name.clone());
+            names.collect::<Vec<_>>()
+        };
+        self.kv.extend(second(&options.kv_bindings));
+        self.r2.extend(second(&options.r2_bindings));
+        let produced = options.queue_bindings.iter().map(|b| b.queue.clone());
+        self.queues.extend(produced);
+        for consumer in &options.queue_consumers {
+            self.queues.insert(consumer.queue.clone());
+            self.consumed.insert(consumer.queue.clone());
+            self.queues.extend(consumer.dead_letter_queue.clone());
+        }
+    }
+}
+
 /// Node-level inputs `Generation::build` needs beside the deployment itself.
+#[derive(Clone)]
 pub struct GenerationOptions {
     pub node: String,
     pub region: String,
@@ -473,9 +511,44 @@ pub struct Generation {
     /// See `Manifest::fence_image`; the first script's, they are all the
     /// same image when one celld deployed them.
     pub(crate) fence_image: Option<String>,
+    /// The application does not load. The cells open for the data API and run no event.
+    pub(crate) data_only: bool,
+    pub(crate) service_names: ServiceNames,
 }
 
+/// Answers the visitors of a node for data only.
+const NO_APPLICATION: &str =
+    "export default { fetch: () => new Response('no application', { status: 503 }) };";
+
 impl Generation {
+    /// The cells of this deployment open, with an empty module of celld in place of the
+    /// code. The scripts and classes stay, because the names of the cells come from them.
+    pub fn for_data_only(
+        mut graph: DeploymentGraph,
+        options: GenerationOptions,
+    ) -> anyhow::Result<Self> {
+        let service_names =
+            ServiceNames::of(std::iter::once(&graph.primary).chain(&graph.cohosted));
+        for deployment in std::iter::once(&mut graph.primary).chain(&mut graph.cohosted) {
+            deployment.options.src = NO_APPLICATION.to_owned();
+            deployment.options.modules.clear();
+            // Nothing is armed for these, and no container starts.
+            deployment.options.queue_consumers.clear();
+            deployment.crons.clear();
+            deployment.containers.clear();
+            deployment.assets = None;
+            deployment.asset_binding = None;
+        }
+        let mut generation = Self::build(FIRST_GENERATION, graph, options)?;
+        generation.data_only = true;
+        generation.service_names = service_names;
+        Ok(generation)
+    }
+
+    pub fn is_data_only(&self) -> bool {
+        self.data_only
+    }
+
     pub fn id(&self) -> GenerationId {
         self.id
     }
@@ -526,11 +599,24 @@ impl Generation {
             .map(|config| celld_logic::cron::reserved_cell(&config.script_name))
     }
 
+    pub fn service_names(&self) -> &ServiceNames {
+        &self.service_names
+    }
+
     /// The queues with a consumer in this generation.
     pub fn consumed_queues(&self) -> Vec<String> {
         (self.cell_configs.get(crate::deploy::QUEUE_CLASS).iter())
             .flat_map(|config| &config.queue_consumers)
             .map(|consumer| consumer.config.queue.clone())
+            .collect()
+    }
+
+    /// The names of the Workflows of a script.
+    pub fn workflows(&self, script: &str) -> Vec<String> {
+        let class = crate::deploy::workflow_class(script);
+        (self.cell_configs.get(&class).iter())
+            .flat_map(|config| &config.workflow_bindings)
+            .map(|binding| binding.workflow.clone())
             .collect()
     }
 
@@ -612,6 +698,16 @@ impl Generation {
             freed |= pool.reap_empty();
         }
         freed
+    }
+
+    /// The events that run in the isolates now, with what they left behind.
+    pub fn requests(&self) -> usize {
+        let services = self.services.values().map(|service| &service.isolates);
+        let pools = std::iter::once(&self.stateless.isolates).chain(services);
+        pools
+            .chain(self.cell_isolates.values())
+            .map(|pool| pool.requests())
+            .sum()
     }
 
     /// The isolates this generation holds right now, for `/state`.
@@ -705,6 +801,8 @@ impl Generation {
             }
         }
         let queue_catalog = queue_catalog.into_values().collect::<Vec<_>>();
+
+        let service_names = ServiceNames::of(std::iter::once(&primary).chain(&cohosted));
 
         let node: Arc<str> = Arc::from(node);
         let region: Arc<str> = Arc::from(region);
@@ -850,6 +948,8 @@ impl Generation {
             assets,
             containers: all_containers,
             fence_image,
+            data_only: false,
+            service_names,
         })
     }
 }

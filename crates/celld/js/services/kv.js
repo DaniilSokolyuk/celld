@@ -661,6 +661,77 @@ function kvService(host) {
       return { removed };
     }
 
+    // The two ways of the data API to a value: its bytes are the body, and JSON holds
+    // only what is about them. A value above `most` answers its size, so the caller can
+    // find memory for it first.
+    async _readValue({ key, most }) {
+      const now = Date.now();
+      const found = this._open().exec(
+        `SELECT size FROM ${__KV_TABLE}
+          WHERE name = ? AND (expires_at IS NULL OR expires_at > ?)`,
+        key,
+        now,
+      ).toArray()[0];
+      if (found === undefined) return new Response(null, { status: 404 });
+      if (found.size > most) {
+        return new Response(null, {
+          status: 413,
+          headers: { "celld-size": String(found.size) },
+        });
+      }
+      const [row] = await this.__kvGet({
+        keys: [key],
+        withMetadata: true,
+        withExpiration: true,
+        now,
+      });
+      const headers = {};
+      if (row.metadata !== null) {
+        // The metadata is JSON, and a header takes ASCII only.
+        headers["celld-metadata"] = row.metadata.replace(
+          /[^\x20-\x7e]/g,
+          (unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"),
+        );
+      }
+      if (row.expiration !== null) {
+        headers["celld-expiration"] = String(Math.floor(row.expiration / 1000));
+      }
+      return new Response(row.value, { headers });
+    }
+
+    // The bytes of all values, one after the other, then JSON about each entry, and in the
+    // last ten bytes the length of that JSON. All entries go into one transaction.
+    async _writeValues(body) {
+      const bytes = new Uint8Array(body);
+      const end = bytes.byteLength - 10;
+      const now = Date.now();
+      let entries;
+      try {
+        const start = end - Number(__kvDecoder.decode(bytes.subarray(end)));
+        let at = 0;
+        entries = JSON.parse(__kvDecoder.decode(bytes.subarray(start, end))).map((entry) => {
+          __kvCheckKey(entry.key);
+          __kvCheckValue(entry.size);
+          const metadata = entry.metadata ?? null;
+          if (metadata !== null) __kvCheckMetadata(metadata);
+          const value = bytes.subarray(at, at + entry.size);
+          at += entry.size;
+          return {
+            key: entry.key,
+            value,
+            tag: __KV_TAG_BYTES,
+            metadata,
+            expiresAt: __kvExpiryAt(now, entry.expiration, entry.expirationTtl),
+          };
+        });
+      } catch (error) {
+        // Nothing is written yet.
+        return Response.json({ error: String(error?.message ?? error) }, { status: 400 });
+      }
+      await this.__kvPut({ entries });
+      return new Response(null, { status: 204 });
+    }
+
     // The operator surface, reached only over `/runtime/`, which authenticates
     // with the fleet secret. `/do/` refuses every reserved class structurally,
     // so adding this handler does not put a namespace on an unauthenticated
@@ -672,6 +743,9 @@ function kvService(host) {
     // has no faithful string form, and `celld kv` must be able to read back
     // exactly what was written.
     async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/value") return this._readValue(await request.json());
+      if (path === "/values") return this._writeValues(await request.arrayBuffer());
       let body;
       try {
         body = await request.json();
@@ -929,11 +1003,13 @@ function kvService(host) {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        // `__streamChunkBytes` of the V8 harness, which workerd does not have.
-        if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
+        // `__sentChunkBytes` of the V8 harness, which workerd does not have.
+        const text = typeof value === "string";
+        if (!text && !(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
           throw new TypeError("This ReadableStream did not return bytes.");
         }
-        const chunk = ArrayBuffer.isView(value)
+        const chunk = text ? new TextEncoder().encode(value)
+          : ArrayBuffer.isView(value)
           ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
           : new Uint8Array(value);
         size += chunk.byteLength;

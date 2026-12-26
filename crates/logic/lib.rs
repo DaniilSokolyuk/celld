@@ -808,12 +808,15 @@ pub struct State {
     config: Config,
     fenced: bool,
     /// A shutdown handoff is under way: every resident cell is to be
-    /// released, pumped at most `max_releases` at a time. Sticky -- a
-    /// draining node never goes back to serving.
+    /// released, pumped at most `max_releases` at a time. Only [`Event::Stay`]
+    /// ends it.
     draining: bool,
     /// The most handoffs that the drain may hold: `max_releases`, or what was
     /// in flight already when the drain began, if that was more.
     drain_handoff_ceiling: usize,
+    /// The evictions that a drain left behind when the node stayed. They can be more
+    /// than `max_evictions`, and none begins before they are fewer.
+    evictions_after_drain: usize,
     /// Set from the stop signal on: no alarm starts here any more. Holds the
     /// classes whose running alarm the node does not wait for.
     alarms_held: Option<BTreeSet<String>>,
@@ -1038,6 +1041,7 @@ impl State {
             fenced: false,
             draining: false,
             drain_handoff_ceiling: 0,
+            evictions_after_drain: 0,
             alarms_held: None,
             handlers_until_mono_ms: 0,
             ran_at_drain: BTreeSet::new(),
@@ -1549,7 +1553,7 @@ impl State {
                 self.config.max_resident
             ));
         }
-        let eviction_ceiling = self.eviction_ceiling();
+        let eviction_ceiling = self.eviction_ceiling().max(self.evictions_after_drain);
         for op in self.eviction_notifications.keys() {
             let waiting = self.cell_ops.get(op).and_then(|id| self.cells.get(id));
             if !waiting.is_some_and(|cell| {
@@ -5006,7 +5010,8 @@ impl State {
             }
             Ok(lease) => {
                 // A leaving node leaves the recovery below to the peer that takes
-                // the cell, so this claim is never made here.
+                // the cell, so this claim is never made here. A node that stays
+                // reads the record again ([`Self::stay`]).
                 let claim = Claim {
                     guard: CasGuard::Match(record.etag.clone()),
                     epoch: record.epoch,
@@ -6431,8 +6436,16 @@ impl State {
                 // settled absence; only pending lifecycle work prevents it.
                 Ok(None)
             }
+            // The operator who works on the bucket needs the record, and cannot
+            // wait for an object whose next alarm is always near. The alarm is
+            // covered, or this is refused. This node keeps its timer and opens the
+            // cell again when it ends, if no other node has it then.
+            Some(Phase::Resident { .. }) if release => self
+                .begin_eviction_near_alarm(id, true, effects)
+                .map(Some)
+                .map_err(EvictError::Refused),
             Some(Phase::Resident { .. }) => self
-                .begin_eviction(id, release, effects)
+                .begin_eviction(id, false, effects)
                 .map(Some)
                 .map_err(EvictError::Refused),
             _ => refuse(EvictRefusal::CellTransitioning),
@@ -6473,6 +6486,70 @@ impl State {
         self.draining = true;
         self.alarms_held.get_or_insert_default();
         self.pump_release(effects);
+    }
+
+    /// The node stays ([`Event::Stay`]). A cell whose runtime is there serves again,
+    /// also while its last proof is out: nothing of it has gone yet.
+    ///
+    /// A cell whose runtime has stopped goes the rest of the way like a balancing
+    /// move, so the requests that wait for it read its record afterwards.
+    ///
+    /// Nothing that kept a cell waiting before the drain is lost:
+    ///
+    /// - the timer of an alarm that came due meanwhile fires again and again while the
+    ///   alarms are held, so it starts the handler now. The drain forgets only the
+    ///   alarms of cells without a runtime, and a wake scan finds those;
+    /// - the drain ended the nominations of a swap ([`Self::release_all`]), but a cell
+    ///   is still on its old generation, in its condemned heap or broken, and
+    ///   [`Self::pump_swap`] looks for that after this event. A drain that has not begun
+    ///   to release leaves them as they are;
+    /// - a balancing move takes only cells without a runtime, and goes to its end. The
+    ///   balancer asks again for others;
+    /// - an operator's eviction that waits for its proof ends as if a request had come.
+    fn stay(&mut self, effects: &mut Vec<Effect>) {
+        if self.fenced {
+            return;
+        }
+        self.alarms_held = None;
+        self.handlers_until_mono_ms = 0;
+        self.ran_at_drain.clear();
+        if !std::mem::take(&mut self.draining) {
+            return;
+        }
+        self.last_handlers.clear();
+        for id in self.cells.keys().cloned().collect::<Vec<_>>() {
+            let mut cell = self.cells.remove(&id).expect("cell listed above");
+            // The drain ended the replacement of a broken instance before it was done.
+            cell.replaced_mono_ms = None;
+            match cell.phase {
+                Phase::Resident { .. } if cell.quiescing => {
+                    cell.quiescing = false;
+                    self.quiescing_cells.remove(&id);
+                    self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
+                }
+                Phase::EnsuringDurability { epoch, .. } if cell.evict_rebalance => {
+                    cell.evict_rebalance = false;
+                    let reason = EvictCancellation::Activity;
+                    self.cancel_eviction(&id, &mut cell, epoch, reason, effects);
+                    self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
+                }
+                Phase::Dormant { .. } if cell.releasing.is_some() => cell.handoff = true,
+                Phase::Adopting { .. } => cell.handoff = true,
+                // The drain left the claim to a peer, so this one has the epoch of the
+                // dead owner and passes over its log.
+                Phase::ReadingCapacity { op, .. } => {
+                    self.cell_ops.remove(&op);
+                    self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                }
+                // Its release has failed, and the drain would have tried it again.
+                Phase::Dormant { .. } if !cell.requests.is_empty() || cell.alarm_wake => {
+                    self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                }
+                _ => {}
+            }
+            self.cells.insert(id, cell);
+        }
+        self.evictions_after_drain = self.eviction_permits.len();
     }
 
     /// The requests to `id` whose handler has answered and whose answer waits
@@ -6857,6 +6934,7 @@ impl State {
         let Some(cell) = self.cells.get(id) else {
             return Err(EvictRefusal::CellTransitioning);
         };
+        // Not when an operator asks for the record: see `evict_requested`.
         // Only while there is room to spare. Holding a cell to save a wake is
         // worth it on an idle node and indefensible on a full one: the window
         // defaults to an hour, so on an alarm-driven workload this would hold
@@ -6867,6 +6945,19 @@ impl State {
         if self.alarm_is_imminent(cell) && room {
             return Err(EvictRefusal::AlarmImminent);
         }
+        self.begin_eviction_near_alarm(id, rebalance, effects)
+    }
+
+    /// [`Self::begin_eviction`], also of a cell whose alarm is about to fire.
+    fn begin_eviction_near_alarm(
+        &mut self,
+        id: &str,
+        rebalance: bool,
+        effects: &mut Vec<Effect>,
+    ) -> Result<OpId, EvictRefusal> {
+        let Some(cell) = self.cells.get(id) else {
+            return Err(EvictRefusal::CellTransitioning);
+        };
         if self.is_active(id) {
             return Err(EvictRefusal::CellActive);
         }
@@ -8120,6 +8211,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             unwaited_classes,
             handlers_until_mono_ms,
         } => state.hold_alarms(unwaited_classes, handlers_until_mono_ms, &mut effects),
+        Event::Stay => state.stay(&mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
     }
     state.pump_activations(&mut effects);

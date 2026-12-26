@@ -91,6 +91,35 @@ pub async fn due_scan(bucket: &Bucket, until_ms: i64) -> Vec<(String, i64)> {
     due
 }
 
+/// How many entries this process has published.
+static PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn published() -> u64 {
+    PUBLISHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// When the first alarm or cron of the whole application is due, to the minute before
+/// it, or `None` without one. One LIST. An entry goes a little after its alarm, so the
+/// time can be too early and is never too late.
+pub async fn next_wake_ms(bucket: &Bucket) -> anyhow::Result<Option<i64>> {
+    let mut token = None;
+    loop {
+        let page = bucket
+            .common_prefixes_page(ENTRY_PREFIX, None, token, 1000)
+            .await?;
+        // The minutes sort by their time, up to the year 9999.
+        let minutes = page.prefixes.iter();
+        let first = minutes.filter_map(|minute| celld_logic::wake::parse_minute_prefix(minute));
+        if let Some(first) = first.min() {
+            return Ok(Some(first));
+        }
+        token = page.page_token;
+        if token.is_none() {
+            return Ok(None);
+        }
+    }
+}
+
 /// Owner records the elected waker reads at once while it sorts the fleet's
 /// due entries. These reads are deliberately outside the activation queue:
 /// they hold no permit, so the node's own alarm wakes and cold requests never
@@ -741,6 +770,7 @@ impl WakeFlusher {
             "identity": alarm.source().unwrap().id.to_string(),
         }))?;
         bucket.put(&publication.key, body).await?;
+        PUBLISHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.core.lock().unwrap().confirm(cell, alarm);
         Ok(())
     }

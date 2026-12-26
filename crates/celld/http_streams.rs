@@ -207,6 +207,8 @@ pub(crate) struct HttpStreamService {
     pub(crate) state: std::sync::Mutex<HttpStreamState>,
     sweeper_notify: Arc<tokio::sync::Notify>,
     owner: OnceLock<asyncrt::DomainToken>,
+    /// The bodies that an `AbortSignal` can still end, by the id of their stream.
+    abortable: std::sync::Mutex<HashMap<u64, Arc<AbortableBody>>>,
     #[cfg(all(test, celld_internal_tests))]
     registration_clock_reads: AtomicU64,
 }
@@ -444,6 +446,7 @@ impl Default for HttpStreamService {
             state: std::sync::Mutex::new(HttpStreamState::default()),
             sweeper_notify: Arc::new(tokio::sync::Notify::new()),
             owner: OnceLock::new(),
+            abortable: Default::default(),
             #[cfg(all(test, celld_internal_tests))]
             registration_clock_reads: AtomicU64::new(0),
         }
@@ -2137,6 +2140,11 @@ fn tee_buffer_bytes() -> usize {
 /// A body divided in two. The source is read when either half asks, as in workerd, and
 /// what the other half has not read waits in its queue. So a half can be read after the
 /// other, or never.
+///
+/// Only a chunk that does not fit in that queue is over the limit, and not a full queue:
+/// the source may have ended. So the tee takes the chunk to know it, and holds at most
+/// this one beside the queue. A chunk that is larger than the limit fits in an empty
+/// queue, or no half could ever have it.
 struct HttpTee {
     state: std::sync::Mutex<HttpTeeState>,
     /// Outside the lock, because the source can wake while a poll of it holds that.
@@ -2149,6 +2157,8 @@ struct HttpTeeState {
     source: Option<HttpTransferredStream>,
     /// The end of the source, and its error if it had one.
     end: Option<Option<String>>,
+    /// The chunk that did not fit. Neither half has it yet.
+    next: Option<Vec<u8>>,
     halves: [HttpTeeQueue; 2],
     stall: Option<asyncrt::Sleep>,
 }
@@ -2193,6 +2203,7 @@ impl HttpTee {
         let HttpTeeState {
             source,
             end,
+            next,
             halves,
             stall,
         } = &mut *state;
@@ -2215,34 +2226,40 @@ impl HttpTee {
             if let Some(end) = end {
                 break Poll::Ready(end.clone().map(Err));
             }
-            if other.bytes >= self.limit {
+            let chunk = match next.take() {
+                Some(chunk) => chunk,
+                None => {
+                    let source_now = source.as_mut().expect("it has not ended");
+                    match source_now.poll_next_unpin(&mut context) {
+                        Poll::Pending => break Poll::Pending,
+                        Poll::Ready(Some(Ok(chunk))) => chunk,
+                        Poll::Ready(last) => {
+                            *end = Some(last.and_then(Result::err));
+                            ended_source = source.take();
+                            continue;
+                        }
+                    }
+                }
+            };
+            if !chunk.is_empty() && other.bytes > 0 && other.bytes + chunk.len() > self.limit {
                 // A half that somebody reads holds this one back. One that nobody has
                 // touched, or not for a long time, is a copy that was forgotten.
                 if other.read {
                     let stall = stall.get_or_insert_with(|| asyncrt::sleep(self.stall));
                     if stall.as_mut().poll(&mut context).is_pending() {
+                        *next = Some(chunk);
                         break Poll::Pending;
                     }
                 }
-                *stall = None;
                 other.close();
                 other.cut = true;
             }
-            let next = source.as_mut().expect("it has not ended");
-            match next.poll_next_unpin(&mut context) {
-                Poll::Pending => break Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if !other.closed {
-                        other.bytes += chunk.len();
-                        other.chunks.push_back(chunk.clone());
-                    }
-                    break Poll::Ready(Some(Ok(chunk)));
-                }
-                Poll::Ready(last) => {
-                    *end = Some(last.and_then(Result::err));
-                    ended_source = source.take();
-                }
+            *stall = None;
+            if !other.closed {
+                other.bytes += chunk.len();
+                other.chunks.push_back(chunk.clone());
             }
+            break Poll::Ready(Some(Ok(chunk)));
         };
         drop(state);
         drop(ended_source);
@@ -2298,6 +2315,7 @@ fn tee_http_stream_within(
         state: std::sync::Mutex::new(HttpTeeState {
             source: Some(source),
             end: None,
+            next: None,
             halves: Default::default(),
             stall: None,
         }),
@@ -2317,6 +2335,113 @@ fn tee_http_stream_within(
     Ok((first, second))
 }
 
+/// What the reader of a body gets after the `AbortSignal` of its call has ended it. The
+/// harness gives the reason of the signal in its place.
+pub(crate) const BODY_ABORTED: &str = "the body was ended by an AbortSignal";
+
+/// The body of an answer whose call had an `AbortSignal`.
+///
+/// The abort drops the source, and its connection, at once. Whoever holds the body then can
+/// be a client that reads nothing, or the slower half of a `tee()`, and would not ask for the
+/// next part for a long time. workerd has `AbortableInputStream` for this.
+struct AbortableBody {
+    state: std::sync::Mutex<AbortableState>,
+    waker: futures_util::task::AtomicWaker,
+}
+
+enum AbortableState {
+    Open(HttpTransferredStream),
+    Aborted,
+    Ended,
+}
+
+impl AbortableBody {
+    fn abort(&self) {
+        // The destructor of the source can enter this module again, so it runs after the lock.
+        let source = {
+            let mut state = self.state.lock().unwrap();
+            match *state {
+                AbortableState::Open(_) => std::mem::replace(&mut *state, AbortableState::Aborted),
+                AbortableState::Aborted | AbortableState::Ended => return,
+            }
+        };
+        drop(source);
+        self.waker.wake();
+    }
+}
+
+struct AbortableReader {
+    body: Arc<AbortableBody>,
+    service: std::sync::Weak<HttpStreamService>,
+    stream_id: u64,
+}
+
+impl futures_util::Stream for AbortableReader {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        self.body.waker.register(context.waker());
+        let mut state = self.body.state.lock().unwrap();
+        let answer = match &mut *state {
+            AbortableState::Open(source) => source.poll_next_unpin(context),
+            AbortableState::Aborted => Poll::Ready(Some(Err(BODY_ABORTED.into()))),
+            AbortableState::Ended => Poll::Ready(None),
+        };
+        let ended = matches!(answer, Poll::Ready(None | Some(Err(_))))
+            .then(|| std::mem::replace(&mut *state, AbortableState::Ended));
+        drop(state);
+        drop(ended);
+        answer
+    }
+}
+
+impl Drop for AbortableReader {
+    fn drop(&mut self) {
+        if let Some(service) = self.service.upgrade() {
+            let body = service.abortable.lock().unwrap().remove(&self.stream_id);
+            drop(body);
+        }
+    }
+}
+
+impl HttpStreamService {
+    /// Put `source` behind a stream that [`Self::abort_body`] can end.
+    pub(crate) fn register_abortable(
+        self: &Arc<Self>,
+        source: HttpTransferredStream,
+    ) -> Option<u64> {
+        let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let body = Arc::new(AbortableBody {
+            state: std::sync::Mutex::new(AbortableState::Open(source)),
+            waker: Default::default(),
+        });
+        let reader = AbortableReader {
+            body: body.clone(),
+            service: Arc::downgrade(self),
+            stream_id,
+        };
+        self.abortable.lock().unwrap().insert(stream_id, body);
+        self.register(stream_id, HttpStreamSource::Stream(Box::pin(reader)), None)
+            .then_some(stream_id)
+    }
+
+    /// End a body for its `AbortSignal`. One that has ended already stays as it is.
+    pub(crate) fn abort_body(&self, stream_id: u64) {
+        let body = self.abortable.lock().unwrap().remove(&stream_id);
+        if let Some(body) = body {
+            body.abort();
+        }
+    }
+
+    pub(crate) fn is_abortable(&self, stream_id: u64) -> bool {
+        self.abortable.lock().unwrap().contains_key(&stream_id)
+    }
+}
+
 /// Hand a request body to the isolate as a stream rather than as bytes.
 /// The returned id names the stream for `__http_stream_read`, so the
 /// Worker pulls each chunk off the socket as it asks for it and the host
@@ -2324,6 +2449,83 @@ fn tee_http_stream_within(
 pub fn register_body_stream(stream: HttpChunkStream) -> Result<u64, String> {
     register_http_stream(HttpStreamSource::Stream(stream))
         .ok_or_else(|| HTTP_STREAM_REGISTRATION_CLOSED.to_string())
+}
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod abortable_tests {
+    use super::*;
+
+    type Source = tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>;
+
+    fn abortable() -> (Source, Arc<HttpStreamService>, u64) {
+        let service = http_stream_service();
+        let (source, receiver) = tokio::sync::mpsc::channel(4);
+        let id = service.register_source(HttpStreamSource::Receiver(receiver));
+        let whole = service.checkout_transfer(id.unwrap(), None).ok().unwrap();
+        let id = service.register_abortable(whole).unwrap();
+        (source, service, id)
+    }
+
+    fn run(test: impl std::future::Future<Output = ()>) {
+        asyncrt::unit_test_runtime()
+            .block_on(async { asyncrt::timeout(std::time::Duration::from_secs(20), test).await })
+            .expect("it hangs");
+    }
+
+    #[test]
+    fn an_abort_drops_the_source_of_a_body_that_nobody_polls() {
+        run(async {
+            let (source, service, id) = abortable();
+            source.send(Ok(vec![1])).await.unwrap();
+            let mut held = service.checkout_transfer(id, None).ok().unwrap();
+            service.abort_body(id);
+            assert!(source.is_closed());
+            assert!(!service.is_abortable(id));
+            assert_eq!(held.next().await, Some(Err(BODY_ABORTED.into())));
+            assert_eq!(held.next().await, None);
+        });
+    }
+
+    #[test]
+    fn an_abort_ends_a_read_that_waits_and_both_halves_of_a_tee() {
+        run(async {
+            let (source, service, id) = abortable();
+            // The read is polled first, so it waits when the abort comes.
+            let read = http_stream_read(service.clone(), id);
+            let (read, ()) = tokio::join!(read, async { service.abort_body(id) });
+            assert_eq!(read, Err(BODY_ABORTED.into()));
+            assert!(source.is_closed());
+
+            let (source, service, id) = abortable();
+            let whole = service.checkout_transfer(id, None).ok().unwrap();
+            let halves = tee_http_stream(&service, whole).unwrap();
+            service.abort_body(id);
+            assert!(source.is_closed());
+            for half in [halves.0, halves.1] {
+                let read = http_stream_read(service.clone(), half).await;
+                assert_eq!(read, Err(BODY_ABORTED.into()));
+            }
+        });
+    }
+
+    #[test]
+    fn an_abort_after_the_end_does_nothing_and_nothing_is_kept() {
+        run(async {
+            let (source, service, id) = abortable();
+            source.send(Ok(vec![1])).await.unwrap();
+            drop(source);
+            let read = || http_stream_read(service.clone(), id);
+            assert_eq!(read().await, Ok(Some(vec![1])));
+            assert_eq!(read().await, Ok(None));
+            assert!(!service.is_abortable(id));
+            service.abort_body(id);
+
+            // Nor of a body that is cancelled before its end.
+            let (source, service, id) = abortable();
+            service.cancel_source(id);
+            assert!(source.is_closed() && !service.is_abortable(id));
+        });
+    }
 }
 
 #[cfg(all(test, not(celld_internal_tests)))]
@@ -2396,6 +2598,111 @@ mod tee_tests {
             send(source, 10).await;
             assert_eq!(rest(&mut fast).await, Ok(400));
             assert_eq!(rest(&mut never).await, Err(TEE_BUFFER_EXCEEDED.into()));
+        });
+    }
+
+    /// One half reads all of a body of these chunks, and then the other one does. That one
+    /// has read the first chunk before, if it has `begun`.
+    async fn one_after_the_other(
+        chunks: &[usize],
+        begun: bool,
+        second_first: bool,
+    ) -> [Result<usize, String>; 2] {
+        let (source, mut one, mut two) = halves(Duration::from_millis(100));
+        if second_first {
+            std::mem::swap(&mut one, &mut two);
+        }
+        for size in chunks {
+            source.send(Ok(vec![7; *size])).await.unwrap();
+        }
+        drop(source);
+        let mut read = 0;
+        if begun {
+            read = two.next().await.unwrap().unwrap().len();
+        }
+        let first = rest(&mut one).await;
+        [first, rest(&mut two).await.map(|size| read + size)]
+    }
+
+    /// The end of the body is no more data, also when no byte more has room.
+    #[test]
+    fn a_body_of_exactly_the_limit_can_be_read_one_half_after_the_other() {
+        run(async {
+            for second_first in [false, true] {
+                for chunks in [&[60, 40][..], &[100], &[0, 100], &[60, 40, 0]] {
+                    let read = one_after_the_other(chunks, false, second_first).await;
+                    assert_eq!(read, [Ok(100), Ok(100)], "{chunks:?}, {second_first}");
+                }
+                // Of these the first chunk does not wait.
+                let read = one_after_the_other(&[30, 60, 40], true, second_first).await;
+                assert_eq!(read, [Ok(130), Ok(130)], "{second_first}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_half_is_cut_only_by_a_chunk_that_does_not_fit() {
+        run(async {
+            let cut = || Err(TEE_BUFFER_EXCEEDED.to_string());
+            for second_first in [false, true] {
+                for (chunks, begun, size) in [
+                    // One byte more, and a last chunk that goes over the limit.
+                    (&[60, 40, 1][..], false, 101),
+                    (&[60, 41], false, 101),
+                    (&[80, 40], false, 120),
+                    (&[30, 60, 40, 1], true, 131),
+                    (&[30, 80, 40], true, 150),
+                ] {
+                    let read = one_after_the_other(chunks, begun, second_first).await;
+                    assert_eq!(
+                        read,
+                        [Ok(size), cut()],
+                        "{chunks:?}, {begun}, {second_first}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// It would not fit however long the other half waits.
+    #[test]
+    fn a_chunk_above_the_limit_waits_alone() {
+        run(async {
+            for begun in [false, true] {
+                let read = one_after_the_other(&[10, 150][1 - usize::from(begun)..], begun, false);
+                let size = 150 + 10 * usize::from(begun);
+                assert_eq!(read.await, [Ok(size), Ok(size)], "{begun}");
+            }
+            // An empty chunk needs no room.
+            let read = one_after_the_other(&[150, 0], false, false);
+            assert_eq!(read.await, [Ok(150), Ok(150)]);
+        });
+    }
+
+    /// The chunk that did not fit is there for the half that stays, whichever goes.
+    #[test]
+    fn a_half_that_goes_takes_no_chunk_with_it() {
+        run(async {
+            for fast_goes in [false, true] {
+                let (source, mut fast, mut slow) = halves(Duration::from_secs(60));
+                send(source, 4).await;
+                slow.next().await.unwrap().unwrap();
+                for _ in 0..3 {
+                    fast.next().await.unwrap().unwrap();
+                }
+                assert!(futures_util::poll!(fast.next()).is_pending());
+                let left = match fast_goes {
+                    true => {
+                        drop(fast);
+                        rest(&mut slow).await
+                    }
+                    false => {
+                        drop(slow);
+                        rest(&mut fast).await
+                    }
+                };
+                assert_eq!(left, Ok(if fast_goes { 120 } else { 40 }), "{fast_goes}");
+            }
         });
     }
 

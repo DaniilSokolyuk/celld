@@ -414,6 +414,12 @@ impl std::error::Error for RemoteHandlerFailure {}
 const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLD_DO_ROUTING_ERROR__:";
 
 fn owner_unreachable(scope: &str, owner: &str, source: anyhow::Error) -> anyhow::Error {
+    // The owner is well: the sender of the body went away, and with it the connection. The
+    // caller hears what it hears of an object on this node.
+    let cause = source.root_cause().to_string();
+    if celld::engine_api::text_of_a_caller_gone(&cause).is_some() {
+        return anyhow::anyhow!(cause);
+    }
     // Record how the attempt failed, not just that it did. `connect` is the
     // one that decides whether a retry is safe -- a request that never left
     // this node may be re-sent, a truncated read may not, because the owner
@@ -1280,6 +1286,44 @@ fn internal_rebalance_switch(paused: bool) -> HttpReply {
     response(StatusCode::OK, format!("{{\"rebalance_paused\":{paused}}}"))
 }
 
+/// The bucket with the cases of lost data. Empty on a node without a bucket.
+static LOSSES: std::sync::OnceLock<celld::bucket::Bucket> = std::sync::OnceLock::new();
+
+/// The cases of lost data, a page of them. The bucket has them, and not this node.
+async fn internal_losses(query: &str) -> HttpReply {
+    let error =
+        |status, error: String| response(status, serde_json::json!({ "error": error }).to_string());
+    let (mut after, mut limit, mut all) = (None, 100, false);
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let known = match (&*name, &*value) {
+            ("after", id) => {
+                after = Some(id.to_string());
+                id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            }
+            ("all", "0" | "1") => {
+                all = value == "1";
+                true
+            }
+            ("limit", number) => {
+                limit = number.parse().unwrap_or(0);
+                (1..=1000).contains(&limit)
+            }
+            _ => false,
+        };
+        if !known {
+            let text = format!("{name}={value} is not a parameter of this request");
+            return error(StatusCode::BAD_REQUEST, text);
+        }
+    }
+    let Some(bucket) = LOSSES.get() else {
+        return error(StatusCode::NOT_FOUND, "this node has no bucket".into());
+    };
+    match celld::losses::page(bucket, after.as_deref(), limit, all).await {
+        Ok(page) => response(StatusCode::OK, serde_json::json!(page).to_string()),
+        Err(cause) => error(StatusCode::SERVICE_UNAVAILABLE, format!("{cause:#}")),
+    }
+}
+
 async fn internal_reload(app: AppHandle) -> HttpReply {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let sent = app
@@ -1729,6 +1773,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
         name,
         method,
         args,
+        console_id,
         reply,
     } = call;
     let result = async {
@@ -1766,7 +1811,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                             app.runtime
                                 .as_ref()
                                 .context("no cell runtime")?
-                                .rpc(scope, name, method, args, local_request_id)
+                                .rpc(scope, name, method, args, local_request_id, console_id)
                                 .await
                         })
                         .await;
@@ -1808,6 +1853,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     name.as_deref(),
                     &method,
                     &args,
+                    console_id.as_deref(),
                     epoch == 0,
                 )
                 .await;
@@ -2161,7 +2207,9 @@ fn ingress_payload_parts(
     max_body_bytes: usize,
 ) -> Result<IngressPayloadParts, String> {
     let (parts, body) = request.into_parts();
-    let headers: Vec<(String, String)> = header_pairs(&parts.headers).collect();
+    let headers: Vec<(String, String)> = header_pairs(&parts.headers)
+        .filter(|(name, _)| name != celld::console::INNER_REQUEST_ID_HEADER)
+        .collect();
     let url = request_url(&parts, trust_forwarded_headers);
     let method = parts.method.to_string();
     let declared = parts
@@ -2192,7 +2240,7 @@ fn ingress_payload_parts(
                 {
                     BODY_LIMIT_STREAM_ERROR.to_string()
                 } else {
-                    error.to_string()
+                    celld::engine_api::caller_gone(&error.to_string())
                 }
             })
         });
@@ -2405,10 +2453,10 @@ pub(crate) struct ForwardedFetch {
 pub(crate) enum ForwardedFetchOutcome {
     /// A plain application response, headers truthful — no sidecars.
     Reply(HttpReply),
-    /// The cell accepted a WebSocket, already registered with the core.
-    /// The transport decides how the 101 reaches the caller.
+    /// The cell accepted a WebSocket, already registered with the core, or passes on one
+    /// that it got. The transport decides how the 101 reaches the caller.
     WebSocket {
-        target: celld::js::WsTarget,
+        websocket: HttpResponseWebSocket,
         headers: Vec<(String, String)>,
     },
 }
@@ -2487,15 +2535,10 @@ pub(crate) async fn dispatch_forwarded_fetch(
                     // handler that is still running.
                     abort.handler_answered();
                     let response = result?;
-                    // The object passes on the socket of a Worker that it
-                    // called. That one has no route from another node.
-                    anyhow::ensure!(
-                        !matches!(response.websocket, Some(HttpResponseWebSocket::Worker(_))),
-                        "a WebSocket that another Worker made cannot leave the node of its \
-                         Durable Object"
-                    );
-                    if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
-                        accepted = Some(target.clone());
+                    if let Some(websocket) = &response.websocket {
+                        if let HttpResponseWebSocket::Cell(target) = websocket {
+                            accepted = Some(target.clone());
+                        }
                         // The same object-level check as a local call, so a
                         // caller sees one answer whichever node owns the cell.
                         anyhow::ensure!(upgrade, "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}");
@@ -2543,13 +2586,11 @@ pub(crate) async fn dispatch_forwarded_fetch(
                             )));
                         }
                     }
-                    if let Some(HttpResponseWebSocket::Cell(target)) =
-                        worker_response.websocket.take()
-                    {
+                    if let Some(websocket) = worker_response.websocket.take() {
                         abort.disarm();
                         drop(activity);
                         return ForwardedFetchOutcome::WebSocket {
-                            target,
+                            websocket,
                             headers: worker_response.headers,
                         };
                     }
@@ -2671,6 +2712,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
     name: Option<String>,
     rpc_method: String,
     args: celld::js::RpcData,
+    console_id: Option<celld::console::RequestId>,
     capacity_handoff: bool,
 ) -> HttpReply {
     let routed = if capacity_handoff {
@@ -2689,7 +2731,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
                 return peer_response(response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"));
             };
             let completed = local
-                .run(runtime.rpc(scope, name, rpc_method, args, local_request_id))
+                .run(runtime.rpc(scope, name, rpc_method, args, local_request_id, console_id))
                 .await;
             match completed.result {
                 Ok(outcome) => Ok(outcome.data),
@@ -2754,6 +2796,8 @@ pub(crate) async fn dispatch_forwarded_rpc(
     }
 }
 
+#[path = "main/data_api.rs"]
+mod data_api;
 #[path = "main/peer_tunnel.rs"]
 mod peer_tunnel;
 #[path = "main/websocket.rs"]
@@ -2911,6 +2955,7 @@ async fn dispatch_service_rpc(app: AppHandle, call: SvcRpcReq) {
                     call.entrypoint,
                     call.props,
                     call.operation,
+                    call.console_id,
                 )
                 .await
         }
@@ -3324,13 +3369,8 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
             Ok(req) => follower.answer_tail(&req).await,
             Err(error) => Err(error.into()),
         },
-        celld::node_log::SESSION_PATH => match follower.session() {
-            Some(session) => {
-                let session = session.to_string();
-                serde_json::to_vec(&celld::node_log::SessionResp { session }).map_err(Into::into)
-            }
-            None => Err(anyhow::anyhow!("this node runs no session")),
-        },
+        celld::node_log::SESSION_PATH => (follower.answer_session(&body))
+            .and_then(|answer| serde_json::to_vec(&answer).map_err(Into::into)),
         _ => Err(anyhow::anyhow!("unknown log endpoint")),
     };
     match result {
@@ -3353,7 +3393,14 @@ fn draining_response() -> HttpReply {
         hyper::header::HeaderValue::from_static("close"),
     );
     refused
+        .headers_mut()
+        .insert(NOT_RUN_HEADER, hyper::header::HeaderValue::from_static("1"));
+    refused
 }
+
+/// Only celld says that a request has not run.
+const NOT_RUN_HEADER: hyper::header::HeaderName =
+    hyper::header::HeaderName::from_static("celld-not-run");
 
 /// Answer a public request. One that still runs when a stop has no more time gets an
 /// error: a connection that only breaks says less.
@@ -3386,6 +3433,12 @@ fn cut_response() -> HttpReply {
     cut
 }
 
+/// The answer of the application, without what only celld may say.
+fn of_application(mut answer: HttpReply) -> HttpReply {
+    answer.headers_mut().remove(NOT_RUN_HEADER);
+    answer
+}
+
 async fn answer_public(
     request: Request<Incoming>,
     app: AppHandle,
@@ -3405,16 +3458,28 @@ async fn answer_public(
         && app.runtime.is_some()
         && fastwebsockets::upgrade::is_upgrade_request(&request)
     {
-        return Ok(handle_ingress(request, app, connection).await);
+        return Ok(of_application(
+            handle_ingress(request, app, connection).await,
+        ));
     }
+    let data_only = || {
+        let runtime = app.runtime.as_ref();
+        runtime.is_some_and(|runtime| runtime.generation().is_data_only())
+    };
     let mut result = match path.as_str() {
+        "/.well-known/celld/health" if data_only() => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"ok\":false,\"reason\":\"data_only\"}",
+        ),
         "/.well-known/celld/health"
             if !app.is_draining() && app.fleet_ready() && app.healthy().await =>
         {
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/.well-known/celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
-        _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
+        _ if app.runtime.is_some() => {
+            of_application(handle_ingress(request, app, connection).await)
+        }
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
     if draining {
@@ -3445,7 +3510,18 @@ async fn handle_internal(
         "/reload" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
-        "/reload" => internal_reload(app).await,
+        "/reload" => match data_api::reload() {
+            Ok(()) => internal_reload(app).await,
+            Err(error) => response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({
+                    "ok": false,
+                    "outcome": "failed",
+                    "error": format!("{error:#}"),
+                })
+                .to_string(),
+            ),
+        },
         "/rebalance/pause" | "/rebalance/resume" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
@@ -3644,6 +3720,13 @@ async fn handle_internal(
                 }
             }
         }
+        "/losses" if request.method() != hyper::Method::GET => {
+            response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
+        "/losses" => internal_losses(request.uri().query().unwrap_or("")).await,
+        _ if path.starts_with("/data/") => data_api::handle(request, app).await,
+        "/idle" => data_api::idle::handle(request, app).await,
+        "/leave" => data_api::leave::handle(request, app).await,
         _ if evict_scope.is_some() => {
             let cell = evict_scope.expect("checked prefix");
             if !celld_logic::cell::valid_cell_scope(cell) {
@@ -4267,7 +4350,17 @@ fn main() -> anyhow::Result<()> {
     let runtime = builder.build()?;
     // Dropped before the runtime, which waits for its workers.
     let _spare = celld::spare_worker::SpareWorker::start(runtime.handle())?;
-    runtime.block_on(async_main(telemetry_config))
+    runtime.block_on(boxed_main(telemetry_config))
+}
+
+/// The state of `async_main` in the heap. V8 begins on the same stack below it, and has
+/// less than 1 MiB there. A build without optimization puts more copies of the state on
+/// the stack of the function that makes it, so this one returns before V8 begins.
+#[inline(never)]
+fn boxed_main(
+    telemetry_config: Option<celld::telemetry::Config>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>>>> {
+    Box::pin(async_main(telemetry_config))
 }
 
 async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyhow::Result<()> {
@@ -4319,7 +4412,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .finish(log_sink);
     *LOG_GUARD.lock().unwrap() = Some(log_guard);
     if matches!(&action, Action::Run(_)) && celld::env_vars::flag("CELLD_CONSOLE_JSON", false)? {
-        celld::console::enable_json(log_writer.clone());
+        celld::console::enable_json(
+            log_writer.clone(),
+            celld::env_vars::header_name("CELLD_REQUEST_ID_HEADER")?,
+        );
     }
     tracing_subscriber::fmt()
         .with_writer(log_writer)
@@ -4339,8 +4435,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         Action::Discard(arguments) => return fleet::run_discard(arguments).await,
         Action::Dev(arguments) => return celld::dev::run(arguments).await,
         Action::Cell(arguments) => return celld::cell_cli::run(arguments).await,
+        Action::Node(arguments) => return celld::node_cli::run(arguments).await,
         Action::D1(arguments) => return celld::d1_cli::run(arguments).await,
         Action::Kv(arguments) => return celld::kv_cli::run(arguments).await,
+        Action::Losses(arguments) => return celld::losses::run_command(arguments).await,
         Action::Queue(arguments) => return celld::queue_cli::run(arguments).await,
         Action::R2(arguments) => return celld::r2_cli::run(arguments).await,
         Action::Connect(arguments) => {
@@ -4610,6 +4708,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // watcher through. Without a deployment bucket the receiver is dropped
     // and a reload reports that there is no pointer to reload from.
     let (reload_tx, reload_rx) = celld::generation::reload_channel();
+    // The deployment that does not load, on a node that serves data only.
+    let mut broken = None;
     let (runtime, ownership, peer_key, wake_scan, deploy_bucket) =
         if settings.bucket.is_some() && settings.load_deployment {
             let client = node_bucket(&settings, managed_storage.as_ref(), false)?;
@@ -4637,6 +4737,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
             let peer_key = peer_auth::load_or_create(&client).await?;
             let graph = DeploymentGraph::load(&client, node.clone()).await?;
+            let bucket_ownership = Arc::new(
+                BucketOwnership::new(
+                    client.clone(),
+                    lease_client,
+                    node.clone(),
+                    probe_public_key.clone(),
+                )
+                .with_lease_ttl_ms(lease_ttl_ms_from_environment())
+                .with_fleet_sample_ms(fleet_sample_ms),
+            );
             let wake = Arc::new(celld::wake::WakeFlusher::new());
             celld::js::set_arm_gate(ArmGate {
                 bucket: client.clone(),
@@ -4660,14 +4770,20 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             )?);
             // The same two calls a reload makes: there is no boot-only way from
             // a deployment to a serving generation.
-            let generation = Generation::build(
-                FIRST_GENERATION,
-                graph,
-                GenerationOptions {
-                    node: node.clone(),
-                    region: settings.region.clone(),
-                },
-            )?;
+            let identity = graph.identity.clone();
+            let options = || GenerationOptions {
+                node: node.clone(),
+                region: settings.region.clone(),
+            };
+            let generation = match Generation::build(FIRST_GENERATION, graph, options()) {
+                Err(error) if data_api::stays_without_application(&bucket_ownership).await => {
+                    eprintln!("celld serves data only, the application does not load: {error:#}");
+                    broken = Some((identity, options()));
+                    let graph = DeploymentGraph::load(&client, node.clone()).await?;
+                    Generation::for_data_only(graph, options())?
+                }
+                built => built?,
+            };
             let runtime = RuntimeManager::start(
                 generation,
                 RuntimeOptions {
@@ -4680,18 +4796,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     bucket: Some(client.clone()),
                 },
             )?;
-            let deploy_bucket = Some(client.clone());
-            let bucket_ownership = Arc::new(
-                BucketOwnership::new(
-                    client.clone(),
-                    lease_client,
-                    node.clone(),
-                    probe_public_key.clone(),
-                )
-                .with_lease_ttl_ms(lease_ttl_ms_from_environment())
-                .with_fleet_sample_ms(fleet_sample_ms),
-            );
-            let wake_scan = Some((client, bucket_ownership.clone()));
+            // Without its application a node wakes no cell and adopts nothing.
+            let runs = broken.is_none();
+            let deploy_bucket = runs.then(|| client.clone());
+            let wake_scan = runs.then(|| (client, bucket_ownership.clone()));
             let ownership = Ownership::Bucket(bucket_ownership);
             (
                 Some(runtime),
@@ -5088,6 +5196,18 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         follower: follower.clone(),
     };
 
+    data_api::install(ready_ownership.clone())?;
+    data_api::idle::watch(&app);
+    if let Some(ownership) = &ready_ownership {
+        let _ = LOSSES.set(ownership.bucket_client());
+        let runtime = app.runtime.clone();
+        let is_open = move |cell: &str| {
+            let runtime = runtime.as_ref();
+            runtime.is_some_and(|runtime| runtime.published_epoch(cell).is_some())
+        };
+        celld::asyncrt::spawn(celld::losses::watch(ownership.clone(), is_open)).detach();
+    }
+
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a
     // fleet-posture one and must find a complete bucket — while shipping
@@ -5138,7 +5258,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 .with_follower_asks_in(&data_dir)
                 .with_boot_address(&advertise)
                 .with_own_address(&advertise);
-            let manager = Arc::new(manager);
+            let manager = Arc::new(match &follower {
+                Some(store) => manager.with_followers_of(store),
+                None => manager,
+            });
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             log_manager = Some(manager.clone());
             if let Some(follower) = &follower {
@@ -5369,26 +5492,38 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // gate is one-shot: once open, fleet state never demotes readiness, and a
     // gated node still serves its owned cells through peers.
     let ready_gate_ms: u64 = celld::env_vars::with_default("CELLD_READY_FLEET_GATE_MS", 120_000)?;
-    match (&ready_ownership, ready_gate_ms) {
+    let ready_gate = match (&ready_ownership, ready_gate_ms) {
         (Some(ownership), gate_ms) if gate_ms > 0 => {
             let ownership = ownership.clone();
             let bucket = ownership.bucket_client();
             let gate_node = node.clone();
             let gate_flag = app.fleet_ready.clone();
-            let gate_logs = log_manager.clone();
+            let mut gate_logs = log_manager.clone().map(celld::node_log::GateLogs::new);
             let max_restoring = max_activations as u64;
-            tokio::spawn(async move {
+            Some(tokio::spawn(async move {
                 let started = std::time::Instant::now();
                 let mut deadline_reported = false;
                 let mut told = None;
+                let mut missed = 0_u32;
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tick.tick().await;
-                    let (current, peers) = tokio::join!(
-                        celld::drain_token::read(&bucket),
-                        ownership.read_capacity_peers()
-                    );
+                    let look_ms = celld_logic::drain::gate_look_ms(missed);
+                    let look = std::time::Duration::from_millis(look_ms);
+                    let mut in_time = true;
+                    let read = async {
+                        tokio::join!(
+                            celld::drain_token::read(&bucket),
+                            ownership.read_capacity_peers()
+                        )
+                    };
+                    let (current, peers) =
+                        tokio::time::timeout(look, read).await.unwrap_or_else(|_| {
+                            in_time = false;
+                            let late = || anyhow::anyhow!("no answer in {look_ms} ms");
+                            (Err(late()), Err(late()))
+                        });
                     // Judge lease and token expiry after the I/O. A slow list
                     // must not make a record live at the time before the read.
                     let now_ms = celld::ownership_store::now_ms();
@@ -5407,15 +5542,32 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     let waited_ms = started.elapsed().as_millis() as u64;
                     // Readiness is the signal to stop another pod, and that
                     // one can hold the last copy of a dead pod's writes.
-                    if let (true, Some(logs), Ok(peers)) = (status.is_ok(), &gate_logs, &peers) {
+                    if let (true, Some(logs), Ok(peers)) = (status.is_ok(), &mut gate_logs, &peers)
+                    {
                         let live = (peers.iter())
                             .filter(|peer| peer.expires_ms > now_ms)
                             .map(|peer| peer.node.clone())
                             .collect();
-                        if let Some(session) = logs.log_on_a_live_follower(&live).await {
+                        // The look has a bound. A recovery that it begins goes on beside
+                        // the gate, and the gate stays closed until the first one ends.
+                        let open = logs.look(&live, look).await.unwrap_or_else(|_| {
+                            in_time = false;
+                            let what = format!("nodes/ (no answer in {look_ms} ms)");
+                            Some(celld::node_log::OpenLog::Open(what))
+                        });
+                        match open {
+                            None => {}
+                            Some(celld::node_log::OpenLog::Recovering(session)) => {
+                                status =
+                                    Err(celld_logic::drain::FleetUnsettled::RecoversTheLogOf {
+                                        session,
+                                    });
+                            }
                             // A log that nobody can recover must not hold a
                             // rollout for ever.
-                            if waited_ms >= gate_ms {
+                            Some(celld::node_log::OpenLog::Open(session))
+                                if waited_ms >= gate_ms =>
+                            {
                                 tracing::error!(
                                     event = "ready_with_an_open_log",
                                     session,
@@ -5423,12 +5575,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                                     "the log of a dead session is still open; \
                                      a stop of its follower now can lose acknowledged writes"
                                 );
-                            } else {
+                            }
+                            Some(celld::node_log::OpenLog::Open(session)) => {
                                 status =
                                     Err(celld_logic::drain::FleetUnsettled::LastCopy { session });
                             }
                         }
                     }
+                    missed = if in_time { 0 } else { missed.saturating_add(1) };
                     if status.is_ok() {
                         let readiness_reason = if peers.as_ref().ok().is_some_and(|peers| {
                             celld_logic::drain::joining_contributes_successor_capacity(
@@ -5480,12 +5634,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         );
                     }
                 }
-            });
+            }))
         }
-        _ => app
-            .fleet_ready
-            .store(true, std::sync::atomic::Ordering::SeqCst),
-    }
+        _ => {
+            app.fleet_ready
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    };
 
     // Ownership balancing. Each node reads the shared fleet sample and, when it
     // is the densest node and a peer has room, hands a bounded batch of idle
@@ -5641,15 +5797,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // hint for a cell this node already serves is ignored, and one for a
         // cell with a live owner elsewhere resolves to that owner rather
         // than stealing it.
-        let scans = celld::asyncrt::spawn(celld::wake::run_scans(
-            client,
-            ownership.clone(),
-            node.clone(),
-            app.tx.clone(),
-            tick_ms,
-            app.wake_scans.clone(),
-            app.draining.clone(),
-        ));
+        let scans = {
+            let (app, ownership, node) = (app.clone(), ownership.clone(), node.clone());
+            let draining = app.draining.clone();
+            data_api::leave::scans(draining, move || {
+                celld::wake::run_scans(
+                    client.clone(),
+                    ownership.clone(),
+                    node.clone(),
+                    app.tx.clone(),
+                    tick_ms,
+                    app.wake_scans.clone(),
+                    app.draining.clone(),
+                )
+            })
+        };
+        let scans = celld::asyncrt::spawn(scans);
         wake_scans = Some((scans, ownership));
     }
 
@@ -5697,6 +5860,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         app.advertise
     ))?;
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
+    if let (Some((broken, options)), Some(ownership)) = (broken, &ready_ownership) {
+        data_api::leave_when_healed(ownership.clone(), broken, options, shutdown_tx.clone());
+    }
     #[cfg(all(test, celld_internal_tests))]
     if shutdown_accept_failure_test_active {
         let _ = shutdown_tx.send(ShutdownMode::Handoff);
@@ -5710,6 +5876,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let drain_ms = shutdown_timing.drain_no_progress_ms;
     let shutdown_total_ms = shutdown_timing.total_ms;
     let drain_token_wait_ms = shutdown_timing.drain_token_wait_ms;
+    data_api::leave::install(data_api::leave::Node {
+        app: app.clone(),
+        name: clean_reload_node.clone(),
+        log: log_manager.clone(),
+        follower: follower.clone(),
+        token_wait: std::time::Duration::from_millis(drain_token_wait_ms),
+        within: std::time::Duration::from_millis(shutdown_total_ms),
+    })?;
     // A hung connection must not consume the whole preserve budget: the
     // semantic drain and the clean-reload certificate come out of the same
     // deadline.
@@ -5937,6 +6111,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
+    // A leave that is under way ends here, and this takes over where it stands.
+    data_api::leave::stop().await;
     // The handoff can need the descriptors that this kept back.
     drop(public_accept);
     // This deadline starts at the stop signal, which can have come before the
@@ -5962,6 +6138,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
     let handoff_deadline =
         process_deadline - std::time::Duration::from_millis(token_release_reserve_ms);
+    // `/leave` takes the same steps up to the seal while the node goes on
+    // (`steps` in `main/leave.rs`). A step that changes here changes there.
+    //
     // Stop public admission immediately. The requests that crossed the old
     // admission gate go on beside the handoff. A call of theirs to a cell of
     // this node keeps that cell here until it ends, and one to a cell that has
@@ -6038,6 +6217,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         #[cfg(all(test, celld_internal_tests))]
         false,
     );
+    // Nobody asks for the readiness of a node that stops. Its recoveries end too: the
+    // keeper below goes on with those that need this disk, under the same claim.
+    if let Some(gate) = &ready_gate {
+        gate.abort();
+    }
     // The disk of this node goes with its pod, so a stop first recovers the
     // logs of dead sessions that need it. The listeners stay open meanwhile:
     // the recovery, here or on a peer, asks this node for the rows.
@@ -6097,49 +6281,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 let baseline_ownership = ready_ownership.clone();
                 let wait = token_deadline.saturating_duration_since(tokio::time::Instant::now());
                 tokio::spawn(async move {
-                    let now_ms = celld::ownership_store::now_ms();
-                    let restoration_baseline = match baseline_ownership {
-                        Some(ownership) => match ownership.read_capacity_peers().await {
-                            Ok(peers) => {
-                                let mut baseline = peers
-                                    .into_iter()
-                                    .filter(|peer| peer.expires_ms > now_ms)
-                                    .map(|peer| celld_logic::drain::RestorationBaseline {
-                                        node: peer.node,
-                                        restoring: peer.restoring,
-                                    })
-                                    .collect::<Vec<_>>();
-                                baseline.sort_by(|left, right| left.node.cmp(&right.node));
-                                baseline
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    event = "drain_restoration_baseline_unavailable",
-                                    %error,
-                                    "the donor could not snapshot the pre-drain restore baseline"
-                                );
-                                Vec::new()
-                            }
-                        },
-                        None => Vec::new(),
-                    };
-                    tracing::info!(
-                        event = "drain_restoration_baseline",
-                        nodes = restoration_baseline.len(),
-                        maximum = restoration_baseline
-                            .iter()
-                            .map(|baseline| baseline.restoring)
-                            .max()
-                            .unwrap_or(0),
-                        "captured the pre-drain restore baseline"
-                    );
-                    let outcome = celld::drain_token::acquire(
-                        &bucket,
-                        &token_node,
-                        wait,
-                        restoration_baseline,
-                    )
-                    .await;
+                    let outcome =
+                        data_api::leave::claim(&bucket, baseline_ownership, &token_node, wait)
+                            .await;
                     *slot.lock().expect("drain token slot") = Some(outcome);
                 });
             }
@@ -6376,14 +6520,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 }
             }
             let core_drained = status.is_some_and(|status| match shutdown_mode {
-                ShutdownMode::Handoff => {
-                    status.occupied == 0
-                        && status.activating == 0
-                        && status.quiescing == 0
-                        && status.evicting == 0
-                        && status.releasing == 0
-                        && status.adopting == 0
-                }
+                ShutdownMode::Handoff => data_api::leave::no_cell_is_left(&status),
                 ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
             });
             if shutdown_mode == ShutdownMode::Handoff && now >= answers_deadline {
@@ -6560,7 +6697,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         Some(sessions) if sessions.is_empty() => {}
         sessions => tracing::error!(
             event = "shutdown_leaves_the_last_copy",
-            sessions = ?sessions.as_deref().unwrap_or_default(),
+            sessions = ?(follower.as_ref())
+                .map(|store| store.with_rows(sessions.as_deref().unwrap_or_default())),
             looked = sessions.is_some(),
             shutdown_total_ms,
             "this node stops while the logs of dead sessions still need its disk; \

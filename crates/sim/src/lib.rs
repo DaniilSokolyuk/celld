@@ -365,6 +365,9 @@ pub enum Mutation {
     /// still needs the follower, as celld did before c66c772. Caught by
     /// `rollout-loss`.
     LeaveLastCopy,
+    /// A follower stops without the record of a leader that lives, which dies next, as
+    /// celld did before it told its leaders that it leaves. Caught by `rollout-loss`.
+    LeaveLiveLeader,
     /// The shell does not say which log state a lease write carried, so the
     /// core does not know its own record when the write lands late. Caught by
     /// `fenced-by-itself`.
@@ -382,6 +385,9 @@ pub enum Mutation {
     /// The timers and the wake hints of a cell that sleeps here do not reach the
     /// core. Caught by `alarm-late`.
     SleepingAlarmLost,
+    /// The same, but only for a cell whose record an operator released, until the cell
+    /// starts again. Caught by `alarm-late`.
+    ReleasedAlarmLost,
     /// The shell forgets that the wake entry of an alarm has landed. Caught by
     /// `alarm-without-entry`.
     EntryUnconfirmed,
@@ -425,10 +431,26 @@ pub enum Mutation {
     /// so a cell that goes on writing to a bucket that takes nothing never gives up.
     /// Caught by `proof-without-progress`.
     LaterWriteMoves,
+    /// A node that stays opens its door and does not tell its core, which gives the
+    /// cells away all the same. Caught by `evicted-while-waiting`.
+    StayUntold,
+    /// A node that stays goes on holding its alarms, so neither a timer nor a wake scan
+    /// starts one. Caught by `alarm-not-fired`.
+    StayForgetsAlarms,
+    /// A node goes back although it has begun to close its log. No follower
+    /// acknowledges a write for it any more, until it starts again. Caught by
+    /// `reopen-stuck`.
+    StayAfterClose,
+    /// A node that leaves takes the mark from its record first, and brings its rows to
+    /// the bucket after that. Caught by `lost-write`.
+    LeaveUnmarksEarly,
+    /// A node that has left and stays does not open its log again. Caught by
+    /// `reopen-stuck`.
+    LeftForGood,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 64] = [
+    pub const ALL: [Mutation; 71] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -474,11 +496,13 @@ impl Mutation {
         Mutation::CleanupRetriesUnreadable,
         Mutation::LostRelease,
         Mutation::LeaveLastCopy,
+        Mutation::LeaveLiveLeader,
         Mutation::ForgetLogStamp,
         Mutation::FlushWhileClosing,
         Mutation::RequestLostInEviction,
         Mutation::KeepWakeEntries,
         Mutation::SleepingAlarmLost,
+        Mutation::ReleasedAlarmLost,
         Mutation::EntryUnconfirmed,
         Mutation::IdleClockAhead,
         Mutation::SleepClosesSockets,
@@ -493,6 +517,11 @@ impl Mutation {
         Mutation::IdleForgotten,
         Mutation::RepeatedPartMoves,
         Mutation::LaterWriteMoves,
+        Mutation::StayUntold,
+        Mutation::StayForgetsAlarms,
+        Mutation::StayAfterClose,
+        Mutation::LeaveUnmarksEarly,
+        Mutation::LeftForGood,
     ];
 }
 
@@ -509,6 +538,9 @@ pub struct Operator {
     /// An operator shuts a node down gracefully: it hands every cell to a
     /// peer, exits, and is restarted.
     pub drains: f64,
+    /// Share of those shutdowns that the operator takes back while they are under
+    /// way, some of them too late (`Event::Stay`).
+    pub stays: f64,
     /// An operator replaces a node's process in place: the replacement
     /// resumes its databases where they are.
     pub preserves: f64,
@@ -520,6 +552,9 @@ pub struct Operator {
     /// Share of the operator's evictions that also release the ownership
     /// record (`POST /evict/<cell>?release`).
     pub release: f64,
+    /// The operator evicts only cells that are in memory, and asks the node that has
+    /// the cell.
+    pub finds_the_cell: bool,
     /// A rolling update replaces a pod by one with a new name and an empty
     /// disk, one at a time (`world/replace.rs`).
     pub replacements: f64,
@@ -527,6 +562,10 @@ pub struct Operator {
     pub surge: bool,
     /// Share of the old pods that die at once instead of draining.
     pub killed: f64,
+    /// Share of the other ones that a control plane first asks to leave (`POST /leave`).
+    /// After the "yes" it kills the pod with its disk, or stops it, or forgets it
+    /// (`world/leave.rs`).
+    pub asked: f64,
     /// How long a new pod takes to start.
     pub pod_start_ms: (u64, u64),
     /// A pod is ready only once its readiness gate has opened
@@ -855,6 +894,23 @@ impl SimConfig {
         }
     }
 
+    /// An operator takes the record of a cell back, `per_minute` times across the fleet,
+    /// from the node that has the cell in memory. Nodes keep their cells for near alarms.
+    /// In half the seeds a cell gets a request about once a minute: more would start a
+    /// released cell before anyone could see that its alarm is lost.
+    pub fn releases(mut self, seed: u64, per_minute: f64) -> Self {
+        let mut r = Rng::new(seed ^ 0x4e45_4152_0000_0000);
+        self.operator.evictions = per_minute;
+        self.operator.release = 1.0;
+        self.operator.finds_the_cell = true;
+        self.alarm_resident_ms = *r.pick(&[10_000, 3_600_000]).unwrap();
+        self.alarm_probability = *r.pick(&[0.4, 0.8]).unwrap();
+        if r.chance(0.5) {
+            self.request_gap_ms = (2, 120_000 / self.cells as u64);
+        }
+        self
+    }
+
     /// A store that needs seconds for a request now and then, for the whole run.
     pub fn slow_store(mut self) -> Self {
         self.faults.store_spike_probability = 0.05;
@@ -1031,6 +1087,12 @@ impl Operator {
             self.killed = *pods.pick(&[0.0, 0.3]).unwrap();
             self.pod_start_ms = *pods.pick(&[(500, 3_000), (5_000, 10_000)]).unwrap();
         }
+        if let Some(mut asking) = drawn(seed, 0x4c45_4156_4500_0000) {
+            self.asked = *asking.pick(&[0.5, 1.0]).unwrap();
+        }
+        if let Some(mut staying) = drawn(seed, 0x5354_4159_0000_0000) {
+            self.stays = *staying.pick(&[0.5, 1.0]).unwrap();
+        }
         self
     }
 
@@ -1092,6 +1154,9 @@ pub struct Stats {
     /// longer than one budget because something moved.
     pub refused_parts: u64,
     pub long_proofs: u64,
+    /// How often the probe went on past its end: large uploads still moved, or a process
+    /// that slept past its lease was started again.
+    pub longer_probes: u64,
     /// Epochs holding objects that restores' chain walks passed over,
     /// because a paged epoch's marker named an older source.
     pub passed_by_source: u64,
@@ -1113,6 +1178,12 @@ pub struct Stats {
     pub evicted: u64,
     /// Graceful shutdowns, and cells a peer acquired from their donor.
     pub drains: u64,
+    /// Those that were taken back in time, and the ones that came too late.
+    pub stays: u64,
+    pub late_stays: u64,
+    /// Nodes that said that they can go, and those that opened again after it.
+    pub left: u64,
+    pub left_stays: u64,
     pub handed_off: u64,
     /// Pods replaced by one with a new name and an empty disk.
     pub replaced: u64,
@@ -1126,6 +1197,9 @@ pub struct Stats {
     pub alarms_aborted: u64,
     /// Evictions that released the ownership record.
     pub releases: u64,
+    /// Those of a cell in memory whose next alarm was so near that an idle node would
+    /// have kept it (`SimConfig::alarm_resident_ms`).
+    pub near_releases: u64,
     /// Cleanups that could not read their database.
     pub unreadable_cleanups: u64,
     /// Planned replacements, and databases a replacement resumed in place.

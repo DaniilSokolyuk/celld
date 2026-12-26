@@ -170,13 +170,6 @@ const REMOVED: &[Removed] = &[
         empty_was_inert: false,
     },
     Removed {
-        name: "CELLD_MAX_LOADED_WORKERS",
-        replacement: "remove this setting; celld manages Dynamic Worker admission",
-        // Even an empty value failed in the old typed reader. Refuse it rather
-        // than silently changing the operator's configured admission policy.
-        empty_was_inert: false,
-    },
-    Removed {
         name: "CELLD_WORKER_LOADER",
         replacement: "declare `worker_loaders` in the project config",
         // The reader this replaced was
@@ -242,7 +235,10 @@ pub fn validate() -> anyhow::Result<()> {
 
     for name in [
         "CELLD_ACTIVATIONS",
-        "CELLD_D1_PER_ISOLATE",
+        "CELLD_DATA_READ_TIMEOUT_S",
+        "CELLD_DATA_READ_WAL_MB",
+        "CELLD_DATA_SERVICES_MEMORY_MB",
+        "CELLD_DATA_SERVICES_WAIT_MS",
         "CELLD_DEPLOY_POLL_S",
         "CELLD_FETCH_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",
@@ -283,6 +279,9 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_FETCH_WRITE_TIMEOUT_S",
         "CELLD_FOLLOWER_GRACE_S",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
+        "CELLD_LOSS_KEEP_RESOLVED_DAYS",
+        "CELLD_LOSS_NAMES_MS",
+        "CELLD_LOSS_UNAVAILABLE_MS",
         "CELLD_LTX_TRUNCATE_PAGES",
         "CELLD_LTX_RETENTION_SECS",
         "CELLD_LTX_PAGED_MEMORY_MB",
@@ -309,12 +308,15 @@ pub fn validate() -> anyhow::Result<()> {
     shutdown_timing()?;
 
     positive::<usize>("CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES")?;
+    positive::<usize>("CELLD_MAX_LOADED_WORKERS")?;
 
     if let Some(value) = optional::<u64>("CELLD_PRESENCE_HEARTBEAT_MS")? {
         if !(50..=30_000).contains(&value) {
             bail!("CELLD_PRESENCE_HEARTBEAT_MS must be between 50 and 30000, not {value}");
         }
     }
+
+    header_name("CELLD_REQUEST_ID_HEADER")?;
 
     if let Some(megabytes) = positive::<usize>("CELLD_V8_HEAP_LIMIT_MB")? {
         if megabytes.checked_mul(1024 * 1024).is_none() {
@@ -420,6 +422,17 @@ where
         bail!("{name} must be greater than zero, not {value}");
     }
     Ok(Some(value))
+}
+
+/// The name of an HTTP header.
+pub fn header_name(name: &str) -> anyhow::Result<Option<String>> {
+    let Some(header) = value(name)? else {
+        return Ok(None);
+    };
+    match hyper::header::HeaderName::from_bytes(header.as_bytes()) {
+        Ok(_) => Ok(Some(header)),
+        Err(_) => bail!("{name} must be the name of an HTTP header, not {header:?}"),
+    }
 }
 
 pub fn positive_or<T>(name: &str, default: T) -> anyhow::Result<T>

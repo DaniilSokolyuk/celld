@@ -74,7 +74,11 @@ takes its consumer away can still acknowledge its batch.
 - A queue owner accepts at most 256 concurrent producer calls. It refuses an
   additional call, which the producer can retry.
 - celld retains a message for four days. This period is not configurable.
-- Pull consumers, the Queues HTTP API, dashboard controls, manual consumer
+- Pull consumers cannot be configured, and the Queues HTTP API does not exist. A
+  [control plane](../data-services.md#queues) can pull from a queue without a Worker
+  consumer on the internal listener. There the attempts have no limit, and a late
+  acknowledgement does not count when another caller has the message.
+- Dashboard controls, manual consumer
   attachment, R2 event notifications, and Queue event subscriptions are
   unavailable.
 

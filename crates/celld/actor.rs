@@ -269,6 +269,7 @@ impl Ownership {
             crate::ownership_store::LOST_RECORD_RECHECK_MS / 1_000
         );
         bucket.hold_lost_record(cell, crate::asyncrt::mono_ms());
+        bucket.watch().failed(cell);
         Err(Failure::Definite)
     }
 
@@ -474,6 +475,8 @@ pub enum Message {
     /// The process has been told to stop. Its lease says so from now on, also
     /// while it still waits for its turn to hand its cells away.
     Leaving,
+    /// The node does not leave after all.
+    Stay,
     /// The handoff has given up on the cells that are left. Their answers that
     /// still wait for a proof are told so, or the caller sees the connection
     /// break and cannot know that its request ran.
@@ -1507,6 +1510,14 @@ impl AppHandle {
         resident_work: Option<ResidentWork>,
     ) -> (u64, RequestPathOutcome) {
         let request = crate::asyncrt::next_core_request();
+        // What a handler of the cell still needs goes on, so that it can end.
+        if resident_work.is_none() {
+            let longest = std::time::Duration::from_millis(self.operation_deadline_ms);
+            if !crate::data_api::restore::open_again(&cell, longest).await {
+                let closed = Err(RequestError::NodeUnavailable);
+                return (request, RequestPathOutcome::Returned(closed));
+            }
+        }
         let (reply, receive) = oneshot::channel();
         if self
             .tx
@@ -1873,6 +1884,9 @@ impl AppHandle {
             state["drainPins"] =
                 serde_json::to_value(pins).unwrap_or_else(|_| serde_json::json!([]));
         }
+        let (loaded, limit) = crate::js::loaded_workers();
+        state["loaded_workers"] = serde_json::json!({ "loaded": loaded, "limit": limit });
+        state["losses"] = crate::losses::counters();
         // Which deployment this node serves, and which ones it is still
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.
@@ -2126,7 +2140,7 @@ pub struct Actor {
     /// Debug builds keep it. Release builds rely on the deterministic model,
     /// because this full-table scan is too expensive for production traffic.
     validate_invariants: bool,
-    /// Set for good by `Message::Leaving`.
+    /// Set by `Message::Leaving`, and taken back by `Message::Stay`.
     leaving: bool,
     /// Keep a sample for `/state` even without a bucket to publish it to.
     live_load: Arc<crate::ownership_store::LiveLoad>,
@@ -2348,6 +2362,9 @@ fn handoff_exclusions(
             "reports_adoption_capacity",
         ),
         (!peer.paced_handoff, "paced_handoff"),
+        // It takes none, and it has no cells any more, so it would come first. Its
+        // lease outlives it, and a pod that is gone does not even refuse.
+        (peer.draining, "draining"),
     ]
     .into_iter()
     .filter_map(|(excluded, reason)| excluded.then_some(reason))
@@ -2912,6 +2929,9 @@ impl Actor {
         let now_mono_ms = crate::asyncrt::mono_ms();
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
         self.leave_condemned_heaps(out);
+        if self.state.shedding() {
+            crate::js::unload_idle_workers();
+        }
         // Report a change of shed reason once. `rss-hard` retains its
         // established name, but in a Linux cgroup it says
         // `memory.current` crossed the absolute cap.
@@ -3313,6 +3333,18 @@ impl Actor {
                     out,
                 );
             }
+            Message::Stay => {
+                self.leaving = false;
+                self.drive(Event::Stay, out);
+                self.live_load.draining.store(false, Ordering::Relaxed);
+                self.drive(
+                    Event::NudgeNodeLease {
+                        now_ms: now_ms(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    },
+                    out,
+                );
+            }
             Message::NudgeNodeLease => {
                 self.drive(
                     Event::NudgeNodeLease {
@@ -3621,6 +3653,9 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
+                    // An alarm opens a cell too, and a claim during a restore would open
+                    // the old database.
+                    crate::data_api::restore::opened(&cell).await;
                     let result = ownership.read_owner_for_claim(&cell).await;
                     CompletedEffect::timed(
                         Event::OwnerRead {
@@ -3656,10 +3691,11 @@ impl Actor {
             Effect::RecoverNodeLog { op, cell, owner } => {
                 self.route_effect_started(&cell);
                 let interlock = self.node_log.lock().unwrap().clone();
+                let ownership = self.ownership.clone();
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let result = match interlock {
+                    let result: Result<(), Failure> = match interlock {
                         // No log tier on this node (no bucket): nothing to
                         // recover, and the claim proceeds as before.
                         None => Ok(()),
@@ -3673,6 +3709,9 @@ impl Actor {
                                 Failure::Ambiguous
                             }),
                     };
+                    if let (Err(_), Ownership::Bucket(bucket)) = (&result, &ownership) {
+                        bucket.watch().failed(&cell);
+                    }
                     CompletedEffect::timed(
                         Event::NodeLogRecovered { op, result },
                         timing_cell,
@@ -4093,6 +4132,7 @@ impl Actor {
                 self.route_effect_started(&cell);
                 if let Some(runtime) = self.host.clone() {
                     let timing_cell = cell.clone();
+                    let ownership = self.ownership.clone();
                     // A restore downloads, merges, and fsyncs a whole database.
                     // The drain runs it off the core, which owns the node lease timer.
                     // Choosing `spawn_detached` over `spawn_scoped` only keeps this
@@ -4103,6 +4143,12 @@ impl Actor {
                             eprintln!("celld restore failed for {cell}: {error:#}");
                             Failure::Definite
                         });
+                        if let Ownership::Bucket(bucket) = &ownership {
+                            match &result {
+                                Ok(_) => bucket.watch().opened(&cell),
+                                Err(_) => bucket.watch().failed(&cell),
+                            }
+                        }
                         CompletedEffect::timed(
                             Event::RestoreCompleted { op, result },
                             timing_cell,
@@ -4905,6 +4951,26 @@ mod handoff_directory_tests {
         assert_eq!(directory.patience("peer"), HANDOFF_SILENT_OFFER_TIMEOUT);
         directory.note("peer", false);
         assert_eq!(directory.patience("peer"), HANDOFF_OFFER_TIMEOUT);
+    }
+
+    #[test]
+    fn a_cell_is_not_offered_to_a_peer_that_leaves() {
+        let left = CapacityPeer {
+            draining: true,
+            ..peer("left")
+        };
+        let busy = CapacityPeer {
+            resident_cells: 40,
+            ..peer("busy")
+        };
+        let ranked = |peers| -> Vec<String> {
+            let ranked = rank_handoff_candidates(peers, "donor", "cell", NOW);
+            ranked.into_iter().map(|peer| peer.node).collect()
+        };
+        assert_eq!(ranked(vec![left.clone(), busy]), ["busy"]);
+        assert_eq!(ranked(vec![left]), [""; 0]);
+        // It stays after all, and says so in its next lease.
+        assert_eq!(ranked(vec![peer("left")]), ["left"]);
     }
 
     #[test]

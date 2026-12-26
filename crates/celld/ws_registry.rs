@@ -585,6 +585,8 @@ pub struct WsRegistry {
     pub(crate) outputs: HashMap<u64, WsSender>,
     pub metadata: HashMap<u64, WsMeta>,
     pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
+    /// Their application answers the close of the peer, and not the host.
+    half_open: HashMap<u64, tokio_util::sync::CancellationToken>,
 }
 impl WsRegistry {
     #[doc(hidden)]
@@ -600,6 +602,9 @@ impl WsRegistry {
     }
 
     fn unregister(&mut self, id: u64) -> Option<WsMeta> {
+        if let Some(over) = self.half_open.remove(&id) {
+            over.cancel();
+        }
         let attached = self.outputs.remove(&id).is_some();
         let mut meta = self.metadata.remove(&id)?;
         let last = meta.pending.pop();
@@ -691,6 +696,10 @@ pub(crate) fn decrement_regular_ws(scope: &str) {
     if *count == 0 {
         counts.remove(scope);
     }
+}
+/// The open sockets of the cells that do not hibernate.
+pub fn regular_websockets() -> usize {
+    regular_ws_counts().lock().unwrap().values().sum()
 }
 pub fn has_regular_websocket(scope: &str) -> bool {
     regular_ws_counts()
@@ -815,6 +824,25 @@ pub fn ws_queue(id: u64, scope: &str) -> (WsSender, WsReceiver) {
     asyncrt::services().websockets().ledger.queue(id, scope)
 }
 
+/// The application passed the socket `upstream` on, and its client has `client`.
+pub(crate) fn ws_join(upstream: u64, client: u64) {
+    let services = asyncrt::services();
+    let ledger = &services.websockets().ledger;
+    ledger.join(upstream, client);
+    // The server can have left meanwhile. The client is not registered yet, and leaves
+    // when it is over, or when nobody came for it.
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    if !registry.outputs.contains_key(&upstream) {
+        ledger.leave(upstream);
+    }
+}
+
+/// The application sends `out`. It can wait for the output gate from here on.
+pub(crate) fn ws_sent(id: u64, out: &WsOut) {
+    asyncrt::services().websockets().ledger.sent(id, out);
+}
+
 /// Whether no frame for the socket can go out any more: a limit ended it, or it
 /// is closed. Such a frame should not wait for the output gate either. An
 /// application that goes on sending would fill the memory there.
@@ -884,13 +912,46 @@ pub fn ws_register_outbound(id: u64, scope: &str, facet: Option<FacetSocket>) {
 }
 pub fn ws_unregister(id: u64) {
     let meta = ws_registry().lock().unwrap().unregister(id);
+    asyncrt::services().websockets().ledger.leave(id);
     if let Some(meta) = meta.filter(|meta| !meta.hibernatable) {
         decrement_regular_ws(&meta.scope);
     }
 }
 
+pub(crate) fn ws_set_half_open(id: u64) {
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    // One that is over already leaves no entry behind.
+    if registry.metadata.contains_key(&id) || registry.outputs.contains_key(&id) {
+        registry.half_open.entry(id).or_default();
+    }
+}
+
+/// Whether the application answers the close of the peer of this socket.
+pub fn ws_half_open(id: u64) -> bool {
+    ws_registry().lock().unwrap().half_open.contains_key(&id)
+}
+
+/// Wait until a socket whose application answers the close itself is over.
+pub(crate) fn ws_half_open_over(id: u64) -> impl std::future::Future<Output = ()> {
+    let over = ws_registry().lock().unwrap().half_open.get(&id).cloned();
+    async move {
+        if let Some(over) = over {
+            over.cancelled().await;
+        }
+    }
+}
+
 pub fn ws_is_registered(id: u64) -> bool {
     ws_registry().lock().unwrap().metadata.contains_key(&id)
+}
+
+/// Whether an object among `scopes` has a socket.
+pub(crate) fn ws_any_of(scopes: &std::collections::HashSet<String>) -> bool {
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    let mut sockets = registry.metadata.values();
+    sockets.any(|meta| scopes.contains(&meta.scope))
 }
 
 /// End the sockets of the instance of `scope`, but those that hibernate: it is over, and no
@@ -1399,11 +1460,17 @@ pub fn ws_emit_batch(frames: impl Into<WsBatch>) {
 /// outbound sockets that pin a cell to its old isolate and nothing else: the
 /// cell stays on this node, so its hibernatable sockets and auto-response
 /// pair survive, which `ws_close_scope` would take with it.
+///
+/// Of a socket that the application passed on, both ends get the close. The instance that
+/// carries the one to the other can be gone before it does that.
 pub fn ws_close(id: u64, code: u16, reason: &str) {
-    ws_registry()
-        .lock()
-        .unwrap()
-        .emit(id, WsOut::Close(code, reason.to_string()));
+    let services = asyncrt::services();
+    let other = services.websockets().ledger.other_end(id);
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    for id in std::iter::once(id).chain(other) {
+        registry.emit(id, WsOut::Close(code, reason.to_string()));
+    }
 }
 
 /// Break a cell's sockets: the output gate could not prove a write durable, so
@@ -1416,7 +1483,7 @@ pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
     let mut scopes = vec![scope.to_string()];
     {
         let registry = ws_registry();
-        let mut registry = registry.lock().unwrap();
+        let registry = registry.lock().unwrap();
         let ids: Vec<u64> = registry
             .metadata
             .iter()
@@ -1429,8 +1496,9 @@ pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
             })
             .map(|(id, _)| *id)
             .collect();
+        drop(registry);
         for id in ids {
-            registry.emit(id, WsOut::Close(code, reason.to_string()));
+            ws_close(id, code, reason);
         }
     }
     // A reset cell is a new actor; workerd's hibernation manager dies with

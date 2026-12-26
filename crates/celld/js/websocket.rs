@@ -190,6 +190,7 @@ pub(super) fn ws_capture_flush_touched(tc: &mut v8::PinScope, runtime_state: &Ac
 /// cell A that runs inside another event's checkpoint is captured by and
 /// gated against A, not the checkpoint's owner.
 fn ws_emit(context: &Arc<IoContext>, id: u64, out: WsOut) {
+    ws_sent(id, &out);
     let mut capture = context.ws_capture.lock().unwrap();
     if !capture.is_empty() && ws_channel(id) == celld_logic::Channel::WsHibernatable {
         capture.last_mut().unwrap().frames.capture(id, out);
@@ -244,6 +245,30 @@ fn ws_emit(context: &Arc<IoContext>, id: u64, out: WsOut) {
         let held = await_egress_gate(gate).await;
         flushing.release(&registry, held);
     });
+}
+
+/// Both sockets carry the same conversation, each to its own peer.
+pub(super) fn op_ws_join(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = |at| {
+        args.get(at)
+            .to_integer(scope)
+            .map_or(0, |n| n.value() as u64)
+    };
+    ws_join(id(0), id(1));
+}
+
+/// The application answers the close of the peer of this socket itself.
+pub(super) fn op_ws_half_open(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_integer(scope);
+    ws_set_half_open(id.map_or(0, |n| n.value() as u64));
 }
 
 pub(super) fn op_ws_send(
@@ -477,10 +502,35 @@ pub(super) fn op_ws_next(
             .await
             .unwrap_or_else(|| WsPull::Close(1006, String::new(), false));
         if let (WsPull::Close(..), Some(context)) = (&frame, context.upgrade()) {
+            // An application that answers the close itself can do so later: see `__ws_over`.
+            if !ws_half_open(id) {
+                let mut given = context.given_sockets.lock().unwrap();
+                given.retain(|given| *given != id);
+            }
+        }
+        Ok(frame.encode())
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+/// Wait for the end of a socket whose application answers the close of the peer itself.
+/// Until then the event that gave it away stays, as in workerd.
+pub(super) fn op_ws_over(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_integer(scope);
+    let id = id.map_or(0, |n| n.value() as u64);
+    let over = ws_half_open_over(id);
+    let context = Arc::downgrade(&event_context(scope));
+    let async_id = asyncrt::enqueue_io_context(async move {
+        over.await;
+        if let Some(context) = context.upgrade() {
             let mut given = context.given_sockets.lock().unwrap();
             given.retain(|given| *given != id);
         }
-        Ok(frame.encode())
+        Ok(Vec::new())
     });
     rv.set(promise_for(scope, async_id));
 }

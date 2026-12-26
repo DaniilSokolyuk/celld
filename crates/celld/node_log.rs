@@ -43,6 +43,7 @@ use futures_util::FutureExt;
 use futures_util::StreamExt;
 
 use crate::bucket::Bucket;
+use crate::losses::{Certainty, Event, Reason};
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 use bundle_reader::Footer;
@@ -50,9 +51,12 @@ use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailCopy, TailSource};
 use tail_reader::TailReader;
 
 mod bundle_reader;
+mod disk;
 mod fragment;
+mod gate_logs;
 mod last_copy;
 mod lost_rows;
+pub use disk::{disk_of, Disk};
 mod own_disk;
 mod recovery_fold;
 mod recovery_progress;
@@ -62,6 +66,7 @@ mod tail_reader;
 #[cfg(test)]
 mod tests;
 
+pub use gate_logs::{GateLogs, OpenLog};
 pub use last_copy::{LastCopies, SessionResp, SESSION_PATH};
 
 /// The one peer-POST boundary used by the node log.
@@ -883,13 +888,17 @@ pub(crate) async fn write_dead_record(
 /// Settle a node whose lease record is gone before its cells are claimed or
 /// its successor installs a lease.
 ///
-/// The dead-node sweep deletes the record of a session that never logged
-/// anything, which leaves nothing behind. A record that an operator deleted
+/// No node deletes the record of another one. A record that an operator deleted
 /// leaves the session's bundles and recovery checkpoints under `log/<node>/`,
 /// and no record says whether they were recovered. Each such generation gets
 /// a loss record, `log/<node>/<generation>.loss.json`, and keeps its objects.
 /// A conditional create keeps the time and author of the first declaration.
-async fn declare_absent_lease(bucket: &Bucket, node: &str, by: &str) -> anyhow::Result<()> {
+async fn declare_absent_lease(
+    ownership: &crate::ownership_store::BucketOwnership,
+    node: &str,
+    by: &str,
+) -> anyhow::Result<()> {
+    let bucket = ownership.bucket_ref();
     let prefix = format!("log/{node}/");
     let mut generations = BTreeSet::new();
     for meta in bucket.list(&prefix).await? {
@@ -908,8 +917,15 @@ async fn declare_absent_lease(bucket: &Bucket, node: &str, by: &str) -> anyhow::
     }
     for generation in generations {
         let key = absent_loss_key(node, &generation);
+        if bucket.get(&key).await?.is_some() {
+            continue;
+        }
+        let session = format!("{node}/{generation}");
+        // Before the record, which says that this is done.
+        let lost = Event::loss(Reason::LeaseRecordMissing, session.clone(), by);
+        lost.name_all(ownership).await;
         let loss = serde_json::json!({
-            "leader": format!("{node}/{generation}"),
+            "leader": session,
             "declared_at_ms": crate::ownership_store::now_ms(),
             "declared_by": by,
             "note": "the lease record of this session is gone but its objects remain; \
@@ -1514,7 +1530,12 @@ pub struct FollowerStore {
     /// floor the 2026-08-25 gate decomposition landed on. A restart
     /// starts empty and conservatively re-syncs each chain once.
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
-    heard: last_copy::Heard,
+    /// The followers of this node that leave.
+    leaving: Arc<last_copy::Leaving>,
+    /// The ensemble of this node, once it has one.
+    shipper: std::sync::OnceLock<LiveShipper>,
+    /// This node has left and follows nobody ([`Self::follow_nobody`]).
+    follows_nobody: std::sync::atomic::AtomicBool,
     /// The leaders whose files cannot be read, and since when.
     unreadable: Mutex<HashMap<(String, fragment::Part), u64>>,
     /// How long this node takes a failed read for a disk that will answer again.
@@ -1549,7 +1570,9 @@ impl FollowerStore {
             },
             guards: Mutex::new(HashMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
-            heard: Default::default(),
+            leaving: Default::default(),
+            shipper: Default::default(),
+            follows_nobody: Default::default(),
             replaced: Default::default(),
             unreadable: Default::default(),
             disk_grace_ms: std::sync::atomic::AtomicU64::new(member_grace_ms(0)),
@@ -1969,7 +1992,6 @@ impl FollowerStore {
         }
         let frames = batch.frames;
         let leader = frames[0].leader.clone();
-        self.heard.note(&leader);
         let epoch = frames[0].epoch;
         let total_entries: usize = frames.iter().map(|frame| frame.entries.len()).sum();
         let handled = mono_us();
@@ -1989,6 +2011,10 @@ impl FollowerStore {
                 return refusals(frames.len(), FollowerState::default());
             }
         };
+        if total_entries > 0 && self.follows_nobody.load(Ordering::SeqCst) {
+            // The leader goes on with the bucket and finds another follower.
+            return refusals(frames.len(), state);
+        }
         if state.fragment_epoch != epoch {
             if total_entries == 0 {
                 // An idle probe at an epoch we do not hold: adopting here
@@ -4159,6 +4185,8 @@ struct EpochGcDue {
 
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
+type LiveShipper = Arc<Mutex<Option<Arc<FleetShipper>>>>;
+
 pub struct NodeLogManager {
     node: String,
     /// The single-writer path for our own folded log state: publishes to
@@ -4169,6 +4197,12 @@ pub struct NodeLogManager {
     /// fragment, and loss key hangs off it.
     session: String,
     unanswered: last_copy::Unanswered,
+    leaving: Arc<last_copy::Leaving>,
+    /// The stop has said that it leaves the log of this node open.
+    reported_open: std::sync::atomic::AtomicBool,
+    /// When a blocked epoch went on, and when the bucket took a bundle last.
+    resumed_ms: std::sync::atomic::AtomicU64,
+    bundled_ms: std::sync::atomic::AtomicU64,
     /// What the recoveries of dead sessions learned about silent followers.
     follower_asks: Mutex<BTreeMap<String, FollowerAsks>>,
     /// Where the other nodes reach this process, until the lease record of
@@ -4201,7 +4235,9 @@ pub struct NodeLogManager {
     transport: Arc<dyn LogTransport>,
     /// The current ensemble's shipper, swapped whole by the maintenance
     /// loop. The manager itself is the installed `Shipper`, delegating here.
-    inner: Mutex<Option<Arc<FleetShipper>>>,
+    inner: LiveShipper,
+    /// This node has left ([`Self::needs_no_follower`]), so no new epoch opens.
+    left: std::sync::atomic::AtomicBool,
     bundle_seq: std::sync::atomic::AtomicU64,
     /// The leader's own index of the bundles it wrote this run. Cell
     /// membership stays complete for the process session, while full row
@@ -4487,6 +4523,7 @@ impl DurabilityOwner {
         };
         stack.node_log_tasks.stop.request_stop();
         stack.manager.close_gracefully().await;
+        stack.manager.report_open_log();
         stack.node_log_tasks.roots.join().await;
     }
 
@@ -4594,6 +4631,8 @@ impl DurabilityOwner {
         if let Some(stack) = &mut self.stack {
             stack.node_log_tasks.stop.request_stop();
             stack.registration.take();
+            // The rest forgets the cells, whose rows this counts.
+            stack.manager.report_open_log();
             stack.manager.shutdown_local_fallback();
             stack.ltx.shutdown_local_fallback();
         }
@@ -4742,6 +4781,11 @@ impl NodeLogManager {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
             unanswered: Default::default(),
+            leaving: Default::default(),
+            left: Default::default(),
+            reported_open: Default::default(),
+            resumed_ms: Default::default(),
+            bundled_ms: Default::default(),
             follower_asks: Mutex::default(),
             boot_address: Mutex::default(),
             follower_asks_file: None,
@@ -4759,7 +4803,7 @@ impl NodeLogManager {
             ownership,
             ltx,
             transport,
-            inner: Mutex::new(None),
+            inner: Default::default(),
             bundle_seq: std::sync::atomic::AtomicU64::new(0),
             bundle_index: Mutex::new(BundleIndex::default()),
             bundle_gc_cursor: tokio::sync::Mutex::new(None),
@@ -4888,7 +4932,7 @@ impl NodeLogManager {
                 self.offer_own_disk(&session).await?;
             }
         } else if self.bucket.get(&lease_key(&self.node)).await?.is_none() {
-            declare_absent_lease(&self.bucket, &self.node, &self.node).await?;
+            declare_absent_lease(&self.ownership, &self.node, &self.node).await?;
         }
         // A node that got another name keeps its disk, and that disk can prove what
         // the session under the old name acknowledged. Only until this process
@@ -5370,6 +5414,13 @@ impl NodeLogManager {
         });
         self.create_loss_record(&format!("{name}.loss.json"), &loss)
             .await?;
+        if !facet {
+            let source = format!("{session}.e{epoch}");
+            let lost = Event::loss(Reason::RowsBehindAGap, source, &self.node);
+            let (at, kept) = ((cell.as_str(), *epoch), Some(key.clone()));
+            let row = lost.lacking(at, (*after, last), Certainty::Proven, kept);
+            lost.lacks(&self.ownership, vec![row]).await;
+        }
         tracing::error!(
             session,
             cell,
@@ -5440,6 +5491,13 @@ impl NodeLogManager {
         // The log is sealed, or another node recovers it.
         self.forget_tail_copy(dead);
         Ok(())
+    }
+
+    /// Whether a task of this node recovers the log of `dead` now.
+    fn recovers(&self, dead: &str) -> bool {
+        let lock = self.recovery_locks.lock().unwrap().get(dead).cloned();
+        let lock = lock.as_ref().and_then(std::sync::Weak::upgrade);
+        lock.is_some_and(|lock| lock.try_lock().is_err())
     }
 
     fn forget_tail_copy(&self, dead: &str) {
@@ -5719,8 +5777,8 @@ impl NodeLogManager {
             // the maintenance loop.
             //
             // A member without a lease record has no expiry to count from:
-            // the dead-node sweep deletes the record of a node that never
-            // opened a log, and a replaced pod never writes it again. Its
+            // an operator can delete it, as an older celld did for a node that
+            // never opened a log, and a replaced pod never writes it again. Its
             // grace counts from the expiry of the dead session itself. That
             // instant is in the bucket and no recovery write moves it, so a
             // takeover of the claim by another node does not move it.
@@ -5943,6 +6001,7 @@ impl NodeLogManager {
                 }
             }
             let members_ms = mono_ms().saturating_sub(pass_started);
+            let mut lost = None;
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
             // credit, so this marker without a complete witness means that
             // acked frames can be missing. If any member's state remains
@@ -5987,6 +6046,7 @@ impl NodeLogManager {
                     let disk = own_disk.as_deref();
                     self.declare_epoch_loss(dead, &record, LossCause::Recovery, disk)
                         .await?;
+                    lost = Some(Event::log_epoch(dead, record.epoch, &self.node));
                 }
             }
             // The dead leader's un-drained bundles are bucket-durable
@@ -6202,6 +6262,12 @@ impl NodeLogManager {
                 fold.beat().await?;
             }
             let tails_ms = mono_ms().saturating_sub(tails_started);
+            // The rows that are left are in the bucket now, and no cell can open
+            // before the seal.
+            if let Some(lost) = lost {
+                let named = lost.name_all(&self.ownership);
+                self.under_claim(dead, &mut ClaimBeat::new(), named).await?;
+            }
             if self.seal_claimed(dead, record.tiered).await? {
                 info!(
                     dead,
@@ -6258,7 +6324,7 @@ impl NodeLogManager {
         }
         let folded = folded?;
         if folded.is_none() {
-            declare_absent_lease(&self.bucket, prior, &self.node).await?;
+            declare_absent_lease(&self.ownership, prior, &self.node).await?;
         }
         let session = folded
             .as_ref()
@@ -6393,6 +6459,13 @@ impl NodeLogManager {
     /// start. Otherwise a node whose follower is gone for good would never run.
     pub fn with_follower_asks_in(mut self, data_dir: &std::path::Path) -> Self {
         self.follower_asks_file = Some(data_dir.join(FOLLOWER_ASKS_FILE));
+        self
+    }
+
+    /// Hear of the followers that leave, which tell the store of this node.
+    pub fn with_followers_of(mut self, store: &FollowerStore) -> Self {
+        self.leaving = store.leaving.clone();
+        let _ = store.shipper.set(self.inner.clone());
         self
     }
 
@@ -6652,6 +6725,7 @@ impl NodeLogManager {
             );
             return;
         }
+        self.resumed_ms.store(mono_ms().max(1), Ordering::SeqCst);
         warn!(
             event = "log_ensemble_resumed",
             epoch = current.epoch,
@@ -6668,6 +6742,25 @@ impl NodeLogManager {
         })
     }
 
+    /// Whether a follower of the current epoch leaves, so that the log has to go on
+    /// without it. Each try stops the fleet acks, so there is none while the bucket
+    /// still lacks the rows that ended the last one.
+    fn a_member_leaves(&self) -> bool {
+        if self.waits_for_a_bundle() && !self.ltx.all_fragment_rows_tiered() {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap().clone();
+        inner.is_some_and(|shipper| {
+            (shipper.members.iter()).any(|member| self.leaving.has(&member.node))
+        })
+    }
+
+    /// Whether a blocked epoch went on, and no bundle has landed since.
+    fn waits_for_a_bundle(&self) -> bool {
+        let resumed = self.resumed_ms.load(Ordering::SeqCst);
+        resumed != 0 && self.bundled_ms.load(Ordering::SeqCst) <= resumed
+    }
+
     /// Take back that the epoch may have fleet acks. The caller is behind the
     /// reconfiguration barrier: no round is out, and the bucket has every row that
     /// a follower acknowledged. Without a new ensemble the record would name the
@@ -6680,12 +6773,15 @@ impl NodeLogManager {
         let Some(shipper) = self.inner.lock().unwrap().clone() else {
             return Ok(());
         };
-        let Some(mut log) = transition.current().filter(|log| {
-            log.may_have_fleet_acks && log.epoch == shipper.epoch && log.state == "open"
-        }) else {
+        let current = transition.current();
+        let Some(mut log) = current.filter(|log| log.epoch == shipper.epoch && log.state == "open")
+        else {
             return Ok(());
         };
         shipper.retired.store(true, Ordering::SeqCst);
+        if !log.may_have_fleet_acks {
+            return Ok(());
+        }
         log.may_have_fleet_acks = false;
         transition.write(Some(log)).await?;
         info!(
@@ -6693,6 +6789,45 @@ impl NodeLogManager {
             "no follower is left, and the bucket has all that they acknowledged"
         );
         Ok(())
+    }
+
+    /// This node leaves, and nothing of it runs any more. Bring the log to where
+    /// nobody has to rescue anything of it: the bucket has every row, no follower
+    /// acknowledges another one, and the record says so, in this order. `false` if
+    /// the bucket does not have them yet: ask again. Until [`Self::follow_again`]
+    /// no epoch opens.
+    ///
+    /// The log stays open. A stop seals it, and a node that is killed leaves a
+    /// record in which a recovery finds nothing to do.
+    pub async fn needs_no_follower(&self) -> anyhow::Result<bool> {
+        self.left.store(true, Ordering::SeqCst);
+        let transition = self.live_log.lock().await;
+        let Some(current) = self.inner.lock().unwrap().clone() else {
+            return Ok(true);
+        };
+        if !transition.is_running() {
+            return Ok(false);
+        }
+        current.degraded.store(true, Ordering::SeqCst);
+        self.ltx.flush_soon.notify_one();
+        if !log_tier::may_reconfigure(
+            current.outstanding.load(Ordering::SeqCst) > 0,
+            self.ltx.all_fragment_rows_tiered(),
+        ) {
+            return Ok(false);
+        }
+        self.nothing_left_to_lose(&transition).await?;
+        if !self.ownership.own_log_applied() {
+            // The record is ahead of the bucket, after a write that failed.
+            transition.write(transition.current()).await?;
+        }
+        Ok(true)
+    }
+
+    /// The node stays. The posture watch opens the next epoch, as after any other
+    /// loss of the followers.
+    pub fn follow_again(&self) {
+        self.left.store(false, Ordering::SeqCst);
     }
 
     /// The first `RECRUIT_FOLLOWERS` of the candidates that answer.
@@ -6743,7 +6878,7 @@ impl NodeLogManager {
         // Avoid every remote read after local ownership has ended. Shutdown
         // can still race a pass after this check, so publication has a second
         // check under the lifecycle transition below.
-        if self.task_stop.is_stopped() {
+        if self.task_stop.is_stopped() || self.left.load(Ordering::SeqCst) {
             return Ok(());
         }
         // A healthy ensemble below the recruitment target still reads peers.
@@ -6757,6 +6892,7 @@ impl NodeLogManager {
         if self.healthy()
             && self.ensemble_width() >= RECRUIT_FOLLOWERS
             && !self.a_member_is_silent()
+            && !self.a_member_leaves()
         {
             return Ok(());
         }
@@ -6801,7 +6937,7 @@ impl NodeLogManager {
             .into_iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             // A node that leaves is gone before its lease is.
-            .filter(|peer| !peer.draining)
+            .filter(|peer| !peer.draining && !self.leaving.has(&peer.node))
             // Only a follower that cannot serve appends at all sits out a
             // term. A gray one is recruitable again at once, because the
             // latency rule can judge it again and the swap rate cap is what
@@ -6824,7 +6960,7 @@ impl NodeLogManager {
         // Recheck the lifecycle after that await, then keep the snapshot,
         // publication, and successor installation in one critical section.
         let transition = self.live_log.lock().await;
-        if !transition.is_running() {
+        if !transition.is_running() || self.left.load(Ordering::SeqCst) {
             return Ok(());
         }
         {
@@ -6842,12 +6978,17 @@ impl NodeLogManager {
                     })
                 };
                 // Same strength available: nothing to improve.
-                if current.is_active() && !gone && members.len() <= current.members.len() {
+                if current.is_active()
+                    && !gone
+                    && !self.a_member_leaves()
+                    && members.len() <= current.members.len()
+                {
                     return Ok(());
                 }
                 // Deactivate first: acks fall to the bucket and pacing
                 // stops, so the drain below converges.
                 current.degraded.store(true, Ordering::SeqCst);
+                self.ltx.flush_soon.notify_one();
                 // The reconfiguration barrier is a core decision: a batch
                 // between capture and credit is invisible to the coverage
                 // counters, and every fleet-shipped frame must be
@@ -7260,6 +7401,11 @@ impl NodeLogManager {
                      back; an acknowledged row it carried that the per-cell \
                      layout does not cover is unrecovered",
         });
+        // Before the record, which says that this is done: the next process does not read
+        // the bundles of this session again.
+        let cells = rows.iter().map(|row| row.cell.as_str());
+        let lost = Event::loss(Reason::BundleUnreadable, key.to_string(), &self.node);
+        lost.name_some(&self.ownership, cells).await;
         if let Err(error) = self.bucket.put(&record, serde_json::to_vec(&body)?).await {
             // The scan must not answer until the record is durable, so a
             // failed declaration un-latches and the next pass retries it.
@@ -7567,8 +7713,21 @@ impl NodeLogManager {
             }
             // One unreadable record must not end the sweep for every node
             // sorted after it.
-            let Ok(Some(folded)) = read_record(&self.bucket, &node).await else {
-                continue;
+            let folded = match read_record(&self.bucket, &node).await {
+                Ok(Some(folded)) => folded,
+                // It never opened a log: it had no follower, or its writes wait for the
+                // bucket, or it died early. Its record stays.
+                Ok(None) => {
+                    let lease = self.ownership.read_node_lease(&node).await;
+                    let died = lease.is_ok_and(|lease| {
+                        lease.is_some_and(|lease| {
+                            lease.log_state.is_none() && lease.expires_ms <= now
+                        })
+                    });
+                    still_over.extend(meta.e_tag.filter(|_| died).map(|etag| (node, etag)));
+                    continue;
+                }
+                Err(_) => continue,
             };
             let session = format!("{node}/{}", folded.wire.generation);
             let record = folded.record;
@@ -7793,7 +7952,7 @@ fn spawn_maintenance(
             // to the drain barrier, and E8's first light measured a 22 s
             // hole where nothing retried until the tick. The repair
             // latency line is the E8 recruit-repair metric.
-            if watcher.healthy() {
+            if watcher.healthy() && !watcher.a_member_leaves() {
                 if let Some(since) = repair_since.take() {
                     info!(
                         event = "posture_repair",
@@ -7925,6 +8084,7 @@ impl NodeLogManager {
         crate::memory::large_buffers_freed(2 * bytes);
         match put {
             Ok(()) => {
+                self.bundled_ms.store(mono_ms(), Ordering::SeqCst);
                 // The credit check: the PUT is unconditional, so by
                 // itself it proves nothing to the ack path — a healed
                 // zombie whose record a recoverer already sealed can
@@ -8370,6 +8530,7 @@ impl NodeLogManager {
         // epoch without fleet acknowledgements can credit a bundle PUT without
         // appending to any follower, so requiring a follower would strand a
         // bucket-only tail. Possible fleet acknowledgements need the proof.
+        let mut lost = None;
         match log_tier::fold_verdict(
             folded.may_have_fleet_acks,
             complete_witnesses > 0,
@@ -8417,6 +8578,11 @@ impl NodeLogManager {
                     }
                     shipper.retire("a fold declares the loss of the log epoch");
                 }
+                // Before the record: another try can find a new log epoch, and then nothing
+                // says any more that this cell has lost rows.
+                let loss = Event::log_epoch(&self.session, record.epoch, &self.node);
+                loss.name_some(&self.ownership, [cell].into_iter()).await;
+                lost = Some(loss);
                 self.declare_epoch_loss(&self.session, &record, LossCause::Fold, None)
                     .await?;
             }
@@ -8428,6 +8594,11 @@ impl NodeLogManager {
         // empty, losing the acknowledged rows that enabled the transition.
         self.gather_bundles(cell, &mut fold).await?;
         let stranded = fold.finish().await?;
+        // Now with the rows that the followers still had. The other cells of this node
+        // have their rows on its disk, and one that stopped comes here itself.
+        if let Some(lost) = lost {
+            lost.name_some(&self.ownership, [cell].into_iter()).await;
+        }
         if fold.gathered_bytes == 0 {
             return Ok(true);
         }

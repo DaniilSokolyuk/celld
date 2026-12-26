@@ -46,7 +46,7 @@ async fn library(bytes: &[u8], auto_close: bool) -> Heard {
 
 async fn ours(bytes: &[u8], auto_close: bool) -> Heard {
     let (_sender, receiver) = ws_queue(1, "");
-    let mut reader = WsMessageReader::new(bytes, receiver.account().clone(), auto_close);
+    let mut reader = WsMessageReader::new(bytes, receiver.account().clone(), move || auto_close);
     let (mut messages, answers) = (Vec::new(), RefCell::new(Vec::new()));
     let end = loop {
         let answer = |frame: Frame<'static>| {

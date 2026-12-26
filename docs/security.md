@@ -37,7 +37,7 @@ The public listener reserves only `/.well-known/celld/health`: 200 with
 path, including `/health`. The internal listener returns 404 for an unknown
 path, so an operator request cannot become an application request.
 
-The internal listener has three request groups, and all three require the
+The internal listener has four request groups, and all of them require the
 trusted private network:
 
 - Most operator routes have no request authentication.
@@ -46,8 +46,13 @@ trusted private network:
   protection. The calls inside the tunnel are plain, unsigned HTTP.
 - The peer-control and reserved-cell routes sign each request with the fleet
   HMAC, a clock limit, and replay protection.
+- `/data/` gives a control plane [the data of cells](data-api.md), also of the
+  runtime classes, and [KV, Queues and R2](data-services.md). It exists only on a
+  node with `CELLD_DATA_TOKEN_FILE`, and each request carries the token of that
+  file. The same token opens [`/idle`](idle.md), which tells whether the node
+  works, and [`/leave`](leave.md), which closes the door of the node.
 
-Every path to a runtime class therefore demands the fleet secret. The HMAC
+Every path to a runtime class therefore demands the fleet secret or the token. The HMAC
 does not authenticate tunnel bytes after establishment and does not encrypt
 traffic, so it does not replace the private network.
 
@@ -57,6 +62,8 @@ The operator API is an alpha interface. A release can change its paths or
 response formats. These routes do not authenticate the caller:
 
 - `/state` reports node state.
+- `/losses` reports [cases of lost data](losses.md): names of cells and nodes, and no
+  content.
 - `/cell/<SCOPE>` resolves or activates a cell.
 - `/evict/<SCOPE>` tries to evict a resident cell and reports the result. The
   ownership record keeps this node, so its next request here can start from the

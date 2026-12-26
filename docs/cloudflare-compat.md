@@ -155,12 +155,22 @@ The `tail` and `email` handlers are unavailable.
 - A remote RPC retries only when the failed peer attempt did not start the
   method. Use a stable operation ID for an application retry.
 
+### [Console](https://developers.cloudflare.com/workers/observability/logs/)
+
+- There is no `wrangler tail` and no Tail Worker for a deployed Worker. The console lines of
+  a node have [the event and the id of the request](telemetry.md), and an error that a
+  handler does not catch is a line too.
+- A promise that fails and that nobody has awaited when its event ends is a line as well.
+  Cloudflare shows it in the devtools only, which celld does not have.
+
 ### [Streams](https://developers.cloudflare.com/workers/runtime-apis/streams/)
 
 - A `fetch()` waits 120 seconds (`CELLD_FETCH_TIMEOUT_S`) for the response, and as
   long for each next part of its body. A body that goes on has no limit.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
+- The `signal` of a call to a facet, of a call to static assets, and of a `fetch()` that
+  opens a WebSocket has no effect after the call has begun.
 - celld closes an HTTP/2 connection whose host floods it with small frames, and every
   `fetch()` on it fails. That takes about 10,000 unread DATA frames of 12 bytes on one
   connection. Small frames that still arrive for an aborted `fetch()` count until larger
@@ -179,20 +189,31 @@ The `tail` and `email` handlers are unavailable.
   node.
 - `fetch()` follows a 301 or a 302 of a `POST` with a stream as the body, and drops the body.
   Cloudflare rejects as for a 307, because it cannot send the stream again.
+- A Worker whose request can never answer gets 500 at once, with the text of workerd, "The
+  Workers runtime canceled this request because it detected that your Worker's code had
+  hung". An example is `await writer.write()` into a `TransformStream` that nobody reads
+  yet. While another event in the same isolate still has work, celld cannot tell and waits,
+  at most until `CELLD_HANDLER_BUDGET_S`. That can be the caller, when a Worker calls an
+  entrypoint of its own script. As in workerd, the request of a Durable Object is not ended
+  so, because another one can wake it. A cron runs in an object of celld, so it waits too.
+- An answer whose stream never gives anything stays open until the client leaves. Workers
+  breaks the connection.
 - A write into a `TransformStream` waits until somebody reads, as in workerd.
   `CompressionStream` and `DecompressionStream` do not wait there either, so
   their output is in memory until it is read. `TextEncoderStream` and
   `TextDecoderStream` take one chunk ahead of the reader. On Cloudflare they take
   none from the compatibility date 2026-03-24 on.
 - A chunk of a JavaScript stream that is a string goes out as its UTF-8 in the body of an
-  answer, a `fetch()`, or a call, as in workerd. KV, R2, `HTMLRewriter`, and whoever reads a
-  body whole, for example `text()`, take only an `ArrayBuffer` or a view of one. A number
-  or an object fails everywhere with `This ReadableStream did not return bytes.` In a body
-  that goes out, workerd can drop such a chunk without an error.
+  answer, a `fetch()`, or a call, and into KV and `HTMLRewriter`, as in workerd. R2, and
+  whoever reads a body whole, for example `text()`, take only an `ArrayBuffer` or a view of
+  one. A number or an object fails everywhere with `This ReadableStream did not return
+  bytes.` In a body that goes out, workerd can drop such a chunk without an error.
 - After `clone()` or `tee()` of a body from the network, what one half has not read waits
   in memory for it, up to `CELLD_TEE_BUFFER_MB`. In workerd both halves fail above its
-  limit. Here the faster half waits for the slower one, and only a half that nobody has
-  begun to read, or that takes nothing for 60 seconds, fails with the error of workerd.
+  limit, and up to 16 KiB before it, because it does not look whether the body goes on.
+  Here a body of exactly the limit passes, and one chunk more is held to know that. The
+  faster half waits for the slower one, and only a half that nobody has begun to read, or
+  that takes nothing for 60 seconds, fails with the error of workerd.
   Both halves end with the event that divided the body. The chunks of a stream that
   JavaScript made wait in the isolate, without this limit, as in workerd.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
@@ -235,6 +256,37 @@ The `tail` and `email` handlers are unavailable.
   time, of the heap or of the turn, a part of its writes can be kept, so put writes that
   belong together into one `transactionSync()`. The caller gets an error or no answer.
 
+### [Dynamic Workers](https://developers.cloudflare.com/dynamic-workers/)
+
+- A node holds [a limited number of loaded Workers](services/dynamic-workers.md#the-places-of-a-node),
+  because all of them share its memory. An idle one gives way to a new one, so only that many
+  with work at a time fail. Cloudflare limits those with a request in progress for each
+  request and object instead.
+- A call through an old stub fails when the node has also forgotten the code of the Worker,
+  and says so. `get()` with the same id calls its callback again. Cloudflare can call the
+  callback of the old stub; here it belongs to a request that has ended.
+
+### [Workflows](https://developers.cloudflare.com/api/resources/workflows/subresources/instances/)
+
+The [requests for instances](data-api.md#workflows) have the fields and limits of Cloudflare's
+REST API. The differences:
+
+- The steps are a request of their own, in pages with their whole output, and not a part of
+  the instance with cut outputs. All results of an instance can be larger than the memory
+  of a node.
+- There is no `total_count`, because the list would have to count all its rows for each page.
+  `complete_since` says since when the list has every instance.
+- `code` is Cloudflare's name of an error and not its number, because it has published no
+  numbers for a wrong state.
+- An instance that has ended stays 30 days if it does not say otherwise. celld has no plans;
+  on Cloudflare it is
+  [3 days on the free plan and 7 on the paid one](https://developers.cloudflare.com/workflows/reference/limits/),
+  and it was 30 for a Workflow from before September 2026.
+- `version_id` is absent. An instance goes on with the code that is deployed.
+- `rollbackOptions` and `terminate` with `rollback` are not there, so no instance is
+  `rollingBack`.
+- A step shows its last 100 attempts, because they are in one record that each attempt writes.
+
 ### [Memory](https://developers.cloudflare.com/workers/platform/limits/#memory)
 
 JavaScript that takes the V8 heap of its isolate over twice `CELLD_V8_HEAP_LIMIT_MB` ends,
@@ -245,7 +297,9 @@ the next request gets a new isolate:
   error 1102 says. The caller of a service binding or a loaded Worker gets
   `Worker has exceeded memory limit.` with `overloaded` set to `true`.
 - A loaded Worker starts again with its next call, and its facets with it. The object that
-  loaded it goes on. One that fills the heap at its start does not load again.
+  loaded it goes on. One that fills the heap at its start does not load again. A node also
+  [unloads one without work](services/dynamic-workers.md#the-places-of-a-node) when another
+  one needs its place.
 - All objects of the isolate are reset, which can be up to 32. Their running calls fail
   with `Durable Object's isolate exceeded its memory limit and was reset.`, and
   `overloaded`, `durableObjectReset` and `remote` are `true`. `retryable` is not set. For
@@ -276,10 +330,69 @@ Differences from Cloudflare:
   writes of its other objects.
 - Reads go on in both. A database that is larger than the disk, or came to a node without
   room for it, is read from the bucket, each time again.
+- `meta.changes` of a D1 statement on its own that writes to an FTS5 table is higher: 7 for
+  one inserted row, and 3 in workerd. FTS5 writes a part of its index at the commit. workerd
+  reads the counter before the commit. In celld such a statement commits before it ends, and
+  a transaction around each write only for this number would cost every write. In a `batch()`
+  the number is the one of workerd.
 - SQL that leads back to itself through a virtual table, for example a trigger on a shadow
   table of `vec0` that writes into the same `vec0` table, fails with `the SQL statement ran
   too many statements inside each other and was undone`. The error is celld's own. In a
   transaction of a Durable Object the object then starts again. The same holds in D1.
+
+### [D1 import and export](https://developers.cloudflare.com/d1/best-practices/import-export-data/)
+
+An operator [loads and saves a database](data-api.md) as SQL text, as `wrangler d1 execute
+--file` and `wrangler d1 export` do. The requests are celld's own: wrangler's go through a
+bucket of Cloudflare's. As there, a query fails while an import runs, a statement has at most
+100,000 bytes, `BEGIN` and `COMMIT` are errors, and `PRAGMA defer_foreign_keys` puts the
+check of the keys off. Differences from Cloudflare:
+
+- An export holds nothing up. Cloudflare blocks the database while it runs.
+- An export has the virtual tables too. Cloudflare refuses a database with an `fts5` table.
+- An export has rows of any size. One that needs a longer statement comes in parts.
+- An SQL file can begin with `PRAGMA foreign_keys=OFF`, as the dumps of `sqlite3` do. celld
+  then enforces no key while the file runs, and checks the database at its end. Cloudflare
+  enforces them all the same, because each query runs in a transaction, where SQLite does
+  not take this pragma. So such a dump fails there until somebody sorts its tables.
+- A file is limited by its time and by the disk of the node, and not to 5 GiB.
+
+### [Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/)
+
+An operator reads and changes the data of a Durable Object or of D1 with
+[requests to a node](data-api.md#run-sql-in-a-cell). Cloudflare has the Data Studio for that,
+and `/query` and `/raw` for D1. The statements and pragmas that are allowed, and their limits,
+are those of the application. Differences from Cloudflare:
+
+- The code of the application does not run, so the data of an object with broken code can be
+  read. Cloudflare sends a request to the deployed object.
+- All statements of a request are one transaction. The Data Studio sends each on its own.
+- A request that did not ask to write cannot.
+- The KV of an object can be read and written too. The Data Studio has only its SQL.
+- An integer comes with all its digits. In JavaScript one above 2^53 loses some.
+
+### [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
+
+`celld cell history` and `celld cell restore` stand for `wrangler d1 time-travel info` and
+`restore`, and [a request to a node](data-api.md#put-a-cell-back-to-a-point) for that of
+Cloudflare's API. It answers with `bookmark` and `previous_bookmark` as well. A time and a bookmark are given as there, and the bookmarks of a database sort
+by their age as text. Differences from Cloudflare:
+
+- Both work for a Durable Object too. There Cloudflare has methods of `ctx.storage`
+  (`getCurrentBookmark`, `getBookmarkForTime`, `onNextSessionRestoreBookmark`), which celld
+  does not have.
+- Cloudflare goes back to any minute. celld goes back to the end of an object in the bucket,
+  because it keeps no other copy. `at` in the answer says how far that is from the time.
+- Cloudflare ends the queries that run. celld gives them `CELLD_OPERATION_DEADLINE_MS` to
+  end, and new ones wait for the restored database. A restore whose queries do not end
+  fails, and changes nothing. So a restore costs an application less.
+- A restore takes an `id` and `seen`, the last bookmark that its caller knows. A request that
+  comes twice or late does not undo what was written since.
+- An object with facets is refused, because each facet has a history of its own.
+- Cloudflare allows ten restores in ten minutes. celld runs one at a time on each node.
+- Cloudflare keeps 30 days, or 7 on the free plan. celld keeps everything, or as long as
+  `CELLD_LTX_RETENTION_SECS` says. A time before the first point is no error: `point` is
+  `null`, and `earliest` names the first one.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
@@ -291,10 +404,11 @@ Differences from Cloudflare:
   sockets of its event stay open too, as in workerd.
 - A Worker or a Durable Object can return the response of a `fetch()` upgrade,
   and the client then talks to that server. celld carries the frames through the
-  isolate, so the limits of `send()` below hold for them, and an object that
-  does so stays in memory while the socket is open. An end without a code
-  reaches the other side as 1000, and a lost connection as 1011; workerd passes
-  on 1005 and 1006.
+  isolate, so an object that does so stays in memory while the socket is open. A side
+  that does not read holds back the other one: about 1 MiB waits for it, and the
+  message on its way. When the object is on another node than the client and its server
+  is lost, the client hears 1012 instead of 1006: its node cannot tell that from the loss
+  of the node of the object, which is 1012 too.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A
   message larger than 1 MiB uses the complete budget.
 - If the isolate stops polling, celld discards unread frames during cleanup. A
@@ -330,7 +444,15 @@ Differences from Cloudflare:
 - The object or the Worker gets these codes in an unclean close. The log has one
   line, `closed a WebSocket at a memory limit`, with the code and the cell.
 - `close()` accepts the codes 1000 to 4999 without 1004, 1005, 1006, and 1015,
-  as workerd does.
+  as workerd does. Without a code the close frame is empty, and the peer hears 1005.
+- `send()` throws a `TypeError` after the own close and before `accept()`, as in
+  workerd. After the connection is lost it discards the message.
+- `accept({ allowHalfOpen: true })` leaves the answer to a close of the peer to the
+  application, and so does every socket on a compatibility date before 2026-04-07.
+  Until the application calls `close()` it can still send. When it never does, the
+  connection stays until the peer hangs up or the event ends.
+- After `webSocketClose()` celld answers the close of the peer when the handler has not.
+  Cloudflare leaves the socket half closed, and the client then sees 1006.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect
   with the same application operation ID.
 - A tunneled connection forwards the owner's Close without an additional Close.
@@ -344,9 +466,6 @@ Differences from Cloudflare:
   See [TCP sockets](#tcp-sockets) for the limits.
 - `serializeAttachment()` has no limit of size. Cloudflare throws above 16,384
   bytes, and a Worker that is to run there too must stay below it.
-- A Durable Object can answer with a socket that it got from a loaded Worker or a
-  service binding only when its caller is on the same node. Otherwise the call
-  fails. A socket that the object itself makes has no such limit.
 - `acceptWebSocket()` throws above 90 percent of the V8 heap limit.
 - A response with a WebSocket to a request without `Upgrade: websocket` fails,
   as in workerd. A Durable Object's `stub.fetch()` call then rejects, and an
@@ -448,6 +567,34 @@ celld provides an always-miss cache because it has no shared edge cache.
 
 The class exists so that a bundle can load, but its constructor throws.
 
+## Data services for a control plane
+
+[KV, Queues and R2 from outside](data-services.md) have the paths, the fields and the limits of
+Cloudflare's REST API. These are the differences:
+
+- A body is what Cloudflare has in `result`. The errors have `code` and `state`, which says
+  whether a write has happened, and no number.
+- KV: the metadata of a value goes in a header. A form (`multipart/form-data`) gets 415,
+  because the metadata can come after the value there, and the node would have to hold the
+  value for it.
+- KV: `bulk/get` has the type `base64`, and `text` or nothing, but not `json`: the answer is a
+  stream, and a value that is no JSON could not become an error of the request any more. A page
+  of `keys` has the shape of `list()` of the binding.
+- KV: a `bulk` that fails says how many entries from the beginning are written, and not which
+  keys are missing, because celld writes them in this order.
+- Queues: `messages` takes the content type `bytes` too. `messages/purge`, which deletes single
+  messages by their `ref`, does not exist, and `peek` gives no `ref`. A queue has only
+  `queue_name` and `settings.delivery_paused`: the rest is in the configuration of the
+  application. `purge` has ended when its answer comes. `redrive` exists only here.
+- Queues: `pull` works for each queue without a Worker consumer. No configuration turns it on,
+  and nothing limits the attempts. An answer ends after about 1 MiB of messages.
+- R2: a page of a list has up to 1000 objects by default. It has the metadata of the objects only with
+  `include=1`, because the object store charges a request for each. `size` is a number
+  everywhere, also in the answer to a write.
+- R2: conditions for a write, an own `custom_metadata`, checksums, deleting many objects, and
+  uploads in parts are not in the REST API of Cloudflare. They have the names of the R2 binding
+  or of the REST API where these have one.
+
 ## Compatibility flags
 
 celld honors these compatibility flags:
@@ -457,6 +604,7 @@ celld honors these compatibility flags:
 - `fetcher_no_get_put_delete`
 - `sqlite_vec`
 - `websocket_standard_binary_type`
+- `web_socket_auto_reply_to_close` and `web_socket_manual_reply_to_close`
 - The static-assets navigation flags
 
 celld accepts every other flag without effect.

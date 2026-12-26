@@ -51,6 +51,8 @@ write-hot value such as a counter.
 A write of a value above 1 MiB without a fleet bucket fails with
 `KV large values need a fleet bucket`.
 
+A [control plane](../data-services.md#kv) can read and write a namespace without a Worker.
+
 ## Differences from Cloudflare
 
 - A celld read never returns a stale value, because it reaches the cell that

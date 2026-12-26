@@ -451,13 +451,77 @@ fn every_fault_at_once_breaks_nothing_but_the_known_core_bugs() {
     );
 }
 
+/// A rollout behind a slow bucket. Between the pods that go for good, others are told
+/// to leave, and the operator takes that back, sometimes too late.
+fn taken_back(seed: u64) -> SimConfig {
+    let rollout = SimConfig::rollout(seed).slow_store();
+    SimConfig {
+        operator: Operator {
+            drains: 6.0,
+            stays: 1.0,
+            ..rollout.operator.clone()
+        },
+        ..rollout
+    }
+}
+
+/// A node that stays after all loses no write and no request, and its log takes the
+/// acknowledgements of its followers again.
+#[test]
+fn a_shutdown_that_is_taken_back_loses_nothing() {
+    let (mut stays, mut late) = (0, 0);
+    for seed in 0..40 {
+        let config = taken_back(seed);
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+        let stuck = outcome.watched.iter().find(|v| v.kind == "reopen-stuck");
+        assert!(stuck.is_none(), "seed {seed}: {stuck:?}");
+        stays += outcome.stats.stays;
+        late += outcome.stats.late_stays;
+    }
+    assert!(
+        stays > 40 && late > 5,
+        "{stays} taken back, {late} too late"
+    );
+}
+
+/// A rollout behind a slow bucket whose control plane asks each pod first, and takes
+/// half of them away with their disks once they said that they can go.
+fn asked_first(seed: u64) -> SimConfig {
+    let rollout = SimConfig::rollout(seed).slow_store();
+    SimConfig {
+        operator: Operator {
+            asked: 1.0,
+            ..rollout.operator.clone()
+        },
+        ..rollout
+    }
+}
+
+/// A node that says that it can go is not needed any more, and one that nobody takes
+/// away works on.
+#[test]
+fn a_node_that_said_that_it_can_go_is_not_missed() {
+    let (mut left, mut stays) = (0, 0);
+    for seed in 0..40 {
+        let config = asked_first(seed);
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+        let stuck = outcome.watched.iter().find(|v| v.kind == "reopen-stuck");
+        assert!(stuck.is_none(), "seed {seed}: {stuck:?}");
+        left += outcome.stats.left;
+        stays += outcome.stats.left_stays;
+    }
+    assert!(left > 40 && stays > 5, "{left} left, {stays} opened again");
+}
+
 /// The replacement of a process in place opens its databases without a look at the
 /// owner records. If the clock of a peer is ahead, that peer can have taken a cell
 /// before the replacement renewed the lease. It is one run in some hundreds, so these
 /// are pinned: if a change of the core moves them, look for others.
 #[test]
 fn a_replacement_in_place_loses_writes_when_a_clock_is_wrong() {
-    for (seed, ttl_ms) in [(17, 3_000), (328, 5_000), (1_121, 5_000)] {
+    for (seed, ttl_ms) in [(328, 5_000), (1_121, 5_000), (1_620, 5_000)] {
         let config = SimConfig {
             fleet: true,
             ttl_ms,
@@ -547,6 +611,134 @@ fn a_large_upload_is_waited_for_while_it_moves() {
     assert!(long > 50 && refused > 50, "{long} {refused}");
 }
 
+/// Cells that wait for the places of others, whose uploads all move, are served late, and
+/// so is one whose handler throws between two large uploads of its own.
+#[test]
+fn the_probe_waits_for_large_uploads_that_move() {
+    for seed in [
+        30842003086,
+        30842007473,
+        30845010991,
+        30845014462,
+        31044005322,
+    ] {
+        let config = SimConfig {
+            large_uploads: 0.2,
+            ..SimConfig::swarm(seed)
+        };
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+        assert!(outcome.stats.longer_probes > 0, "seed {seed} needs no time");
+    }
+}
+
+/// Both nodes sleep past their leases, one of them until the probe begins, and their
+/// machines start them again half a minute later. In the second run a moving upload holds
+/// the last place besides.
+#[test]
+fn the_probe_waits_for_nodes_that_slept_past_their_leases() {
+    let pair = SimConfig {
+        fleet: true,
+        nodes: 2,
+        ..SimConfig::swarm(30835022976)
+    };
+    let uploads = SimConfig {
+        large_uploads: 0.2,
+        ..SimConfig::swarm(31042003615)
+    };
+    for (seed, config) in [(30835022976, pair), (31042003615, uploads)] {
+        let outcome = run(seed, &config);
+        assert_eq!(excused(&config, &outcome), Ok(()), "seed {seed}");
+    }
+}
+
+/// More time hides no bug: the probe went on in these runs, for uploads or for a node that
+/// slept past its lease, and still finds what nobody serves. The same run without the bug
+/// passes.
+#[test]
+fn a_probe_that_goes_on_still_finds_what_nobody_serves() {
+    let uploads = |seed| SimConfig {
+        large_uploads: 0.2,
+        ..SimConfig::swarm(seed)
+    };
+    let pauses = || SimConfig {
+        nodes: 2,
+        ttl_ms: 5_000,
+        duration_ms: 30_000,
+        chaos_ms: 30_000,
+        faults: Faults {
+            pauses: 20.0,
+            max_pause_ms: 30_000,
+            ..Faults::default()
+        },
+        ..SimConfig::calm()
+    };
+    let (unserved, unfired) = ("liveness", "alarm-not-fired");
+    for (mutation, kind, seed, base) in [
+        (
+            Mutation::CleanupRetriesUnreadable,
+            unserved,
+            30843008386,
+            uploads(30843008386),
+        ),
+        (
+            Mutation::AlarmsUnreported,
+            unfired,
+            30842027313,
+            uploads(30842027313),
+        ),
+        (Mutation::RejectClaims, unserved, 18, pauses()),
+        (Mutation::AlarmsUnreported, unfired, 20, pauses()),
+    ] {
+        assert_eq!(excused(&base, &run(seed, &base)), Ok(()), "seed {seed}");
+        let planted = SimConfig {
+            mutation: Some(mutation),
+            ..base
+        };
+        let outcome = run(seed, &planted);
+        assert!(outcome.stats.longer_probes > 0, "seed {seed}: no more time");
+        let found = outcome.violations.iter().any(|v| v.kind == kind);
+        assert!(found, "seed {seed}: {mutation:?} is not found");
+    }
+}
+
+/// The clock of an owner is set back after it wrote its lease, and a peer takes a cell
+/// from it while the lease still runs by that clock.
+#[test]
+fn a_clock_that_is_set_back_explains_a_stale_read() {
+    let mut config = SimConfig::swarm(30813060495);
+    // A shutdown that is taken back is a run of its own, and has no stale read.
+    config.operator.stays = 0.0;
+    config.operator.asked = 0.0;
+    let outcome = run(30813060495, &config);
+    let stale = (outcome.violations.iter()).any(|v| v.kind == "stale-read");
+    assert!(stale, "the run has no stale read any more");
+    assert_eq!(excused(&config, &outcome), Ok(()));
+}
+
+/// Clocks that are set back do not excuse an owner that trusts its lease for too long.
+#[test]
+fn a_clock_that_is_set_back_hides_no_lease_held_too_long() {
+    let config = SimConfig {
+        mutation: Some(Mutation::SlowMonoClock),
+        faults: Faults {
+            clock_steps: 4.0,
+            max_clock_step_ms: 3_000,
+            max_skew_ms: 1_000,
+            partitions: 3.0,
+            max_partition_ms: 15_000,
+            ..Faults::default()
+        },
+        ..SimConfig::calm()
+    };
+    let found = (0..20).filter(|seed| {
+        let outcome = run(*seed, &config);
+        let mut stale = outcome.violations.iter().filter(|v| v.kind == "stale-read");
+        stale.any(|v| v.cause.is_none())
+    });
+    assert!(found.count() > 3);
+}
+
 /// The kinds that `mutation` must cause and that did not fire in 40 seeds of
 /// a fleet in which the same seed does not fire them without it.
 fn uncaught(mutation: Mutation) -> Vec<&'static str> {
@@ -596,11 +788,16 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::CleanupRetriesUnreadable => &["liveness"],
         Mutation::LostRelease => &["release-not-written"],
         Mutation::LeaveLastCopy => &["loss-after-kill"],
+        Mutation::LeaveLiveLeader => &["rollout-loss"],
+        Mutation::StayUntold => &["evicted-while-waiting"],
+        Mutation::StayForgetsAlarms => &["alarm-not-fired"],
+        Mutation::StayAfterClose | Mutation::LeftForGood => &["reopen-stuck"],
+        Mutation::LeaveUnmarksEarly => &["lost-write"],
         Mutation::ForgetLogStamp => &["fenced-by-itself"],
         Mutation::FlushWhileClosing => &["sealed-over-bundle"],
         Mutation::RequestLostInEviction => &["evicted-while-waiting", "request-lost"],
         Mutation::KeepWakeEntries => &["wake-loop"],
-        Mutation::SleepingAlarmLost => &["alarm-late"],
+        Mutation::SleepingAlarmLost | Mutation::ReleasedAlarmLost => &["alarm-late"],
         Mutation::EntryUnconfirmed => &["alarm-without-entry"],
         Mutation::IdleClockAhead => &["slept-early"],
         Mutation::SleepClosesSockets => &["socket-forgotten"],
@@ -854,6 +1051,49 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
                 ..rollout
             }
         }
+        // The leader of a pair has rows that only its follower holds while the
+        // bucket is slow, and a slow bucket ends its lease as well.
+        Mutation::LeaveLiveLeader => {
+            let rollout = SimConfig::rollout(0).slow_store();
+            SimConfig {
+                nodes: 2,
+                ttl_ms: 10_000,
+                operator: Operator {
+                    pod_start_ms: (500, 3_000),
+                    ..rollout.operator.clone()
+                },
+                faults: Faults {
+                    store_spike_probability: 0.15,
+                    store_spike_ms: 12_000,
+                    ..rollout.faults.clone()
+                },
+                ..rollout
+            }
+        }
+        Mutation::StayUntold | Mutation::StayForgetsAlarms | Mutation::StayAfterClose => {
+            taken_back(0)
+        }
+        Mutation::LeftForGood => asked_first(0),
+        // The rows of a pair are for a while on the other node alone, and nodes die.
+        Mutation::LeaveUnmarksEarly => {
+            let asked = asked_first(0);
+            SimConfig {
+                nodes: 2,
+                ttl_ms: 10_000,
+                operator: Operator {
+                    pod_start_ms: (500, 3_000),
+                    killed: 0.5,
+                    ..asked.operator.clone()
+                },
+                faults: Faults {
+                    crashes: 1.0,
+                    store_spike_probability: 0.15,
+                    store_spike_ms: 12_000,
+                    ..asked.faults.clone()
+                },
+                ..asked
+            }
+        }
         // Only a slow store applies a renewal after its attempt has ended.
         Mutation::ForgetLogStamp => SimConfig {
             ttl_ms: 10_000,
@@ -949,6 +1189,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             websocket_probability: 0.0,
             ..sleeping()
         },
+        Mutation::ReleasedAlarmLost => releasing(),
         _ => crashing_and_pausing(),
     };
     let config = SimConfig {
@@ -962,11 +1203,14 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         hits.map(|v| v.kind).collect()
     };
     let mut missing: Vec<&str> = expected.to_vec();
-    // The old link rule needs so rare an overlap that its seeds are pinned.
-    let first = if mutation == Mutation::LinkByCut {
-        380
-    } else {
-        0
+    // Three bugs need so rare an overlap that their seeds are pinned: the old link rule
+    // shows in one run of a thousand, a lost mark in one of fifty, and a follower that
+    // leaves a live leader in one of twenty to thirty.
+    let first = match mutation {
+        Mutation::LinkByCut => 920,
+        Mutation::UnmarkUntiered => 140,
+        Mutation::LeaveLiveLeader => 100,
+        _ => 0,
     };
     for seed in first..first + 40 {
         let caught: Vec<&str> = (fired(&config, seed).into_iter())
@@ -1013,6 +1257,23 @@ fn every_planted_bug_is_caught_by_its_check() {
         missed.is_empty(),
         "never fired in 40 seeds, on a seed it passes unplanted: {missed:#?}"
     );
+}
+
+/// The network of a node hangs, and comes back just after its readiness gate asked the
+/// bucket. That one request has no answer for as long as the client waits, and the next
+/// one is answered at once.
+#[test]
+fn one_read_that_hangs_does_not_keep_a_node_unready() {
+    let config = SimConfig {
+        fleet: true,
+        nodes: 2,
+        ..SimConfig::swarm(31032004170)
+    };
+    let outcome = run(31032004170, &config);
+    let stuck: Vec<_> = (outcome.watched.iter())
+        .filter(|v| v.kind == "ready-stuck")
+        .collect();
+    assert!(stuck.is_empty(), "{stuck:?}");
 }
 
 /// A bucket that needs seconds makes a stop take longer than the time between two
@@ -1082,6 +1343,36 @@ fn sleeping() -> SimConfig {
         operator: Operator::default(),
         ..SimConfig::calm()
     }
+}
+
+/// A fleet that sleeps, whose nodes keep a cell for an alarm of the next minute, and an
+/// operator who takes the records of its cells back.
+fn releasing() -> SimConfig {
+    SimConfig {
+        request_gap_ms: (2, 20_000),
+        websocket_probability: 0.0,
+        alarm_resident_ms: 60_000,
+        operator: Operator {
+            evictions: 20.0,
+            release: 1.0,
+            finds_the_cell: true,
+            ..Operator::default()
+        },
+        ..sleeping()
+    }
+}
+
+/// An operator gets the record of a cell also when its alarm is near, and the alarm rings
+/// in time: here, or on the node that has the cell then.
+#[test]
+fn a_release_beside_a_near_alarm_loses_no_alarm() {
+    let mut near = 0;
+    for seed in 0..40 {
+        let outcome = run(seed, &releasing());
+        assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
+        near += outcome.stats.near_releases;
+    }
+    assert!(near > 50, "only {near} releases met a near alarm");
 }
 
 /// Runs `seeds` of `config_of` on [`THREADS`] threads. Returns every failure that no
@@ -1239,12 +1530,12 @@ fn stops_behind_a_long_turn_give_their_places_up() {
 }
 
 /// A busy actor reads that a socket has opened when it has reset the cell already. Few
-/// seeds come to that: in these three the core held the socket, until it refused it.
+/// seeds come to that: in these four the invariant fails without the refusal.
 /// `crates/logic/tests/late_socket.rs` shows the same in one step.
 #[test]
 fn a_socket_that_opens_beside_a_reset_is_refused() {
     std::thread::scope(|scope| {
-        for (stalls, seed) in [(30.0, 50), (60.0, 55), (60.0, 58)] {
+        for (stalls, seed) in [(30.0, 35), (60.0, 10), (60.0, 79), (60.0, 89)] {
             scope.spawn(move || {
                 let config = SimConfig {
                     stalls,

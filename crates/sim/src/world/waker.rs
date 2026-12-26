@@ -258,7 +258,7 @@ impl World {
         if self.preserving(node) {
             return;
         }
-        if self.config.mutation == Some(Mutation::SleepingAlarmLost) && self.sleeps(node, &cell) {
+        if self.alarm_lost(node, &cell) {
             return;
         }
         self.stats.wake_hints += 1;

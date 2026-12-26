@@ -221,6 +221,7 @@ pub struct SvcRpcReq {
     /// Structured-clone bytes for the target entrypoint's `ctx.props`.
     pub props: Vec<u8>,
     pub operation: crate::WorkerRpcOperation,
+    pub console_id: Option<crate::console::RequestId>,
     pub reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 }
 pub(crate) static SVC_RPC_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcRpcReq>> =
@@ -285,6 +286,7 @@ pub struct RpcCallReq {
     pub name: Option<String>,
     pub method: String,
     pub args: RpcData,
+    pub console_id: Option<crate::console::RequestId>,
     pub reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
 }
 pub(crate) static RPC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcCallReq>> =

@@ -557,22 +557,26 @@ impl World {
     /// durable database may still hold an alarm that came due long before.
     /// When the audit ends, the same is watched.
     pub(super) fn judge_alarms(&mut self, audit: bool) {
+        for (cell, late_ms) in self.alarms_late() {
+            if audit {
+                self.checker.audit_alarm_unfired(self.t, &cell, late_ms);
+            } else {
+                self.checker.alarm_unfired(self.t, &cell, late_ms);
+            }
+        }
+    }
+
+    /// The cells whose newest durable alarm came due long ago, and how long.
+    pub(super) fn alarms_late(&self) -> Vec<(String, i64)> {
         let now = (WALL_EPOCH_MS + self.t) as i64;
         // The next alarm rings when the write of the one before it is proven.
         let slack = (ALARM_SLACK_MS + self.longest_upload_ms()) as i64;
-        for cell in 0..self.config.cells {
-            let cell = format!("c{cell}");
-            let Some((epoch, content)) = self.checker.newest_held(&cell) else {
-                continue;
-            };
-            let at_ms = self.alarm_of(content, epoch).at_ms();
-            if let Some(at_ms) = at_ms.filter(|at| *at + slack < now) {
-                if audit {
-                    self.checker.audit_alarm_unfired(self.t, &cell, now - at_ms);
-                } else {
-                    self.checker.alarm_unfired(self.t, &cell, now - at_ms);
-                }
-            }
-        }
+        let cells = (0..self.config.cells).map(|cell| format!("c{cell}"));
+        let late = cells.filter_map(|cell| {
+            let (epoch, content) = self.checker.newest_held(&cell)?;
+            let at_ms = self.alarm_of(content, epoch).at_ms()?;
+            (at_ms + slack < now).then_some((cell, now - at_ms))
+        });
+        late.collect()
     }
 }

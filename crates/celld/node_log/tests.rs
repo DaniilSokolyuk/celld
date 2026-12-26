@@ -39,12 +39,10 @@ impl LogTransport for Network {
                     serde_json::to_vec(&store.append(decode_append(&body)?).await)?
                 }
                 "/peer/log/tail" => store.answer_tail(&serde_json::from_slice(&body)?).await?,
-                SESSION_PATH => match store.session() {
-                    Some(session) => serde_json::to_vec(&SessionResp {
-                        session: session.into(),
-                    })?,
+                SESSION_PATH => match store.answer_session(&body) {
+                    Ok(answer) => serde_json::to_vec(&answer)?,
                     // The answer of a node from before this path.
-                    None => {
+                    Err(_) => {
                         return Err(PeerHttpError {
                             status: reqwest::StatusCode::BAD_REQUEST,
                             speaker: Speaker::Member,
@@ -228,6 +226,41 @@ impl Fleet {
         keys
     }
 
+    /// Give the cells to `node`.
+    async fn own(&self, node: &str, cells: &[&str]) {
+        for cell in cells {
+            let record = format!(r#"{{"node":"{node}","epoch":1}}"#);
+            let key = format!("cells/{cell}/own.json");
+            self.bucket.put(&key, record.into_bytes()).await.unwrap();
+        }
+    }
+
+    /// The open cases as cell, reason, certainty, and the transactions between which
+    /// the rows are missing.
+    async fn cases(&self) -> Vec<String> {
+        let page = crate::losses::page(&self.bucket, None, 1000, false)
+            .await
+            .unwrap();
+        let mut cases: Vec<String> = Vec::new();
+        for case in page.losses {
+            let txid = |point: Option<String>| {
+                let text = point.and_then(|point| Some(point.split_once('-')?.1.to_string()));
+                text.map_or("?".into(), |text| {
+                    u64::from_str_radix(&text, 16).unwrap().to_string()
+                })
+            };
+            let cell = case.row.cell.unwrap_or("-".into());
+            let certainty = case.row.certainty.unwrap();
+            let (from, to) = (txid(case.row.from), txid(case.row.to));
+            cases.push(format!(
+                "{cell} {:?} {certainty:?} {from}-{to}",
+                case.reason
+            ));
+        }
+        cases.sort();
+        cases
+    }
+
     /// The txids that a recovery of `session` kept aside for `cell`.
     async fn kept_aside(&self, session: &str, cell: &str) -> Vec<u64> {
         let mut txids = Vec::new();
@@ -323,11 +356,18 @@ fn a_replaced_follower_does_not_hold_back_the_bundles() {
         fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
         fleet.dead_lease("n1/g1", "n1:1", &[]).await;
         fleet.bundle("n0/g1", "c", &[1, 2]).await;
+        fleet.own("n0", &["c", "silent"]).await;
+        fleet.own("n2", &["other"]).await;
         let stranger = fleet.manager("n2/g1");
 
         stranger.ensure_recovered(Some("n0")).await.unwrap();
 
         assert!(fleet.sealed("n0").await);
+        let named = [
+            "c LogEpochLost Possible 2-?",
+            "silent LogEpochLost Possible ?-?",
+        ];
+        assert_eq!(fleet.cases().await, named);
         assert_eq!(fleet.losses().await, ["log/n0/g1.e1.loss.json"]);
         assert_eq!(fleet.restorable("c").await, Ok(2));
     });
@@ -627,6 +667,7 @@ fn a_cell_stays_restorable_after_a_loss_inside_its_chain() {
         // The rows past the loss are kept, and a record names them.
         assert_eq!(fleet.kept_aside("n0/g1", "c").await, [5, 6]);
         assert!(fleet.hole_record("c").await.is_some());
+        assert_eq!(fleet.cases().await, ["c RowsBehindAGap Proven 2-6"]);
     });
 }
 
@@ -688,6 +729,7 @@ fn a_deleted_facet_holds_back_no_other_cell_of_a_dead_node() {
         assert!(fleet.sealed("n0").await);
         assert_eq!(fleet.restorable("root").await, Ok(2));
         assert_eq!(fleet.restorable("z").await, Ok(1));
+        assert_eq!(fleet.cases().await, [""; 0]);
         assert_eq!(fleet.keys(&format!("cells/{facet}/")).await, [""; 0]);
 
         let loss = fleet.hole_record(&facet).await.unwrap();
@@ -837,7 +879,10 @@ fn a_deleted_lease_with_surviving_objects_is_a_recorded_loss() {
         assert_eq!(fleet.losses().await, before);
 
         fleet.bundle("n0/g1", "c", &[1, 2]).await;
+        fleet.own("n0", &["c"]).await;
         stranger.ensure_recovered(Some("n0")).await.unwrap();
+        let missing = ["c LeaseRecordMissing Possible ?-?"];
+        assert_eq!(fleet.cases().await, missing);
         let first = fleet.bucket.get("log/n0/g1.loss.json").await.unwrap();
         let first = first.expect("the loss is recorded").0;
         stranger.ensure_recovered(Some("n0")).await.unwrap();
@@ -954,6 +999,8 @@ impl Leader {
     async fn declares_and_restores(&self, txid: u64) {
         self.manager.fold_cell("c").await.unwrap();
         assert_eq!(self.fleet.losses().await, [FOLD_LOSS]);
+        let case = format!("c LogEpochLost Possible {txid}-?");
+        assert_eq!(self.fleet.cases().await, [case]);
         assert_eq!(self.fleet.restorable("c").await, Ok(txid));
         assert!(!self.shipper.is_active());
     }
@@ -1076,32 +1123,39 @@ fn a_node_that_counts_a_silence_keeps_its_claim() {
     });
 }
 
-/// A leader that this follower cannot reach renews its lease, so it lives at
-/// that moment. When it does not renew again, it can have been killed, and its
-/// log needs this disk, although its lease is live for a while.
+/// A leader that a new pod cannot reach renews its lease, so it lives at that
+/// moment. When it does not renew again, it can have been killed, and its log
+/// needs the disk of its follower, although its lease is live for a while.
 #[test]
 fn a_renewal_proves_for_one_look_that_a_leader_lives() {
     run(async {
         let leader = Leader::new(&["f1"]).await;
         let fleet = &leader.fleet;
-        let store = fleet.listen("f1", "f1", "f1:1");
-        acknowledge(&store, &[1]).await;
-        let follower = fleet.manager("f1/g1");
-        let needed = || async { follower.last_copies(&store).await.unwrap() };
+        let pod = fleet.manager("n9/g1");
+        let live = BTreeSet::from(["f1".to_string()]);
+        let first = |logs: Vec<super::gate_logs::DeadLog>| logs.into_iter().next();
+        let session = |logs| first(logs).map(|log| log.session);
+        let open = || async { session(pod.dead_logs(&live).await) };
         let hour = |hours: u64| crate::ownership_store::now_ms() + hours * 3_600_000;
+        let needed = Some("n0/g1".to_string());
 
         // Nobody answers at the address of the leader.
         fleet.expire("n0", hour(1)).await;
-        assert_eq!(needed().await, ["n0/g1"]);
+        assert_eq!(open().await, needed);
         fleet.expire("n0", hour(2)).await;
-        assert_eq!(needed().await, [""; 0]);
-        assert_eq!(needed().await, ["n0/g1"]);
-        assert_eq!(needed().await, ["n0/g1"]);
+        assert_eq!(open().await, None);
+        assert_eq!(open().await, needed);
+        assert_eq!(open().await, needed);
 
         // It answers as this session, so it needs no renewal.
         fleet.listen("n0", "n0", "n0:1").set_session("n0/g1".into());
-        assert_eq!(needed().await, [""; 0]);
-        assert_eq!(needed().await, [""; 0]);
+        assert_eq!(open().await, None);
+        assert_eq!(open().await, None);
+
+        // A later session at this address needs the follower for this one.
+        fleet.listen("n0", "n0", "n0:1").set_session("n0/g2".into());
+        let pod = fleet.manager("n9/g2");
+        assert_eq!(session(pod.dead_logs(&live).await), needed);
     });
 }
 
@@ -1276,7 +1330,13 @@ fn lost_rows_of_a_late_follower_go_to_the_bucket() {
         acknowledge(&follower, &[1, 2, 3]).await;
         assert!(append_at(&follower, 1, 4).await);
         fleet.network.0.lock().unwrap().remove("f1:1");
+        fleet.own("n0", &["c", "whole"]).await;
         fleet.manager("n2/g1").recover("n0/g1").await.unwrap();
+        let possible = [
+            "c LogEpochLost Possible ?-?",
+            "whole LogEpochLost Possible ?-?",
+        ];
+        assert_eq!(fleet.cases().await, possible);
         let (loss, _) = fleet.bucket.get(FOLD_LOSS).await.unwrap().unwrap();
         let loss: serde_json::Value = serde_json::from_slice(&loss).unwrap();
         assert_eq!(loss["late_rows"], "log/n0/g1.e1.late-");
@@ -1291,10 +1351,14 @@ fn lost_rows_of_a_late_follower_go_to_the_bucket() {
         )
         .unwrap();
         assert!(follower.copy_lost_rows().await.is_err());
+        assert_eq!(fleet.cases().await, possible);
         assert_eq!(lost_and_served(&fleet, "f1"), (2, 0));
         sql.execute_batch("DROP TRIGGER refuse").unwrap();
 
+        // The follower had every row that was acknowledged, so it proves the loss of one
+        // cell, and that the other one lost nothing.
         follower.copy_lost_rows().await.unwrap();
+        assert_eq!(fleet.cases().await, ["c LogEpochLost Proven ?-4"]);
         assert_eq!(late_rows(&fleet).await, [vec![1, 2], vec![3, 4]]);
         assert_eq!(lost_and_served(&fleet, "f1"), (0, 0));
         assert_eq!(
@@ -1535,35 +1599,217 @@ fn one_of_two_followers_is_replaced_while_the_leader_is_idle() {
     });
 }
 
-/// The leader was killed and its container runs again, at the same address and
-/// within the five seconds in which its last append still counts. It answers,
-/// but as another session, and it needs this disk to recover the first one.
+/// Give the log of the leader the record that its next renewal would carry.
+async fn renewed(leader: &Leader) {
+    let key = lease_key("n0");
+    let (bytes, _) = leader.fleet.bucket.get(&key).await.unwrap().unwrap();
+    let mut lease: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+    lease.log = leader.manager.ownership.own_log();
+    let body = serde_json::to_vec(&lease).unwrap();
+    leader.fleet.bucket.put(&key, body).await.unwrap();
+}
+
+/// A live leader answers, and its last rows can be on this disk alone all the same if
+/// it dies next. It hears that the follower leaves, and the wait ends with its record:
+/// here because the bucket has all rows and nobody else follows.
 #[test]
-fn a_leader_that_was_restarted_does_not_answer_for_its_old_session() {
+fn a_follower_that_leaves_waits_for_the_record_of_its_live_leader() {
     run(async {
-        let leader = Leader::new(&["f1"]).await;
-        let fleet = &leader.fleet;
+        let mut quiet = Quiet::new().await;
+        let store = quiet.fleet().listen("n0", "n0", "n0:1");
+        store.set_session("n0/g1".into());
+        quiet.0.leader.manager.leaving = store.leaving.clone();
+        let one = || vec!["n1".to_string()];
+        quiet.fleet().expire("n1", u64::MAX / 2).await;
+        assert_eq!(quiet.after_a_pass().await, (1, one(), true));
+
+        let follower = quiet.fleet().manager("n1/g1");
+        let needed = || async { follower.last_copies(&quiet.0.follower).await.unwrap() };
+        assert_eq!(needed().await, ["n0/g1"]);
+        assert!(quiet.0.leader.manager.a_member_leaves());
+        assert_eq!(needed().await, ["n0/g1"], "a word is no record");
+
+        // A round is out, so the bucket can lack rows.
+        quiet.0.shipper.outstanding.store(1, Ordering::SeqCst);
+        assert_eq!(quiet.after_a_pass().await, (1, one(), true));
+        assert_eq!(needed().await, ["n0/g1"]);
+
+        quiet.0.shipper.outstanding.store(0, Ordering::SeqCst);
+        assert_eq!(quiet.after_a_pass().await, (1, one(), false));
+        renewed(&quiet.0.leader).await;
+        assert_eq!(needed().await, [""; 0]);
+        assert!(!quiet.0.resume(true).await, "it follows no more rows");
+    });
+}
+
+/// What a node that leaves hears of its log, or `None` while the record is on its way.
+async fn needs_nobody(manager: &NodeLogManager) -> Option<bool> {
+    let wait = std::time::Duration::from_millis(300);
+    let answer = crate::asyncrt::timeout(wait, manager.needs_no_follower()).await;
+    answer.ok().map(|answer| answer.unwrap())
+}
+
+/// The record says that no follower is needed only once the bucket has every row and no
+/// round is out, and the node can go only once the bucket has that record. Until the
+/// node stays, no epoch opens, although a follower is there.
+#[test]
+fn a_node_that_leaves_needs_its_followers_until_the_bucket_has_its_rows() {
+    run(async {
+        let quiet = Quiet::new().await;
+        let one = || vec!["n1".to_string()];
+        let manager = &quiet.0.leader.manager;
+        quiet.fleet().expire("n1", u64::MAX / 2).await;
+        manager.ownership.carry_own_log();
+        quiet.0.shipper.outstanding.store(1, Ordering::SeqCst);
+        assert_eq!(needs_nobody(manager).await, Some(false));
+        assert_eq!(quiet.after_a_pass().await, (1, one(), true));
+
+        quiet.0.shipper.outstanding.store(0, Ordering::SeqCst);
+        assert_eq!(needs_nobody(manager).await, None);
+        let known = manager.ownership.own_log().unwrap();
+        assert!(!known.may_have_fleet_acks, "this node knows it already");
+        assert_eq!(needs_nobody(manager).await, None, "and the bucket does not");
+        manager.ownership.carry_own_log();
+        assert_eq!(needs_nobody(manager).await, Some(true));
+        assert!(!quiet.0.resume(true).await, "a follower acknowledges again");
+        assert_eq!(quiet.after_a_pass().await, (1, one(), false));
+
+        manager.follow_again();
+        assert_eq!(quiet.after_a_pass().await, (2, one(), false));
+    });
+}
+
+/// A node that has left takes no rows, or it would go with the only copy of them.
+#[test]
+fn a_node_that_has_left_follows_nobody_until_it_stays() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
         let store = fleet.listen("f1", "f1", "f1:1");
-        let follower = fleet.manager("f1/g1");
-        acknowledge(&store, &[1]).await;
+        assert!(append_at(&store, 1, 1).await);
+        store.follow_nobody(true);
+        assert!(!append_at(&store, 1, 2).await);
+        reopen_at(&fleet, 2).await;
+        assert!(!append_at(&store, 2, 1).await, "nor another epoch");
+        store.follow_nobody(false);
+        assert!(append_at(&store, 2, 1).await);
+    });
+}
 
-        // A node from before the question for the session answers without a
-        // name. It counts while its appends come after the last silence.
-        fleet.listen("n0", "n0", "n0:1");
-        assert_eq!(follower.last_copies(&store).await.unwrap(), [""; 0]);
-        fleet.network.0.lock().unwrap().remove("n0:1");
-        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
-        fleet.listen("n0", "n0", "n0:1");
-        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
+/// The first rows of an epoch are on the follower before the record says so, and only
+/// the leader knows that it counts on them.
+#[test]
+fn a_leader_says_whom_it_counts_on() {
+    run(async {
+        let quiet = Quiet::new().await;
+        let store = quiet.fleet().listen("n0", "n0", "n0:1");
+        store.set_session("n0/g1".into());
+        let counts = |node: &str| {
+            let asks = format!("{{\"leaves\":\"{node}\"}}");
+            store.answer_session(asks.as_bytes()).unwrap().counts_on_you
+        };
+        assert!(!counts("n1"), "it leads no log yet");
+        let _ = store.shipper.set(quiet.0.leader.manager.inner.clone());
+        assert!(counts("n1") && !counts("n2"));
+        let _ = needs_nobody(&quiet.0.leader.manager).await;
+        assert!(!counts("n1"));
+    });
+}
+
+/// A disk is needed for the open log of the node itself and for those that it follows,
+/// and for a record that nobody can read.
+#[test]
+fn the_records_say_which_logs_need_a_disk() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("a/g1", "a:1", &["b"]).await;
+        fleet.dead_lease("b/g1", "b:1", &[]).await;
+        fleet.dead_lease("c/g1", "c:1", &["a"]).await;
+        let over = HashMap::new();
+        let of = async |node| disk_of(&fleet.bucket, node, &over).await.unwrap();
+        assert_eq!(of("a").await.needed_by, ["a/g1", "c/g1"]);
+        assert_eq!(of("b").await.needed_by, ["a/g1"]);
+        let nobody = of("d").await;
+        assert!(!nobody.needed && !nobody.known && of("b").await.known);
+
+        fleet.expire("a", u64::MAX / 2).await;
+        assert!(of("a").await.lease_ms > 0 && of("c").await.lease_ms == 0);
+
+        let broken = b"not json".to_vec();
+        fleet.bucket.put(&lease_key("x"), broken).await.unwrap();
+        let disk = of("d").await;
+        assert_eq!(
+            (disk.needed, disk.unreadable),
+            (true, vec!["x".to_string()])
+        );
+
+        // A record that this node knows to be over is not read again.
+        let listed = fleet.bucket.list("nodes/").await.unwrap();
+        let over: HashMap<String, String> = (listed.into_iter())
+            .map(|meta| {
+                let name = meta.location.filename().unwrap().replace(".json", "");
+                (name, meta.e_tag.unwrap())
+            })
+            .collect();
+        let disk = disk_of(&fleet.bucket, "a", &over).await.unwrap();
+        assert!(disk.known && !disk.needed);
+    });
+}
+
+/// Another node takes the place of the one that leaves, whose lease is live and does
+/// not say yet that it drains.
+#[test]
+fn the_log_goes_on_with_another_node_than_the_one_that_leaves() {
+    run(async {
+        let mut quiet = Quiet::new().await;
+        let store = quiet.fleet().listen("n0", "n0", "n0:1");
+        store.set_session("n0/g1".into());
+        quiet.0.leader.manager.leaving = store.leaving.clone();
+        quiet.fleet().expire("n1", u64::MAX / 2).await;
+        quiet.fleet().joins("n2", "g1", "n2:1").await;
+        let follower = quiet.fleet().manager("n1/g1");
+        let needed = || async { follower.last_copies(&quiet.0.follower).await.unwrap() };
+        assert_eq!(needed().await, ["n0/g1"]);
+        assert_eq!(quiet.after_a_pass().await, (2, vec!["n2".into()], false));
+        renewed(&quiet.0.leader).await;
+
+        // It says so until it is gone, or the leader would choose it again.
+        store.leaving.0.lock().unwrap().clear();
+        assert_eq!(needed().await, [""; 0]);
+        assert!(store.leaving.has("n1"));
+    });
+}
+
+/// The bucket takes nothing, so the log goes on with the follower that leaves. The
+/// next try stops the fleet acks again, so it waits for a bundle that lands.
+#[test]
+fn a_blocked_log_leaves_its_follower_alone_until_the_bucket_is_back() {
+    run(async {
+        let outage = Outage::new().await;
+        let manager = &outage.leader.manager;
+        *manager.inner.lock().unwrap() = Some(outage.shipper.clone());
+        let leaves = br#"{"leaves":"n1"}"#;
+        let store = outage.leader.fleet.listen("n0", "n0", "n0:1");
+        store.set_session("n0/g1".into());
+        store.answer_session(leaves).unwrap();
+        assert!(store.leaving.has("n1") && !store.leaving.has("n2"));
+        assert!(!manager.a_member_leaves(), "this store is not the leader's");
+        manager
+            .leaving
+            .0
+            .lock()
+            .unwrap()
+            .insert("n1".into(), mono_ms());
+        assert!(manager.a_member_leaves());
+
+        outage.shipper.degrade("the test");
+        assert!(!manager.waits_for_a_bundle());
+        assert!(outage.resume(true).await);
+        assert!(manager.waits_for_a_bundle());
+        assert!(manager.a_member_leaves(), "the bucket lacks nothing here");
         crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
-        acknowledge(&store, &[2]).await;
-        assert_eq!(follower.last_copies(&store).await.unwrap(), [""; 0]);
-
-        // This one says that it is a later session, before any silence.
-        let follower = fleet.manager("f1/g2");
-        let restarted = fleet.listen("n0", "n0", "n0:1");
-        restarted.set_session("n0/g2".into());
-        assert_eq!(follower.last_copies(&store).await.unwrap(), ["n0/g1"]);
+        manager.bundled_ms.store(mono_ms(), Ordering::SeqCst);
+        assert!(!manager.waits_for_a_bundle());
     });
 }
 
@@ -1575,7 +1821,7 @@ fn a_record_that_cannot_be_read_keeps_a_new_pod_unready() {
         let fleet = Fleet::new();
         let pod = fleet.manager("n9/g1");
         let live = std::collections::BTreeSet::from(["f1".to_string()]);
-        assert_eq!(pod.log_on_a_live_follower(&live).await, None);
+        assert_eq!(pod.dead_logs(&live).await, []);
 
         let unreadable = b"not json".to_vec();
         fleet
@@ -1583,11 +1829,14 @@ fn a_record_that_cannot_be_read_keeps_a_new_pod_unready() {
             .put(&lease_key("n0"), unreadable)
             .await
             .unwrap();
-        let open = pod.log_on_a_live_follower(&live).await;
-        assert!(open.is_some_and(|open| open.contains("n0")));
+        let open = pod.dead_logs(&live).await;
+        assert!(
+            open.len() == 1 && open[0].session.contains("n0"),
+            "{open:?}"
+        );
 
         fleet.dead_lease("n0/g1", "n0:1", &[]).await;
-        assert_eq!(pod.log_on_a_live_follower(&live).await, None);
+        assert_eq!(pod.dead_logs(&live).await, []);
     });
 }
 
@@ -2027,6 +2276,47 @@ fn a_fold_opens_no_cell_over_an_unexplained_hole() {
     });
 }
 
+/// A process died before it opened a log, and the next one of the same node installs its
+/// lease at the same key. A store can carry out a delete long after it was asked for.
+/// The new lease is the only thing that names the followers with confirmed writes.
+#[test]
+fn the_lease_of_a_new_process_outlives_the_end_of_the_old_one() {
+    run(async {
+        let fleet = Fleet::new();
+        let follower = fleet.listen("f1", "f1", "f1:1");
+        fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        fleet.expire("f1", u64::MAX / 2).await;
+        fleet.dead_lease("n0/g0", "n0:1", &[]).await;
+
+        // The store takes each delete of the collector, and carries it out later.
+        let sql = rusqlite::Connection::open(fleet.disk("bucket.sqlite")).unwrap();
+        sql.execute_batch(
+            "CREATE TABLE late (key TEXT);
+             CREATE TRIGGER hold BEFORE DELETE ON objects
+             BEGIN INSERT INTO late VALUES (OLD.key); SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        let mut gc = crate::dead_node_gc::DeadNodeGc::default();
+        for _ in 0..2 {
+            gc.run_elected_pass(&fleet.bucket, "n2", 1_000)
+                .await
+                .unwrap();
+        }
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        acknowledge(&follower, &[1]).await;
+        sql.execute_batch(
+            "DROP TRIGGER hold; DELETE FROM objects WHERE key IN (SELECT key FROM late);",
+        )
+        .unwrap();
+
+        // It dies, and another node takes the cell.
+        let taker = fleet.manager("n2/g1");
+        taker.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(1));
+    });
+}
+
 /// A node whose disk goes with it leaves a record per start, for good. What is
 /// over is read once: the same ETag is the same content.
 #[test]
@@ -2080,6 +2370,12 @@ fn a_record_that_is_over_is_not_read_again() {
         write("n0", &open, 1, false).await;
         peer.sweep_dead_leaders().await.unwrap();
         assert_eq!(log("n0").await.0, "sealed");
+        // One that died before it opened a log is over as well.
+        fleet.dead_lease("n3/g1", "n3:1", &[]).await;
+        peer.sweep_dead_leaders().await.unwrap();
+        write("n3", &open, 1, true).await;
+        peer.sweep_dead_leaders().await.unwrap();
+        assert_eq!(log("n3").await.0, "open", "it was read again");
 
         let sealed = NodeLogWire {
             state: "sealed".into(),
@@ -2460,6 +2756,87 @@ fn a_tail_that_stalls_ends_the_pass_without_a_loss() {
         // The next pass has a link that works.
         peer.ensure_recovered(Some("n0")).await.unwrap();
         assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// The tail needs twelve seconds each time, and a look of the readiness gate has less
+/// than one. The recovery goes on beside the looks, and begins once.
+#[test]
+fn a_recovery_that_outlasts_the_looks_of_the_gate_is_not_begun_again() {
+    run(async {
+        let slow = std::iter::repeat_n([1; 12], 12);
+        let paces = std::iter::once([0; 12]).chain(slow).collect();
+        let fleet = behind_a_slow_link(paces).await;
+        let live = BTreeSet::from(["f1".to_string()]);
+        let mut gate = GateLogs::new(Arc::new(fleet.manager("n9/g1")));
+        let bound = std::time::Duration::from_millis(500);
+        let mut looks = 0;
+        let ready = async {
+            while let Some(open) = gate.look(&live, bound).await.expect("a fast bucket") {
+                assert_eq!(open, OpenLog::Recovering("n0/g1".into()));
+                looks += 1;
+            }
+        };
+        let limit = std::time::Duration::from_secs(30);
+        let ready = crate::asyncrt::timeout(limit, ready).await;
+        ready.expect("the log is never sealed");
+        assert!(looks > 5, "{looks}");
+        assert_eq!(gate.begun, 1);
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// A stop drops the gate, and its recovery ends in the middle. The same node can go on
+/// with it at once.
+#[test]
+fn the_recovery_of_the_gate_ends_with_the_gate() {
+    run(async {
+        let fleet = behind_a_slow_link(vec![[0; 12], [1; 12]]).await;
+        let live = BTreeSet::from(["f1".to_string()]);
+        let node = Arc::new(fleet.manager("n9/g1"));
+        let mut gate = GateLogs::new(node.clone());
+        let bound = std::time::Duration::from_secs(5);
+        let open = gate.look(&live, bound).await.unwrap();
+        assert_eq!(open, Some(OpenLog::Recovering("n0/g1".into())));
+        assert!(node.recovers("n0/g1"));
+
+        drop(gate);
+        crate::asyncrt::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!node.recovers("n0/g1"));
+        let folded = read_record(&fleet.bucket, "n0").await.unwrap().unwrap();
+        assert_eq!(folded.record.state, LogState::Recovering);
+
+        node.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// Nobody can recover this log now, because a follower of it can still come back. The
+/// gate says so after the first pass, also while the next one runs: it may open at its
+/// deadline then.
+#[test]
+fn a_log_that_a_recovery_left_open_is_not_waited_for_without_an_end() {
+    run(async {
+        let mut stalls = [0; 12];
+        stalls[6] = 3_600;
+        let paces = vec![[0; 12], stalls, [0; 12], stalls, [0; 12], stalls];
+        let fleet = behind_a_slow_link(paces).await;
+        let live = BTreeSet::from(["f1".to_string()]);
+        let mut gate = GateLogs::new(Arc::new(fleet.manager("n9/g1")));
+        let bound = std::time::Duration::from_secs(5);
+        let mut said = Vec::new();
+        let limit = std::time::Duration::from_secs(25);
+        let _ = crate::asyncrt::timeout(limit, async {
+            while gate.begun < 2 || said.len() < 3 {
+                let open = gate.look(&live, bound).await.unwrap();
+                said.push(open.expect("nobody has sealed it"));
+            }
+        })
+        .await;
+        assert_eq!(said[0], OpenLog::Recovering("n0/g1".into()));
+        assert_eq!(gate.begun, 2, "{said:?}");
+        assert_eq!(said.last(), Some(&OpenLog::Open("n0/g1".into())));
     });
 }
 
@@ -4044,6 +4421,11 @@ fn the_own_disk_gives_its_rows_to_a_log_that_another_node_gave_up() {
             assert_eq!(loss["own_disk_rows"], 6);
             assert_eq!(loss["own_disk_left"][0]["cell"], "taken");
             assert_eq!(loss["own_disk_left"][0]["last_txid"], 3);
+            let cases = crashed.fleet.cases().await;
+            assert!(
+                cases.contains(&"taken LogEpochLost Possible ?-3".into()),
+                "{cases:?}"
+            );
         }
     });
 }
@@ -4058,6 +4440,8 @@ fn a_boot_that_ends_after_it_opened_the_log_again_loses_nothing() {
             let crashed = Crashed::new().await;
             let other = crashed.fleet.manager("n3/g1");
             other.ensure_recovered(Some("n2")).await.unwrap();
+            let possible = ["c LogEpochLost Possible 2-?"];
+            assert_eq!(crashed.fleet.cases().await, possible);
             let reopened = |age_ms: u64| {
                 let fleet = &crashed.fleet;
                 async move {
@@ -4096,6 +4480,7 @@ fn a_boot_that_ends_after_it_opened_the_log_again_loses_nothing() {
             assert!(crashed.fleet.sealed("n2").await);
             assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
             assert_eq!(crashed.fleet.losses().await, ["log/n2/g0.e1.loss.json"]);
+            assert_eq!(crashed.fleet.cases().await, [""; 0]);
             // A boot after that finds nothing to add, and takes nothing back.
             crashed.recovers("n2/g2", true).await.unwrap();
             assert_eq!(crashed.fleet.restorable("c").await, Ok(5));
@@ -4471,5 +4856,73 @@ fn a_stop_does_not_seal_the_log_over_a_flush_that_has_begun() {
         successor.ensure_recovered(Some("n0")).await.unwrap();
         assert_eq!(leader.fleet.restorable("c").await, Ok(1));
         assert!(manager.begin_flush().is_none(), "the log closes");
+    });
+}
+
+/// A part of its own log in the bucket is damaged. It says no more what it held, so any
+/// cell can lack rows. When only one row lies outside of it, its cell is named.
+/// The record says that all is done, so nobody looks at the bundle again. A process that
+/// is killed before that must not leave a record without a case.
+#[test]
+fn the_case_of_a_bundle_is_there_before_its_record() {
+    run(async {
+        let s3 = crate::test_s3::S3::serve().await;
+        let fleet = Fleet {
+            bucket: Arc::new(s3.open()),
+            ..Fleet::new()
+        };
+        let manager = fleet.manager("n0/g1");
+        s3.misbehave(|call| match call.key.starts_with("losses/") {
+            true => crate::test_s3::Fault::Hold,
+            false => crate::test_s3::Fault::None,
+        });
+        let row = celld_ltx::bundle::BundleRow {
+            cell: "c".into(),
+            cell_epoch: 1,
+            txid: 3,
+            offset: 1 << 20,
+            len: 9,
+        };
+        let key = "log/n0/g1/bundle/e1-00000002.ltxb";
+        let killed = manager.declare_overrun(key, std::slice::from_ref(&row));
+        let time = std::time::Duration::from_secs(2);
+        assert!(crate::asyncrt::timeout(time, killed).await.is_err());
+        assert_eq!(s3.keys("log/"), [""; 0]);
+
+        s3.behave();
+        let next = fleet.manager("n0/g1");
+        next.declare_overrun(key, &[row]).await.unwrap();
+        assert_eq!(fleet.cases().await, ["c BundleUnreadable Possible ?-?"]);
+        assert_eq!(s3.keys("log/").len(), 1);
+    });
+}
+
+#[test]
+fn a_bundle_that_cannot_be_read_back_is_a_case() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await;
+        let (fleet, manager) = (&leader.fleet, &leader.manager);
+        let damaged = "log/n0/g1/bundle/e1-00000001.ltxb";
+        let bytes = b"damaged".to_vec();
+        fleet.bucket.put(damaged, bytes).await.unwrap();
+        for _ in 0..2 {
+            assert!(!manager.has_uncovered_bundle_rows().await.unwrap());
+            assert_eq!(fleet.cases().await, ["- BundleUnreadable Possible ?-?"]);
+        }
+        fleet.foreign("c", &[(1, 1), (2, 2)]).await;
+        let row = celld_ltx::bundle::BundleRow {
+            cell: "c".into(),
+            cell_epoch: 1,
+            txid: 3,
+            offset: 1 << 20,
+            len: 9,
+        };
+        let key = "log/n0/g1/bundle/e1-00000002.ltxb";
+        manager.declare_overrun(key, &[row]).await.unwrap();
+        let both = [
+            "- BundleUnreadable Possible ?-?",
+            "c BundleUnreadable Possible 2-?",
+        ];
+        assert_eq!(fleet.cases().await, both);
     });
 }
