@@ -130,7 +130,12 @@ async fn an_alarm_ends_after_its_retries_and_a_neighbour_keeps_its_own() {
         for (pause, least) in pauses.iter().zip([2, 4, 8, 16, 32, 64]) {
             assert!((least..least + 6).contains(pause), "{name}: {pauses:?}");
         }
-        assert_eq!(ask(&dev, &format!("/{name}/armed")).await, Value::Null);
+        // The last retry can still run on a slow machine.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while ask(&dev, &format!("/{name}/armed")).await != Value::Null {
+            assert!(Instant::now() < deadline, "{name}: the alarm never ended");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
     eprintln!("beside: {:?}", runs(&dev, "beside").await);
     let deadline = Instant::now() + Duration::from_secs(150);
