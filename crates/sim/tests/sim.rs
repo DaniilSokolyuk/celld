@@ -837,6 +837,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::RoundWaitsForTheLargest => &["refused-beside-a-packing"],
         Mutation::LaterWritesCredited => &["fleet-proof-unbacked"],
         Mutation::PassedOverCounts => &["bundle-credit-unheld"],
+        Mutation::UploadCountsEarly => &["ack-before-durable"],
         Mutation::BundleWaitsForThePacking => &["only-on-the-nodes"],
     };
     let base = match mutation {
@@ -862,7 +863,8 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         | Mutation::FollowerIgnoresSeal
         | Mutation::FollowerCorrupts
         | Mutation::LossWithoutWaiting
-        | Mutation::GcUncovered => SimConfig {
+        | Mutation::GcUncovered
+        | Mutation::UploadCountsEarly => SimConfig {
             fleet: true,
             ..crashing_and_pausing()
         },

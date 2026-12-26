@@ -34,6 +34,9 @@ const MOST_PARTS: u64 = 8;
 /// And each takes at most this long, so that one is longer than a budget, and shorter
 /// than the time in which the fleet has to serve a cell again.
 pub(super) const PART_MS: u64 = 2_500;
+/// How long a write that nobody waits for stays on the disk of its node alone
+/// (`CELLD_LTX_BACKGROUND_SYNC_MS`).
+const BACKGROUND_SYNC_MS: u64 = 1_000;
 /// How long an upload waits before it looks again whether its cell is still packed.
 const PACKED_NOW_MS: u64 = 200;
 /// How many credited bundle rows past the per-cell coverage queue a
@@ -106,6 +109,10 @@ pub(super) struct Replica {
     /// clock: production's `capture_seq` and `capture_started_ms`.
     capture_len: u64,
     capture_started_ms: u64,
+    /// How many writes the loops were asked to bring to the followers or to the bucket
+    /// (`req_seq`), and since when there is one more.
+    asked: usize,
+    unasked_ms: Option<u64>,
     /// How far the capture of a large write came, and how many writes are packed. Only
     /// with rounds.
     captures: Furthest,
@@ -194,6 +201,8 @@ pub(super) enum ReplicaWork {
     UploadFailed { cell: String, epoch: Epoch },
     /// Upload whatever the bucket does not have yet.
     Upload { cell: String, epoch: Epoch },
+    /// A write may have waited long enough for somebody who asks for its proof.
+    Unasked { cell: String, epoch: Epoch },
     /// The bucket answers for one part of a large upload.
     Part {
         cell: String,
@@ -238,6 +247,7 @@ impl World {
             ReplicaWork::Uploaded { cell, epoch, len } => self.uploaded(node, cell, epoch, len),
             ReplicaWork::UploadFailed { cell, epoch } => self.upload_failed(node, cell, epoch),
             ReplicaWork::Upload { cell, epoch } => self.upload(node, &cell, epoch),
+            ReplicaWork::Unasked { cell, epoch } => self.unasked(node, &cell, epoch),
             ReplicaWork::Part { cell, epoch, part } => self.part(node, cell, epoch, part),
             ReplicaWork::ProofDeadline { cell, epoch, op } => {
                 self.proof_deadline(node, cell, epoch, op)
@@ -537,6 +547,8 @@ impl World {
             uploading: false,
             capture_len: 0,
             capture_started_ms: 0,
+            asked: len,
+            unasked_ms: None,
             captures: Furthest::default(),
             packed: 0,
             large: None,
@@ -572,11 +584,54 @@ impl World {
         let position = replica.content.len() as u64;
         let lineage = replica.lineage;
         self.checker.committed(cell, epoch, lineage, write);
+        let mono = self.mono(node);
+        let replica = self.replica_mut(node, cell, epoch);
+        if replica.unasked_ms.is_none() {
+            replica.unasked_ms = Some(mono);
+            self.ask_later(node, cell, epoch, BACKGROUND_SYNC_MS);
+        }
+        Some((write, position))
+    }
+
+    /// Somebody waits for a proof, so all that the cell wrote goes with the next capture.
+    fn ask(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        let key = (cell.to_string(), epoch);
+        let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) else {
+            return;
+        };
+        replica.unasked_ms = None;
+        if replica.asked == replica.content.len() {
+            return;
+        }
+        replica.asked = replica.content.len();
         self.pack_and_ship(node, cell, epoch, true);
         if self.upload_due(node, Upload::Commit) {
             self.upload(node, cell, epoch);
         }
-        Some((write, position))
+    }
+
+    fn ask_later(&mut self, node: usize, cell: &str, epoch: Epoch, delay: u64) {
+        let cell = cell.to_string();
+        let work = Work::Replica(ReplicaWork::Unasked { cell, epoch });
+        self.work(node, delay, work);
+    }
+
+    /// Nobody may have asked for the oldest of these writes for a second
+    /// (`Cell::ask_for_commits`).
+    fn unasked(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        let mono = self.mono(node);
+        let key = (cell.to_string(), epoch);
+        let replica = self.machines[node].proc().replicas.get(&key);
+        let Some(since) = replica.and_then(|replica| replica.unasked_ms) else {
+            return;
+        };
+        match (since + BACKGROUND_SYNC_MS).saturating_sub(mono) {
+            0 => self.ask(node, cell, epoch),
+            left => {
+                let delay = self.agenda_ms(left);
+                self.ask_later(node, cell, epoch, delay)
+            }
+        }
     }
 
     /// What a handler answering now has seen: every write in the epoch's
@@ -676,6 +731,7 @@ impl World {
         self.replica_mut(node, cell, epoch)
             .deadlines
             .insert(op, key);
+        self.ask(node, cell, epoch);
         self.settle_proofs(node, cell, epoch);
         if kick {
             self.upload(node, cell, epoch);
@@ -844,6 +900,12 @@ impl World {
 
     /// The request that ends an upload, or all of a small one.
     fn upload_whole(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        let early = self.config.mutation == Some(Mutation::UploadCountsEarly);
+        if early && self.uploads_alone(node) {
+            let replica = self.replica_mut(node, cell, epoch);
+            replica.uploaded = replica.content.len();
+            self.settle_proofs(node, cell, epoch);
+        }
         let req = StoreReq::Upload {
             cell: cell.to_string(),
             epoch,
@@ -1008,7 +1070,7 @@ impl World {
     /// writes past what the bucket covers (`req_seq > synced_seq`).
     pub(super) fn flush_rows(&self, node: usize) -> Vec<Row> {
         (self.machines[node].proc().replicas.iter())
-            .filter(|(_, r)| r.content.len() > r.uploaded.max(r.bundled))
+            .filter(|(_, r)| r.asked > r.uploaded.max(r.bundled))
             .map(|((cell, epoch), r)| (cell.clone(), *epoch, r.content.clone()))
             .collect()
     }

@@ -598,11 +598,9 @@ impl World {
     }
 
     /// The log has no follower that takes what is written, so each cell goes to the bucket by
-    /// itself and at once, beside the bundles (`sync_loop` when it is not `paced`). Runs
-    /// without rounds leave this to the bundles, so a leader brings its rows later there than
-    /// in celld.
+    /// itself and at once, beside the bundles (`sync_loop` when it is not `paced`).
     pub(super) fn uploads_alone(&self, node: usize) -> bool {
-        self.packs_in_rounds() && !self.closing(node) && !self.log_ships(node)
+        !self.closing(node) && !self.log_ships(node)
     }
 
     /// The process stops and closes its log.

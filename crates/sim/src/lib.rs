@@ -424,6 +424,9 @@ pub enum Mutation {
     /// After a clean stop has failed, nobody looks for idle cells again. Caught by
     /// `idle-not-evicted`.
     IdleForgotten,
+    /// A leader without a follower counts what it uploads by itself as brought to the bucket
+    /// before the bucket has answered. Caught by `ack-before-durable`.
+    UploadCountsEarly,
     /// A round of the log packs large writes too, and the small ones of all other cells wait
     /// for them, also for the next bundle, as in celld up to ds.6. Caught by `refused-beside-a-packing`.
     RoundWaitsForTheLargest,
@@ -463,7 +466,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 75] = [
+    pub const ALL: [Mutation; 76] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -528,6 +531,7 @@ impl Mutation {
         Mutation::StopWaitsForTurn,
         Mutation::PlaceNotReturned,
         Mutation::IdleForgotten,
+        Mutation::UploadCountsEarly,
         Mutation::RoundWaitsForTheLargest,
         Mutation::LaterWritesCredited,
         Mutation::BundleWaitsForThePacking,
