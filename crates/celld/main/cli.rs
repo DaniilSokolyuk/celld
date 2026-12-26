@@ -485,6 +485,7 @@ TUNING:
   CELLD_LTX_COMPACTION            Merge small uploads for a faster takeover
                                   (default: 1; 0: off)
   CELLD_LTX_COMPACTION_MIN_TXIDS  Transactions that queue such a merge (default: 256)
+  CELLD_LTX_POINT_SECS            The most seconds of writes that one merge joins (default: 0, no limit)
   CELLD_LTX_COMPACTION_MIN_MB     MiB that queue such a merge (default: 32, at most 64)
   CELLD_LTX_COMPACTIONS           Concurrent merges per node (default: 2)
   CELLD_LTX_PAGED                 Open a large database before it is downloaded

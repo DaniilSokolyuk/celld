@@ -37,6 +37,9 @@ pub struct CompactionResult {
     /// The last destination object that this attempt listed or published. The
     /// next attempt can start its listing there.
     pub destination_tail: Option<DestinationTail>,
+    /// The time of the first source that is left, if the output ended because its own time
+    /// was over: milliseconds since 1970, or 0 for a source that is read from the disk.
+    pub left_from_ms: Option<i64>,
 }
 
 /// The last object of a destination level whose prefix is already verified.
@@ -67,6 +70,7 @@ pub struct ReplicaCompactor<'a, C> {
     base: TXID,
     destination_tail: Option<DestinationTail>,
     local_path: Option<PathBuf>,
+    max_span_ms: Option<i64>,
     host: LtxHost,
 }
 
@@ -80,6 +84,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             base: TXID(1),
             destination_tail: None,
             local_path: None,
+            max_span_ms: None,
             host: LtxHost::default(),
         }
     }
@@ -123,6 +128,14 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
     /// Uses the local LTX directory before it reads an object from the replica.
     pub fn with_local_path(mut self, path: impl AsRef<Path>) -> Self {
         self.local_path = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// One output holds at most the transactions of this many milliseconds. A restore can
+    /// go to the end of an object, and not into it. A source that is read from the disk
+    /// for its size is an output of its own then.
+    pub fn with_max_span(mut self, max_span_ms: Option<i64>) -> Self {
+        self.max_span_ms = max_span_ms;
         self
     }
 
@@ -182,6 +195,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                 covered_txid: previous_max,
                 output: None,
                 destination_tail: previous,
+                left_from_ms: None,
             });
         };
         let seek = TXID(next.max(self.base.0));
@@ -229,6 +243,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                     return Ok(CompactionResult {
                         covered_txid: output.info.max_txid,
                         destination_tail: Some(DestinationTail::from(&output.info)),
+                        left_from_ms: None,
                         output: Some(output),
                     });
                 }
@@ -247,23 +262,19 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                 covered_txid: previous_max,
                 output: None,
                 destination_tail: previous,
+                left_from_ms: None,
             });
         }
 
-        let min_txid = seek;
-        let max_txid = source
-            .iter()
-            .map(|file| file.max_txid)
-            .max()
-            .ok_or_else(|| invalid("the compaction source is empty"))?;
-        let ranges: Vec<_> = source
-            .iter()
-            .map(|file| (file.min_txid, file.max_txid))
-            .collect();
         let mut readers = Vec::with_capacity(source.len());
         let mut local_input_files = 0usize;
+        let (mut began, mut left_from_ms) = (None, None);
         for file in &source {
             if on_disk && file.size as u64 >= FROM_THE_DISK_BYTES {
+                if self.max_span_ms.is_some() && !readers.is_empty() {
+                    left_from_ms = Some(0);
+                    break;
+                }
                 let (input, local) = self.source_file(file).await?;
                 local_input_files += usize::from(local);
                 let reader = ScratchReader::new(input)?;
@@ -271,6 +282,10 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                     return Err(invalid("a compaction source size changed"));
                 }
                 readers.push(Source::File(BufReader::new(reader)));
+                if self.max_span_ms.is_some() {
+                    left_from_ms = (source.len() > 1).then_some(0);
+                    break;
+                }
                 continue;
             }
             let bytes = match self.local_source(file) {
@@ -292,8 +307,27 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
                         .await?
                 }
             };
+            if let Some(span) = self.max_span_ms {
+                let at = crate::ltx::Header::parse(&bytes)?.timestamp;
+                if at.saturating_sub(*began.get_or_insert(at)) >= span {
+                    left_from_ms = Some(at);
+                    break;
+                }
+            }
             readers.push(Source::Memory(Cursor::new(bytes)));
         }
+        source.truncate(readers.len());
+        let input_bytes: u64 = source.iter().map(|file| file.size as u64).sum();
+        let min_txid = seek;
+        let max_txid = source
+            .iter()
+            .map(|file| file.max_txid)
+            .max()
+            .ok_or_else(|| invalid("the compaction source is empty"))?;
+        let ranges: Vec<_> = source
+            .iter()
+            .map(|file| (file.min_txid, file.max_txid))
+            .collect();
         let output = match on_disk && input_bytes >= LARGE_MERGE_BYTES {
             true => Some(self.scratch_file().await?),
             false => None,
@@ -355,6 +389,7 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
         Ok(CompactionResult {
             covered_txid: info.max_txid,
             destination_tail: Some(DestinationTail::from(&info)),
+            left_from_ms,
             output: Some(CompactionOutput {
                 info,
                 input_files: source.len(),
