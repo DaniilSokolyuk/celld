@@ -98,8 +98,21 @@ impl Refusal {
         }
     }
 
+    /// A node for data only has the instances and runs no call into them.
+    fn no_application() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "no_application",
+            ..Self::invalid(celld::runtime::NO_APPLICATION)
+        }
+    }
+
     /// A call that got no answer. One that only reads has changed nothing.
     fn unanswered(error: &anyhow::Error, reads: bool) -> Self {
+        // The owner can be another node than this one, and then this comes as text.
+        if format!("{error:#}").contains(celld::runtime::NO_APPLICATION) {
+            return Self::no_application();
+        }
         let not_sent = cell_overload_error(error)
             || error.chain().any(|cause| cause.is::<RoutedRequestError>())
             || error.is::<peer_tunnel::NothingSent>()
@@ -189,9 +202,9 @@ async fn answer(
         });
     };
     let generation = app.runtime.as_ref().map(|runtime| runtime.generation());
-    let known = generation.is_some_and(|generation| {
-        let workflows = generation.workflows(script);
-        workflows.iter().any(|workflow| workflow == name)
+    let known = generation.as_ref().is_some_and(|generation| {
+        let workflow = (script.to_string(), name.to_string());
+        generation.service_names().workflows.contains(&workflow)
     });
     if !known {
         return Err(Refusal {
@@ -199,6 +212,10 @@ async fn answer(
             code: "workflow.not_found",
             ..Refusal::invalid(format!("the deployment has no workflow {name} in {script}"))
         });
+    }
+    // Before an object is opened for nothing.
+    if generation.is_some_and(|generation| generation.is_data_only()) {
+        return Err(Refusal::no_application());
     }
     let runs = Runs {
         api,

@@ -440,8 +440,8 @@ fn dependencies_of(loaded: &LoadedDeployment) -> VecDeque<Dependency> {
         .collect()
 }
 
-/// The names of the KV namespaces, the queues and the R2 buckets that the scripts of a
-/// deployment have in their configuration.
+/// The names of the KV namespaces, the queues, the R2 buckets and the Workflows that the
+/// scripts of a deployment have in their configuration.
 #[derive(Default)]
 pub struct ServiceNames {
     pub kv: BTreeSet<String>,
@@ -449,6 +449,8 @@ pub struct ServiceNames {
     pub r2: BTreeSet<String>,
     /// The queues that a script consumes.
     pub consumed: BTreeSet<String>,
+    /// The script of each Workflow, and its name.
+    pub workflows: BTreeSet<(String, String)>,
 }
 
 impl ServiceNames {
@@ -474,6 +476,10 @@ impl ServiceNames {
             self.consumed.insert(consumer.queue.clone());
             self.queues.extend(consumer.dead_letter_queue.clone());
         }
+        let script = &options.script_name;
+        let workflows = options.workflow_bindings.iter();
+        self.workflows
+            .extend(workflows.map(|binding| (script.clone(), binding.workflow.clone())));
     }
 }
 
@@ -534,6 +540,8 @@ impl Generation {
             deployment.options.modules.clear();
             // Nothing is armed for these, and no container starts.
             deployment.options.queue_consumers.clear();
+            // The module has no class for them, and would not load.
+            deployment.options.workflow_bindings.clear();
             deployment.crons.clear();
             deployment.containers.clear();
             deployment.assets = None;
@@ -608,15 +616,6 @@ impl Generation {
         (self.cell_configs.get(crate::deploy::QUEUE_CLASS).iter())
             .flat_map(|config| &config.queue_consumers)
             .map(|consumer| consumer.config.queue.clone())
-            .collect()
-    }
-
-    /// The names of the Workflows of a script.
-    pub fn workflows(&self, script: &str) -> Vec<String> {
-        let class = crate::deploy::workflow_class(script);
-        (self.cell_configs.get(&class).iter())
-            .flat_map(|config| &config.workflow_bindings)
-            .map(|binding| binding.workflow.clone())
             .collect()
     }
 

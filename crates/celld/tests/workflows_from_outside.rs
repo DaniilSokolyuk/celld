@@ -1115,6 +1115,56 @@ async fn runs_do_not_wait_for_their_list() {
     assert!(!found.contains(&"r3"), "{page}");
 }
 
+/// The deployment does not load, and the node serves data only. It has the run, and does not
+/// say that it is gone or that something can have happened to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_without_its_application_keeps_the_runs() {
+    let fleet = Fleet::deployed().await;
+    let mut node = fleet.node("node").await;
+    let new = json!([{"instance_id": "a", "params": {"kind": "event"}}]);
+    fleet.create(&node, new).await;
+    fleet.reaches(&node, "a", "waiting").await;
+    let stop = fleet.http.post(format!("{}/shutdown", node.internal));
+    stop.send().await.unwrap();
+    node._process.wait().await.unwrap();
+    let source = fleet.root.path().join("index.js");
+    std::fs::write(&source, "throw new Error('it does not load')").unwrap();
+    let deployed = fleet.command("cli", &["deploy", "."]).output().await;
+    assert!(deployed.unwrap().status.success());
+
+    let often = [("CELLD_DEPLOY_POLL_S", "1")];
+    let mut node = fleet.node_with("node", &often).await;
+    let run = format!("{JOBS}/a");
+    let pause = json!({"status": "pause"});
+    for (method, path, body) in [
+        (Method::GET, JOBS.to_owned(), Value::Null),
+        (Method::GET, run.clone(), Value::Null),
+        (Method::PATCH, format!("{run}/status"), pause),
+        (Method::DELETE, run, Value::Null),
+        (Method::POST, JOBS.to_owned(), json!({"instance_id": "b"})),
+    ] {
+        let (status, refused) = fleet.ask(&node, method, &path, body).await;
+        assert_eq!(status, 503, "{path}: {refused}");
+        assert_eq!(refused["code"], "no_application", "{path}");
+        assert_eq!(refused["state"], "not_run", "{path}");
+    }
+    let other = "/data/workflows/flows/nothing/instances";
+    let (status, _) = fleet.ask(&node, Method::GET, other, Value::Null).await;
+    assert_eq!(status, 404);
+
+    std::fs::write(source, WORKER).unwrap();
+    let deployed = fleet.command("cli", &["deploy", "."]).output().await;
+    assert!(deployed.unwrap().status.success());
+    let left = tokio::time::timeout(Duration::from_secs(30), node._process.wait()).await;
+    assert!(left.expect("the node stays").unwrap().success());
+    let node = fleet.node("node").await;
+    let run = fleet.reaches(&node, "a", "waiting").await;
+    assert_eq!(run["params"], json!({"kind": "event"}));
+    let path = format!("{JOBS}/b");
+    let (status, _) = fleet.ask(&node, Method::GET, &path, Value::Null).await;
+    assert_eq!(status, 404);
+}
+
 /// The binding of an application, which finds in it what the docs of Cloudflare promise.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_binding_creates_as_on_cloudflare() {
