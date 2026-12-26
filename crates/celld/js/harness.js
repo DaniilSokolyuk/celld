@@ -9579,22 +9579,6 @@ const __wfMakeStep = (driver) => {
           };
           await storage.put(key, record);
         }
-        // The deadline is checked before the buffer: an event that arrived
-        // after the persisted deadline must time the step out, not succeed
-        // because the replay that noticed it ran late.
-        if (record.deadline <= Date.now()) {
-          const error = new Error(
-            `waitForEvent ${JSON.stringify(name)} timed out waiting for an event ` +
-              `of type ${JSON.stringify(record.type)}`,
-          );
-          await storage.put(key, {
-            kind: "event",
-            status: "failed",
-            error: __wfErrorRecord(error),
-            ordinal: record.ordinal,
-          });
-          throw error;
-        }
         // Delivered events persist until a matching step consumes one, in
         // arrival order -- the zero-padded sequence key makes list order
         // arrival order -- so an event sent before the step is reached is
@@ -9611,6 +9595,10 @@ const __wfMakeStep = (driver) => {
             prefix: __wfEventPrefix(driver.generation),
           })) {
             if (event.type !== current.type) continue;
+            // One that came after the deadline is for a later wait. One that came
+            // before it counts, however late this replay looks for it: Cloudflare
+            // gives it to the step when it arrives.
+            if (event.timestampMs >= current.deadline) continue;
             const value = {
               payload: event.payload,
               timestamp: new Date(event.timestampMs),
@@ -9631,6 +9619,19 @@ const __wfMakeStep = (driver) => {
           }
         });
         if (consumed !== undefined) return consumed;
+        if (record.deadline <= Date.now()) {
+          const error = new Error(
+            `waitForEvent ${JSON.stringify(name)} timed out waiting for an event ` +
+              `of type ${JSON.stringify(record.type)}`,
+          );
+          await storage.put(key, {
+            kind: "event",
+            status: "failed",
+            error: __wfErrorRecord(error),
+            ordinal: record.ordinal,
+          });
+          throw error;
+        }
         return { block: record.deadline, kind: "event" };
       });
     },
