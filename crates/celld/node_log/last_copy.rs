@@ -30,6 +30,7 @@ use futures_util::StreamExt;
 use tracing::info;
 use tracing::warn;
 
+use super::folded_read;
 use super::gate_logs::DeadLog;
 use super::log_from_wire;
 use super::read_record;
@@ -39,6 +40,7 @@ use super::NodeLogManager;
 use super::PeerHttpError;
 use super::Speaker;
 use crate::asyncrt::mono_ms;
+use crate::old_leases::{Lease, Listed, Seen};
 use celld_logic::log_tier::LogState;
 
 /// For how long a leader believes a follower that said that it leaves. One that
@@ -246,41 +248,47 @@ impl NodeLogManager {
             session: format!("{what} (unreadable: {error})"),
             recoverable: false,
         };
-        let nodes = match self.bucket.list("nodes/").await {
-            Ok(nodes) => nodes,
+        let mut listed = match Listed::read(&self.bucket, |node, _| node != self.node).await {
+            Ok(listed) => listed,
             Err(error) => return vec![unreadable("nodes/", error)],
         };
-        let nodes = nodes.into_iter().filter_map(|meta| {
-            let name = meta.location.as_ref().strip_prefix("nodes/")?;
-            let name = name.strip_suffix(".json")?;
-            (!name.contains('/') && name != self.node).then(|| name.to_string())
-        });
-        futures_util::stream::iter(nodes)
-            .map(|node| async move {
-                // A record that cannot be read can be the one of a dead log. The
-                // caller asks again, and its deadline bounds that.
-                let folded = match read_record(&self.bucket, &node).await {
-                    Ok(folded) => folded?,
-                    Err(error) => return Some(unreadable(&node, error)),
-                };
-                let followed = |member: &String| *member != self.node && live.contains(member);
-                if !needs_followers(&folded) || !folded.record.ensemble.iter().any(followed) {
-                    return None;
-                }
-                let session = format!("{node}/{}", folded.wire.generation);
-                if self.leader_lives(&session, &folded).await {
-                    return None;
-                }
-                let recoverable = folded.wire.expires_ms <= crate::ownership_store::now_ms();
-                Some(DeadLog {
-                    session,
-                    recoverable,
-                })
+        let dead_log = async |Seen { node, lease, .. }: Seen| {
+            // A record that cannot be read can be the one of a dead log. The
+            // caller asks again, and its deadline bounds that.
+            let folded = match lease {
+                Ok(Lease::Old(_)) => return None,
+                Ok(Lease::Other(wire, token)) => folded_read(*wire, token),
+                Err(error) => Err(error),
+            };
+            let folded = match folded {
+                Ok(folded) => folded?,
+                Err(error) => return Some(unreadable(&node, error)),
+            };
+            let followed = |member: &String| *member != self.node && live.contains(member);
+            if !needs_followers(&folded) || !folded.record.ensemble.iter().any(followed) {
+                return None;
+            }
+            let session = format!("{node}/{}", folded.wire.generation);
+            if self.leader_lives(&session, &folded).await {
+                return None;
+            }
+            let recoverable = folded.wire.expires_ms <= crate::ownership_store::now_ms();
+            Some(DeadLog {
+                session,
+                recoverable,
             })
-            .buffer_unordered(READ_CONCURRENCY)
-            .filter_map(|log| async move { log })
-            .collect()
-            .await
+        };
+        // A look that is given up has read a part, and the next one goes on from there.
+        let (old_leases, mut dead) = (&self.ownership.old_leases, Vec::new());
+        while let Some(seen) = old_leases.next(&self.bucket, &mut listed).await {
+            let mut logs = futures_util::stream::iter(seen)
+                .map(&dead_log)
+                .buffer_unordered(READ_CONCURRENCY);
+            while let Some(log) = logs.next().await {
+                dead.extend(log);
+            }
+        }
+        dead
     }
 
     /// Whether the leader of `session` lives now.

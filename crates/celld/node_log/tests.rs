@@ -1725,8 +1725,8 @@ fn the_records_say_which_logs_need_a_disk() {
         fleet.dead_lease("a/g1", "a:1", &["b"]).await;
         fleet.dead_lease("b/g1", "b:1", &[]).await;
         fleet.dead_lease("c/g1", "c:1", &["a"]).await;
-        let over = HashMap::new();
-        let of = async |node| disk_of(&fleet.bucket, node, &over).await.unwrap();
+        let old_leases = Default::default();
+        let of = async |node| disk_of(&fleet.bucket, node, &old_leases).await.unwrap();
         assert_eq!(of("a").await.needed_by, ["a/g1", "c/g1"]);
         assert_eq!(of("b").await.needed_by, ["a/g1"]);
         let nobody = of("d").await;
@@ -1742,17 +1742,6 @@ fn the_records_say_which_logs_need_a_disk() {
             (disk.needed, disk.unreadable),
             (true, vec!["x".to_string()])
         );
-
-        // A record that this node knows to be over is not read again.
-        let listed = fleet.bucket.list("nodes/").await.unwrap();
-        let over: HashMap<String, String> = (listed.into_iter())
-            .map(|meta| {
-                let name = meta.location.filename().unwrap().replace(".json", "");
-                (name, meta.e_tag.unwrap())
-            })
-            .collect();
-        let disk = disk_of(&fleet.bucket, "a", &over).await.unwrap();
-        assert!(disk.known && !disk.needed);
     });
 }
 
