@@ -457,11 +457,26 @@ impl World {
         if self.closing(node) && !flushes_on {
             return;
         }
+        self.judge_brought(node);
         let rows = self.flush_rows(node);
-        let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
+        let log = self.machines[node].proc().log.as_ref();
+        if rows.is_empty() || log.is_none_or(|log| log.bundling) {
             return;
-        };
-        if log.bundling || rows.is_empty() {
+        }
+        // The planted bugs are what celld did up to ds.6: a bundle took one cell after the
+        // other, and waited for the one that was packed.
+        let waits = matches!(
+            self.config.mutation,
+            Some(Mutation::RoundWaitsForTheLargest | Mutation::BundleWaitsForThePacking)
+        );
+        if waits && self.is_packed_now(node, None) {
+            return;
+        }
+        // A packing has the database of its cell, and the others do not wait for it.
+        let rows = self.pass_over_packed(node, rows);
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("checked");
+        if rows.is_empty() {
             return;
         }
         log.bundling = true;
@@ -481,7 +496,10 @@ impl World {
         log.bundling = false;
         match flushed {
             Flushed::Failed => {}
-            Flushed::Credited(rows) => self.bundled(node, rows),
+            Flushed::Credited(mut rows) => {
+                rows.extend(self.passed_over(node));
+                self.bundled(node, rows)
+            }
             // Only the shipper that owned the flush's epoch.
             Flushed::Refused { log_epoch } if log_epoch == log.epoch => {
                 self.degrade(node, "the record moved under a bundle flush");
@@ -571,11 +589,20 @@ impl World {
     pub(super) fn upload_due(&self, node: usize, why: Upload) -> bool {
         self.machines[node].proc().log.is_none()
             || (self.closing(node) && self.config.mutation != Some(Mutation::FlushWhileClosing))
+            || self.uploads_alone(node)
             || match why {
                 Upload::Commit => false,
                 Upload::Wait { evict } => evict,
                 Upload::Landed { stopping } => stopping,
             }
+    }
+
+    /// The log has no follower that takes what is written, so each cell goes to the bucket by
+    /// itself and at once, beside the bundles (`sync_loop` when it is not `paced`). Runs
+    /// without rounds leave this to the bundles, so a leader brings its rows later there than
+    /// in celld.
+    pub(super) fn uploads_alone(&self, node: usize) -> bool {
+        self.packs_in_rounds() && !self.closing(node) && !self.log_ships(node)
     }
 
     /// The process stops and closes its log.
@@ -633,7 +660,7 @@ impl World {
         log.open = true;
         let open: Vec<_> = self.open_epochs(node);
         for (cell, epoch) in open {
-            self.ship(node, &cell, epoch);
+            self.pack_and_ship(node, &cell, epoch, false);
         }
     }
 
@@ -668,18 +695,34 @@ impl World {
         );
     }
 
+    /// Whether what a cell writes goes to the followers.
+    pub(super) fn log_ships(&self, node: usize) -> bool {
+        let log = self.machines[node].proc().log.as_ref();
+        log.is_some_and(|log| log.open && log.posture == Posture::Shipping)
+    }
+
+    /// A cell wrote (`written`), or the log has new followers: the next round takes it, or
+    /// it is packed at once in a run without rounds.
+    pub(super) fn pack_and_ship(&mut self, node: usize, cell: &str, epoch: Epoch, written: bool) {
+        match self.packs_in_rounds() {
+            true => self.ask_to_pack(node, cell, epoch, written),
+            false => self.ship(node, cell, epoch, usize::MAX),
+        }
+    }
+
     /// Ship a cell epoch's database to every follower.
-    pub(super) fn ship(&mut self, node: usize, cell: &str, epoch: Epoch) {
-        let Some(content) = self.seen(node, cell, epoch).map(<[WriteId]>::to_vec) else {
+    /// The first `writes` of them are packed.
+    pub(super) fn ship(&mut self, node: usize, cell: &str, epoch: Epoch, writes: usize) {
+        let Some(content) = self.seen(node, cell, epoch) else {
             return;
         };
+        let content = content[..writes.min(content.len())].to_vec();
         let leader = (node, self.machines[node].inc);
-        let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
-            return;
-        };
-        if !log.open || log.posture != Posture::Shipping {
+        if !self.log_ships(node) {
             return;
         }
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("a log that ships");
         let len = log.shipped.entry((cell.to_string(), epoch)).or_default();
         *len = (*len).max(content.len());
         let (session, log_epoch) = (log.session.clone(), log.epoch);

@@ -144,6 +144,10 @@ pub struct SimConfig {
     /// The share of uploads that are large. One goes to the bucket in parts, each within
     /// seconds, and sometimes the bucket takes no more after one of them for a while.
     pub large_uploads: f64,
+    /// The node packs what its cells write in rounds, and this share of the writes is large:
+    /// its packing takes up to half a minute (`world/packing.rs`). At 0 there are no rounds,
+    /// and a write is packed at once.
+    pub packings: f64,
     /// A bug planted in the simulated shell or bucket.
     pub mutation: Option<Mutation>,
     /// Keep a human-readable line for every event and effect.
@@ -420,6 +424,18 @@ pub enum Mutation {
     /// After a clean stop has failed, nobody looks for idle cells again. Caught by
     /// `idle-not-evicted`.
     IdleForgotten,
+    /// A round of the log packs large writes too, and the small ones of all other cells wait
+    /// for them, also for the next bundle, as in celld up to ds.6. Caught by `refused-beside-a-packing`.
+    RoundWaitsForTheLargest,
+    /// The round that sends a write which was packed beside it credits what the cell wrote
+    /// since. Caught by `fleet-proof-unbacked`.
+    LaterWritesCredited,
+    /// A bundle waits for a cell that is packed beside the round, and brings no row of the
+    /// others meanwhile. Caught by `only-on-the-nodes`.
+    BundleWaitsForThePacking,
+    /// A bundle passed over a cell that was packed, and counts its rows as brought to the
+    /// bucket. Caught by `bundle-credit-unheld`.
+    PassedOverCounts,
     /// An upload that failed and begins again counts the parts that the bucket had
     /// already as progress, so the write behind it never gives up. Caught by
     /// `proof-without-progress`.
@@ -447,7 +463,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 71] = [
+    pub const ALL: [Mutation; 75] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -512,6 +528,10 @@ impl Mutation {
         Mutation::StopWaitsForTurn,
         Mutation::PlaceNotReturned,
         Mutation::IdleForgotten,
+        Mutation::RoundWaitsForTheLargest,
+        Mutation::LaterWritesCredited,
+        Mutation::BundleWaitsForThePacking,
+        Mutation::PassedOverCounts,
         Mutation::RepeatedPartMoves,
         Mutation::LaterWriteMoves,
         Mutation::StayUntold,
@@ -715,6 +735,7 @@ impl SimConfig {
             epoch_gc_grace_ms: None,
             paged: 0.0,
             large_uploads: 0.0,
+            packings: 0.0,
             mutation: None,
             trace: false,
         }
@@ -1148,6 +1169,10 @@ pub struct Stats {
     /// Parts of large uploads that the bucket refused, and proofs of a write that took
     /// longer than one budget because something moved.
     pub refused_parts: u64,
+    /// Large writes that the log packed beside its rounds.
+    pub packed_beside: u64,
+    /// Cells that a bundle passed over, because they were packed.
+    pub passed_over: u64,
     pub long_proofs: u64,
     /// How often the probe went on past its end: large uploads still moved, or a process
     /// that slept past its lease was started again.

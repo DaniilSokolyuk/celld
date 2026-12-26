@@ -34,6 +34,8 @@ const MOST_PARTS: u64 = 8;
 /// And each takes at most this long, so that one is longer than a budget, and shorter
 /// than the time in which the fleet has to serve a cell again.
 pub(super) const PART_MS: u64 = 2_500;
+/// How long an upload waits before it looks again whether its cell is still packed.
+const PACKED_NOW_MS: u64 = 200;
 /// How many credited bundle rows past the per-cell coverage queue a
 /// compaction round (`CELLD_LTX_COMPACTION_MIN_TXIDS`, 256 in production,
 /// scaled to the simulator's short histories).
@@ -104,6 +106,10 @@ pub(super) struct Replica {
     /// clock: production's `capture_seq` and `capture_started_ms`.
     capture_len: u64,
     capture_started_ms: u64,
+    /// How far the capture of a large write came, and how many writes are packed. Only
+    /// with rounds.
+    captures: Furthest,
+    packed: u64,
     /// The large transaction that the bucket does not have yet.
     large: Option<Large>,
     /// How far the parts came, as production counts it (`Cell::uploads`), and as it is.
@@ -531,6 +537,8 @@ impl World {
             uploading: false,
             capture_len: 0,
             capture_started_ms: 0,
+            captures: Furthest::default(),
+            packed: 0,
             large: None,
             uploads: Furthest::default(),
             moved_ms: 0,
@@ -564,7 +572,7 @@ impl World {
         let position = replica.content.len() as u64;
         let lineage = replica.lineage;
         self.checker.committed(cell, epoch, lineage, write);
-        self.ship(node, cell, epoch);
+        self.pack_and_ship(node, cell, epoch, true);
         if self.upload_due(node, Upload::Commit) {
             self.upload(node, cell, epoch);
         }
@@ -686,6 +694,7 @@ impl World {
     /// A proof ran out of time.
     pub(super) fn proof_deadline(&mut self, node: usize, cell: String, epoch: Epoch, op: OpId) {
         let mono = self.mono(node);
+        let rounds = self.packs_in_rounds();
         let p = self.machines[node].proc_mut();
         let node_proof_ms = p.node_proof_ms;
         let Some(replica) = p.replicas.get_mut(&(cell.clone(), epoch)) else {
@@ -699,8 +708,11 @@ impl World {
                 node_proof_ms,
                 capture_seq: replica.capture_len,
                 capture_started_ms: replica.capture_started_ms,
-                packed_seq: replica.capture_len,
-                captures_ms: 0,
+                packed_seq: match rounds {
+                    true => replica.packed,
+                    false => replica.capture_len,
+                },
+                captures_ms: replica.captures.at_ms(),
                 uploads_ms: replica.moved_ms,
             };
             let truth = ProofProgress {
@@ -733,34 +745,29 @@ impl World {
                     .insert(op, key);
                 return;
             }
-            replica.waiters.remove(i).answer(Err(Failure::Ambiguous))
+            let waiter = replica.waiters.remove(i);
+            if waiter.asker == Asker::Gate {
+                self.judge_refused(node, &cell, epoch, waiter.wait.started_ms);
+            }
+            waiter.answer(Err(Failure::Ambiguous))
         } else {
             return;
         };
         self.drive(node, event);
     }
 
-    /// Upload the epoch's database if the bucket is behind it and no upload
-    /// is in flight. One upload at a time; its answer starts the next.
-    pub(super) fn upload(&mut self, node: usize, cell: &str, epoch: Epoch) {
+    /// The capture of the first `writes` begins.
+    pub(super) fn capture_begins(&mut self, node: usize, key: &(String, Epoch), writes: usize) {
         let mono = self.mono(node);
-        let Some(replica) = self.machines[node]
-            .proc_mut()
-            .replicas
-            .get_mut(&(cell.to_string(), epoch))
-        else {
+        let forgets = self.config.mutation == Some(Mutation::LaterWriteMoves);
+        let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(key) else {
             return;
         };
-        if replica.uploading || replica.content.len() <= replica.uploaded {
-            return;
-        }
-        replica.uploading = true;
-        let len = replica.content.len() as u64;
+        let len = writes as u64;
         if len > replica.capture_len {
             // A retry of the same writes keeps the budget it already spent.
             replica.capture_len = len;
             replica.capture_started_ms = mono;
-            let forgets = self.config.mutation == Some(Mutation::LaterWriteMoves);
             for waiter in &mut replica.waiters {
                 let progress = ProofProgress {
                     capture_seq: len,
@@ -776,7 +783,55 @@ impl World {
                 waiter.wait.deadline(&progress);
             }
         }
+    }
+
+    /// The capture of the first `writes` came to `amount`.
+    pub(super) fn captured(
+        &mut self,
+        node: usize,
+        key: &(String, Epoch),
+        writes: usize,
+        amount: u64,
+        mono: u64,
+    ) {
+        if let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(key) {
+            replica.captures.note(writes as u64, amount, mono);
+        }
+    }
+
+    pub(super) fn capture_ends(&mut self, node: usize, key: &(String, Epoch), writes: usize) {
+        if let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(key) {
+            replica.packed = replica.packed.max(writes as u64);
+        }
+    }
+
+    /// Upload the epoch's database if the bucket is behind it and no upload
+    /// is in flight. One upload at a time; its answer starts the next.
+    pub(super) fn upload(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        // A packing has the database.
+        let waits = self.is_packed_now(node, Some((cell, epoch)));
+        let Some(replica) = self.machines[node]
+            .proc_mut()
+            .replicas
+            .get_mut(&(cell.to_string(), epoch))
+        else {
+            return;
+        };
+        if replica.uploading || replica.content.len() <= replica.uploaded {
+            return;
+        }
+        if waits {
+            let cell = cell.to_string();
+            let again = Work::Replica(ReplicaWork::Upload { cell, epoch });
+            self.work(node, PACKED_NOW_MS, again);
+            return;
+        }
+        replica.uploading = true;
+        let len = replica.content.len() as u64;
         let known = replica.large;
+        let key = (cell.to_string(), epoch);
+        self.capture_begins(node, &key, len as usize);
+        self.capture_ends(node, &key, len as usize);
         if self.config.large_uploads > 0.0 {
             let large = known.or_else(|| self.draw_large(len));
             self.replica_mut(node, cell, epoch).large = large;
@@ -803,6 +858,7 @@ impl World {
             true => MOST_PARTS * PART_MS,
             false => 0,
         }
+        .saturating_add(self.longest_packing_ms())
     }
 
     fn draw_large(&mut self, len: u64) -> Option<Large> {
@@ -939,6 +995,15 @@ impl World {
         (replicas.get(&(cell.to_string(), epoch))).map_or(0, |r| r.uploaded.max(r.bundled))
     }
 
+    /// Each open database: how many writes it has, and how many of them are in the bucket.
+    pub(super) fn brought(&self, node: usize) -> Vec<((String, Epoch), usize, usize)> {
+        let replicas = self.machines[node].proc().replicas.iter();
+        let brought = |(key, r): (&(String, Epoch), &Replica)| {
+            (key.clone(), r.content.len(), r.uploaded.max(r.bundled))
+        };
+        replicas.map(brought).collect()
+    }
+
     /// The rows the next bundle flush carries: each open database with
     /// writes past what the bucket covers (`req_seq > synced_seq`).
     pub(super) fn flush_rows(&self, node: usize) -> Vec<Row> {
@@ -990,6 +1055,9 @@ impl World {
             replica.large = None;
             replica.uploaded = replica.uploaded.max(len);
             let stopping = replica.stop.is_some();
+            if self.packs_in_rounds() {
+                self.went_up(node, &key);
+            }
             self.settle_proofs(node, &cell, epoch);
             if self.upload_due(node, Upload::Landed { stopping }) {
                 self.upload(node, &cell, epoch);

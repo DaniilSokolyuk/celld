@@ -83,6 +83,11 @@ impl World {
         log.posture = Posture::Degraded;
         let (session, epoch) = (log.session.clone(), log.epoch);
         self.note(|| format!("n{node} degrades {session} epoch {epoch}: {why}"));
+        if self.uploads_alone(node) {
+            for (cell, epoch) in self.open_epochs(node) {
+                self.upload(node, &cell, epoch);
+            }
+        }
     }
 
     /// The posture watch's poll (`node_log_posture_watch`): while the
@@ -386,7 +391,7 @@ impl World {
         self.checker.log_opened(&who, &ensemble);
         self.pass_ended(node);
         for (cell, epoch) in self.open_epochs(node) {
-            self.ship(node, &cell, epoch);
+            self.pack_and_ship(node, &cell, epoch, false);
         }
     }
 
