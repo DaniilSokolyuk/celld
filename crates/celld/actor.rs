@@ -611,6 +611,7 @@ pub enum Message {
         cell: String,
         node: String,
         epoch: u64,
+        starts: bool,
         reply: oneshot::Sender<()>,
     },
     Snapshot {
@@ -1852,7 +1853,8 @@ impl AppHandle {
             .map_err(|_| EvictError::Failed(EvictFailure::ReplyLost))?
     }
 
-    pub async fn invalidate_remote(&self, cell: String, node: String, epoch: u64) {
+    /// `starts` when the node said that it still starts.
+    pub async fn invalidate_remote(&self, cell: String, node: String, epoch: u64, starts: bool) {
         let (reply, receive) = oneshot::channel();
         if self
             .tx
@@ -1860,6 +1862,7 @@ impl AppHandle {
                 cell,
                 node,
                 epoch,
+                starts,
                 reply,
             })
             .is_ok()
@@ -3404,9 +3407,16 @@ impl Actor {
                 cell,
                 node,
                 epoch,
+                starts,
                 reply,
             } => {
-                self.drive(Event::InvalidateRemote { cell, node, epoch }, out);
+                let event = Event::InvalidateRemote {
+                    cell,
+                    node,
+                    epoch,
+                    starts,
+                };
+                self.drive(event, out);
                 let _ = reply.send(());
             }
             Message::Snapshot { reply } => {

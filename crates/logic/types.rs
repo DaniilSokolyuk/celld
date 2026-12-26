@@ -917,6 +917,9 @@ pub enum Event {
         cell: CellId,
         node: NodeId,
         epoch: Epoch,
+        /// The node said that it still starts. That is over in a moment, and its
+        /// next load sample can be seconds away, so the sample stays good.
+        starts: bool,
     },
     NodeFenced,
     /// The node is shutting down: release every resident cell and wait for a

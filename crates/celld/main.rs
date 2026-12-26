@@ -592,13 +592,12 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
             .is_some()
     {
         celld_logic::routing::Attempt::NotOwner
+    } else if error.is::<peer_tunnel::NothingSent>() && error.is::<peer_tunnel::PeerStarts>() {
+        celld_logic::routing::Attempt::Starts
     } else if error.is::<peer_tunnel::NothingSent>()
-        && (error.is::<reqwest::Error>()
-            || error.is::<hyper::Error>()
-            || error.is::<peer_tunnel::PeerStarts>())
+        && (error.is::<reqwest::Error>() || error.is::<hyper::Error>())
     {
-        // A peer that answers and refuses the tunnel would refuse the next one too,
-        // unless it says that it only starts.
+        // A peer that answers and refuses the tunnel would refuse the next one too.
         celld_logic::routing::Attempt::NeverConnected
     } else {
         celld_logic::routing::Attempt::Ambiguous
@@ -658,6 +657,8 @@ struct RemoteRouteRetry {
     dispatcher: celld_logic::routing::Dispatcher,
     generation: Option<(String, u64)>,
     blocked: bool,
+    /// The node of the last attempt still starts.
+    starts: bool,
     deadline_ms: u64,
     next_wait_ms: u64,
     body_bytes: usize,
@@ -676,6 +677,7 @@ impl RemoteRouteRetry {
             dispatcher: celld_logic::routing::Dispatcher::default(),
             generation: None,
             blocked: false,
+            starts: false,
             deadline_ms: celld::asyncrt::mono_ms().saturating_add(operation_deadline_ms),
             next_wait_ms: Self::INITIAL_WAIT_MS,
         }
@@ -700,6 +702,7 @@ impl RemoteRouteRetry {
     }
 
     fn failed(&mut self, attempt: celld_logic::routing::Attempt) -> RemoteRetryAction {
+        self.starts = attempt == celld_logic::routing::Attempt::Starts;
         match attempt {
             celld_logic::routing::Attempt::Ambiguous => RemoteRetryAction::Stop,
             celld_logic::routing::Attempt::NotOwner => {
@@ -714,7 +717,8 @@ impl RemoteRouteRetry {
             {
                 RemoteRetryAction::Redispatch
             }
-            celld_logic::routing::Attempt::NeverConnected => {
+            celld_logic::routing::Attempt::NeverConnected
+            | celld_logic::routing::Attempt::Starts => {
                 if self.place.is_none() {
                     self.place = WaitingPlace::take(self.body_bytes);
                 }
@@ -762,7 +766,7 @@ impl RemoteRouteRetry {
 
     async fn invalidate(&self, app: &AppHandle, scope: &str) {
         let (node, epoch) = self.generation.as_ref().expect("an observed remote route");
-        app.invalidate_remote(scope.to_string(), node.clone(), *epoch)
+        app.invalidate_remote(scope.to_string(), node.clone(), *epoch, self.starts)
             .await;
     }
 
@@ -1731,7 +1735,8 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .chain()
                             .any(|cause| cause.downcast_ref::<StalePeerRoute>().is_some());
                     if capacity_refused {
-                        app.invalidate_remote(scope.clone(), node, epoch).await;
+                        app.invalidate_remote(scope.clone(), node, epoch, false)
+                            .await;
                         // Pace this unbounded retry. Each attempt now costs a
                         // fresh tunnel connection, and a tight loop against a
                         // candidate that is still restoring floods the client
@@ -1876,7 +1881,8 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     // As for a fetch: a node that only had room by the last sample
                     // is no owner, and the core now leaves it out.
                     if epoch == 0 && attempt == celld_logic::routing::Attempt::NotOwner {
-                        app.invalidate_remote(scope.clone(), node, epoch).await;
+                        app.invalidate_remote(scope.clone(), node, epoch, false)
+                            .await;
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                         continue;
                     }
@@ -3190,7 +3196,7 @@ async fn internal_handoff(request: Request<Incoming>, app: AppHandle) -> HttpRep
     // redirects the donor back to itself forever and no cell is adopted.
     if let Ok(HandoffAttempt::CurrentOwner(owner)) = &attempt {
         if owner.epoch <= request.released_epoch {
-            app.invalidate_remote(request.cell.clone(), owner.node.clone(), owner.epoch)
+            app.invalidate_remote(request.cell.clone(), owner.node.clone(), owner.epoch, false)
                 .await;
             attempt = app
                 .accept_handoff(request.cell.clone(), request.released_epoch)

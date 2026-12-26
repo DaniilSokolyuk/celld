@@ -233,6 +233,7 @@ fn a_takeover_does_not_go_round_between_two_full_nodes() {
             cell: CELL.into(),
             node: "b".into(),
             epoch: 0,
+            starts: false,
         });
         let event = from_client(&a);
         ask(&mut a, event, LogState::Sealed);
@@ -388,6 +389,7 @@ fn two_nodes_that_leave_do_not_pass_a_request_to_and_fro() {
         cell: CELL.into(),
         node: "b".into(),
         epoch: 0,
+        starts: false,
     });
     let event = from_client(&a);
     ask_for_unowned(&mut a, event, None);
@@ -492,4 +494,78 @@ fn a_node_that_stays_recovers_the_owner_that_it_left_to_a_peer() {
         let reads = |effect: &Effect| matches!(effect, Effect::ReadOwner { .. });
         assert!(shell.inbox.iter().any(reads), "{:?}", shell.inbox);
     }
+}
+
+/// The last node leaves while its successor still starts. The successor says so to the
+/// first call. Its load sample is the same for seconds, and the calls that wait must not
+/// wait for a new one.
+#[test]
+fn a_peer_that_still_starts_is_asked_again_on_the_same_sample() {
+    let mut a = leaving("a");
+    let sample = a.now;
+    let event = from_client(&a);
+    ask_for_unowned(&mut a, event, None);
+    let place = |a: &mut Shell| {
+        let op = a.expect("a lookup", |effect| match effect {
+            Effect::ReadCapacityPeers { op, .. } => Some(*op),
+            _ => None,
+        });
+        let now_ms = a.now;
+        a.send(Event::CapacityPeersRead {
+            op,
+            now_ms,
+            result: Ok(vec![peer("b", sample)]),
+        });
+    };
+    place(&mut a);
+    assert!(matches!(answer(&mut a), Some(Ok(Route::Remote { .. }))));
+    a.send(Event::InvalidateRemote {
+        cell: CELL.into(),
+        node: "b".into(),
+        epoch: 0,
+        starts: true,
+    });
+
+    // A call for another cell goes there.
+    let other = "Room:other";
+    let now_mono_ms = a.now;
+    a.send(Event::RequestAt {
+        request: CLIENT + 1,
+        cell: other.into(),
+        now_mono_ms,
+    });
+    let op = a.expect("an owner read", |effect| match effect {
+        Effect::ReadOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    let now_ms = a.now;
+    a.send(Event::OwnerRead {
+        op,
+        now_ms,
+        result: Ok(None),
+    });
+    place(&mut a);
+    let placed = a.take(|effect| match effect {
+        Effect::Complete { request, result } if *request == CLIENT + 1 => Some(result.clone()),
+        _ => None,
+    });
+    assert!(
+        matches!(placed, Some(Ok(Route::Remote { .. }))),
+        "{placed:?}"
+    );
+
+    // The first one looks for another peer once, and then goes there as well.
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let event = from_client(&a);
+        ask_for_unowned(&mut a, event, None);
+        place(&mut a);
+        answers.push(answer(&mut a).unwrap());
+    }
+    assert_eq!(answers[0], Err(RequestError::NoPeer));
+    assert!(
+        matches!(answers[1], Ok(Route::Remote { .. })),
+        "{answers:?}"
+    );
+    assert!(claims_nothing(&a));
 }
