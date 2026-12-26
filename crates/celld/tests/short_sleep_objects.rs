@@ -1211,7 +1211,13 @@ fn an_alarm_that_an_object_set_wakes_it() {
 fn an_alarm_that_an_object_set_rings_once_at_every_moment_of_a_sleep() {
     const OBJECTS: usize = 60;
     run(async {
-        let node = Node::start(&[("CELLD_ALARM_RESIDENT_MS", "100")]).await;
+        // The test asks how often an alarm rings, and not how long a write may wait. On a
+        // busy disk one of the 60 waited for more than the usual ten seconds.
+        let env = [
+            ("CELLD_ALARM_RESIDENT_MS", "100"),
+            ("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "60"),
+        ];
+        let node = Node::start(&env).await;
         let node = &node;
         let ring = async {
             for round in 1..=ROUNDS {
