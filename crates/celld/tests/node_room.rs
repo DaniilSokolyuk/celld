@@ -50,19 +50,21 @@ export default {
     if (pathname === "/heap") for (const kept = []; ; ) kept.push({ n: kept.length });
     if (pathname === "/keep") {
       // Results of the host, and copies that V8 makes for it, until nothing is left.
-      const data = full(20);
-      const key = await crypto.subtle.generateKey({ name: "AES-CTR", length: 256 }, true, ["encrypt"]);
-      const how = { name: "AES-CTR", counter: new Uint8Array(16), length: 64 };
-      const make = {
-        encrypt: () => crypto.subtle.encrypt(how, key, data),
-        clone: () => structuredClone(data),
-        slice: () => data.slice(),
-        gunzip: () => gunzipSync(zipped),
-      }[new URL(request.url).searchParams.get("by")];
-      const zipped = gzipSync(data);
       const kept = [];
-      try { for (;;) kept.push(await make()); }
-      catch (error) { return new Response(`${error.name}: ${error.message}`); }
+      try {
+        const data = full(20);
+        const zipped = gzipSync(data);
+        const algorithm = { name: "AES-CTR", length: 256 };
+        const key = await crypto.subtle.generateKey(algorithm, true, ["encrypt"]);
+        const how = { name: "AES-CTR", counter: new Uint8Array(16), length: 64 };
+        const make = {
+          encrypt: () => crypto.subtle.encrypt(how, key, data),
+          clone: () => structuredClone(data),
+          slice: () => data.slice(),
+          gunzip: () => gunzipSync(zipped),
+        }[new URL(request.url).searchParams.get("by")];
+        for (;;) kept.push(await make());
+      } catch (error) { return new Response(`${error.name}: ${error.message}`); }
     }
     if (pathname === "/large") {
       try { return new Response(String(full(2_000).length)); }
