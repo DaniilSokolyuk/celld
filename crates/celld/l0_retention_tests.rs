@@ -10,6 +10,9 @@ use celld_ltx::object_store::{self, memory::InMemory, path::Path as ObjPath};
 use futures_util::{stream::BoxStream, TryStreamExt};
 use std::future::Future;
 
+#[path = "pack_round_tests.rs"]
+mod pack_round;
+
 const CELL: &str = "Room:a";
 
 fn run(test: impl Future<Output = ()>) {
@@ -410,6 +413,34 @@ impl Node {
             panic!("no proof: {error:#}");
         }
         assert!(matches!(synced, SyncWait::Durable));
+    }
+
+    /// Let this shipper prove the writes of the node.
+    fn ship_to(&self, shipper: Arc<Shipped>) -> Option<DurabilityRegistration> {
+        let bucket = self.directory.path().join("bucket.sqlite");
+        let bucket = crate::bucket::Bucket::open_dev(&bucket).unwrap();
+        let ownership = crate::ownership_store::BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            "node".into(),
+            String::new(),
+        );
+        let manager = crate::node_log::NodeLogManager::new(
+            "node/generation",
+            Arc::new(bucket),
+            Arc::new(crate::node_log::OwnLog {
+                ownership: Arc::new(ownership),
+                nudge: Box::new(|| {}),
+                write_lock: tokio::sync::Mutex::new(()),
+            }),
+            self.ltx.clone(),
+            Arc::new(crate::peer_auth::PeerAuth::new([0; 32], "node").unwrap()),
+            celld_logic::log_evict::EvictionPolicy::default(),
+        );
+        self.ltx.register_targets(RegisteredTargets {
+            shipper,
+            manager: Arc::new(manager),
+        })
     }
 
     /// Put captured rows where a fold finds them without moving the replica's
@@ -897,31 +928,8 @@ fn a_ship_round_skips_deleted_files_and_still_proves_the_tail() {
         assert_eq!(node.local(), [folded]);
         let top = node.write(7..=8);
 
-        let bucket = node.directory.path().join("bucket.sqlite");
-        let bucket = crate::bucket::Bucket::open_dev(&bucket).unwrap();
-        let ownership = crate::ownership_store::BucketOwnership::new(
-            bucket.clone(),
-            bucket.clone(),
-            "node".into(),
-            String::new(),
-        );
-        let manager = crate::node_log::NodeLogManager::new(
-            "node/generation",
-            Arc::new(bucket),
-            Arc::new(crate::node_log::OwnLog {
-                ownership: Arc::new(ownership),
-                nudge: Box::new(|| {}),
-                write_lock: tokio::sync::Mutex::new(()),
-            }),
-            node.ltx.clone(),
-            Arc::new(crate::peer_auth::PeerAuth::new([0; 32], "node").unwrap()),
-            celld_logic::log_evict::EvictionPolicy::default(),
-        );
         let shipper = Arc::new(Shipped::default());
-        let _registration = node.ltx.register_targets(RegisteredTargets {
-            shipper: shipper.clone(),
-            manager: Arc::new(manager),
-        });
+        let _registration = node.ship_to(shipper.clone());
         let handle = node.handle();
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         node.ltx.dirty_ship.notify_one();
@@ -934,6 +942,122 @@ fn a_ship_round_skips_deleted_files_and_still_proves_the_tail() {
         .expect("the ship round credits the ticket");
         assert_eq!(*shipper.0.lock().unwrap(), [folded, folded + 1, top]);
         assert_eq!(handle.shipped_txid.load(Ordering::SeqCst), top);
+    });
+}
+
+/// The packing of a large write can take many seconds. Here it takes as long as the test
+/// wants, and another cell gets its proofs meanwhile: beside a second request of the large
+/// one, beside a large write that writes over the WAL of the one before, and beside one that
+/// nobody waits for.
+#[test]
+#[allow(clippy::await_holding_lock)] // This is what holds the packing up.
+fn no_cell_waits_for_the_packing_of_another() {
+    const SMALL: &str = "Room:b";
+    run(async {
+        let node = Node::start(CELL).await;
+        activate(&node.ltx, SMALL, 1, true, false).await;
+        let connection = node.connect();
+        let handle = node.handle();
+        crate::commit_signal::watch(&connection, &handle.commits);
+        let small = rusqlite::Connection::open(node.ltx.db_path(SMALL, 1)).unwrap();
+        small.execute_batch("CREATE TABLE t (value)").unwrap();
+        let _registration = node.ship_to(Arc::default());
+        let proof = |cell: &'static str| {
+            let ltx = node.ltx.clone();
+            asyncrt::spawn(async move { ltx.await_durable(cell, 1, 0).await })
+        };
+        connection
+            .execute_batch("CREATE TABLE blobs (value)")
+            .unwrap();
+        proof(CELL).await.unwrap().unwrap();
+        for asked in [true, true, false] {
+            let packing = handle.replica.lock().unwrap();
+            connection
+                .execute_batch("INSERT INTO blobs VALUES (randomblob(8000000))")
+                .unwrap();
+            let mut proofs = Vec::new();
+            if asked {
+                proofs.push(proof(CELL));
+                asyncrt::sleep(Duration::from_millis(200)).await;
+                connection
+                    .execute_batch("INSERT INTO t VALUES (1)")
+                    .unwrap();
+                proofs.push(proof(CELL));
+            }
+            // Longer than a write without a request waits for its upload.
+            for _ in 0..15 {
+                small.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+                let proven = asyncrt::timeout(Duration::from_secs(5), proof(SMALL)).await;
+                proven
+                    .expect("it waits for the large one")
+                    .unwrap()
+                    .unwrap();
+                asyncrt::sleep(Duration::from_millis(100)).await;
+            }
+            let ticket = handle.req_seq.load(Ordering::SeqCst);
+            assert!(handle.shipped_seq.load(Ordering::SeqCst) < ticket);
+            drop(packing);
+            for proof in proofs {
+                let proven = asyncrt::timeout(Duration::from_secs(20), proof).await;
+                proven.expect("no proof of the large one").unwrap().unwrap();
+            }
+            let proven = async {
+                while handle.synced_seq.load(Ordering::SeqCst) < ticket
+                    && handle.shipped_seq.load(Ordering::SeqCst) < ticket
+                {
+                    asyncrt::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            asyncrt::timeout(Duration::from_secs(20), proven)
+                .await
+                .expect("a write that nobody asked about is not proven");
+        }
+    });
+}
+
+/// A packing leaves its tickets for the next round, which then packs nothing of the cell.
+/// One that failed leaves the cell to the round, and its rows still count as new.
+#[test]
+fn a_packing_tells_the_round_what_it_has() {
+    use std::os::unix::fs::PermissionsExt;
+    run(async {
+        let node = Node::start(CELL).await;
+        let handle = node.handle();
+        let connection = node.connect();
+        crate::commit_signal::watch(&connection, &handle.commits);
+        let meta = Db::meta_path_for_path(node.ltx.db_path(CELL, 1));
+        let packed = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
+        let may_write = |mode| {
+            std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let places = Arc::new(Semaphore::new(1));
+        for mode in [0o700, 0o500] {
+            connection
+                .execute_batch("INSERT INTO t VALUES (randomblob(8000000))")
+                .unwrap();
+            let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let new_pages = handle.commits.new_pages();
+            let Way::Beside(place) = handle.packing.way(new_pages, &places) else {
+                panic!("the cell is not packed beside the round");
+            };
+            may_write(mode);
+            let ended = Arc::new(Notify::new());
+            packing::pack_beside(handle.clone(), place, ended.clone());
+            asyncrt::timeout(Duration::from_secs(20), ended.notified())
+                .await
+                .expect("the packing does not end");
+            may_write(0o700);
+            let new_pages = handle.commits.new_pages();
+            let Way::Round(tickets) = handle.packing.way(new_pages, &places) else {
+                panic!("the round does not get the cell");
+            };
+            if mode == 0o700 {
+                assert_eq!((tickets, new_pages), (Some(ticket), 0));
+            } else {
+                assert_eq!(tickets, None);
+                assert!(new_pages >= packing::LARGE_PAGES);
+            }
+        }
     });
 }
 
