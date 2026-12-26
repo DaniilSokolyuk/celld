@@ -162,14 +162,36 @@ pub(crate) struct Encoder<W> {
     pub(crate) header: Header,
     pub(crate) trailer: Trailer,
     hash: Crc64,
-    /// As it goes into the file. The pages ascend, so it is written in their order.
-    index: Vec<u8>,
+    index: PageSizes,
     compressor: crate::lz4_block::Compressor,
     page_encoding: PageEncoding,
     bytes_written: u64,
     previous_page_number: u32,
     header_written: bool,
     closed: bool,
+}
+
+/// What the index of the pages is made from: for each page the step from the number before
+/// it, and the length of its frame. The numbers ascend and the frames lie behind each other,
+/// so that is all. It takes about three bytes for a page and the index ten.
+#[derive(Default)]
+struct PageSizes {
+    /// In parts, because one list is there twice while it grows.
+    parts: Vec<Vec<u8>>,
+}
+
+impl PageSizes {
+    const PART: usize = 16 * 1024;
+
+    fn push(&mut self, step: u32, size: u64) {
+        let full = |part: &Vec<u8>| part.len() + MAX_INDEX_ENTRY > Self::PART;
+        if self.parts.last().is_none_or(full) {
+            self.parts.push(Vec::with_capacity(Self::PART));
+        }
+        let part = self.parts.last_mut().expect("there is one now");
+        write_uvarint(part, step.into());
+        write_uvarint(part, size);
+    }
 }
 
 impl<W: Write> Encoder<W> {
@@ -187,7 +209,7 @@ impl<W: Write> Encoder<W> {
             header: Header::default(),
             trailer: Trailer::default(),
             hash: Crc64::new(),
-            index: Vec::new(),
+            index: PageSizes::default(),
             compressor: crate::lz4_block::Compressor::default(),
             page_encoding,
             bytes_written: 0,
@@ -273,10 +295,9 @@ impl<W: Write> Encoder<W> {
         self.bytes_written += compressed.len() as u64;
         self.hash.update(data);
 
+        let step = page.pgno - self.previous_page_number;
+        self.index.push(step, self.bytes_written - offset);
         self.previous_page_number = page.pgno;
-        for field in [page.pgno.into(), offset, self.bytes_written - offset] {
-            write_uvarint(&mut self.index, field);
-        }
         Ok(())
     }
 
@@ -287,9 +308,20 @@ impl<W: Write> Encoder<W> {
 
         self.write_hashed(&[0; PAGE_HEADER_SIZE])?;
         let index_offset = self.bytes_written;
-        let mut index_bytes = std::mem::take(&mut self.index);
-        write_uvarint(&mut index_bytes, 0);
-        self.write_hashed(&index_bytes)?;
+        let (mut page_number, mut offset) = (0, HEADER_SIZE as u64);
+        for sizes in std::mem::take(&mut self.index).parts {
+            let (mut entries, mut position) = (Vec::new(), 0);
+            while position < sizes.len() {
+                page_number += read_uvarint(&sizes, &mut position)?;
+                let size = read_uvarint(&sizes, &mut position)?;
+                for field in [page_number, offset, size] {
+                    write_uvarint(&mut entries, field);
+                }
+                offset += size;
+            }
+            self.write_hashed(&entries)?;
+        }
+        self.write_hashed(&[0])?;
         self.write_hashed(&(self.bytes_written - index_offset).to_be_bytes())?;
 
         self.trailer.post_apply_checksum = post_apply_checksum;
@@ -490,4 +522,59 @@ fn write_uvarint(bytes: &mut Vec<u8>, mut value: u64) {
         value >>= 7;
     }
     bytes.push(value as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ltx::{TXID, VERSION};
+
+    /// The index as the pages themselves give it, with gaps between their numbers and more
+    /// entries than one part has.
+    #[test]
+    fn the_index_has_the_place_of_each_page() {
+        let numbers = (1..=30_000u32).map(|n| n * 2 + n / 100 * 5_000);
+        let page = |number: u32| -> Vec<u8> {
+            let kept = number as usize % 512;
+            (0..512)
+                .map(|at| {
+                    if at < kept {
+                        (at * 31) as u8 ^ number as u8
+                    } else {
+                        0
+                    }
+                })
+                .collect()
+        };
+        let pages: Vec<_> = numbers.map(|number| (number, page(number))).collect();
+        let header = Header {
+            version: VERSION,
+            flags: crate::ltx::HEADER_FLAG_NO_CHECKSUM,
+            page_size: 512,
+            commit: pages.last().unwrap().0,
+            min_txid: TXID(2),
+            max_txid: TXID(2),
+            timestamp: 1,
+            ..Header::default()
+        };
+        let file = crate::ltx::encode_file(&header, &pages, 0).unwrap();
+
+        let (mut index, mut at) = (Vec::new(), HEADER_SIZE);
+        for (number, _) in &pages {
+            let size = u32::from_be_bytes(file[at + 6..at + 10].try_into().unwrap());
+            let frame = PAGE_HEADER_SIZE + 4 + size as usize;
+            assert_eq!(file[at..at + 4], number.to_be_bytes());
+            for field in [u64::from(*number), at as u64, frame as u64] {
+                write_uvarint(&mut index, field);
+            }
+            at += frame;
+        }
+        index.push(0);
+        at += PAGE_HEADER_SIZE;
+        assert!(index.len() > 10 * PageSizes::PART);
+        assert!(file[at..at + index.len()] == index);
+        let size = &file[at + index.len()..][..8];
+        assert_eq!(size, (index.len() as u64).to_be_bytes());
+        assert_eq!(crate::ltx::decode_file_pages(&file).unwrap(), pages);
+    }
 }
