@@ -1362,7 +1362,7 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let capture = |max_bytes| {
             let work = vec![((node.cell.clone(), node.epoch), handle.clone())];
-            capture_bundle(work, max_bytes, &node.ltx.direct)
+            capture_bundle(work, max_bytes, &node.ltx.direct, true)
         };
         let first = capture(1);
         assert_eq!((first.entries.len(), first.credits[0].1), (1, None));
@@ -1373,6 +1373,49 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         assert_eq!((all.credits[0].1, all.credits[0].2), (Some(ticket), top));
         assert!(all.full.is_none());
         assert_eq!(handle.capture_seq.load(Ordering::SeqCst), ticket);
+    });
+}
+
+/// A bundle does not wait for a cell that is packed, and says nothing of it: the next owner
+/// and the followers go by what the bucket has. After the packing the cell is in the bundle.
+#[test]
+#[allow(clippy::await_holding_lock)] // This is what holds the packing up.
+fn a_bundle_passes_over_a_cell_that_is_packed() {
+    const SMALL: &str = "Room:b";
+    run(async {
+        let node = Node::start(CELL).await;
+        activate(&node.ltx, SMALL, 1, true, false).await;
+        let small = rusqlite::Connection::open(node.ltx.db_path(SMALL, 1)).unwrap();
+        small.execute_batch("CREATE TABLE t (value)").unwrap();
+        node.write(1..=3);
+        let cells = node.ltx.cells.clone();
+        let (sent, bundles) = std::sync::mpsc::channel();
+        let bundle = || {
+            let cells = cells.lock().unwrap();
+            let work = cells.iter().map(|(key, cell)| (key.clone(), cell.clone()));
+            let (work, direct, sent) = (work.collect(), node.ltx.direct.clone(), sent.clone());
+            std::thread::spawn(move || {
+                let _ = sent.send(capture_bundle(work, usize::MAX, &direct, true));
+            });
+        };
+        let named = |bundle: &BundleCapture| {
+            let rows = bundle.entries.iter().map(|entry| entry.cell.clone());
+            let rows: std::collections::BTreeSet<_> = rows.collect();
+            (rows, bundle.credits.len())
+        };
+        let handle = node.handle();
+        let packing = handle.replica.lock().unwrap();
+        bundle();
+        let first = bundles.recv_timeout(Duration::from_secs(10));
+        let first = first.expect("the bundle waits for the packing");
+        assert_eq!(named(&first), ([SMALL.to_string()].into(), 1));
+        drop(packing);
+        bundle();
+        let next = bundles.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            named(&next),
+            ([CELL.to_string(), SMALL.to_string()].into(), 2)
+        );
     });
 }
 

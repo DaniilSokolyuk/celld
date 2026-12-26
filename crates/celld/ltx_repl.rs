@@ -2343,6 +2343,21 @@ impl LtxRepl {
         })
     }
 
+    /// Hold the packing of a cell up until the sender goes.
+    #[cfg(test)]
+    pub(crate) fn hold_packing(&self, cell: &str, epoch: u64) -> std::sync::mpsc::Sender<()> {
+        let handle = self.cells.lock().unwrap()[&(cell.to_string(), epoch)].clone();
+        let (release, held) = std::sync::mpsc::channel();
+        let (began, begins) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _packing = handle.replica.lock().unwrap();
+            began.send(()).unwrap();
+            let _ = held.recv();
+        });
+        begins.recv().unwrap();
+        release
+    }
+
     #[cfg(all(test, celld_internal_tests))]
     pub(crate) fn register_durability_for_world(
         &self,
@@ -2983,7 +2998,7 @@ impl LtxRepl {
         }
     }
 
-    fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
+    pub(crate) fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
         self.watch
             .join(cell)
             .join("ltx")
@@ -5652,6 +5667,7 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
         }
     }
     handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
+    handle.packing.went_up();
     maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
     handle
         .last_sync_ms
@@ -6389,7 +6405,9 @@ async fn sync_loop(
                     // tickets by themselves.
                     c.ask_for_commits(mono, background_sync_ms);
                     c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
-                        && (!bundling || c.waits_for_bucket())
+                        && (!bundling
+                            || c.waits_for_bucket()
+                            || c.packing.is_passed_over_too_often())
                         && !c.pauses(mono)
                         && (!paced
                             || c.waits_for_bucket()
@@ -6495,10 +6513,13 @@ struct BundleCapture {
 /// the one that brings them to `max_bytes`.
 ///
 /// A row for the bucket alone ends the rows of its cell. The upload of the cell takes it.
+///
+/// No cell is waited for: one that is packed or busy comes with the next bundle.
 fn capture_bundle(
     work: Vec<((String, u64), CellHandle)>,
     max_bytes: usize,
     direct: &Direct,
+    rounds_run: bool,
 ) -> BundleCapture {
     let mut entries = Vec::new();
     let mut credits = Vec::new();
@@ -6510,10 +6531,21 @@ fn capture_bundle(
         }
         let tickets = handle.req_seq.load(Ordering::SeqCst);
         let began_ms = asyncrt::mono_ms();
-        let mut replica = handle.replica.lock().unwrap();
+        if (handle.packing).is_left_to_the_rounds(handle.commits.new_pages(), rounds_run) {
+            handle.packing.pass_over();
+            continue;
+        }
+        let mut replica = match handle.replica.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => {
+                handle.packing.pass_over();
+                continue;
+            }
+            replica => replica.unwrap(),
+        };
         let Some(db) = managed_db_mut(&mut replica) else {
             continue;
         };
+        handle.packing.went_up();
         let synced = handle.capture(db);
         let pos = synced.and_then(|_| db.pos());
         let Ok(pos) = pos else {
@@ -6621,10 +6653,11 @@ async fn bundle_loop(
             break;
         }
         let behind = full_at.take();
-        let installed = registered_durability(&registration).map(|targets| targets.manager.clone());
-        let Some(active) = installed else {
+        let Some(targets) = registered_durability(&registration) else {
             continue;
         };
+        let rounds_run = targets.shipper.active();
+        let active = targets.manager.clone();
         let Some(_flush) = active.begin_flush() else {
             continue;
         };
@@ -6650,7 +6683,7 @@ async fn bundle_loop(
             full,
         } = asyncrt::blocking({
             let direct = direct.clone();
-            move || capture_bundle(work, BUNDLE_BYTES, &direct)
+            move || capture_bundle(work, BUNDLE_BYTES, &direct, rounds_run)
         })
         .await
         .unwrap_or_default();
