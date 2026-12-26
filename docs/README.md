@@ -867,6 +867,11 @@ and leaves its facets as they are. A facet that was deleted after the point does
 not come back. A KV value above 1 MiB is an object beside the database of its
 namespace, and one that was replaced or deleted after the point can be gone.
 
+With `--json` the answer has `before` and `now`, the points of the cell before the
+restore and after it, and `snapshot`, the key of the object that it wrote. An exit
+with 0 says that the cell is at `now`. To see that for yourself, look for this
+object. Do not reckon with its transaction: it is far above the one before.
+
 If the cell is opened while the command works, the command fails and says
 whether anything changed. If the command stops half way, the cell opens as it
 was. The memory of the command does not depend on the size of the database; it

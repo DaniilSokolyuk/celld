@@ -44,6 +44,8 @@ pub struct Restored {
     /// The cell as it was: restore to it to undo.
     pub before: Point,
     pub objects: usize,
+    /// The key of the snapshot object in the bucket.
+    pub snapshot: String,
     /// The size of the snapshot object.
     pub bytes: u64,
     /// The cell has facets, and they are as they were.
@@ -58,6 +60,7 @@ impl Record for Restored {
             "now": point(self.now),
             "before": point(self.before),
             "objects": self.objects,
+            "snapshot": self.snapshot,
             "bytes": self.bytes,
             "facets_left": self.facets_left,
         })
@@ -275,7 +278,14 @@ pub(crate) async fn place(
         epoch,
         txid: built.txid,
     };
-    let written = client(store, scope, epoch)
+    let client = client(store, scope, epoch);
+    let snapshot = celld_ltx::client::object_store::internal::ltx_key(
+        &client,
+        replica::SNAPSHOT_LEVEL,
+        TXID(1),
+        TXID(now.txid),
+    );
+    let written = client
         .write_ltx_file_from_file(
             replica::SNAPSHOT_LEVEL,
             TXID(1),
@@ -292,6 +302,7 @@ pub(crate) async fn place(
         now,
         before,
         objects: built.objects,
+        snapshot,
         bytes: u64::try_from(written.size).unwrap_or(0),
         facets_left: false,
     })
