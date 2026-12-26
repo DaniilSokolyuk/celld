@@ -36,7 +36,13 @@ impl World {
     /// The fleet holds `fleet` writes of a cell epoch. Credit them if this
     /// log epoch's activation applied; otherwise hold them for it, and begin
     /// it if this is the epoch's first proof.
-    pub(super) fn fleet_proof(&mut self, node: usize, cell: &str, epoch: Epoch, fleet: usize) {
+    pub(in crate::world) fn fleet_proof(
+        &mut self,
+        node: usize,
+        cell: &str,
+        epoch: Epoch,
+        fleet: usize,
+    ) {
         let early = self.config.mutation == Some(Mutation::CreditBeforeActivation);
         let log = self.machines[node]
             .proc_mut()

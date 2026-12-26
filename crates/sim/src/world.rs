@@ -51,6 +51,7 @@ mod leave;
 mod liveness;
 mod node_log;
 mod operator;
+mod packing;
 mod process;
 mod replace;
 mod replicator;
@@ -215,6 +216,7 @@ enum Work {
     /// Nothing: a failure nobody waits for.
     Nothing,
     Replica(ReplicaWork),
+    Pack(packing::PackWork),
     Client(ClientWork),
     Operator(OperatorWork),
     Shutdown(ShutdownWork),
@@ -331,6 +333,7 @@ struct Process {
     /// When the last upload on this process landed, on its monotonic clock:
     /// production's `node_proof_ms`.
     node_proof_ms: u64,
+    packs: packing::ProcPacks,
     /// The runtime registry: cells this process serves, at which epoch.
     published: BTreeMap<String, Epoch>,
     /// What each request id this process minted stands for.
@@ -383,6 +386,7 @@ impl Process {
             swapped: BTreeSet::new(),
             tails: BTreeMap::new(),
             node_proof_ms: 0,
+            packs: Default::default(),
             published: BTreeMap::new(),
             pending: BTreeMap::new(),
             shutdown: None,
@@ -570,6 +574,7 @@ pub struct World {
     let_go: BTreeSet<String>,
     /// Which uploads are large, how long their parts take, and where they stop.
     part_rng: Rng,
+    pack_rng: Rng,
     /// Which steps of an activation are slow, and how slow.
     slow_rng: Rng,
     /// Which requests leave work behind, and how long it runs.
@@ -674,6 +679,7 @@ impl World {
             let_go: BTreeSet::new(),
             part_rng,
             // Streams that `master` does not know, so that the others stay.
+            pack_rng: Rng::new(seed ^ 0x5041_434b_0000_0000),
             slow_rng: Rng::new(seed ^ 0x534c_4f57_5741_4b45),
             task_rng: Rng::new(seed ^ 0x5441_534b_0000_0000),
             next_task: 1,
@@ -867,6 +873,7 @@ impl World {
             Work::WorkerRequest => self.worker_request(node),
             Work::Nothing => {}
             Work::Replica(work) => self.replica_work(node, work),
+            Work::Pack(work) => self.pack_work(node, work),
             Work::Client(work) => self.client_work(node, work),
             Work::Operator(work) => self.operator_work(node, work),
             Work::Shutdown(work) => self.shutdown_work(node, work),
