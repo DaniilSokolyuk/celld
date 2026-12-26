@@ -34,6 +34,20 @@ use std::time::{Duration, SystemTime};
 
 const STORE: &str = "celld development store";
 
+/// An object is one value of SQLite, which has at most 1,000,000,000 bytes with the rest of
+/// its row (`SQLITE_MAX_LENGTH`).
+const LONGEST: u64 = if cfg!(test) { 64 << 20 } else { 999_000_000 };
+
+fn fits(size: u64) -> object_store::Result<()> {
+    if size <= LONGEST {
+        return Ok(());
+    }
+    Err(message_error(
+        "celld dev keeps objects of at most 999 MB; the bucket of a fleet has the limits of \
+         its provider",
+    ))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct LocalStore {
     database: PathBuf,
@@ -278,6 +292,7 @@ impl LocalStore {
         body: Bytes,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        fits(body.len() as u64)?;
         let attributes = encode_attributes(&options.attributes)?;
         let modified_ms = crate::asyncrt::wall_ms();
         let mut connection = self.connect()?;
@@ -595,6 +610,16 @@ impl MultipartStore for LocalStore {
             use md5::Digest as _;
             let etag = format!("\"{:x}\"", md5::Md5::digest(&body));
             with_upload(&store, &key, &id, |transaction, _| {
+                // The part that this one replaces does not count.
+                let others: u64 = transaction
+                    .query_row(
+                        "SELECT coalesce(sum(length(body)), 0) FROM upload_parts
+                         WHERE upload = ?1 AND number <> ?2",
+                        params![id, part_idx as i64 + 1],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                fits(others + body.len() as u64)?;
                 transaction
                     .execute(
                         "INSERT OR REPLACE INTO upload_parts(upload, number, etag, body)
@@ -725,8 +750,13 @@ struct LocalUpload {
 #[async_trait]
 impl MultipartUpload for LocalUpload {
     fn put_part(&mut self, data: PutPayload) -> BoxFuture<'static, object_store::Result<()>> {
-        self.parts.lock().unwrap().push(data.into());
-        async { Ok(()) }.boxed()
+        let mut parts = self.parts.lock().unwrap();
+        let held: usize = parts.iter().map(Bytes::len).sum();
+        let fits = fits((held + data.content_length()) as u64);
+        if fits.is_ok() {
+            parts.push(data.into());
+        }
+        async { fits }.boxed()
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
@@ -877,5 +907,42 @@ fn precondition(path: &str) -> Error {
     Error::Precondition {
         path: path.to_string(),
         source: Box::new(std::io::Error::other("the ETag does not match")),
+    }
+}
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod limit_tests {
+    use super::*;
+
+    /// The part that goes over the limit is refused, in words, and not the completion that
+    /// comes after all of them. The upload goes on with a smaller one.
+    #[test]
+    fn the_part_that_is_too_much_says_so() {
+        crate::asyncrt::unit_test_runtime().block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = LocalStore::open(directory.path().join("objects.sqlite3")).unwrap();
+            let path = Path::from("large");
+            let part = |mib: usize| PutPayload::from(vec![7_u8; mib << 20]);
+            let refused = |error: object_store::Error| {
+                let error = format!("{:#}", anyhow::Error::from(error));
+                assert!(error.contains("at most 999 MB"), "{error}");
+            };
+            let id = store.create_multipart(&path).await.unwrap();
+            let first = store.put_part(&path, &id, 0, part(40)).await.unwrap();
+            refused(store.put_part(&path, &id, 1, part(40)).await.unwrap_err());
+            // One in place of another is not a second one.
+            store.put_part(&path, &id, 0, part(40)).await.unwrap();
+            let last = store.put_part(&path, &id, 1, part(20)).await.unwrap();
+            let done = store
+                .complete_multipart(&path, &id, vec![first, last])
+                .await;
+            done.unwrap();
+            assert_eq!(store.head(&path).await.unwrap().size, 60 << 20);
+
+            let mut stream = store.put_multipart(&path).await.unwrap();
+            stream.put_part(part(40)).await.unwrap();
+            refused(stream.put_part(part(40)).await.unwrap_err());
+            refused(store.put(&path, part(65)).await.unwrap_err());
+        });
     }
 }
