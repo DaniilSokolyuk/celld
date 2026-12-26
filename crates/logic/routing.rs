@@ -24,6 +24,9 @@ pub enum Attempt {
     NotOwner,
     /// The connection was never established. No bytes reached the owner.
     NeverConnected,
+    /// The peer takes no call yet, because it still starts. Nothing ran. Another
+    /// attempt at once would find it no further, so the caller waits first.
+    Starts,
     /// The request was on the wire when the attempt failed. The owner may or
     /// may not have run it.
     Ambiguous,
@@ -43,7 +46,7 @@ impl Dispatcher {
     /// invalidate the failed route and dispatch the request again.
     pub fn redispatch(&mut self, attempt: Attempt) -> bool {
         match attempt {
-            Attempt::Ambiguous => false,
+            Attempt::Ambiguous | Attempt::Starts => false,
             Attempt::NotOwner if self.retried_not_owner => false,
             Attempt::NotOwner => {
                 self.retried_not_owner = true;

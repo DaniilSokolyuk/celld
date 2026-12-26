@@ -7771,7 +7771,7 @@ impl State {
         self.shed_one(effects);
     }
 
-    fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
+    fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch, starts: bool) {
         self.node_lease_cache.remove(node);
         let rejected_sample = self.cells.get(id).and_then(|cell| match &cell.phase {
             Phase::Remote {
@@ -7783,7 +7783,9 @@ impl State {
             _ => None,
         });
         if let Some(sample) = rejected_sample {
-            self.capacity_rejections.insert(node.to_string(), sample);
+            if !starts {
+                self.capacity_rejections.insert(node.to_string(), sample);
+            }
             self.capacity_reservations.remove(node);
         }
         let Some(cell) = self.cells.get_mut(id) else {
@@ -8186,9 +8188,12 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             state.load_sampled(load, now_mono_ms, &mut effects)
         }
         Event::HeapsCondemned { heaps, .. } => state.condemned_heaps.extend(heaps),
-        Event::InvalidateRemote { cell, node, epoch } => {
-            state.invalidate_remote(&cell, &node, epoch)
-        }
+        Event::InvalidateRemote {
+            cell,
+            node,
+            epoch,
+            starts,
+        } => state.invalidate_remote(&cell, &node, epoch, starts),
         Event::NodeFenced => state.fence_node(HaltReason::NodeLeaseExpired, &mut effects),
         Event::ReleaseAll => state.release_all(&mut effects),
         Event::HoldAlarms {

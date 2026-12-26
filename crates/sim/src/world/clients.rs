@@ -68,6 +68,9 @@ pub(super) enum Bounce {
     Stale,
     /// No process was listening: the connection was never established.
     Unreachable,
+    /// The peer waits for the log of its predecessor and takes no call yet
+    /// (`peer_tunnel::refuse_while_starting`).
+    Starts,
 }
 
 /// How a request reached the node it is on.
@@ -102,6 +105,8 @@ struct RouteRetry {
     /// The `(node, epoch)` route the budget belongs to.
     generation: Option<(String, Epoch)>,
     blocked: bool,
+    /// The node of the last attempt still starts.
+    starts: bool,
     deadline: Time,
     next_wait_ms: u64,
 }
@@ -115,6 +120,7 @@ impl RouteRetry {
             dispatcher: Dispatcher::default(),
             generation: None,
             blocked: false,
+            starts: false,
             deadline: now + OPERATION_DEADLINE_MS,
             next_wait_ms: Self::INITIAL_WAIT_MS,
         }
@@ -142,6 +148,7 @@ impl RouteRetry {
     /// that `dispatch_do_call` handles before them.
     fn failed(&mut self, why: Bounce, now: Time) -> Option<u64> {
         let (_, epoch) = self.generation.as_ref().expect("a route was tried");
+        self.starts = matches!(why, Bounce::Starts);
         match (why, Via::forward(*epoch)) {
             // A capacity candidate's refusal spends no budget and has no
             // deadline: invalidate, pace, retry.
@@ -161,6 +168,7 @@ impl RouteRetry {
                 true => Some(0),
                 false => self.wait(now),
             },
+            (Bounce::Starts, _) => self.wait(now),
         }
     }
 
@@ -430,6 +438,7 @@ impl World {
             match via {
                 // The client's own connection is refused.
                 Via::Client => self.settle(op, false),
+                _ if self.machines[node].serves_follower_disk() => self.bounce(op, Bounce::Starts),
                 _ => self.bounce(op, Bounce::Unreachable),
             }
             return;
@@ -617,7 +626,13 @@ impl World {
         let (ingress, cell) = (entry.ingress, entry.cell.clone());
         // A request that waits for its first peer has tried no route yet.
         if let Some((node, epoch)) = entry.retry.generation.clone() {
-            self.drive(ingress, Event::InvalidateRemote { cell, node, epoch });
+            let event = Event::InvalidateRemote {
+                cell,
+                node,
+                epoch,
+                starts: entry.retry.starts,
+            };
+            self.drive(ingress, event);
         }
         self.arrive(ingress, op, Via::Client);
     }
