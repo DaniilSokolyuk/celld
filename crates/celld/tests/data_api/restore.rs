@@ -719,3 +719,52 @@ async fn a_restore_that_ends_during_the_question_has_not_failed() {
     assert_eq!(done["now"], end["now"], "{done}");
     assert_eq!(fleet.numbers_soon(&other).await, [1]);
 }
+
+/// `/idle` counts a restore and SQL on the node that is asked and on the owner, until they
+/// have ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_and_sql_are_work_on_both_nodes() {
+    let fleet = Fleet::deployed().await;
+    let env = [("CELLD_DURABILITY", "bucket")];
+    let owner = fleet.node_with("a", &env).await;
+    let other = fleet.node_with("b", &env).await;
+    let (scope, _) = fleet.visit(&owner).await;
+    let point = fleet.point(&scope).await;
+    let requests = async |node: &Node| {
+        let (_, idle) = fleet.get(node, "/idle", Some("first")).await;
+        idle["work"]["requests"].as_u64().unwrap()
+    };
+    let until = async |works: bool| {
+        for node in [&owner, &other] {
+            let begun = Instant::now();
+            while (requests(node).await > 0) != works {
+                assert!(begun.elapsed().as_secs() < 20, "works: {works}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    until(false).await;
+
+    let endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
+                   SELECT count(*) FROM n";
+    let url = format!("{}/data/{scope}/sql", other.internal);
+    let sql = fleet.http.post(url).bearer_auth("first");
+    let sql = sql.body(json!({ "sql": endless }).to_string()).send();
+    let sql = tokio::spawn(async move { sql.await.unwrap().text().await });
+    until(true).await;
+    assert!(!sql.is_finished());
+    // The caller goes away, and a read ends with it.
+    sql.abort();
+    until(false).await;
+
+    fleet.hold_the_record();
+    let restore = fleet.restore_seen(&other, &scope, "one", &point, &point);
+    let looks = async {
+        fleet.until_recorded(&scope).await;
+        until(true).await;
+        fleet.s3.behave();
+    };
+    let ((status, end), ()) = tokio::join!(restore, looks);
+    assert_eq!(status, 200, "{end}");
+    until(false).await;
+}
