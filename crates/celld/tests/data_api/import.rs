@@ -442,11 +442,17 @@ async fn a_table_that_refers_to_itself_without_an_index_goes_back() {
 }
 
 /// The log of a pair packs all objects that wait for a proof in one round. The rows of an
-/// import take longer than a proof may, so they must not be packed in one.
+/// import take longer than a proof may, so they must not be packed in one. The packing takes
+/// 3.6 seconds and more here. The import also writes 100 MB to the disk, and a small write
+/// that waits for the same disk took up to 1.5.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn other_objects_of_a_pair_write_while_a_large_import_is_packed() {
     let fleet = Fleet::deployed().await;
-    let env = [("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "1")];
+    let env = [
+        ("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "3"),
+        // A bundle would prove a small write too, every two seconds.
+        ("CELLD_LOG_FLUSH_MS", "60000"),
+    ];
     let owner = fleet.node_with("owner", &env).await;
     let cell = fleet.database(&owner).await;
     let _follower = fleet.node_with("follower", &env).await;
@@ -473,7 +479,7 @@ async fn other_objects_of_a_pair_write_while_a_large_import_is_packed() {
         }
     };
     assert_eq!(end.1["done"], true, "{end:?}");
-    assert!(slowest < Duration::from_secs(1), "{slowest:?}");
+    assert!(slowest < Duration::from_secs(3), "{slowest:?}");
 }
 
 /// A new deployment does not wait for a file that is still on its way.
