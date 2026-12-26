@@ -422,6 +422,88 @@ fn a_small_part_in_the_middle_is_refused() {
     });
 }
 
+/// What a store says to a second completion while it is at work on the first.
+const DONE: &str =
+    "<CompleteMultipartUploadResult><ETag>\"9\"</ETag></CompleteMultipartUploadResult>";
+
+/// The first completion comes late by `time`, and `then` is the answer to every other one.
+fn first_is_late(s3: &S3, time: Duration, then: Fault) {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    s3.misbehave(move |call| match call.op {
+        "COMPLETE" if first.swap(false, std::sync::atomic::Ordering::SeqCst) => Fault::Late(time),
+        "COMPLETE" => then,
+        _ => Fault::None,
+    });
+}
+
+fn completions(s3: &S3) -> usize {
+    let calls = s3.take_calls();
+    calls.iter().filter(|call| call.op == "COMPLETE").count()
+}
+
+/// The store needs longer than every other request may take. One request does it: none goes
+/// beside it, neither from celld nor for a caller that asks again meanwhile.
+#[test]
+fn a_store_that_is_slow_to_put_the_parts_together_is_waited_for() {
+    run(async {
+        let (_root, s3, a, _b) = two_nodes().await;
+        let (_, id) = a.get("/begin/one").await;
+        let parts = list(&[&a.part(&id, 1, b'a').await]);
+        s3.take_calls();
+        first_is_late(&s3, Duration::from_secs(17), Fault::Say(DONE));
+        let again = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let other = r#"[{"partNumber":1,"etag":"other"}]"#;
+            let other = a.complete(&id, other).await;
+            assert!(other.1.contains("another list"), "{other:?}");
+            a.complete(&id, &parts).await
+        };
+        let (one, two) = tokio::join!(a.complete(&id, &parts), again);
+        assert_eq!((one, two), (whole(5), whole(5)));
+        assert_eq!(completions(&s3), 1);
+
+        // A body without an upload of the application goes up in parts, too.
+        first_is_late(&s3, Duration::from_secs(17), Fault::Say(DONE));
+        let put = a.post("/put/one", vec![b'p'; 12 << 20]).await;
+        assert_eq!(put, (200, (12 << 20).to_string()));
+        assert_eq!(completions(&s3), 1);
+        assert_eq!(runs(&a.get("/get/one").await.1), "p");
+    });
+}
+
+/// The time is over before the store is ready. The error says what is true, and the call
+/// can be made again: before the object is there, and after.
+#[test]
+fn a_completion_without_an_answer_can_be_asked_for_again() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let s3 = deploy(root.path()).await;
+        let env = [("CELLD_BUCKET_COMPLETE_TIMEOUT_SECS", "2")];
+        let a = Node::start(root.path(), &s3, "a", &env).await;
+        let (_, id) = a.get("/begin/one").await;
+        let parts = list(&[&a.part(&id, 1, b'a').await]);
+        s3.take_calls();
+        first_is_late(&s3, Duration::from_secs(6), Fault::Deny("NoSuchUpload"));
+        for asked in 1..=2 {
+            let open = a.complete(&id, &parts).await;
+            assert_eq!(open.0, 409, "{open:?}");
+            assert!(open.1.contains("may still be putting"), "{asked}: {open:?}");
+            assert!(!open.1.contains("deleted"), "{open:?}");
+        }
+        assert_eq!(completions(&s3), 2);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(a.complete(&id, &parts).await, whole(5));
+        assert_eq!(completions(&s3), 0, "the object was there");
+
+        // An upload that somebody ended is no open question.
+        s3.behave();
+        let (_, id) = a.get("/begin/one").await;
+        let parts = list(&[&a.part(&id, 1, b'a').await]);
+        assert_eq!(a.get(&format!("/abort/one?id={id}")).await.0, 200);
+        gone(&a.complete(&id, &parts).await);
+    });
+}
+
 /// S3 can answer 200 and mean an error.
 #[test]
 fn an_answer_that_says_nothing_good_is_an_error() {
@@ -437,7 +519,9 @@ fn an_answer_that_says_nothing_good_is_an_error() {
             "BEGIN" => Fault::Say("<InitiateMultipartUploadResult></InitiateMultipartUploadResult>"),
             _ => Fault::None,
         });
-        assert_eq!(a.complete(&id, &list(&[&one])).await.0, 409);
+        let refused = a.complete(&id, &list(&[&one])).await;
+        assert_eq!(refused.0, 409);
+        assert!(refused.1.contains("AccessDenied"), "{refused:?}");
         assert!(s3.keys("r2/").is_empty());
         for key in ["empty", "none"] {
             let opened = a.get(&format!("/begin/{key}")).await;

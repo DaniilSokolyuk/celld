@@ -78,6 +78,21 @@ pub fn replica_retry_config() -> RetryConfig {
     }
 }
 
+/// The error of a completion has this text when the store did not say how it ended. It may
+/// still be putting the object together.
+pub const NO_ANSWER_TO_A_COMPLETION: &str =
+    "the object store did not say whether the upload is complete";
+
+fn error_text(error: &object_store::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        text += &format!(": {error}");
+        source = error.source();
+    }
+    text
+}
+
 /// A multipart upload that ends by `complete` or is aborted, also when a
 /// deadline drops the future that uploads. The store keeps, and bills, the
 /// parts of an upload that nobody ends.
@@ -109,10 +124,36 @@ impl OpenUpload {
         result
     }
 
+    /// The store can work on this for minutes, so it ends in a task of its own, also when
+    /// a deadline drops the caller: an abort beside it takes the parts away that the store
+    /// is reading. For the same reason an upload whose completion had no answer is left
+    /// alone. If the store does not end it, a lifecycle rule of the bucket does.
+    #[allow(clippy::disallowed_methods)] // The caller's domain can be gone.
     async fn complete(&mut self) -> object_store::Result<()> {
-        self.upload().complete().await?;
-        self.upload = None;
-        Ok(())
+        let mut upload = self.upload.take().expect("the upload is open");
+        let key = self.key.clone();
+        let completes = async move {
+            let done = upload.complete().await;
+            if let Err(error) = &done {
+                if error_text(error).contains(NO_ANSWER_TO_A_COMPLETION) {
+                    tracing::warn!(%error, %key, "it is not known whether an LTX upload is complete");
+                } else if let Err(abort_error) = upload.abort().await {
+                    tracing::warn!(
+                        %abort_error,
+                        %key,
+                        "failed LTX multipart upload could not be aborted"
+                    );
+                }
+            }
+            done.map(drop)
+        };
+        let ended = tokio::runtime::Handle::current().spawn(completes).await;
+        ended.unwrap_or_else(|error| {
+            Err(object_store::Error::Generic {
+                store: "LTX",
+                source: Box::new(error),
+            })
+        })
     }
 
     async fn abort(mut self) {

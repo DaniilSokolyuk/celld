@@ -46,6 +46,8 @@ pub enum Fault {
     None,
     /// Carry the request out, and answer after this time.
     Slow(Duration),
+    /// Carry the request out after this time, also when nobody waits for it any more.
+    Late(Duration),
     /// Answer 503 and do nothing.
     Refuse,
     /// Answer 400 with this code, and do nothing.
@@ -220,6 +222,20 @@ async fn answer(
         headers,
         body,
     };
+    if let Fault::Late(time) = fault {
+        s3.inner.lock().unwrap().calls.push(request.call.clone());
+        let s3 = s3.clone();
+        let work = tokio::spawn(async move {
+            tokio::time::sleep(time).await;
+            s3.inner.lock().unwrap().carry_out(&request)
+        });
+        let (status, extra, answer) = work.await.unwrap();
+        let mut response = Response::builder().status(status);
+        for (name, value) in extra {
+            response = response.header(name, value);
+        }
+        return response.body(answer.into()).unwrap();
+    }
     let (status, extra, answer) = {
         let mut inner = s3.inner.lock().unwrap();
         let answered = match fault {
@@ -233,7 +249,7 @@ async fn answer(
                 inner.carry_out(&request);
                 plain(StatusCode::SERVICE_UNAVAILABLE)
             }
-            Fault::None | Fault::Slow(_) | Fault::Hold | Fault::Break(_) => {
+            Fault::None | Fault::Slow(_) | Fault::Hold | Fault::Break(_) | Fault::Late(_) => {
                 inner.carry_out(&request)
             }
         };
