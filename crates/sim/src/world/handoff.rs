@@ -115,7 +115,10 @@ impl World {
         let mut ranked: Vec<_> = peers
             .iter()
             .filter(|peer| {
-                peer.node != source && peer.expires_ms > now && peer.peer_protocol == PEER_PROTOCOL
+                peer.node != source
+                    && peer.expires_ms > now
+                    && peer.peer_protocol == PEER_PROTOCOL
+                    && !peer.draining
             })
             .collect();
         ranked.sort_by_key(|peer| (peer.resident_cells, peer.node.clone()));
