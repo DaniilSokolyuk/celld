@@ -10,6 +10,9 @@ use celld_ltx::object_store::{self, memory::InMemory, path::Path as ObjPath};
 use futures_util::{stream::BoxStream, TryStreamExt};
 use std::future::Future;
 
+#[path = "pack_round_tests.rs"]
+mod pack_round;
+
 const CELL: &str = "Room:a";
 
 fn run(test: impl Future<Output = ()>) {
