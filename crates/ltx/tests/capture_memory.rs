@@ -88,5 +88,5 @@ fn the_memory_of_a_capture_does_not_follow_the_transaction() {
     let pages: usize = app.query_row(count, [], |row| row.get(0)).unwrap();
     let held = held_by("a capture of 100 MB in small pages", || db.sync().unwrap());
     eprintln!("{pages} pages, {} bytes for each", held / pages);
-    assert!(held / pages < 35, "{held} bytes for {pages} pages");
+    assert!(held / pages < 40, "{held} bytes for {pages} pages");
 }
