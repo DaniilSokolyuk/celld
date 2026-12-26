@@ -2747,8 +2747,9 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
         // resolve inside the caller's own run loop, so there was nothing to
         // wait for; both are separate entries now.
         //
-        // So "waiting on nothing" is a verdict the budget reaches, not one
-        // an empty op set proves.
+        // So an empty op set of its own proves nothing. The look asks the
+        // whole isolate (`InFlight::can_never_answer`), and an event that it
+        // cannot judge, such as one of an object, waits for its budget.
         let context = entry.io_context();
         if ops.is_empty() {
             if left.is_zero() {

@@ -399,6 +399,11 @@ impl Slot {
         }
     }
 
+    /// The events that hold this isolate, also those that have not begun.
+    pub(crate) fn admitted_events(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
+
     /// Enter the isolate for one turn and run `f` inside it.
     ///
     /// Only the gate is awaited; `f` is synchronous by type, so holding the

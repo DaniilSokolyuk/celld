@@ -33,6 +33,11 @@ fn serial_of(id: u64) -> Option<u64> {
     (id & OF_AN_OBJECT != 0).then_some((id & !OF_AN_OBJECT) >> EVENT_BITS)
 }
 
+/// Whether the event ran for an object and not for a Worker.
+pub(super) fn is_of_an_object(id: u64) -> bool {
+    serial_of(id).is_some()
+}
+
 /// The running instances of one isolate.
 #[derive(Default)]
 pub(super) struct Instances {
