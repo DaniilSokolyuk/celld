@@ -1019,6 +1019,8 @@ pub struct State {
     /// The cells that opened since the last load sample, and those that were
     /// still on their way in when it was taken.
     unseen_cells: usize,
+    /// Idle cells that may leave for the new ones that came near the limit of the memory.
+    room_owed: usize,
     /// Which resource is holding the latch, for the effect the shell logs.
     shed_reason: Option<&'static str>,
 }
@@ -1026,6 +1028,10 @@ pub struct State {
 /// A cell that finished a request less than this ago is in use, for the order in which a
 /// node gives cells back.
 const IN_USE_MS: u64 = 10_000;
+
+/// Idle cells that leave for a new one. One gives a little less back than a new one takes,
+/// because the heap of an isolate shrinks only when its last cell is gone.
+const ROOM_FOR_A_NEW_CELL: usize = 2;
 
 impl State {
     pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
@@ -1099,6 +1105,7 @@ impl State {
             memory_headroom: false,
             last_load: None,
             unseen_cells: 0,
+            room_owed: 0,
             shed_reason: None,
         }
     }
@@ -2540,6 +2547,12 @@ impl State {
                 .all(|request| self.handoff_requests.contains(request));
         debug_assert!(self.has_capacity() || dormant);
         self.unseen_cells += usize::from(!dormant);
+        // One that comes back is not new: it left for room, and would push out the next.
+        let new =
+            matches!(&activation, Activation::Claim(claim) if claim.guard == CasGuard::Absent);
+        if new && !dormant && self.nears_a_line() {
+            self.room_owed += ROOM_FOR_A_NEW_CELL;
+        }
         cell.waiting_for = None;
         let op = self.cell_op(id);
         match activation {
@@ -7223,16 +7236,21 @@ impl State {
     /// reaches a watermark -- paying to keep runtimes alive for traffic that
     /// stopped hours ago.
     fn evict_idle(&mut self, now_mono_ms: u64, effects: &mut Vec<Effect>) {
-        // Near the limit of its memory a node does so without the setting too.
-        let near = (self.last_load).is_some_and(|load| self.config.pressure.nears_a_line(load));
-        let near = near.then_some(IN_USE_MS);
-        let idle_ms = match (self.config.idle_evict_ms, near) {
-            (Some(configured), Some(near)) => configured.min(near),
-            (configured, near) => match configured.or(near) {
-                Some(idle_ms) => idle_ms,
-                None => return,
-            },
-        };
+        // Without the setting only new cells push idle ones out, near the limit of the
+        // memory. A node that stands there with the cells it has keeps them all: one that
+        // left would come back with its next request, and each time costs requests to the
+        // bucket.
+        let mut allowed = usize::MAX;
+        let idle_ms = self.config.idle_evict_ms.unwrap_or_else(|| {
+            if !self.nears_a_line() {
+                self.room_owed = 0;
+            }
+            allowed = self.room_owed;
+            IN_USE_MS
+        });
+        if allowed == 0 {
+            return;
+        }
         // A latched node is already walking down on its own schedule, and
         // `shed_toward_floor` prefers the same cold cells. This is reached
         // from every eviction stop as well as from the sample, so the guard
@@ -7266,7 +7284,7 @@ impl State {
             })
             .map(Reverse)
             .collect();
-        while self.eviction_permits.len() < self.config.max_evictions {
+        while self.eviction_permits.len() < self.config.max_evictions && allowed > 0 {
             let Some(Reverse((.., candidate))) = candidates.pop() else {
                 return;
             };
@@ -7277,8 +7295,16 @@ impl State {
                 // nothing about the other cells: record it and go on.
                 let cell = self.cells.get_mut(&candidate).expect("candidate is a cell");
                 cell.eviction_refused_mono_ms = Some(now_mono_ms);
+                continue;
             }
+            allowed -= 1;
+            self.room_owed = self.room_owed.saturating_sub(1);
         }
+    }
+
+    /// Whether a node without the setting for idle cells has to make room for new ones.
+    fn nears_a_line(&self) -> bool {
+        (self.last_load).is_some_and(|load| self.config.pressure.nears_a_line(load))
     }
 
     /// Without a wake entry for its alarm a cell never leaves memory, and nobody finds the

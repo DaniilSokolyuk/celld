@@ -269,3 +269,57 @@ fn a_node_that_fills_with_idle_cells_never_walks_down() {
     assert!((170..203).contains(&peak), "{peak} MiB");
     assert!(evicted > 100, "{evicted}");
 }
+
+/// The node stands near the line with cells that rest longer than the 10 seconds between
+/// two requests. They all fit, so none of them leaves, however long that lasts.
+#[test]
+fn a_node_that_stands_near_the_line_keeps_its_cells() {
+    let mib = |bytes: u64| bytes << 20;
+    let mut shell = Shell::new(Config {
+        max_resident: 10_000,
+        max_evictions: 4,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        pressure: PressureConfig::from_limits(Some(mib(256)), None),
+        ..config()
+    });
+    let sample = |shell: &mut Shell| {
+        let used = mib(195);
+        let load = Load {
+            resident_cells: shell.state.occupied(),
+            rss_bytes: used,
+            in_use_bytes: used,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: Some(used),
+            cgroup_unreclaimable_bytes: Some(used),
+            container_reserved_bytes: 0,
+            grown_bytes: 0,
+        };
+        assert!(shell.state.pressure().nears_a_line(load));
+        let now_mono_ms = shell.now;
+        shell.send(Event::LoadSampled { load, now_mono_ms });
+        assert!(!shell.state.shedding());
+        shell.settle();
+    };
+    let evictions = |shell: &mut Shell| {
+        let proofs = |effect: &Effect| matches!(effect, Effect::EnsureDurable { .. }).then_some(());
+        std::iter::from_fn(|| shell.take(proofs)).count()
+    };
+    for n in 0..150 {
+        used(&mut shell, &format!("c{n}"));
+    }
+    for second in 0..300 {
+        shell.tick(1_000);
+        for n in (0..150).filter(|n| n % 60 == second % 60) {
+            used(&mut shell, &format!("c{n}"));
+        }
+        sample(&mut shell);
+        assert_eq!(evictions(&mut shell), 0, "second {second}");
+    }
+    // A new one lets two go that nobody uses, and no more.
+    used(&mut shell, "new");
+    for _ in 0..3 {
+        shell.tick(1_000);
+        sample(&mut shell);
+    }
+    assert_eq!(evictions(&mut shell), 2);
+}
