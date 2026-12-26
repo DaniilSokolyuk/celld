@@ -21,7 +21,8 @@ separate counter.
 - `newUniqueId()` and `idFromString()` create and parse a random id.
 - `ctx.storage.get()`, `put()`, `delete()`, `list()`, and `deleteAll()` are
   the key-value methods.
-- `ctx.storage.sql.exec()` runs SQL on the database of the object.
+- `ctx.storage.sql.exec()` runs SQL on the database of the object. What a `PRAGMA` sets
+  stays until the object leaves memory, as in workerd.
 - `transaction()` and `transactionSync()` group several writes.
 - `storage.setAlarm()`, `getAlarm()`, and `deleteAlarm()` manage one alarm per
   object, and celld calls the `alarm(alarmInfo)` handler.
