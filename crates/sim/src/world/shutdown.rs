@@ -23,8 +23,9 @@ use celld_logic::{Event, RequestId};
 use super::{OperatorWork, Pending, Time, Work, World};
 use crate::Mutation;
 
-/// How long a shutdown may take before the process exits anyway.
-const SHUTDOWN_DEADLINE_MS: u64 = 20_000;
+/// How long a shutdown may take before the process exits anyway
+/// (`CELLD_SHUTDOWN_TOTAL_MS`).
+const SHUTDOWN_DEADLINE_MS: u64 = 40_000;
 /// How long the handlers that run may go on, from the signal.
 const SHUTDOWN_HANDLERS_MS: u64 = SHUTDOWN_DEADLINE_MS * 5 / 8;
 /// How often the shell asks whether the shutdown is done.
@@ -165,7 +166,8 @@ impl World {
         let Some(shutdown) = p.shutdown else {
             return;
         };
-        let began = shutdown.deadline - SHUTDOWN_DEADLINE_MS;
+        // One that has left waits for less, and is judged for nothing here.
+        let began = shutdown.deadline.saturating_sub(SHUTDOWN_DEADLINE_MS);
         let drains = matches!(shutdown.phase, Phase::HoldingAlarms | Phase::Draining);
         // A move to a new generation that had begun goes on.
         let old = (p.watch.generations.get(cell)).is_some_and(|on| *on < p.generation);

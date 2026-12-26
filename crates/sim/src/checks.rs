@@ -1106,6 +1106,18 @@ impl Checker {
         self.violation(t, "proof-without-progress", detail);
     }
 
+    /// **A follower drops only what the bucket has.** The leader says how far the bucket covers
+    /// its log, and nobody else has the rows below that.
+    pub fn follower_dropped(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch, to: usize) {
+        let held = self.held(cell, epoch).len();
+        if held < to {
+            let detail = format!(
+                "{who} dropped {to} writes of {cell} epoch {epoch}, but the bucket holds {held}"
+            );
+            self.violation(t, "dropped-before-the-bucket", detail);
+        }
+    }
+
     /// **A large write holds back no other cell.** In a fleet without a fault each small
     /// write is proven in time, also while the node packs a large one.
     pub fn refused_beside_a_packing(&mut self, t: u64, who: &str, cell: &str, other: &str) {
