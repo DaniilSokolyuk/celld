@@ -12,6 +12,9 @@ const MIB: u64 = 1 << 20;
 #[path = "full_disk_tests.rs"]
 mod full_disk_tests;
 
+#[path = "unwritten_epoch_tests.rs"]
+mod unwritten_epoch_tests;
+
 impl Node {
     async fn start_with_mib(mib: u64) -> Self {
         let node = Self::start(CELL).await;
@@ -55,7 +58,8 @@ impl Node {
     fn captured_bytes(&self) -> u64 {
         let meta = Db::meta_path_for_path(self.ltx.db_path(&self.cell, self.epoch));
         std::fs::read_dir(celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0))
-            .unwrap()
+            .into_iter()
+            .flatten()
             .map(|entry| entry.unwrap().metadata().unwrap().len())
             .sum()
     }
@@ -442,6 +446,17 @@ fn late_rows_of_the_epoch_before_do_not_join() {
 }
 
 impl Node {
+    /// The epochs of the chain, with the one that is open. It counts from the start, and
+    /// has an object only once somebody writes, or a fold of the opening is there.
+    async fn counted_epochs(&self) -> usize {
+        let (mut epochs, _) = self.chain().await;
+        if !epochs.contains(&self.epoch) {
+            epochs.push(self.epoch);
+        }
+        assert_eq!(self.handle().below.size().epochs, epochs.len() as u64);
+        epochs.len()
+    }
+
     async fn chain_end(&self) -> u64 {
         let chain = self.ltx.epoch_chain(CELL, u64::MAX).await;
         chain.unwrap().unwrap().max_txid().0
@@ -485,40 +500,49 @@ fn a_copy_of_a_facet_that_changed_is_not_used() {
     });
 }
 
-/// The marker does not reach the bucket. The upload can still arrive later, so the
-/// epoch may not begin with the whole database instead: the wake fails, and the next one
-/// has an epoch of its own.
+/// The first write does not reach the bucket, and its node is gone. What was sent can still
+/// arrive: the marker alone, or with the row, before or after the next owner opens.
 #[test]
-fn a_wake_whose_marker_is_refused_leaves_the_rows_to_the_next_wake() {
+fn a_first_write_that_is_refused_leaves_the_rows_to_the_next_epoch() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Arrives {
+        Nothing,
+        TheMarker,
+        AllLater,
+    }
     run(async {
-        for arrives in [false, true] {
+        for arrives in [Arrives::Nothing, Arrives::TheMarker, Arrives::AllLater] {
             let mut node = Node::start_for_sleep().await;
             let image = node.image();
             let end = node.chain_position();
             node.sleep().await;
+            node.wake().await;
             let puts = node.store.l0_puts.load(Ordering::SeqCst);
             node.store.refuse_l0.store(puts + 1, Ordering::SeqCst);
-            let options = ActivationOptions {
-                cell: CELL,
-                epoch: 2,
-                fresh: false,
-                took_over: false,
-                resume_local: false,
-                prior: None,
-            };
-            assert!(node.ltx.activate(options).await.is_err());
-            assert!(!node.ltx.db_path(CELL, 2).parent().unwrap().exists());
-            node.epoch = 2;
-            if arrives {
-                node.late_marker(2, end + 1, 1).await;
+            node.write(4..=4);
+            let synced = node.ltx.sync_wait(CELL, 2, Duration::from_secs(10)).await;
+            assert!(matches!(synced, SyncWait::Failed(_)), "{arrives:?}");
+            let rows = node.rows(end + 1..=end + 2);
+            if arrives == Arrives::TheMarker {
+                let client = node.ltx.client_for(CELL, 2);
+                let at = TXID(end + 1);
+                client.write_ltx_file(0, at, at, &rows[0].1).await.unwrap();
             }
+            let dead = node;
+            let mut node = dead.elsewhere(false);
             node.wake().await;
             assert_eq!(node.epoch, 3);
-            assert_eq!(node.image(), image);
-            node.write(4..=4);
+            assert_eq!(node.image(), image, "{arrives:?}");
+            if arrives == Arrives::AllLater {
+                let merged = LtxRepl::merge_l0_rows(&rows).unwrap();
+                let client = node.ltx.client_for(CELL, 2);
+                let (min, max) = (TXID(end + 1), TXID(end + 2));
+                client.write_ltx_file(0, min, max, &merged).await.unwrap();
+            }
+            node.write(5..=5);
             let image = node.image();
             node.sleep().await;
-            assert_eq!(node.restored().await, image);
+            assert_eq!(node.restored().await, image, "{arrives:?}");
         }
     });
 }
@@ -526,29 +550,6 @@ fn a_wake_whose_marker_is_refused_leaves_the_rows_to_the_next_wake() {
 impl Node {
     fn chain_position(&self) -> u64 {
         *self.local().last().unwrap()
-    }
-
-    /// The marker of `epoch` at `txid`, which continues `source`.
-    async fn late_marker(&self, epoch: u64, txid: u64, source: u64) {
-        let row = std::fs::read(self.store_marker_template().await).unwrap();
-        let mut marker = celld_ltx::ltx::Header::parse(&row).unwrap();
-        (marker.min_txid, marker.max_txid) = (TXID(txid), TXID(txid));
-        marker.node_id = source;
-        let bytes = celld_ltx::ltx::encode_file(&marker, &[], 0).unwrap();
-        let client = self.ltx.client_for(CELL, epoch);
-        let written = client.write_ltx_file(0, TXID(txid), TXID(txid), &bytes);
-        written.await.unwrap();
-    }
-
-    /// Any object of the first epoch, for its header.
-    async fn store_marker_template(&self) -> PathBuf {
-        let client = self.ltx.client_for(CELL, 1);
-        let last = client.ltx_files(0, TXID(0)).await.unwrap();
-        let last = last.last().unwrap();
-        let bytes = client.open_ltx_file(0, last.min_txid, last.max_txid);
-        let path = self.directory.path().join("template");
-        std::fs::write(&path, bytes.await.unwrap()).unwrap();
-        path
     }
 }
 
@@ -701,9 +702,8 @@ fn a_facet_makes_its_chain_shorter_only_while_it_opens() {
                 node.wake_as(true).await;
                 assert_eq!(node.vfs.is_some(), paged);
                 assert_eq!(node.image(), image);
-                let (epochs, _) = node.chain().await;
-                longest = longest.max(epochs.len());
-                assert_eq!(node.handle().below.size().epochs, epochs.len() as u64);
+                let epochs = node.counted_epochs().await;
+                longest = longest.max(epochs);
                 assert!(
                     node.captured_bytes() < SMALL_IMAGE,
                     "the first write is small"
@@ -840,9 +840,8 @@ fn a_facet_that_keeps_its_copy_has_a_short_chain() {
             assert_eq!(node.restored().await, image);
             local += u32::from(node.wake().await);
             assert_eq!(node.image(), image);
-            let (epochs, _) = node.chain().await;
-            longest = longest.max(epochs.len());
-            assert_eq!(node.handle().below.size().epochs, epochs.len() as u64);
+            let epochs = node.counted_epochs().await;
+            longest = longest.max(epochs);
             assert!(node.captured_bytes() < SMALL_IMAGE);
         }
         assert!((5..=8).contains(&longest), "{longest}");
@@ -1047,10 +1046,7 @@ fn a_fold_that_another_one_made_needless_is_not_made() {
             node.folded().await;
             assert_eq!((folds, node.folds().await), (1, 1), "whole {whole}");
             assert!(node.wake().await);
-            assert_eq!(
-                node.handle().below.size().epochs,
-                node.chain().await.0.len() as u64
-            );
+            node.counted_epochs().await;
         }
     });
 }

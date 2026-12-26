@@ -592,6 +592,8 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::LostFetchRelease => &["unresolved"],
         Mutation::KeepConsumedAlarm => &["alarm-call-repeated"],
         Mutation::LinkByCut => &["torn-restore"],
+        Mutation::CopyNamesItsEpoch => &["unrestorable"],
+        Mutation::WriteTakenForNone => &["lost-write"],
         Mutation::LostAlarmAbort => &["alarm-copies"],
         Mutation::CleanupRetriesUnreadable => &["liveness"],
         Mutation::LostRelease => &["release-not-written"],
@@ -789,6 +791,16 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             error_probability: 0.2,
             ..crashing_and_pausing()
         },
+        // A full node evicts often, and few requests write. So a cell opens again and
+        // again from the copy on this node, and somebody writes to it in the end.
+        Mutation::CopyNamesItsEpoch | Mutation::WriteTakenForNone => SimConfig {
+            paged: 1.0,
+            max_resident: 2,
+            sticky_eviction: true,
+            write_probability: 0.2,
+            fleet: true,
+            ..SimConfig::crashing(0.5)
+        },
         // Three owners overlap: the second restores before the last upload of
         // the first arrives, the third pages in with it, and the second then
         // uploads as many writes of its own.
@@ -964,7 +976,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
     let mut missing: Vec<&str> = expected.to_vec();
     // The old link rule needs so rare an overlap that its seeds are pinned.
     let first = if mutation == Mutation::LinkByCut {
-        380
+        200
     } else {
         0
     };

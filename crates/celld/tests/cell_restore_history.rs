@@ -200,10 +200,10 @@ fn a_point_inside_a_paged_epoch() {
         visit(&node, 2, &["c", "d"]).await;
         let names = fleet.names(2);
         assert!(names.iter().all(|(min, _)| *min > cut), "{names:?}");
-        assert!(names.contains(&(cut + 1, cut + 1)), "{names:?}");
+        assert!(names.contains(&(cut + 1, cut + 2)), "{names:?}");
         fleet.free(2).await;
 
-        // "c" is the first transaction after the marker.
+        // "c" is the first transaction after the marker, which came with it.
         let point = |txid| Point { epoch: 2, txid };
         let back = restore(&fleet.bucket, CELL, point(cut + 2)).await.unwrap();
         assert_eq!(fleet.rows(&node).await, "a b c");
@@ -245,17 +245,17 @@ fn a_point_inside_epochs_that_became_one_object() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(joined(), "{:?}", fleet.names(8));
-        // The first row of the last visit, before the second one.
-        let (marker, _) = *fleet.names(8).iter().find(|(min, _)| *min > 1).unwrap();
+        // The first row of the last visit, before the second one. The marker came with it.
+        let (_, first) = *fleet.names(8).iter().find(|(min, _)| *min > 1).unwrap();
         fleet.free(8).await;
         let to = Point {
             epoch: 8,
-            txid: marker,
+            txid: first,
         };
         let back = restore(&fleet.bucket, CELL, to).await.unwrap();
         assert_eq!(back.now.epoch, 9);
         let rows = fleet.rows(&node).await;
-        assert!(rows.ends_with("a7 b7"), "{rows}");
+        assert!(rows.ends_with("a7 b7 a8"), "{rows}");
     });
 }
 

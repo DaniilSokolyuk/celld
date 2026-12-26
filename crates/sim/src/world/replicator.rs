@@ -22,7 +22,7 @@ use super::bucket::StoreReq;
 use super::node_log::{FollowerDisk, Upload};
 use super::stop::Stop;
 use super::{AgendaKey, Work, World, OPERATION_DEADLINE_MS};
-use crate::store::{Chain, Row};
+use crate::store::{Chain, End, Row};
 use crate::{Mutation, WriteId};
 
 /// The budget for one durability proof (`DEFAULT_DURABILITY_TIMEOUT_SECS`
@@ -46,9 +46,15 @@ pub(super) struct Disk {
     /// Eviction snapshots (`db.evicted`): databases an idle eviction or a
     /// cleanup closed once the bucket held all of them. The next activation
     /// here may open one in place of a bucket read.
-    evicted: BTreeMap<(String, Epoch), Vec<WriteId>>,
+    evicted: BTreeMap<(String, Epoch), Evicted>,
     /// What this machine keeps as a follower of other nodes' logs.
     pub(super) log: FollowerDisk,
+}
+
+struct Evicted {
+    content: Vec<WriteId>,
+    /// Where the chain in the bucket ends that this is, if the close proved it.
+    end: Option<End>,
 }
 
 impl Disk {
@@ -86,6 +92,8 @@ pub(super) struct Replica {
     lineage: usize,
     /// Length when the epoch opened: the chain it was restored from.
     start_len: usize,
+    /// Where that chain ends. The epoch has no object until a write (`Cell::began`).
+    began: Option<End>,
     /// Length the bucket is known to hold for this epoch in its prefix.
     uploaded: usize,
     /// Length a credited bundle flush covers (`durable_txid`): durable for
@@ -215,13 +223,6 @@ pub(super) enum ReplicaWork {
         epoch: Epoch,
         chain: Result<Option<Chain>, Failure>,
     },
-    /// A paged activation's marker landed: the cell may serve `content`.
-    Marked {
-        op: OpId,
-        cell: String,
-        epoch: Epoch,
-        content: Vec<WriteId>,
-    },
     /// A paged cell's background fill completed.
     Filled { cell: String, epoch: Epoch },
 }
@@ -242,21 +243,6 @@ impl World {
                 epoch,
                 chain,
             } => self.chain_read(node, op, cell, epoch, chain),
-            ReplicaWork::Marked {
-                op,
-                cell,
-                epoch,
-                content,
-            } => {
-                self.stats.paged += 1;
-                self.open_restored(node, op, cell.clone(), epoch, Some(content), true);
-                let fill_ms = self.page_rng.range(200, 10_000);
-                self.work(
-                    node,
-                    fill_ms,
-                    Work::Replica(ReplicaWork::Filled { cell, epoch }),
-                );
-            }
             ReplicaWork::Filled { cell, epoch } => {
                 let p = self.machines[node].proc_mut();
                 if let Some(replica) = p.replicas.get_mut(&(cell, epoch)) {
@@ -402,11 +388,19 @@ impl World {
             }
             // The snapshot an eviction here left is the previous epoch's
             // database: renamed into place, with no bucket read and no fold.
-            let content = self.machines[node].disk.evicted.remove(&key);
-            let content = content.expect("the snapshot found above");
+            let snapshot = self.machines[node].disk.evicted.remove(&key);
+            let Evicted { content, end } = snapshot.expect("the snapshot found above");
             self.stats.reused += 1;
-            self.store.reused(&cell, spec.epoch, content.len());
+            let len = content.len();
+            self.store.reused(&cell, spec.epoch, len);
+            // A large database goes on with its chain, a small one begins another.
+            let goes_on = end.filter(|_| len > 0 && self.config.paged > 0.0);
+            if let Some(end) = goes_on.filter(|_| self.page_rng.chance(self.config.paged)) {
+                self.stats.went_on += 1;
+                self.store.goes_on(&cell, spec.epoch, end, len);
+            }
             self.open_replica(node, cell.clone(), spec.epoch, content, false);
+            self.replica_mut(node, &cell, spec.epoch).began = end;
             let delay = self.net_rng.range(1, 5);
             let event = self.restore_completed(node, op, &cell, spec.epoch, true);
             self.deliver(node, delay, event);
@@ -463,21 +457,21 @@ impl World {
         };
         // A paged activation (`CELLD_LTX_PAGED`) faults the chain in on
         // demand, and its epoch continues the chain from the cut instead of
-        // opening at the first position. Its marker lands before it serves.
-        // Its marker names the epoch it continues, the chain's newest.
-        if let Some(paged) = chain.as_ref().filter(|chain| !chain.writes.is_empty()) {
-            if self.config.paged > 0.0 && self.page_rng.chance(self.config.paged) {
-                let req = StoreReq::PutMarker {
-                    op,
-                    cell,
-                    epoch,
-                    chain: paged.clone(),
-                };
-                return self.store_call(node, req);
-            }
+        // opening at the first position. Its marker comes with its first write
+        // and names the epoch it continues, the chain's newest.
+        let whole = chain.as_ref().filter(|chain| !chain.writes.is_empty());
+        let paged =
+            whole.is_some() && self.config.paged > 0.0 && self.page_rng.chance(self.config.paged);
+        if let Some(chain) = whole.filter(|_| paged) {
+            self.stats.paged += 1;
+            (self.store).goes_on(&cell, epoch, chain.end(), chain.writes.len());
         }
-        let content = chain.map(|chain| chain.writes);
-        self.open_restored(node, op, cell, epoch, content, false);
+        self.open_restored(node, op, cell.clone(), epoch, chain, paged);
+        if paged {
+            let fill_ms = self.page_rng.range(200, 10_000);
+            let filled = ReplicaWork::Filled { cell, epoch };
+            self.work(node, fill_ms, Work::Replica(filled));
+        }
     }
 
     /// Open a database the bucket restored, `None` when it held nothing,
@@ -489,14 +483,17 @@ impl World {
         op: OpId,
         cell: String,
         epoch: Epoch,
-        chain: Option<Vec<WriteId>>,
+        chain: Option<Chain>,
         filling: bool,
     ) {
         let restored = chain.is_some();
         self.stats.restored += 1;
-        let chain = chain.unwrap_or_default();
-        self.open_replica(node, cell.clone(), epoch, chain, false);
-        self.replica_mut(node, &cell, epoch).filling = filling;
+        let began = chain.as_ref().map(Chain::end);
+        let content = chain.map_or(Vec::new(), |chain| chain.writes);
+        self.open_replica(node, cell.clone(), epoch, content, false);
+        let replica = self.replica_mut(node, &cell, epoch);
+        replica.filling = filling;
+        replica.began = began;
         let event = self.restore_completed(node, op, &cell, epoch, restored);
         self.drive(node, event);
     }
@@ -522,6 +519,7 @@ impl World {
             content,
             lineage,
             start_len: len,
+            began: None,
             // What it opened with is already in the bucket, below this epoch.
             uploaded: len,
             bundled: 0,
@@ -752,6 +750,14 @@ impl World {
             return;
         };
         if replica.uploading || replica.content.len() <= replica.uploaded {
+            return;
+        }
+        // The planted bug does not see the first writes of an epoch, which the followers
+        // have and confirm.
+        if self.config.mutation == Some(Mutation::WriteTakenForNone)
+            && replica.began.is_some()
+            && replica.uploaded == replica.start_len
+        {
             return;
         }
         replica.uploading = true;
@@ -1039,7 +1045,15 @@ impl World {
         let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) else {
             return;
         };
-        let uploaded = replica.uploaded as u64;
+        // The planted bug takes an epoch without an object for one without a write, when
+        // it stops.
+        let forgets = self.config.mutation == Some(Mutation::WriteTakenForNone)
+            && replica.uploaded == replica.start_len
+            && replica.stop.as_ref().is_some_and(Stop::publishing);
+        let uploaded = match forgets {
+            true => replica.content.len() as u64,
+            false => replica.uploaded as u64,
+        };
         let durable = replica.uploaded.max(replica.bundled) as u64;
         let fleet = replica.fleet as u64;
         let mut answers = Vec::new();
@@ -1070,6 +1084,11 @@ impl World {
             .filter(|stop| stop.publishing())
             .filter(|_| uploaded >= replica.content.len() as u64)
             .map(|stop| (stop.op, stop.snapshot, stop.step, stop.evict));
+        let (len, written) = (
+            replica.content.len(),
+            replica.content.len() > replica.start_len,
+        );
+        let began = replica.began;
         if let Some((op, snapshot, step, evict)) = published {
             if evict {
                 self.judge_evicted(node, cell, epoch);
@@ -1085,10 +1104,20 @@ impl World {
             }
             settled.extend(replica.deadlines.values());
             if snapshot {
-                self.machines[node]
-                    .disk
-                    .evicted
-                    .insert(key, replica.content);
+                // Without a write the epoch has no object, and the chain still ends
+                // where it did.
+                let end = match (written, began) {
+                    // The planted bug names the epoch that closes all the same.
+                    (false, Some(end))
+                        if self.config.mutation == Some(Mutation::CopyNamesItsEpoch) =>
+                    {
+                        Some(End { epoch, ..end })
+                    }
+                    (false, began) => began,
+                    (true, _) => self.store.end(cell, epoch, len),
+                };
+                let content = replica.content;
+                (self.machines[node].disk.evicted).insert(key, Evicted { content, end });
             }
             answers.push(Event::RuntimeStopped { op });
         }

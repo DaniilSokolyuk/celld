@@ -112,6 +112,22 @@ pub struct Chain {
     pub hi: u64,
 }
 
+/// Where a chain ends (`ChainEnd`): the last epoch with an object, and its last txid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct End {
+    pub epoch: Epoch,
+    pub txid: u64,
+}
+
+impl Chain {
+    pub fn end(&self) -> End {
+        End {
+            epoch: self.newest,
+            txid: self.hi,
+        }
+    }
+}
+
 impl Prefix {
     /// The txid of the write at `position` (from 1), above the cut.
     fn txid(&self, position: usize) -> u64 {
@@ -482,6 +498,7 @@ impl Store {
         }
         if content.len() > prefix.writes.len() {
             prefix.writes = content.to_vec();
+            prefix.marker |= prefix.continues.is_some() && content.len() > prefix.cut;
         }
     }
 
@@ -599,20 +616,26 @@ impl Store {
         self.retired.insert(key);
     }
 
-    /// A paged activation's marker (`seed_continuation`): `epoch` continues
-    /// the chain it restored from its last position. Uploaded before the
-    /// cell serves, and it counts as covering that position
-    /// (`note_covered`). The marker names the chain's newest epoch, and
-    /// takes the txid after its last.
-    pub fn put_marker(&mut self, cell: &str, epoch: Epoch, chain: &Chain, at_ms: u64) {
+    /// `epoch` opened and continues the chain that ends with `end`, after `len`
+    /// writes (`Db::open_unwritten`). Its marker is the first row that it ships, so
+    /// `put` brings it, whoever uploads the rows, and until then the prefix is empty.
+    /// The marker names the epoch where the chain ends, and takes the txid after that.
+    pub fn goes_on(&mut self, cell: &str, epoch: Epoch, end: End, len: usize) {
         let prefix = self.prefixes.entry((cell.to_string(), epoch)).or_default();
-        prefix.cut = chain.writes.len();
-        prefix.marker = true;
+        prefix.cut = len;
         prefix.continues = Some(Continuation {
-            source: chain.newest,
-            txid: chain.hi + 1,
+            source: end.epoch,
+            txid: end.txid + 1,
         });
-        self.put(cell, epoch, &chain.writes, at_ms);
+    }
+
+    /// Where the chain ends after `len` writes of `epoch`, which the prefix holds.
+    pub fn end(&self, cell: &str, epoch: Epoch, len: usize) -> Option<End> {
+        let prefix = self.prefixes.get(&(cell.to_string(), epoch))?;
+        prefix.listed().then(|| End {
+            epoch,
+            txid: prefix.txid(len),
+        })
     }
 
     /// What a restore at `epoch` reads: the chain below it. `None` when no

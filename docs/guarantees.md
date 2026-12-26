@@ -529,7 +529,13 @@ epoch prefixes that no restore reads, in both `CELLD_DURABILITY` modes:
 A pass runs every five seconds and looks at up to six cells that are awake, those that
 have waited the longest first. A cell keeps its place while it sleeps. After a pass it
 waits five minutes, also over its sleeps, or an hour when nothing is left to delete and it
-stays awake. In fleet mode the rows of a cell can be in bundles only; the pass then writes
+stays awake. An epoch in which nobody wrote has no object, and its owner deletes nothing.
+To open a database and read it makes no point in its history. There is one exception:
+a node that started again uses a database of up to 4 MiB that it finds on its disk,
+does not know that the bucket has it, and uploads it once. On Cloudflare a
+[bookmark can advance](https://developers.cloudflare.com/d1/reference/time-travel/#bookmarks)
+without a write, when an instance restarts for example.
+In fleet mode the rows of a cell can be in bundles only; the pass then writes
 the first object of the epoch, one PUT, and uses it at once.
 
 The facets of an object have chains of their own, and their old epochs go in the same way
@@ -542,6 +548,12 @@ This relies on list-after-write consistency.
 A fenced node can append an unacknowledged tail to an older prefix. After a
 snapshot successor, a later restore can expose that tail; this does not violate
 the contract, because a missing acknowledgement does not prove a write absent.
+A successor that only reads writes nothing to the bucket, so its epoch has no object.
+Until somebody writes, the next owner restores the last epoch that has one, with such
+a tail if it came late. A write whose caller got
+no answer, or an error, can therefore show up after a reader has not seen it. An
+acknowledged write cannot come late: the recovery gate gathers all of them before the
+successor opens the database.
 After a paged successor, the chain clips the older prefix at the cut, and the
 takeover recovery gate seals the prior node-log session before the successor
 restores, so no write past the cut can be acknowledged.

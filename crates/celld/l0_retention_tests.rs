@@ -422,9 +422,9 @@ impl Node {
 
     fn local(&self) -> Vec<u64> {
         let meta = Db::meta_path_for_path(self.ltx.db_path(&self.cell, self.epoch));
+        // There is none before the first write.
         let entries = std::fs::read_dir(celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0));
-        let mut txids: Vec<u64> = entries
-            .unwrap()
+        let mut txids: Vec<u64> = (entries.into_iter().flatten())
             .filter_map(|entry| {
                 let name = entry.unwrap().file_name();
                 let parsed = celld_ltx::ltx::parse_filename(&name.to_string_lossy());
@@ -994,10 +994,11 @@ impl Node {
         files.iter().map(|f| (f.min_txid.0, f.max_txid.0)).collect()
     }
 
-    /// The epoch that the marker at `cut` names in the bucket.
-    async fn marker_source(&self, cut: u64) -> u64 {
+    /// The epoch that the marker at `cut` names in the bucket, in the fold of the rows
+    /// up to `top`.
+    async fn marker_source(&self, cut: u64, top: u64) -> u64 {
         let client = self.ltx.client_for(&self.cell, self.epoch);
-        let marker = client.open_ltx_file(0, TXID(cut), TXID(cut)).await.unwrap();
+        let marker = client.open_ltx_file(1, TXID(cut), TXID(top)).await.unwrap();
         celld_ltx::ltx::Header::parse(&marker).unwrap().node_id
     }
 
@@ -1063,9 +1064,7 @@ fn paged_epochs_restore_after_their_local_markers_are_deleted() {
             node.evict().await;
             for epoch in 2..=4 {
                 let paged = node.page_in(hydrate_mbps).await;
-                let [cut] = paged.local()[..] else {
-                    panic!("only the marker: {:?}", paged.local());
-                };
+                assert!(paged.local().is_empty(), "nothing before the first write");
                 assert_eq!(paged.image(), image, "epoch {epoch} paged in");
 
                 let first = epoch as i64 * 10;
@@ -1073,6 +1072,7 @@ fn paged_epochs_restore_after_their_local_markers_are_deleted() {
                     "UPDATE base SET written = {epoch} WHERE id = {epoch};"
                 ));
                 let top = paged.write(first..=first + 2);
+                let cut = paged.local()[0];
                 paged.synced().await;
                 assert_eq!(paged.fold().await, CompactionOutcome::Advanced);
                 assert_eq!(paged.objects(1).await, [(cut, top)]);
@@ -1083,7 +1083,7 @@ fn paged_epochs_restore_after_their_local_markers_are_deleted() {
                 assert_eq!(image.base[epoch - 1].1, epoch as i64);
                 assert_eq!(image.values.len(), 3 + 5 * (epoch - 1));
                 assert_eq!(paged.evict().await, EvictionRestoreArtifact::L0Chain);
-                assert_eq!(paged.marker_source(cut).await, epoch as u64 - 1);
+                assert_eq!(paged.marker_source(cut, top).await, epoch as u64 - 1);
                 assert_eq!(paged.restored().await, image);
                 node = paged;
             }
@@ -1099,9 +1099,9 @@ fn a_paged_handoff_after_a_fold_uploads_only_the_tail() {
         let first = Node::start_large().await;
         first.evict().await;
         let paged = first.page_in("0").await;
-        let cut = paged.local()[0];
         let top = paged.write(4..=8);
-        paged.tiered(cut + 1..=top).await;
+        let cut = paged.local()[0];
+        paged.tiered(cut..=top).await;
         paged.credit(top);
         paged.fold().await;
         assert_eq!(paged.local(), [top]);
@@ -1112,11 +1112,11 @@ fn a_paged_handoff_after_a_fold_uploads_only_the_tail() {
         assert_eq!(paged.objects(1).await, [(cut, top)]);
         assert_eq!(paged.objects(0).await.last(), Some(&(top + 1, end)));
 
-        // A bundle keeps no per-cell object: only the marker, L1 and the tail.
-        for txid in cut + 1..=top {
+        // A bundle keeps no per-cell object: only L1 and the tail.
+        for txid in cut..=top {
             paged.store.delete(&paged.l0_key(txid)).await.unwrap();
         }
-        assert_eq!(paged.objects(0).await, [(cut, cut), (top + 1, end)]);
+        assert_eq!(paged.objects(0).await, [(top + 1, end)]);
         assert_eq!(paged.restored().await, image);
         assert_eq!(paged.page_in("0").await.image(), image);
         assert_eq!(image.values, values(10));
@@ -1134,10 +1134,9 @@ fn a_recovery_after_retention_continues_from_l1() {
                 node.evict().await;
                 node = node.page_in("0").await;
             }
-            let opener = if paged { node.local()[0] } else { 1 };
             let folded = node.write(11..=15);
-            let unfolded = if paged { opener + 1 } else { opener };
-            node.tiered(unfolded..=folded).await;
+            let opener = if paged { node.local()[0] } else { 1 };
+            node.tiered(opener..=folded).await;
             node.credit(folded);
             let shipped = node.rows(folded - 3..=folded - 2);
             node.fold().await;
@@ -1149,8 +1148,6 @@ fn a_recovery_after_retention_continues_from_l1() {
             let mut gathered = shipped;
             gathered.extend(node.rows(folded..=end));
 
-            let marker = node.store.get(&node.l0_key(opener)).await.unwrap();
-            let marker = marker.bytes().await.unwrap();
             for txid in opener..=folded {
                 node.store.delete(&node.l0_key(txid)).await.unwrap();
             }
@@ -1174,11 +1171,7 @@ fn a_recovery_after_retention_continues_from_l1() {
                 assert!(chain.rows.is_empty());
             }
 
-            // Upload as the recovery does. A paged epoch keeps its marker.
-            if paged {
-                let key = node.l0_key(opener);
-                node.store.put(&key, marker.into()).await.unwrap();
-            }
+            // Upload as the recovery does. The fold says what the marker said.
             let merged = LtxRepl::merge_l0_rows(&tail).unwrap();
             node.ltx
                 .upload_raw_l0(CELL, node.epoch, folded + 1, end, &merged)

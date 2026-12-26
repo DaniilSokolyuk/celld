@@ -348,6 +348,14 @@ pub enum Mutation {
     /// and not only the one its marker names, as celld did before 8f3aca8.
     /// Caught by `torn-restore`.
     LinkByCut,
+    /// The eviction snapshot of an epoch in which nobody wrote names that epoch as the
+    /// end of its chain, and it has no object. The next one goes on from nothing. Caught
+    /// by `unrestorable`.
+    CopyNamesItsEpoch,
+    /// The replicator does not see the first writes of an epoch, and takes it for one in
+    /// which nobody wrote. The followers confirm them, and the stop lets the cell go
+    /// without them. Caught by `lost-write`.
+    WriteTakenForNone,
     /// The shell does not end the handler of a firing that the core gave up
     /// (`Effect::AbortAlarm`). Caught by `alarm-copies`.
     LostAlarmAbort,
@@ -425,7 +433,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 64] = [
+    pub const ALL: [Mutation; 66] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -467,6 +475,8 @@ impl Mutation {
         Mutation::LostFetchRelease,
         Mutation::KeepConsumedAlarm,
         Mutation::LinkByCut,
+        Mutation::CopyNamesItsEpoch,
+        Mutation::WriteTakenForNone,
         Mutation::LostAlarmAbort,
         Mutation::CleanupRetriesUnreadable,
         Mutation::LostRelease,
@@ -1081,6 +1091,8 @@ pub struct Stats {
     /// Databases restored from the bucket: each one is checked for lost
     /// writes.
     pub restored: u64,
+    /// Databases that went on with their chain from an eviction snapshot.
+    pub went_on: u64,
     /// Of those, the ones that paged their cell.
     pub paged: u64,
     /// Parts of large uploads that the bucket refused, and proofs of a write that took

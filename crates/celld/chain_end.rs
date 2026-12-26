@@ -18,6 +18,7 @@
 use crate::node_log::scratch::{Budget, Reserved};
 use anyhow::{anyhow, ensure};
 use celld_ltx::client::epochs::EpochChain;
+use celld_ltx::db::Continuation;
 use celld_ltx::host::MemoryFile;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::paged::EpochChainReader;
@@ -40,7 +41,7 @@ const MAX_BYTES_RATIO: u64 = 2;
 const KEEP_EPOCHS: usize = 4;
 /// The level of a fold of several epochs. Nothing else writes it, and a restore takes
 /// from every level the file that reaches the furthest.
-const FOLD_LEVEL: i32 = replica::SNAPSHOT_LEVEL - 1;
+const FOLD_LEVEL: i32 = celld_ltx::client::epochs::FOLD_LEVEL;
 
 /// What a restore of a cell has to read, counted high: an object that a fold has
 /// replaced still counts.
@@ -117,6 +118,9 @@ impl Chain {
 /// epoch, and the bucket holds the chain up to there.
 #[derive(Clone, Debug)]
 pub(crate) struct ChainEnd {
+    /// The last epoch of the chain that has an object. The database can have been open
+    /// in later ones, in which nobody wrote.
+    pub epoch: u64,
     pub txid: TXID,
     /// The pages of the database.
     pub commit: u32,
@@ -130,6 +134,17 @@ pub(crate) enum Below {
     Nothing,
     /// It goes on with this one, after a marker.
     Chain(Chain),
+}
+
+impl ChainEnd {
+    /// How a database goes on from here, once somebody writes to it.
+    pub(crate) fn goes_on(&self) -> Continuation {
+        Continuation {
+            txid: TXID(self.txid.0 + 1),
+            commit: self.commit,
+            source: self.epoch,
+        }
+    }
 }
 
 impl Below {

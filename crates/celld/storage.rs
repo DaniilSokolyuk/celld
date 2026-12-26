@@ -29,19 +29,21 @@ pub(crate) mod wake_record;
 
 /// Read the alarm and its identity before releasing the source's SQLite lock.
 pub(crate) fn alarm_snapshot(scope: &str) -> anyhow::Result<celld_logic::wake::AlarmSnapshot> {
-    if !dbs(|dbs| {
-        dbs.borrow()
-            .get(scope)
-            .is_some_and(|cell| cell.replicated_wake)
-    }) {
+    let epoch = dbs(|dbs| {
+        let dbs = dbs.borrow();
+        let cell = dbs.get(scope).filter(|cell| cell.replicated_wake);
+        cell.map(|cell| cell.epoch)
+    });
+    let Some(epoch) = epoch else {
         return Ok(celld_logic::wake::AlarmSnapshot::without_wake(
             alarm_state(scope).map(|(at_ms, _)| at_ms),
         ));
-    }
+    };
     with(scope, |c| {
         wake_record::snapshot(
             c,
             scope,
+            epoch,
             total_changes(c) + data_version(c) + schema_version(c),
         )
     })
