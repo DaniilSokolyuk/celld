@@ -2218,6 +2218,16 @@ impl SlowS3 {
     /// Never answer a request that `holds` picks by its method, its path with
     /// the query, and its body.
     fn serve(store: &Store, holds: fn(&str, &str, &str) -> bool) -> Self {
+        Self::serve_late(store, holds, |_, _| Duration::ZERO)
+    }
+
+    /// Carry each other request out, and answer it after the time that `late` gives
+    /// for its method and its path.
+    fn serve_late(
+        store: &Store,
+        holds: fn(&str, &str, &str) -> bool,
+        late: fn(&str, &str) -> Duration,
+    ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2226,7 +2236,7 @@ impl SlowS3 {
             for stream in listener.incoming() {
                 let (store, holding) = (Store(database.clone()), holding.clone());
                 std::thread::spawn(move || {
-                    let _ = answer_s3(&store, stream.unwrap(), holds, &holding);
+                    let _ = answer_s3(&store, stream.unwrap(), holds, late, &holding);
                 });
             }
         });
@@ -2256,6 +2266,7 @@ fn answer_s3(
     store: &Store,
     stream: std::net::TcpStream,
     holds: fn(&str, &str, &str) -> bool,
+    late: fn(&str, &str) -> Duration,
     held: &std::sync::atomic::AtomicUsize,
 ) -> std::io::Result<()> {
     use std::io::{BufRead as _, Read as _, Write as _};
@@ -2301,6 +2312,7 @@ fn answer_s3(
         }
         _ => ("501 Not Implemented", String::new(), Vec::new()),
     };
+    std::thread::sleep(late(method, target));
     let length = answer.len();
     let head = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n");
     let stream = stream.get_mut();
@@ -3474,6 +3486,43 @@ fn a_request_for_a_released_cell_waits_for_the_next_pod() {
     });
 }
 
+/// The next pod has published its lease and takes no call for a few seconds, because the
+/// bucket is slow to answer it. It says that it starts, and has the calls when it is there.
+#[test]
+fn a_request_waits_for_a_pod_that_is_slow_to_start() {
+    run(async {
+        static LEASES: AtomicUsize = AtomicUsize::new(0);
+        let root = tempfile::tempdir().unwrap();
+        let store = deploy(root.path()).await;
+        let slow = SlowS3::serve_late(
+            &store,
+            |_, _, _| false,
+            |method, target| {
+                let lease = method == "PUT" && target.contains("nodes/next.json");
+                let first = lease && LEASES.fetch_add(1, Ordering::SeqCst) == 0;
+                Duration::from_secs(if first { 4 } else { 0 })
+            },
+        );
+        let owner = Node::start_with(root.path(), "owner", &BODIES).await;
+        for cell in 0..24 {
+            assert_eq!(owner.get(&format!("/{cell}")).await.unwrap().0, 200);
+        }
+        let sent = writes_after_the_stop(&owner, 24).await;
+        let next = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let env = [&BODIES[..], &slow.env()].concat();
+            Node::start_with(root.path(), "next", &env).await
+        };
+        let (log, next) = tokio::join!(owner.stop(), next);
+        assert!(log.contains("the peer still starts"), "{log}");
+        for (value, reply) in sent.into_iter().enumerate() {
+            let reply = reply.await.unwrap();
+            assert_eq!(reply, (200, format!("v{value}")), "{log}");
+            next.assert_rows(value, &format!("v{value}")).await;
+        }
+    });
+}
+
 /// The only node stops, and no other one comes. The clients hear that nothing ran, in
 /// the time of the stop.
 #[test]
@@ -4070,8 +4119,10 @@ fn a_follower_that_was_replaced_is_no_loss_when_the_bucket_has_its_rows() {
 /// cell, and so the token, for as long as a handler gets.
 async fn stop_with_the_token(node: &Node) {
     let hanging = format!("http://{}/hanging?hang", node.address);
-    let client = node.client.clone();
-    tokio::spawn(async move { client.get(hanging).send().await });
+    // The client would give up after 20 seconds, and with it the drain would end. The pod
+    // that waits for it can take half of that to start on a busy machine.
+    let hanging = node.client.get(hanging).timeout(Duration::from_secs(60));
+    tokio::spawn(hanging.send());
     tokio::time::sleep(Duration::from_secs(1)).await;
     let pid = node.child.id().unwrap().to_string();
     let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
