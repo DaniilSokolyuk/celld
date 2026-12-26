@@ -129,15 +129,15 @@ export class Room extends DurableObject {
       await facet.put(params.get("facet"));
     }
     if (params.has("delete")) this.ctx.facets.delete("f");
-    // One transaction of so many megabytes, which goes on computing before its commit.
-    if (params.has("mb")) {
-      const megabytes = Number(params.get("mb"));
-      const steps = Number(params.get("steps") ?? 0);
+    // One transaction of so many megabytes, which stays open for so many seconds more.
+    if (params.has("mb")) this.ctx.storage.transactionSync(() => {
       this.sql.exec(`INSERT INTO kept WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL
-        SELECT i + 1 FROM n WHERE i < ?) SELECT CASE WHEN i <= ? THEN hex(randomblob(500000))
-        ELSE (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000 + i)
-        SELECT max(x) FROM c) END FROM n`, megabytes + steps, megabytes);
-    }
+        SELECT i + 1 FROM n WHERE i < ?) SELECT hex(randomblob(500000)) FROM n`, Number(params.get("mb")));
+      // The clock of a Worker stands still meanwhile, and that of SQLite does not.
+      const now = () => this.sql.exec("SELECT unixepoch('subsec') AS now").one().now;
+      const until = now() + Number(params.get("open") ?? 0);
+      while (now() < until);
+    });
     const value = params.get("put");
     if (params.has("socket")) {
       const [client, server] = Object.values(new WebSocketPair());
@@ -455,6 +455,35 @@ impl Node {
         let url = format!("http://{}{path}", self.address);
         let response = self.client.get(url).send().await?;
         Ok((response.status().as_u16(), response.text().await?))
+    }
+
+    /// Wait until the bucket has every row that a follower confirmed.
+    async fn all_in_the_bucket(&self) {
+        let internal = {
+            let log = self.log.lock().unwrap();
+            let line = log
+                .lines()
+                .find_map(|line| line.strip_prefix("celld internal listening on "));
+            line.unwrap().split_whitespace().next().unwrap().to_owned()
+        };
+        let state = format!("http://{internal}/state");
+        for _ in 0..1000 {
+            let state: serde_json::Value = self
+                .client
+                .get(&state)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let alone = state.get("oldest_confirmed_row_not_in_the_bucket_ms");
+            if alone.expect("the state names it").is_null() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("rows stay on the nodes alone");
     }
 
     fn logged(&self, text: &str) -> bool {
@@ -2032,10 +2061,11 @@ fn a_bundle_that_has_begun_with_a_large_write_keeps_no_other_back() {
         let _store = deploy(root.path()).await;
         let met = root.path().join("met");
         let env = [("CELLD_TEST_BUNDLE_BEFORE_COMMIT", met.to_str().unwrap())];
-        // The statement lasts longer than two bundles are apart.
-        let large = "large?mb=8&steps=200";
+        // A second after its first commit the cell asks for a proof, and a bundle comes every
+        // two seconds.
+        let large = "large?mb=8&open=5";
         let (first, second) = writes_beside_a_long_packing(root.path(), large, &env).await;
-        assert!(met.exists(), "no bundle came during the statement");
+        assert!(met.exists(), "no bundle came during the transaction");
         first.wait_for("bundle_leaves_a_cell").await;
         tokio::time::sleep(Duration::from_secs(8)).await;
         assert_all_in_the_bucket(root.path(), first, second).await;
@@ -2065,6 +2095,11 @@ fn a_follower_that_stops_beside_a_long_packing_takes_no_write_along() {
             assert_eq!(reply, (200, "a".into()));
         }
 
+        // The first row of the large object goes to the bucket before. Under the packing it
+        // could not, and the follower would be right to wait for it with its copy.
+        first.get("/large").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        first.all_in_the_bucket().await;
         let url = format!("http://{}/large?mb=8", first.address);
         let large = tokio::spawn(first.client.get(url).send());
         let began = Instant::now();
@@ -2086,7 +2121,8 @@ fn a_follower_that_stops_beside_a_long_packing_takes_no_write_along() {
         let (log, took) = stop_pod(root.path(), "second", second).await;
         assert!(
             !log.contains("shutdown_leaves_the_last_copy"),
-            "{took:?}: {log}"
+            "{took:?}: {log}\nThe leader: {}",
+            first.log.lock().unwrap()
         );
         first.kill().await;
         std::fs::remove_dir_all(root.path().join("first")).unwrap();
