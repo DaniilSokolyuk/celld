@@ -31,12 +31,17 @@ unsafe impl GlobalAlloc for Counted {
 static ALLOCATOR: Counted = Counted;
 
 fn peak_of(what: &str, work: impl FnOnce()) {
+    let peak = held_by(what, work);
+    assert!(peak < 4 << 20, "{what}: {peak}");
+}
+
+fn held_by(what: &str, work: impl FnOnce()) -> usize {
     let before = HELD.load(Ordering::SeqCst);
     PEAK.store(before, Ordering::SeqCst);
     work();
     let peak = PEAK.load(Ordering::SeqCst) - before;
     eprintln!("{what} held {peak} bytes");
-    assert!(peak < 4 << 20, "{what}: {peak}");
+    peak
 }
 
 /// The one test here, because the allocator counts for the whole process.
@@ -65,4 +70,23 @@ fn the_memory_of_a_capture_does_not_follow_the_transaction() {
     app.execute_batch("INSERT INTO t VALUES (randomblob(16000));")
         .unwrap();
     peak_of("the first capture after a start", || db.sync().unwrap());
+
+    // What it keeps for each page is what limits a transaction of some GB.
+    let path = directory.path().join("small_pages.sqlite");
+    let app = rusqlite::Connection::open(&path).unwrap();
+    app.execute_batch("PRAGMA page_size = 512; CREATE TABLE t (b BLOB);")
+        .unwrap();
+    let mut db = Db::open(&path).unwrap();
+    app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+    db.sync().unwrap();
+    app.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+         INSERT INTO t SELECT randomblob(1000000) FROM n;",
+    )
+    .unwrap();
+    let count = "PRAGMA page_count";
+    let pages: usize = app.query_row(count, [], |row| row.get(0)).unwrap();
+    let held = held_by("a capture of 100 MB in small pages", || db.sync().unwrap());
+    eprintln!("{pages} pages, {} bytes for each", held / pages);
+    assert!(held / pages < 40, "{held} bytes for {pages} pages");
 }

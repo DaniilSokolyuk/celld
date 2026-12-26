@@ -13,7 +13,6 @@
 //! pass therefore checks each frame against the checksums of the first one, and a
 //! frame that differs ends the capture ([`WalPages::read`]).
 
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -30,7 +29,9 @@ const WINDOW: usize = 256 * 1024;
 /// They cover its page number, its commit mark and its content.
 #[derive(Clone, Copy)]
 struct Frame {
-    offset: i64,
+    pgno: u32,
+    /// Its place in the WAL, counted from the first frame.
+    index: u32,
     before: (u32, u32),
     after: (u32, u32),
 }
@@ -38,7 +39,9 @@ struct Frame {
 /// The committed pages of a WAL, or of its end: [`WalReader::page_map`] with what
 /// it takes to read the pages later.
 pub(crate) struct WalPages {
-    frames: HashMap<u32, Frame>,
+    /// By page number. A list, because a large transaction has a frame for each page, and
+    /// a map of them needs three times the memory while it grows.
+    frames: Vec<Frame>,
     /// The end of the last frame above, or 0 when nothing is committed.
     pub(crate) end: i64,
     /// The size of the database in pages after the last commit, or 0.
@@ -101,7 +104,7 @@ impl WalPages {
         let file_len = end.map_or(file_len, |end| end.min(file_len));
 
         let mut found = Self {
-            frames: HashMap::new(),
+            frames: Vec::new(),
             end: 0,
             commit: 0,
             salts,
@@ -113,7 +116,7 @@ impl WalPages {
         };
         // A transaction counts from its commit on. One that was rolled back can
         // leave valid frames behind the last commit.
-        let mut open: HashMap<u32, Frame> = HashMap::new();
+        let mut committed = 0;
         let most = (WINDOW / frame_size).max(1) as u64;
         let mut wanted = 1;
         'wal: loop {
@@ -121,6 +124,10 @@ impl WalPages {
             let count = left.min(wanted);
             if count == 0 {
                 break;
+            }
+            if count == most && found.frames.len() + count as usize > found.frames.capacity() {
+                // All at once, so that a long list is not there twice while it grows.
+                found.frames.reserve_exact(left as usize);
             }
             let window = file.read_exact_at(cursor, count as usize * frame_size)?;
             found.read_bytes += window.len() as u64;
@@ -130,14 +137,14 @@ impl WalPages {
                 let Some((pgno, commit)) = chain.next(bytes) else {
                     break 'wal;
                 };
-                let frame = Frame {
-                    offset: cursor as i64,
+                found.frames.push(Frame {
+                    pgno,
+                    index: ((cursor - WAL_HEADER_SIZE as u64) / frame_size as u64) as u32,
                     before,
                     after: chain.sums(),
-                };
-                open.insert(pgno, frame);
+                });
                 if commit != 0 {
-                    found.frames.extend(open.drain());
+                    committed = found.frames.len();
                     found.commit = commit;
                 }
                 cursor += frame_size as u64;
@@ -146,29 +153,47 @@ impl WalPages {
             wanted = (wanted * 2).min(most);
         }
 
+        found.frames.truncate(committed);
         // The database can have shrunk in between.
         let commit = found.commit;
-        found.frames.retain(|&pgno, _| pgno <= commit);
-        match found.frames.values().map(|frame| frame.offset).max() {
-            Some(last) => found.end = last + frame_size as i64,
+        found.frames.retain(|frame| frame.pgno <= commit);
+        // The newest frame of each page comes first, and stays.
+        (found.frames).sort_unstable_by_key(|frame| (frame.pgno, std::cmp::Reverse(frame.index)));
+        found.frames.dedup_by_key(|frame| frame.pgno);
+        match found.frames.iter().map(|frame| frame.index).max() {
+            Some(last) => found.end = found.offset(last) + frame_size as i64,
             None => found.commit = 0,
         }
         Ok(Ok(found))
     }
 
-    pub(crate) fn contains(&self, pgno: u32) -> bool {
-        self.frames.contains_key(&pgno)
+    fn offset(&self, index: u32) -> i64 {
+        WAL_HEADER_SIZE as i64 + i64::from(index) * self.frame_size as i64
     }
 
+    /// The frames from this page on, or none when the page is not in the WAL.
+    fn from(&self, pgno: u32) -> &[Frame] {
+        match self.frames.binary_search_by_key(&pgno, |frame| frame.pgno) {
+            Ok(at) => &self.frames[at..],
+            Err(_) => &[],
+        }
+    }
+
+    pub(crate) fn contains(&self, pgno: u32) -> bool {
+        !self.from(pgno).is_empty()
+    }
+
+    /// The numbers of the pages, which ascend.
     pub(crate) fn numbers(&self) -> impl Iterator<Item = u32> + '_ {
-        self.frames.keys().copied()
+        self.frames.iter().map(|frame| frame.pgno)
     }
 
     /// The page of the last committed frame, with its content. `None` when the WAL
     /// has changed since the scan.
     pub(crate) fn last(&self, file: &mut HostFile) -> io::Result<Option<(u32, Vec<u8>)>> {
         let offset = self.end - self.frame_size as i64;
-        let Some((&pgno, _)) = (self.frames.iter()).find(|(_, frame)| frame.offset == offset)
+        let mut frames = self.frames.iter();
+        let Some(&Frame { pgno, .. }) = frames.find(|frame| self.offset(frame.index) == offset)
         else {
             return Ok(Some((0, Vec::new())));
         };
@@ -176,24 +201,23 @@ impl WalPages {
         Ok(run.map(|run| (pgno, run.page(0).to_vec())))
     }
 
-    /// How many of `pgnos`, from the first on, lie behind each other in the WAL and
+    /// How many of `pgnos`, which ascend, lie behind each other in the WAL from the first on and
     /// fit in a window. Zero when the first one is not in the WAL.
     pub(crate) fn run(&self, pgnos: &[u32]) -> usize {
-        let Some(first) = pgnos.first().and_then(|pgno| self.frames.get(pgno)) else {
-            return 0;
-        };
+        let frames = pgnos.first().map_or(&[][..], |&pgno| self.from(pgno));
         let most = (WINDOW / self.frame_size).max(1);
-        (pgnos.iter().take(most).enumerate())
-            .take_while(|(index, pgno)| {
-                let expected = first.offset + (index * self.frame_size) as i64;
-                (self.frames.get(pgno)).is_some_and(|frame| frame.offset == expected)
+        // Both ascend, so the next page has the next frame here, or none.
+        (pgnos.iter().zip(frames).take(most).enumerate())
+            .take_while(|(place, (pgno, frame))| {
+                frame.pgno == **pgno && frame.index == frames[0].index + *place as u32
             })
             .count()
     }
 
     /// Read a run of pages. `None` when one of them is no longer what the scan saw.
     pub(crate) fn read(&self, file: &mut HostFile, run: &[u32]) -> io::Result<Option<Run>> {
-        let first = self.frames[&run[0]].offset as u64;
+        let frames = self.from(run[0]);
+        let first = self.offset(frames[0].index) as u64;
         let bytes = match file.read_exact_at(first, run.len() * self.frame_size) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -201,9 +225,9 @@ impl WalPages {
         };
         let same = run
             .iter()
+            .zip(frames)
             .zip(bytes.chunks_exact(self.frame_size))
-            .all(|(pgno, bytes)| {
-                let frame = self.frames[pgno];
+            .all(|((pgno, frame), bytes)| {
                 let mut chain = self.chain.from(frame.before);
                 chain.next(bytes).is_some_and(|(found, _)| found == *pgno)
                     && chain.sums() == frame.after

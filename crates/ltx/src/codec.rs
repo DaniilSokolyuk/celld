@@ -6,7 +6,6 @@ use crate::ltx::{
     PAGE_HEADER_FLAG_SIZE, PAGE_HEADER_SIZE, TRAILER_SIZE,
 };
 use crate::CHECKSUM_FLAG;
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,13 +162,36 @@ pub(crate) struct Encoder<W> {
     pub(crate) header: Header,
     pub(crate) trailer: Trailer,
     hash: Crc64,
-    index: BTreeMap<u32, (u64, u64)>,
+    index: PageSizes,
     compressor: crate::lz4_block::Compressor,
     page_encoding: PageEncoding,
     bytes_written: u64,
     previous_page_number: u32,
     header_written: bool,
     closed: bool,
+}
+
+/// What the index of the pages is made from: for each page the step from the number before
+/// it, and the length of its frame. The numbers ascend and the frames lie behind each other,
+/// so that is all. It takes about three bytes for a page and the index ten.
+#[derive(Default)]
+struct PageSizes {
+    /// In parts, because one list is there twice while it grows.
+    parts: Vec<Vec<u8>>,
+}
+
+impl PageSizes {
+    const PART: usize = 16 * 1024;
+
+    fn push(&mut self, step: u32, size: u64) {
+        let full = |part: &Vec<u8>| part.len() + MAX_INDEX_ENTRY > Self::PART;
+        if self.parts.last().is_none_or(full) {
+            self.parts.push(Vec::with_capacity(Self::PART));
+        }
+        let part = self.parts.last_mut().expect("there is one now");
+        write_uvarint(part, step.into());
+        write_uvarint(part, size);
+    }
 }
 
 impl<W: Write> Encoder<W> {
@@ -187,7 +209,7 @@ impl<W: Write> Encoder<W> {
             header: Header::default(),
             trailer: Trailer::default(),
             hash: Crc64::new(),
-            index: BTreeMap::new(),
+            index: PageSizes::default(),
             compressor: crate::lz4_block::Compressor::default(),
             page_encoding,
             bytes_written: 0,
@@ -273,9 +295,9 @@ impl<W: Write> Encoder<W> {
         self.bytes_written += compressed.len() as u64;
         self.hash.update(data);
 
+        let step = page.pgno - self.previous_page_number;
+        self.index.push(step, self.bytes_written - offset);
         self.previous_page_number = page.pgno;
-        self.index
-            .insert(page.pgno, (offset, self.bytes_written - offset));
         Ok(())
     }
 
@@ -286,14 +308,20 @@ impl<W: Write> Encoder<W> {
 
         self.write_hashed(&[0; PAGE_HEADER_SIZE])?;
         let index_offset = self.bytes_written;
-        let mut index_bytes = Vec::new();
-        for (&page_number, &(offset, size)) in &self.index {
-            write_uvarint(&mut index_bytes, page_number as u64);
-            write_uvarint(&mut index_bytes, offset);
-            write_uvarint(&mut index_bytes, size);
+        let (mut page_number, mut offset) = (0, HEADER_SIZE as u64);
+        for sizes in std::mem::take(&mut self.index).parts {
+            let (mut entries, mut position) = (Vec::new(), 0);
+            while position < sizes.len() {
+                page_number += read_uvarint(&sizes, &mut position)?;
+                let size = read_uvarint(&sizes, &mut position)?;
+                for field in [page_number, offset, size] {
+                    write_uvarint(&mut entries, field);
+                }
+                offset += size;
+            }
+            self.write_hashed(&entries)?;
         }
-        write_uvarint(&mut index_bytes, 0);
-        self.write_hashed(&index_bytes)?;
+        self.write_hashed(&[0])?;
         self.write_hashed(&(self.bytes_written - index_offset).to_be_bytes())?;
 
         self.trailer.post_apply_checksum = post_apply_checksum;
