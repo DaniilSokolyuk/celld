@@ -85,6 +85,24 @@ pub fn baseline_of_claim(
         .map_or(measured, |token| token.restoration_baseline.clone())
 }
 
+/// How long the first look of the readiness gate into the bucket may take.
+const GATE_LOOK_MS: u64 = 5_000;
+/// And the longest one, as long as one call of the bucket client.
+const GATE_LOOK_MOST_MS: u64 = 30_000;
+
+/// How long the readiness gate waits for its next look into the bucket, after
+/// `missed` of them in a row that had no answer in time.
+///
+/// A request that hangs, for example because the network was cut, must not keep a
+/// node unready for as long as the client waits: the next one can be answered at
+/// once. On a bucket that is slow for long each look gets twice the time of the last,
+/// so that one is answered in the end.
+pub fn gate_look_ms(missed: u32) -> u64 {
+    GATE_LOOK_MS
+        .saturating_mul(2_u64.saturating_pow(missed))
+        .min(GATE_LOOK_MOST_MS)
+}
+
 /// Why the first-readiness gate cannot open yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FleetUnsettled {
@@ -104,6 +122,10 @@ pub enum FleetUnsettled {
     },
     /// The log of a dead session is open, and a live node still follows it.
     LastCopy {
+        session: String,
+    },
+    /// The same, and the joining node recovers it now.
+    RecoversTheLogOf {
         session: String,
     },
 }

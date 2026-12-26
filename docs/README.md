@@ -603,7 +603,9 @@ cache fills, if it can take that node's cells itself. An update that starts the
 new process before it stops an old one has three live nodes in a fleet of two,
 and waits for both old ones. A process that is not ready after one lease
 lifetime logs `ready_gate_closed` with the reason, and again when the reason
-is another one. At `CELLD_READY_FLEET_GATE_MS`,
+is another one. It asks the bucket once a second, and gives up on a request that
+has no answer in 5 seconds: the next one gets twice that time, up to 30
+seconds. At `CELLD_READY_FLEET_GATE_MS`,
 celld logs `ready_gate_expired` once, but readiness stays closed, so set
 an orchestrator rollout deadline. After the first healthy response, fleet
 state does not remove readiness.
@@ -611,9 +613,11 @@ state does not remove readiness.
 A node that dies without a drain leaves its last acknowledged writes on the
 disks of its followers. Where a disk goes away with its pod, two rules keep
 the last copy. A new process also stays unready while the log of a dead node
-is open and another live node follows it, usually for one lease lifetime; at
-`CELLD_READY_FLEET_GATE_MS` this reason ends with the error
-`ready_with_an_open_log`. And a node that stops first waits until no log needs
+is open and another live node follows it, usually for one lease lifetime. It
+recovers that log itself, and stays unready until this first recovery ends,
+however long it takes (`RecoversTheLogOf` in `ready_gate_closed`). If the log
+is still open then, this reason ends at `CELLD_READY_FLEET_GATE_MS` with the
+error `ready_with_an_open_log`. And a node that stops first waits until no log needs
 its disk. It tells each live leader that it follows that it leaves. The leader
 uploads what only its followers have, and goes on with another follower or with
 none. It does not choose the leaving node again. If the bucket takes nothing,

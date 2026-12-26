@@ -81,4 +81,7 @@ The code between the core and the outside: real SQLite and LTX files, HTTP,
 isolates and their memory, the readiness endpoint, Kubernetes. The simulated
 shell is a second description of `crates/celld`, and `src/chain.rs` a copy of the
 epoch link rule in `crates/ltx`: a change there belongs here too. The simulator
-does not model the sweep of dead sessions, facets, queues or D1.
+does not model the sweep of dead sessions, facets, queues or D1. The logs that keep a new
+pod unready are recovered beside its readiness gate, by the rollout
+(`src/world/replace.rs`), and no bound of the gate ends a recovery there: that one can cut
+it off is a matter for the tests of `crates/celld/node_log/gate_logs.rs`.

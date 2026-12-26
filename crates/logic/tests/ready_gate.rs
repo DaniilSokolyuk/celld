@@ -5,8 +5,8 @@
 //! replacement relieves.
 
 use celld_logic::drain::{
-    baseline_of_claim, fleet_status, may_claim, DrainToken, FleetUnsettled, RestorationBaseline,
-    TOKEN_TTL_MS,
+    baseline_of_claim, fleet_status, gate_look_ms, may_claim, DrainToken, FleetUnsettled,
+    RestorationBaseline, TOKEN_TTL_MS,
 };
 use celld_logic::pressure::{Load, PressureConfig};
 use celld_logic::CapacityPeer;
@@ -338,4 +338,11 @@ fn a_node_with_far_more_than_its_share_holds_a_restarted_node_back() {
     assert_eq!(restarted_beside(&[75, 150, 75], 16), Ok(()));
     assert_eq!(restarted_beside(&[75, 151, 74], 16), skew(151));
     assert_eq!(restarted_beside(&[0, 300, 0], 16), skew(300));
+}
+
+#[test]
+fn a_look_that_hangs_ends_soon_and_a_slow_bucket_gets_more_time() {
+    let looks: Vec<_> = (0..5).map(gate_look_ms).collect();
+    assert_eq!(looks, [5_000, 10_000, 20_000, 30_000, 30_000]);
+    assert_eq!(gate_look_ms(u32::MAX), 30_000);
 }

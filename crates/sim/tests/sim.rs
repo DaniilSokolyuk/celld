@@ -1204,11 +1204,12 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         hits.map(|v| v.kind).collect()
     };
     let mut missing: Vec<&str> = expected.to_vec();
-    // The old link rule needs so rare an overlap that its seeds are pinned.
-    let first = if mutation == Mutation::LinkByCut {
-        380
-    } else {
-        0
+    // Two bugs need so rare an overlap that their seeds are pinned: the old link rule shows
+    // in one run of a thousand, a lost mark in one of fifty.
+    let first = match mutation {
+        Mutation::LinkByCut => 920,
+        Mutation::UnmarkUntiered => 140,
+        _ => 0,
     };
     for seed in first..first + 40 {
         let caught: Vec<&str> = (fired(&config, seed).into_iter())
@@ -1255,6 +1256,23 @@ fn every_planted_bug_is_caught_by_its_check() {
         missed.is_empty(),
         "never fired in 40 seeds, on a seed it passes unplanted: {missed:#?}"
     );
+}
+
+/// The network of a node hangs, and comes back just after its readiness gate asked the
+/// bucket. That one request has no answer for as long as the client waits, and the next
+/// one is answered at once.
+#[test]
+fn one_read_that_hangs_does_not_keep_a_node_unready() {
+    let config = SimConfig {
+        fleet: true,
+        nodes: 2,
+        ..SimConfig::swarm(31032004170)
+    };
+    let outcome = run(31032004170, &config);
+    let stuck: Vec<_> = (outcome.watched.iter())
+        .filter(|v| v.kind == "ready-stuck")
+        .collect();
+    assert!(stuck.is_empty(), "{stuck:?}");
 }
 
 /// A bucket that needs seconds makes a stop take longer than the time between two

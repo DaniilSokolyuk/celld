@@ -1133,7 +1133,9 @@ fn a_renewal_proves_for_one_look_that_a_leader_lives() {
         let fleet = &leader.fleet;
         let pod = fleet.manager("n9/g1");
         let live = BTreeSet::from(["f1".to_string()]);
-        let open = || async { pod.log_on_a_live_follower(&live).await };
+        let first = |logs: Vec<super::gate_logs::DeadLog>| logs.into_iter().next();
+        let session = |logs| first(logs).map(|log| log.session);
+        let open = || async { session(pod.dead_logs(&live).await) };
         let hour = |hours: u64| crate::ownership_store::now_ms() + hours * 3_600_000;
         let needed = Some("n0/g1".to_string());
 
@@ -1153,7 +1155,7 @@ fn a_renewal_proves_for_one_look_that_a_leader_lives() {
         // A later session at this address needs the follower for this one.
         fleet.listen("n0", "n0", "n0:1").set_session("n0/g2".into());
         let pod = fleet.manager("n9/g2");
-        assert_eq!(pod.log_on_a_live_follower(&live).await, needed);
+        assert_eq!(session(pod.dead_logs(&live).await), needed);
     });
 }
 
@@ -1819,7 +1821,7 @@ fn a_record_that_cannot_be_read_keeps_a_new_pod_unready() {
         let fleet = Fleet::new();
         let pod = fleet.manager("n9/g1");
         let live = std::collections::BTreeSet::from(["f1".to_string()]);
-        assert_eq!(pod.log_on_a_live_follower(&live).await, None);
+        assert_eq!(pod.dead_logs(&live).await, []);
 
         let unreadable = b"not json".to_vec();
         fleet
@@ -1827,11 +1829,14 @@ fn a_record_that_cannot_be_read_keeps_a_new_pod_unready() {
             .put(&lease_key("n0"), unreadable)
             .await
             .unwrap();
-        let open = pod.log_on_a_live_follower(&live).await;
-        assert!(open.is_some_and(|open| open.contains("n0")));
+        let open = pod.dead_logs(&live).await;
+        assert!(
+            open.len() == 1 && open[0].session.contains("n0"),
+            "{open:?}"
+        );
 
         fleet.dead_lease("n0/g1", "n0:1", &[]).await;
-        assert_eq!(pod.log_on_a_live_follower(&live).await, None);
+        assert_eq!(pod.dead_logs(&live).await, []);
     });
 }
 
@@ -2751,6 +2756,87 @@ fn a_tail_that_stalls_ends_the_pass_without_a_loss() {
         // The next pass has a link that works.
         peer.ensure_recovered(Some("n0")).await.unwrap();
         assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// The tail needs twelve seconds each time, and a look of the readiness gate has less
+/// than one. The recovery goes on beside the looks, and begins once.
+#[test]
+fn a_recovery_that_outlasts_the_looks_of_the_gate_is_not_begun_again() {
+    run(async {
+        let slow = std::iter::repeat_n([1; 12], 12);
+        let paces = std::iter::once([0; 12]).chain(slow).collect();
+        let fleet = behind_a_slow_link(paces).await;
+        let live = BTreeSet::from(["f1".to_string()]);
+        let mut gate = GateLogs::new(Arc::new(fleet.manager("n9/g1")));
+        let bound = std::time::Duration::from_millis(500);
+        let mut looks = 0;
+        let ready = async {
+            while let Some(open) = gate.look(&live, bound).await.expect("a fast bucket") {
+                assert_eq!(open, OpenLog::Recovering("n0/g1".into()));
+                looks += 1;
+            }
+        };
+        let limit = std::time::Duration::from_secs(30);
+        let ready = crate::asyncrt::timeout(limit, ready).await;
+        ready.expect("the log is never sealed");
+        assert!(looks > 5, "{looks}");
+        assert_eq!(gate.begun, 1);
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// A stop drops the gate, and its recovery ends in the middle. The same node can go on
+/// with it at once.
+#[test]
+fn the_recovery_of_the_gate_ends_with_the_gate() {
+    run(async {
+        let fleet = behind_a_slow_link(vec![[0; 12], [1; 12]]).await;
+        let live = BTreeSet::from(["f1".to_string()]);
+        let node = Arc::new(fleet.manager("n9/g1"));
+        let mut gate = GateLogs::new(node.clone());
+        let bound = std::time::Duration::from_secs(5);
+        let open = gate.look(&live, bound).await.unwrap();
+        assert_eq!(open, Some(OpenLog::Recovering("n0/g1".into())));
+        assert!(node.recovers("n0/g1"));
+
+        drop(gate);
+        crate::asyncrt::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!node.recovers("n0/g1"));
+        let folded = read_record(&fleet.bucket, "n0").await.unwrap().unwrap();
+        assert_eq!(folded.record.state, LogState::Recovering);
+
+        node.ensure_recovered(Some("n0")).await.unwrap();
+        assert_eq!(fleet.restorable("c").await, Ok(2));
+    });
+}
+
+/// Nobody can recover this log now, because a follower of it can still come back. The
+/// gate says so after the first pass, also while the next one runs: it may open at its
+/// deadline then.
+#[test]
+fn a_log_that_a_recovery_left_open_is_not_waited_for_without_an_end() {
+    run(async {
+        let mut stalls = [0; 12];
+        stalls[6] = 3_600;
+        let paces = vec![[0; 12], stalls, [0; 12], stalls, [0; 12], stalls];
+        let fleet = behind_a_slow_link(paces).await;
+        let live = BTreeSet::from(["f1".to_string()]);
+        let mut gate = GateLogs::new(Arc::new(fleet.manager("n9/g1")));
+        let bound = std::time::Duration::from_secs(5);
+        let mut said = Vec::new();
+        let limit = std::time::Duration::from_secs(25);
+        let _ = crate::asyncrt::timeout(limit, async {
+            while gate.begun < 2 || said.len() < 3 {
+                let open = gate.look(&live, bound).await.unwrap();
+                said.push(open.expect("nobody has sealed it"));
+            }
+        })
+        .await;
+        assert_eq!(said[0], OpenLog::Recovering("n0/g1".into()));
+        assert_eq!(gate.begun, 2, "{said:?}");
+        assert_eq!(said.last(), Some(&OpenLog::Open("n0/g1".into())));
     });
 }
 
