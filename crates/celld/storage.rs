@@ -1070,7 +1070,7 @@ fn connect(path: impl AsRef<std::path::Path>, vfs: Option<&str>) -> rusqlite::Re
 /// takes it beside the object: for a checkpoint, in which it copies the end of the
 /// WAL to a file and syncs that. A disk that stalls keeps it for longer than the 5
 /// seconds that rusqlite waits, and the application then read "database is locked".
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Open a production cell database with the epoch that authorized the
 /// activation. A paged restore leaves the file sparse behind a fault-in VFS,
@@ -2085,7 +2085,7 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
 
                     let limited = statement_limit::start(statement);
                     loop {
-                        let step = rusqlite::ffi::sqlite3_step(statement);
+                        let step = crate::lock_wait::step(statement);
                         match step {
                             rusqlite::ffi::SQLITE_ROW => {}
                             rusqlite::ffi::SQLITE_DONE => break,
@@ -2507,7 +2507,7 @@ pub(crate) fn sql_cursor_start_values(
                         }
                         let limited = statement_limit::start(statement);
                         loop {
-                            let step = rusqlite::ffi::sqlite3_step(statement);
+                            let step = crate::lock_wait::step(statement);
                             match step {
                                 rusqlite::ffi::SQLITE_ROW => {}
                                 rusqlite::ffi::SQLITE_DONE => break,
@@ -2549,7 +2549,7 @@ pub(crate) fn sql_cursor_start_values(
                         cache_query = register_cached_sql_statement(scope, query, statement);
                     }
                     let limited = statement_limit::start(statement);
-                    let step = rusqlite::ffi::sqlite3_step(statement);
+                    let step = crate::lock_wait::step(statement);
                     drop(limited);
                     return match step {
                         rusqlite::ffi::SQLITE_ROW => {
@@ -2644,7 +2644,7 @@ pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<SqlValue>>, u64), S
         let started_in_transaction =
             unsafe { rusqlite::ffi::sqlite3_get_autocommit(cursor.database) == 0 };
         let limited = statement_limit::start(cursor.statement);
-        let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
+        let step = unsafe { crate::lock_wait::step(cursor.statement) };
         drop(limited);
         match step {
             rusqlite::ffi::SQLITE_ROW => Ok((Some(unsafe { sql_cursor_row(cursor.statement) }), 0)),
@@ -3060,7 +3060,7 @@ unsafe fn d1_step_to_done(
     };
     let limited = statement_limit::start(statement);
     loop {
-        match rusqlite::ffi::sqlite3_step(statement) {
+        match crate::lock_wait::step(statement) {
             rusqlite::ffi::SQLITE_ROW => {
                 stepped.rows_read += 1;
                 if stepped.over.is_some() || keep == 0 {
@@ -3899,7 +3899,8 @@ pub fn transaction_control(
                 }
                 _ => return Err("invalid storage transaction action".to_string()),
             };
-            connection.execute_batch(&query).map_err(|error| {
+            let ran = crate::lock_wait::write(connection, || connection.execute_batch(&query));
+            ran.map_err(|error| {
                 // A critical failure while committing or rolling back can make
                 // SQLite destroy the whole transaction; classify it so the
                 // actor poisons exactly like a mid-statement critical error.
@@ -4183,10 +4184,12 @@ fn with_application_storage_write<T>(
 
 pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()> {
     with_application_storage_write(scope, |c| {
-        c.prepare_cached(KV_PUT_SQL)?
-            .execute(rusqlite::params![scope, key, value])
-            .map(|_| ())
-            .map_err(Into::into)
+        let mut statement = c.prepare_cached(KV_PUT_SQL)?;
+        crate::lock_wait::write(c, || {
+            statement.execute(rusqlite::params![scope, key, value])
+        })
+        .map(|_| ())
+        .map_err(Into::into)
     })
 }
 
@@ -4222,6 +4225,14 @@ pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()>
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
+/// `BEGIN IMMEDIATE`, which waits for the lock also beside an open cursor.
+fn immediate_transaction(connection: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    let begin = rusqlite::TransactionBehavior::Immediate;
+    crate::lock_wait::write(connection, || {
+        rusqlite::Transaction::new_unchecked(connection, begin)
+    })
+}
+
 pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow::Result<()> {
     if entries.is_empty() {
         return with(scope, |_| ()).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
@@ -4238,8 +4249,7 @@ pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow
             if !c.is_autocommit() {
                 return with_batch_savepoint(c, write);
             }
-            let transaction =
-                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let transaction = immediate_transaction(c)?;
             write(&transaction)?;
             transaction.commit()?;
             Ok(())
@@ -4249,8 +4259,8 @@ pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow
 
 pub fn delete(scope: &str, key: &str) -> anyhow::Result<bool> {
     with_application_storage_write(scope, |c| {
-        c.prepare_cached(KV_DELETE_SQL)?
-            .execute([scope, key])
+        let mut statement = c.prepare_cached(KV_DELETE_SQL)?;
+        crate::lock_wait::write(c, || statement.execute([scope, key]))
             .map(|n| n > 0)
             .map_err(Into::into)
     })
@@ -4273,8 +4283,7 @@ pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
                     Ok(deleted)
                 });
             }
-            let transaction =
-                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let transaction = immediate_transaction(c)?;
             let mut deleted = 0;
             {
                 let mut statement = transaction.prepare_cached(KV_DELETE_SQL)?;
@@ -4393,8 +4402,13 @@ fn sqlite_failure(database: *mut rusqlite::ffi::sqlite3, operation: &str) -> any
             CStr::from_ptr(rusqlite::ffi::sqlite3_errmsg(database)).to_string_lossy(),
         )
     };
+    // SAFETY: as above.
+    let extended = unsafe { rusqlite::ffi::sqlite3_extended_errcode(database) };
     match statement_limit::failure(code) {
         Some(limit) => anyhow::anyhow!("{operation}: {limit}"),
+        None if extended == rusqlite::ffi::SQLITE_BUSY_SNAPSHOT => {
+            anyhow::anyhow!("{operation}: {}", crate::lock_wait::BEHIND_A_COMMIT)
+        }
         None => anyhow::anyhow!("{operation}: {detail}"),
     }
 }
@@ -4781,11 +4795,13 @@ pub fn transaction<T>(
 /// must not remove it.
 pub fn set_actor_name(scope: &str, name: &str) -> anyhow::Result<()> {
     with(scope, |connection| -> anyhow::Result<()> {
-        connection.execute(
-            "INSERT INTO _cf_METADATA(scope, actor_name) VALUES(?1, ?2) \
-             ON CONFLICT(scope) DO NOTHING",
-            rusqlite::params![scope, name],
-        )?;
+        crate::lock_wait::write(connection, || {
+            connection.execute(
+                "INSERT INTO _cf_METADATA(scope, actor_name) VALUES(?1, ?2) \
+                 ON CONFLICT(scope) DO NOTHING",
+                rusqlite::params![scope, name],
+            )
+        })?;
         let stored: Option<String> = connection
             .query_row(
                 "SELECT actor_name FROM _cf_METADATA WHERE scope=?1",
@@ -4831,7 +4847,8 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         without_sql_authorizer(c, |c| {
-            c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
+            c.execute_batch("PRAGMA foreign_keys=OFF;")?;
+            crate::lock_wait::write(c, || c.execute_batch("BEGIN IMMEDIATE;"))?;
             let result = (|| -> anyhow::Result<()> {
                 for table in tables {
                     if matches!(table.as_str(), "_cf_METADATA" | "_cf_WAKE" | "_cf_ALARM") {
@@ -4878,13 +4895,15 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
 // the gate runs at that transaction's commit instead.
 pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<Option<i64>> {
     with_application_storage_write(scope, |c| {
-        c.execute(
-            "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
-             VALUES(?1,?2,0,0,random()) \
-             ON CONFLICT(scope) DO UPDATE SET \
-               at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
-            rusqlite::params![scope, at_ms],
-        )
+        crate::lock_wait::write(c, || {
+            c.execute(
+                "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
+                 VALUES(?1,?2,0,0,random()) \
+                 ON CONFLICT(scope) DO UPDATE SET \
+                   at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
+                rusqlite::params![scope, at_ms],
+            )
+        })
         .map(|_| ())
         .map_err(Into::into)
     })?;
@@ -4908,7 +4927,8 @@ pub fn get_alarm(scope: &str) -> Option<i64> {
 
 pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {
     with_application_storage_write(scope, |c| {
-        c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope])
+        let delete = "DELETE FROM _cf_ALARM WHERE scope=?1";
+        crate::lock_wait::write(c, || c.execute(delete, [scope]))
             .map(|_| ())
             .map_err(Into::into)
     })?;
@@ -5093,10 +5113,12 @@ pub fn finish_alarm_handler_with_retry_policy(
     }
     if succeeded {
         let deleted = with(scope, |connection| {
-            connection.execute(
-                "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
-                rusqlite::params![scope, active.fired_at_ms],
-            )
+            crate::lock_wait::write(connection, || {
+                connection.execute(
+                    "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
+                    rusqlite::params![scope, active.fired_at_ms],
+                )
+            })
         });
         warn_of_unrecorded_alarm(scope, deleted);
         publish_alarm(scope);
@@ -5128,14 +5150,16 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
             .unwrap_or((0, 0));
         // The schedule is sans-IO (`celld_logic::alarm::alarm_retry`); this fn
         // is its executor, reading the counters and writing the new row.
-        match celld_logic::alarm::alarm_retry(now_ms, retry, counted_retry, counts_against_limit) {
+        let next =
+            celld_logic::alarm::alarm_retry(now_ms, retry, counted_retry, counts_against_limit);
+        crate::lock_wait::write(c, || match next {
             None => c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope]),
             Some(at_ms) => c.execute(
                 "UPDATE _cf_ALARM SET at_ms=?2, retry=retry+1, \
                    counted_retry=counted_retry+?3 WHERE scope=?1",
                 rusqlite::params![scope, at_ms, i64::from(counts_against_limit)],
             ),
-        }
+        })
     });
     warn_of_unrecorded_alarm(scope, written);
     publish_alarm(scope);

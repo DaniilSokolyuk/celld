@@ -29,7 +29,6 @@ impl Fixture {
         let path = directory.path().join("db.sqlite");
         let mut db = Db::open(&path).unwrap();
         db.min_checkpoint_page_n = PAGES;
-        db.truncate_page_n = PAGES;
         app(&path)
             .execute_batch("CREATE TABLE kept(id INTEGER PRIMARY KEY, value BLOB)")
             .unwrap();

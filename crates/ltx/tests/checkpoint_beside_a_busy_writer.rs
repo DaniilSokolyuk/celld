@@ -44,7 +44,6 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let mut db = Db::open(directory.path().join("db.sqlite")).unwrap();
         db.min_checkpoint_page_n = 128;
-        db.truncate_page_n = 128;
         let mut fixture = Self { directory, db };
         object(&fixture.path())
             .execute_batch(
@@ -249,7 +248,7 @@ fn a_checkpoint_that_has_to_wait_does_not_fail_the_capture() {
     for _ in 0..2 {
         fixture.db.sync().unwrap();
     }
-    assert_eq!(fixture.db.last_sync_timing().checkpoint_busy, 1);
+    assert_eq!(fixture.db.last_sync_timing().checkpoint_busy_errors, 1);
     assert!(fixture.db.captured_to_the_end().unwrap().is_some());
     object.execute_batch("COMMIT").unwrap();
     drop((object, reader));
@@ -284,7 +283,7 @@ fn a_read_lock_that_was_lost_loses_no_page() {
     fixture.check();
 }
 
-/// A read that stays open refuses the TRUNCATE that a long WAL asks for. No capture waits
+/// A read that stays open lets no checkpoint end a long WAL. No capture waits
 /// for it, and not each one asks again. The WAL begins anew once the read has ended.
 #[test]
 fn a_capture_waits_for_no_reader() {
@@ -313,7 +312,7 @@ fn a_capture_waits_for_no_reader() {
         assert!(took < Duration::from_millis(700), "{took:?}");
         refused += fixture.db.last_sync_timing().checkpoint_busy;
     }
-    assert!(refused <= 1, "{refused} of 20 captures tried a TRUNCATE");
+    assert!(refused <= 1, "{refused} of 20 captures were refused");
 
     reader.execute_batch("COMMIT").unwrap();
     let before = fixture.wal_salts();

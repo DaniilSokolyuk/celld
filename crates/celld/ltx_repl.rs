@@ -672,8 +672,8 @@ pub(crate) struct LtxConfig {
     /// The memory for pages that a disk without room does not get, of all paged cells
     /// together (`CELLD_LTX_PAGED_MEMORY_MB`).
     paged_memory_bytes: u64,
-    /// The checkpoint threshold of a non-Queue cell, 0 for the one of `Db` and no
-    /// truncation (`CELLD_LTX_TRUNCATE_PAGES`).
+    /// The checkpoint threshold of a non-Queue cell, 0 for the one of `Db`
+    /// (`CELLD_LTX_TRUNCATE_PAGES`).
     pub(crate) truncate_pages: u32,
     /// How long a commit that nobody waits for may be on this disk alone
     /// (`CELLD_LTX_BACKGROUND_SYNC_MS`).
@@ -1390,10 +1390,8 @@ const DEFAULT_DURABILITY_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_DIRECT_MB: u64 = 4;
 
 /// The size of the WAL, in pages, at which it starts over. A PASSIVE checkpoint
-/// does that, and only what was written leaves the node. When a reader keeps it
-/// from that, a TRUNCATE checkpoint follows once the WAL has outgrown 4 MiB and the
-/// database (`Db::checkpoint_if_needed`), because it adds an image of the whole
-/// database. 128 pages keep the WAL of a cell at about 512 KiB.
+/// does that, and only what was written leaves the node. While a reader keeps it
+/// from that, the WAL grows. 128 pages keep the WAL of a cell at about 512 KiB.
 const DEFAULT_TRUNCATE_PAGES: u32 = 128;
 
 /// The size from which a restore pages, in MiB. The first answer of a paged
@@ -1937,7 +1935,7 @@ pub struct LtxRepl {
     replaced_grace_ms: AtomicU64,
     /// The cell's checkpoint threshold: `DEFAULT_TRUNCATE_PAGES` unless
     /// `CELLD_LTX_TRUNCATE_PAGES` overrides it. 0 leaves the threshold of `Db`, 1000
-    /// pages, and disables truncation. Queue cells always have that.
+    /// pages. Queue cells always have that.
     truncate_pages: Option<u32>,
 }
 
@@ -3003,8 +3001,7 @@ impl LtxRepl {
             .split_once(':')
             .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS);
         if queue {
-            // A Queue database grows with its backlog, and a truncation would
-            // add an image of every undelivered message (#472).
+            // More pages in one checkpoint, and fewer of them (#472).
             Some(0)
         } else {
             self.truncate_pages
@@ -3542,7 +3539,6 @@ impl LtxRepl {
             let mut db = open_db(ltx_host)?;
             db.on_progress(captures_of_large_ones(captures_));
             if let Some(pages) = truncate_pages {
-                db.truncate_page_n = pages;
                 if pages > 0 {
                     db.min_checkpoint_page_n = db.min_checkpoint_page_n.min(pages);
                 }

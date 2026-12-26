@@ -132,9 +132,8 @@ The owner of the cells runs four exports at once. One more gets 503 with `not_ru
 
 While it lasts, SQLite cannot start the WAL of the database over, so what the application
 writes takes more disk. The export ends when the WAL has grown by
-`CELLD_DATA_READ_WAL_MB` (512), or after `CELLD_DATA_READ_TIMEOUT_S` (3600). After an
-export beside many writes celld can shorten the WAL, which uploads an image of the
-database ([guarantees](guarantees.md)).
+`CELLD_DATA_READ_WAL_MB` (512), or after `CELLD_DATA_READ_TIMEOUT_S` (3600). After it
+the next writes start the WAL over and cut its file to 4 MiB.
 
 The cell stays open meanwhile, so it is not evicted for being idle. A new deployment takes
 it after `CELLD_DEPLOY_MAX_AGE_S`, as it does with a cell that has a long request. A node
