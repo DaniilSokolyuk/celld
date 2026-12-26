@@ -523,7 +523,7 @@ fn a_node_that_said_that_it_can_go_is_not_missed() {
 /// are pinned: if a change of the core moves them, look for others.
 #[test]
 fn a_replacement_in_place_loses_writes_when_a_clock_is_wrong() {
-    for (seed, ttl_ms) in [(98, 5_000), (569, 5_000), (621, 5_000)] {
+    for (seed, ttl_ms) in [(98, 5_000), (569, 5_000), (2035, 5_000)] {
         let config = SimConfig {
             fleet: true,
             ttl_ms,
