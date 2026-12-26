@@ -452,7 +452,7 @@ async fn run_due_scans(
         let wait_ms = at_ms.saturating_sub(crate::asyncrt::wall_ms()).max(0) as u64;
         crate::asyncrt::mono_ms().saturating_add(wait_ms)
     };
-    let mut dead_node_gc = crate::dead_node_gc::DeadNodeGc::default();
+    let mut dead_node_gc = crate::dead_node_gc::DeadNodeGc::new(&ownership);
     let mut owners = KnownOwners::default();
     let mut next_scan_ms = first_ms;
     let mut next_scan_mono_ms = after_ms(next_scan_ms);

@@ -22,38 +22,11 @@ pub struct Disk {
     pub lease_ms: u64,
 }
 
-type Lease = (crate::ownership_store::NodeLeaseWire, Option<FoldedRead>);
-
-/// The lease of a node, which can have no log.
-async fn read_lease(bucket: &Bucket, node: &str) -> anyhow::Result<Option<Lease>> {
-    let Some((bytes, token)) = bucket.get(&lease_key(node)).await? else {
-        return Ok(None);
-    };
-    let wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
-    let folded = match &wire.log {
-        Some(log) => Some(FoldedRead {
-            record: log_from_wire(log)?,
-            may_have_fleet_acks: log.may_have_fleet_acks,
-            token,
-            wire: wire.clone(),
-        }),
-        None => None,
-    };
-    Ok(Some((wire, folded)))
-}
-
-/// Read each record but those in `over`: nodes whose log is closed for good, by the ETag
-/// of their record.
-pub async fn disk_of(
+pub(crate) async fn disk_of(
     bucket: &Bucket,
     node: &str,
-    over: &HashMap<String, String>,
+    old_leases: &crate::old_leases::OldLeases,
 ) -> anyhow::Result<Disk> {
-    let records = bucket.list("nodes/").await?.into_iter().filter_map(|meta| {
-        let name = meta.location.as_ref().strip_prefix("nodes/")?;
-        let name = name.strip_suffix(".json")?.to_string();
-        (!name.contains('/')).then_some((name, meta.e_tag))
-    });
     let mut disk = Disk {
         node: node.to_string(),
         needed: false,
@@ -62,34 +35,36 @@ pub async fn disk_of(
         known: false,
         lease_ms: 0,
     };
-    let mut unread = Vec::new();
-    for (name, etag) in records {
+    let mut listed = Listed::read(bucket, |name, _| {
         disk.known |= name == node;
-        if etag.is_none() || over.get(&name) != etag.as_ref() {
-            unread.push(name);
-        }
-    }
-    let mut read = futures_util::stream::iter(unread)
-        .map(|name| async move { (read_lease(bucket, &name).await, name) })
-        .buffer_unordered(16);
-    let now = crate::ownership_store::now_ms();
-    while let Some((lease, name)) = read.next().await {
-        let (wire, folded) = match lease {
-            Ok(Some(lease)) => lease,
-            Ok(None) => continue,
-            Err(_) => {
+        true
+    })
+    .await?;
+    while let Some(seen) = old_leases.next(bucket, &mut listed).await {
+        let now = crate::ownership_store::now_ms();
+        for Seen {
+            node: name, lease, ..
+        } in seen
+        {
+            let (expires_ms, folded) = match lease {
+                Ok(Lease::Old(_)) => continue,
+                Ok(Lease::Other(wire, token)) => (wire.expires_ms, folded_read(*wire, token)),
+                Err(error) => (0, Err(error)),
+            };
+            let Ok(folded) = folded else {
                 disk.unreadable.push(name);
                 continue;
+            };
+            if name == node {
+                disk.lease_ms = expires_ms.saturating_sub(now);
             }
-        };
-        if name == node {
-            disk.lease_ms = wire.expires_ms.saturating_sub(now);
-        }
-        let Some(folded) = folded.filter(needs_followers) else {
-            continue;
-        };
-        if name == node || folded.record.ensemble.iter().any(|member| member == node) {
-            disk.needed_by.push(format!("{name}/{}", wire.generation));
+            let Some(folded) = folded.filter(needs_followers) else {
+                continue;
+            };
+            if name == node || folded.record.ensemble.iter().any(|member| member == node) {
+                disk.needed_by
+                    .push(format!("{name}/{}", folded.wire.generation));
+            }
         }
     }
     disk.needed_by.sort();
@@ -100,7 +75,6 @@ pub async fn disk_of(
 
 impl NodeLogManager {
     pub async fn disk_of(&self, node: &str) -> anyhow::Result<Disk> {
-        let over = self.over.lock().unwrap().clone();
-        disk_of(&self.bucket, node, &over).await
+        disk_of(&self.bucket, node, &self.ownership.old_leases).await
     }
 }

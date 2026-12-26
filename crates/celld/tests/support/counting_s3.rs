@@ -81,6 +81,22 @@ impl Bucket {
         self.state.lock().unwrap().counts.clone()
     }
 
+    /// An object that nothing has written for a day.
+    #[allow(dead_code)]
+    pub fn put_old(&self, key: String, body: Vec<u8>) {
+        let mut state = self.state.lock().unwrap();
+        state.put(key.clone(), body);
+        let object = state.objects.get_mut(&key).unwrap();
+        object.modified -= Duration::from_secs(24 * 3600);
+    }
+
+    /// The body of an object.
+    #[allow(dead_code)]
+    pub fn body(&self, key: &str) -> Option<Vec<u8>> {
+        let state = self.state.lock().unwrap();
+        state.objects.get(key).map(|object| object.body.clone())
+    }
+
     pub fn slow_down(&self, delay: impl Fn(&str, &str) -> Duration + Send + 'static) {
         self.state.lock().unwrap().delay = Some(Box::new(delay));
     }

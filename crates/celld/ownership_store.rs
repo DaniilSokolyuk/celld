@@ -435,6 +435,8 @@ pub struct BucketOwnership {
     /// at which its hold ends. See [`LOST_RECORD_RECHECK_MS`].
     lost_records: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
     loss_watch: crate::losses::Watch,
+    /// Shared by all that look at the leases of the fleet.
+    pub(crate) old_leases: Arc<crate::old_leases::OldLeases>,
 }
 
 /// What this node currently looks like, for peers deciding where to place a
@@ -545,6 +547,7 @@ impl BucketOwnership {
             applied: tokio::sync::watch::channel((String::new(), 0)).0,
             lost_records: std::sync::Mutex::default(),
             loss_watch: Default::default(),
+            old_leases: Default::default(),
         }
     }
 

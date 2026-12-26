@@ -7,12 +7,14 @@
 //! node-session records left in fleet buckets shared with celld.
 
 use crate::bucket::Bucket;
+use crate::old_leases::{Lease, Listed, Old, OldLeases};
 use anyhow::Context as _;
 use celld_ltx::object_store::ObjectMeta;
 use futures_util::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -37,25 +39,14 @@ struct NodeWire {
     rest: serde_json::Map<String, serde_json::Value>,
 }
 
-impl NodeWire {
-    /// The process generation, which a record written after part 2 of
-    /// the `ownership_index_generation` retirement (see
-    /// `ownership_store::NodeLeaseWire`) carries only as the probe key.
-    fn generation(&self) -> &str {
-        if self.generation.is_empty() {
-            &self.probe_public_key
-        } else {
-            &self.generation
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct DeadNode {
     node: String,
     generation: String,
     /// As the listing gave it, before the record was read.
     etag: Option<String>,
+    /// What the shared table says of it.
+    old: Option<Old>,
 }
 
 /// What became of the record of a dead node.
@@ -92,9 +83,17 @@ pub struct DeadNodeGc {
     /// The tombstones that no pass has to read again, by node, each with the
     /// ETag of its content.
     over: HashMap<String, String>,
+    old_leases: Arc<OldLeases>,
 }
 
 impl DeadNodeGc {
+    pub fn new(ownership: &crate::ownership_store::BucketOwnership) -> Self {
+        Self {
+            old_leases: ownership.old_leases.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Run one pass while renewing the advisory fleet-waker role. No task is
     /// spawned: the caller's existing wake-loop future polls both work and
     /// renewal, and dropping a lost-role pass cancels remaining I/O.
@@ -163,7 +162,7 @@ impl DeadNodeGc {
             self.over.insert(node.to_string(), etag);
             true
         };
-        let NodeScan { dead, live } = scan_nodes(bucket, observed_ms, over).await;
+        let NodeScan { dead, live } = scan_nodes(bucket, &self.old_leases, observed_ms, over).await;
         let dead_names: BTreeSet<&str> = dead.iter().map(|record| record.node.as_str()).collect();
         self.swept.retain(|node| dead_names.contains(node.as_str()));
         self.retries
@@ -251,7 +250,7 @@ impl DeadNodeGc {
                 self.retries.remove(&node);
                 self.swept.insert(node.clone());
             }
-            match retire_dead_node(bucket, &node, observed_ms).await {
+            match retire_dead_node(bucket, &node, record.old, observed_ms).await {
                 Ok(Retired::Missing) => {
                     self.swept.remove(&node);
                 }
@@ -278,7 +277,9 @@ pub async fn live_nodes(bucket: &Bucket, now_ms: u64) -> BTreeSet<String> {
         let written = object.last_modified.timestamp();
         !crate::ownership_store::capacity_record_is_recent(written, now_ms, ttl_ms)
     };
-    scan_nodes(bucket, now_ms, old).await.live
+    scan_nodes(bucket, &OldLeases::default(), now_ms, old)
+        .await
+        .live
 }
 
 /// The fleet's node records, split by lease state at one instant.
@@ -294,49 +295,51 @@ struct NodeScan {
 /// Read the node records, but for those that `skip` knows by their listing.
 async fn scan_nodes(
     bucket: &Bucket,
+    old_leases: &OldLeases,
     now_ms: u64,
     mut skip: impl FnMut(&str, &ObjectMeta) -> bool,
 ) -> NodeScan {
     let mut dead = Vec::new();
     let mut live = BTreeSet::new();
-    let objects = match bucket.list("nodes/").await {
-        Ok(objects) => objects,
+    let listed = Listed::read(bucket, |node, object| !skip(node, object)).await;
+    let mut listed = match listed {
+        Ok(listed) => listed,
         Err(error) => {
             warn!(%error, "dead-node scan list failed");
             return NodeScan { dead, live };
         }
     };
-    for object in objects {
-        let key = object.location.as_ref();
-        let Some(node) = key
-            .strip_prefix("nodes/")
-            .and_then(|value| value.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        if skip(node, &object) {
-            continue;
-        }
-        match read_node(bucket, key).await {
-            Ok(Some((record, _)))
-                if celld_logic::dead_node_reconciliation::node_record_is_dead(
-                    node,
-                    &record.node,
-                    record.expires_ms,
-                    now_ms,
-                ) =>
-            {
-                dead.push(DeadNode {
-                    node: node.to_string(),
-                    generation: record.generation().to_string(),
-                    etag: object.e_tag.clone(),
-                });
-            }
-            Ok(Some((record, _))) if record.node == node => {
-                live.insert(node.to_string());
-            }
-            Ok(_) => {}
-            Err(error) => warn!(%node, %error, "dead-node scan read failed"),
+    while let Some(seen) = old_leases.next(bucket, &mut listed).await {
+        for seen in seen {
+            let node = seen.node;
+            let (generation, old) = match seen.lease {
+                Ok(Lease::Old(old)) => (old.generation.clone(), Some(old)),
+                Ok(Lease::Other(lease, _)) => {
+                    let is_dead = celld_logic::dead_node_reconciliation::node_record_is_dead(
+                        &node,
+                        &lease.node,
+                        lease.expires_ms,
+                        now_ms,
+                    );
+                    if !is_dead {
+                        if lease.node == node {
+                            live.insert(node);
+                        }
+                        continue;
+                    }
+                    (lease.generation, None)
+                }
+                Err(error) => {
+                    warn!(%node, %error, "dead-node scan read failed");
+                    continue;
+                }
+            };
+            dead.push(DeadNode {
+                node,
+                generation,
+                etag: seen.etag,
+                old,
+            });
         }
     }
     NodeScan { dead, live }
@@ -401,7 +404,15 @@ async fn gc_markers(
     summaries
 }
 
-async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::Result<Retired> {
+async fn retire_dead_node(
+    bucket: &Bucket,
+    node: &str,
+    old: Option<Old>,
+    now_ms: u64,
+) -> anyhow::Result<Retired> {
+    if old.is_some_and(|old| old.tombstone || !old.has_log) {
+        return Ok(Retired::Over);
+    }
     let key = format!("nodes/{node}.json");
     let Some((record, etag)) = read_node(bucket, &key).await? else {
         return Ok(Retired::Missing);

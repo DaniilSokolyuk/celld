@@ -45,6 +45,7 @@ use futures_util::StreamExt;
 use crate::bucket::Bucket;
 use crate::losses::{Certainty, Event, Reason};
 use crate::ltx_repl::ShipEntry;
+use crate::old_leases::{Lease, Listed, Seen};
 use crate::peer_auth::PeerAuth;
 use bundle_reader::Footer;
 use recovery_fold::{split_at_end, RecoveryFold, Sizes, TailCopy, TailSource};
@@ -57,7 +58,8 @@ mod fragment;
 mod gate_logs;
 mod last_copy;
 mod lost_rows;
-pub use disk::{disk_of, Disk};
+pub(crate) use disk::disk_of;
+pub use disk::Disk;
 mod own_disk;
 mod recovery_fold;
 mod recovery_progress;
@@ -857,6 +859,14 @@ pub(crate) async fn read_record(
     if !generation.is_empty() && wire.generation != generation {
         return Ok(None);
     }
+    folded_read(wire, token)
+}
+
+/// `None` for a lease without a log.
+fn folded_read(
+    wire: crate::ownership_store::NodeLeaseWire,
+    token: String,
+) -> anyhow::Result<Option<FoldedRead>> {
     let Some(log) = wire.log.as_ref() else {
         return Ok(None);
     };
@@ -4250,13 +4260,6 @@ pub struct NodeLogManager {
     /// record) must not cost a bundle LIST on every sweep tick forever
     /// Process-local; a restart re-confirms once.
     gc_confirmed_empty: Mutex<std::collections::HashSet<String>>,
-    /// The node records that the sweep has nothing to do with any more, by
-    /// node, each with the ETag that the listing gave it: dead, sealed, and
-    /// its subtree confirmed empty. The same ETag is the same content, so the
-    /// record is not read again. A node whose disk goes with it leaves one
-    /// such record per start, for good, and a sweep that read them all cost
-    /// a GET each on every tick of every node.
-    over: Mutex<HashMap<String, String>>,
     /// When each cell is next due for an epoch-GC
     /// attempt, in monotonic milliseconds. A pair enters at the time a pass
     /// first sees it, so it waits behind the overdue pairs. A
@@ -4829,7 +4832,6 @@ impl NodeLogManager {
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             recovery_locks: Mutex::new(BTreeMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
-            over: Mutex::new(HashMap::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
             absent_followers: Mutex::new(BTreeMap::new()),
@@ -7689,96 +7691,90 @@ impl NodeLogManager {
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
         self.drop_old_tail_copies().await;
         let now = crate::ownership_store::now_ms();
-        let records = self.bucket.list("nodes/").await?;
-        let mut over = std::mem::take(&mut *self.over.lock().unwrap());
-        let mut still_over = HashMap::new();
-        for meta in records {
-            let Some(node) = meta
-                .location
-                .as_ref()
-                .strip_prefix("nodes/")
-                .and_then(|name| name.strip_suffix(".json"))
-                .filter(|name| !name.contains('/'))
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if node == self.node {
-                continue;
-            }
-            if let Some(etag) = over.remove(&node) {
-                if meta.e_tag.as_ref() == Some(&etag) {
-                    still_over.insert(node, etag);
-                    continue;
-                }
-            }
-            // One unreadable record must not end the sweep for every node
-            // sorted after it.
-            let folded = match read_record(&self.bucket, &node).await {
-                Ok(Some(folded)) => folded,
-                // It never opened a log: it had no follower, or its writes wait for the
-                // bucket, or it died early. Its record stays.
-                Ok(None) => {
-                    let lease = self.ownership.read_node_lease(&node).await;
-                    let died = lease.is_ok_and(|lease| {
-                        lease.is_some_and(|lease| {
-                            lease.log_state.is_none() && lease.expires_ms <= now
-                        })
-                    });
-                    still_over.extend(meta.e_tag.filter(|_| died).map(|etag| (node, etag)));
-                    continue;
-                }
-                Err(_) => continue,
-            };
-            let session = format!("{node}/{}", folded.wire.generation);
-            let record = folded.record;
-            // Under the fold, the lease we just read IS the record: a
-            // session is dead the moment its published expiry passed. A
-            // restarted node replaces the record (generation and all)
-            // through recovery-before-install, so the sweep never
-            // contends with a returning leader; an expired same-
-            // generation lease is a process that self-fenced or is about
-            // to, and recovery's CAS fences its remaining renewals.
-            let dead = folded.wire.expires_ms <= now;
-            if record.state == LogState::Sealed {
-                // A dead session's sealed subtree is one GC unit: recovery
-                // folded every acked row per-cell before the seal, so the
-                // retained bundles are garbage, and deleting the record
-                // afterwards keeps the invariant — absence means complete,
-                // exactly as sealed did. Bundles go FIRST so a session
-                // record never vanishes while its subtree still holds
-                // objects; loss records are declarations and stay forever.
-                // Racing sweepers double-delete idempotently. Without this,
-                // log/ grows one record per restart for the fleet's
-                // lifetime, and every sweep and takeover LIST scales with
-                // restart history.
-                let confirmed = self.gc_confirmed_empty.lock().unwrap().contains(&session);
-                if dead && !confirmed {
-                    match self.gc_sealed_session(&session).await {
-                        Ok(empty) => {
-                            if empty {
-                                self.gc_confirmed_empty.lock().unwrap().insert(session);
-                            }
-                        }
-                        Err(error) => warn!(session, %error, "sealed-session GC failed"),
+        let mut listed = Listed::read(&self.bucket, |node, _| node != self.node).await?;
+        let mut with_a_log = None;
+        while let Some(seen) = self
+            .ownership
+            .old_leases
+            .next(&self.bucket, &mut listed)
+            .await
+        {
+            for Seen { node, lease, .. } in seen {
+                match lease {
+                    Ok(Lease::Old(old)) if old.has_log => {
+                        let session = format!("{node}/{}", old.generation);
+                        self.sweep_a_sealed_session(session, &mut with_a_log).await;
                     }
-                } else if let (true, Some(etag)) = (dead, meta.e_tag) {
-                    // The ETag is older than the read. A write between the
-                    // two gives the next listing another one.
-                    still_over.insert(node, etag);
+                    Ok(Lease::Other(wire, token)) => {
+                        // Under the fold, the lease we just read IS the record: a
+                        // session is dead the moment its published expiry passed. A
+                        // restarted node replaces the record (generation and all)
+                        // through recovery-before-install, so the sweep never
+                        // contends with a returning leader; an expired same-
+                        // generation lease is a process that self-fenced or is about
+                        // to, and recovery's CAS fences its remaining renewals.
+                        let dead = wire.expires_ms <= now;
+                        let session = format!("{node}/{}", wire.generation);
+                        let open = folded_read(*wire, token)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|folded| folded.record.state != LogState::Sealed);
+                        if !dead || !open {
+                            continue;
+                        }
+                        info!(session, "eager recovery: dead session with an open log");
+                        if let Err(error) = self.recover(&session).await {
+                            warn!(session, %error, "eager node-log recovery failed");
+                        }
+                    }
+                    // One unreadable record must not end the sweep for every node
+                    // after it.
+                    Ok(Lease::Old(_)) | Err(_) => {}
                 }
-                continue;
-            }
-            if !dead {
-                continue;
-            }
-            info!(session, "eager recovery: dead session with an open log");
-            if let Err(error) = self.recover(&session).await {
-                warn!(session, %error, "eager node-log recovery failed");
             }
         }
-        *self.over.lock().unwrap() = still_over;
         Ok(())
+    }
+
+    /// A dead session's sealed subtree is one GC unit: recovery
+    /// folded every acked row per-cell before the seal, so the
+    /// retained bundles are garbage; loss records are declarations and stay
+    /// forever. Racing sweepers double-delete idempotently. Without this,
+    /// log/ grows one subtree per restart for the fleet's
+    /// lifetime, and every takeover LIST scales with
+    /// restart history.
+    ///
+    /// `with_a_log` are the nodes that have anything there, from one LIST for the sweep. If
+    /// that failed, the next sweep asks again.
+    async fn sweep_a_sealed_session(
+        &self,
+        session: String,
+        with_a_log: &mut Option<Option<std::collections::HashSet<String>>>,
+    ) {
+        if self.gc_confirmed_empty.lock().unwrap().contains(&session) {
+            return;
+        }
+        if with_a_log.is_none() {
+            let nodes = crate::old_leases::nodes_with_a_log(&self.bucket).await;
+            if let Err(error) = &nodes {
+                warn!(%error, "the logs of dead nodes could not be listed");
+            }
+            *with_a_log = Some(nodes.ok());
+        }
+        let Some(Some(nodes)) = with_a_log else {
+            return;
+        };
+        let empty = match nodes.contains(split_node(&session)) {
+            true => self.gc_sealed_session(&session).await,
+            false => Ok(true),
+        };
+        match empty {
+            Ok(true) => {
+                self.gc_confirmed_empty.lock().unwrap().insert(session);
+            }
+            Ok(false) => {}
+            Err(error) => warn!(session, %error, "sealed-session GC failed"),
+        }
     }
 
     /// Delete a dead, sealed session's retained bundles. Under the fold
