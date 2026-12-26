@@ -4433,6 +4433,68 @@ impl InFlight {
         self.context.seal_wait_until();
     }
 
+    /// Whether nothing is left that could move this event of a Worker, so that it would
+    /// only wait for its budget.
+    ///
+    /// The code of a suspended event goes on when a promise settles, and these are all who
+    /// can settle one:
+    ///
+    /// - A native operation, of this event or of another one of the isolate: a timer, a
+    ///   request, a call to an object, a socket, a body. Each has its resolver in `promises`
+    ///   from its start until the turn that delivers its result.
+    /// - V8, which compiles WebAssembly beside the isolate and posts a task.
+    /// - Another event that runs. Between turns it needs an operation for that, but one that
+    ///   the isolate has admitted and that has not begun has none yet.
+    /// - The client, when it leaves. The host then aborts `request.signal` in a turn of its own
+    ///   (`Worker::turn_cancel`), which has no resolver. It does not count, because the event
+    ///   ends with that turn in any case. workerd does not count it either, with
+    ///   `enable_request_signal` or without.
+    /// - An event that comes later. In workerd it cannot settle the promise of another
+    ///   request, so it does not count here either. An object is different: its events may
+    ///   wait for each other, and for its alarm. Neither workerd nor celld judges those
+    ///   (`IoContext::registerPendingEvent` in io-context.c++), and while one lives in this
+    ///   isolate, celld does not judge the Workers beside it.
+    ///
+    /// Two events that wait for nothing do not keep each other: neither has an operation.
+    /// The second look in a row decides, as workerd waits until its thread is idle.
+    fn can_never_answer(&self, v8_is_quiet: bool) -> bool {
+        let quiet = v8_is_quiet
+            && self.scope.is_none()
+            && self.reply.is_some()
+            && self.runtime_state.promises.lock().unwrap().is_empty()
+            && self.only_begun_events_of_workers();
+        if !quiet {
+            self.context.quiet_looks.store(0, Ordering::Relaxed);
+            return false;
+        }
+        self.context.quiet_looks.fetch_add(1, Ordering::Relaxed) > 0
+    }
+
+    fn only_begun_events_of_workers(&self) -> bool {
+        let contexts = self.runtime_state.io_contexts.lock().unwrap();
+        let mut begun = 0;
+        for (id, context) in contexts.iter() {
+            if context.strong_count() > 0 {
+                begun += 1;
+                if instances::is_of_an_object(*id) {
+                    return false;
+                }
+            }
+        }
+        crate::pool::current_slot().is_none_or(|slot| slot.admitted_events() <= begun)
+    }
+
+    /// End an event that [`Self::can_never_answer`], with the error of workerd.
+    fn end_hung(&mut self) {
+        self.fail(anyhow!(
+            "The Workers runtime canceled this request because it detected that your \
+             Worker's code had hung and would never generate a response. Refer to: \
+             https://developers.cloudflare.com/workers/observability/errors/"
+        ));
+        self.background = None;
+        self.context.seal_wait_until();
+    }
+
     /// Why the instance of this event has ended, once. Its driver ends the event then
     /// with [`Self::end_with_instance`] and drops its operations.
     pub(crate) fn take_instance_end(&mut self) -> Option<String> {
@@ -5343,7 +5405,8 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         // lifetimes never release their host registry entries. Run one task
         // per turn under the same CPU watchdog, so cleanup cannot monopolize
         // the isolate by continually scheduling more foreground work.
-        v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), tc, false);
+        let ran = v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), tc, false);
+        entry.context.ran_posted_task.store(ran, Ordering::Relaxed);
         tc.perform_microtask_checkpoint();
     }
     if end_full_heap(tc, entry) {
@@ -7531,7 +7594,16 @@ impl Worker {
         let previous_io_context = install_io_context(tc, &entry.context);
         let previous = install_trace(tc, entry.trace.as_ref());
         entry.context.begin_cpu_turn();
+        // Asked before the turn as well: what ends in between has posted its task by then,
+        // and the turn of the next look runs it.
+        let compiled = !tc.has_pending_background_tasks();
         let ops = finish_turn(tc, entry);
+        let v8_is_quiet = compiled
+            && !tc.has_pending_background_tasks()
+            && !entry.context.ran_posted_task.load(Ordering::Relaxed);
+        if entry.can_never_answer(v8_is_quiet) {
+            entry.end_hung();
+        }
         restore_trace(tc, previous);
         restore_io_context(tc, previous_io_context);
         ops
@@ -13113,6 +13185,10 @@ pub struct IoContext {
     handed_wake: tokio::sync::Notify,
     /// Why the instance of this event has ended, and whether the event still answers.
     instance_end: Mutex<Option<(String, bool)>>,
+    /// How many looks in a row have found nothing that could wake this event.
+    quiet_looks: AtomicU64,
+    /// Whether the last turn ran a task that V8 had posted.
+    ran_posted_task: AtomicBool,
     /// Ticks that `InFlight::background_look_due` has counted.
     background_ticks: AtomicU64,
     /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
@@ -13310,6 +13386,8 @@ impl IoContext {
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
             instance_end: Mutex::new(None),
+            quiet_looks: AtomicU64::new(0),
+            ran_posted_task: AtomicBool::new(false),
             background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
@@ -13401,6 +13479,8 @@ impl IoContext {
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
             instance_end: Mutex::new(None),
+            quiet_looks: AtomicU64::new(0),
+            ran_posted_task: AtomicBool::new(false),
             background_ticks: AtomicU64::new(0),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),

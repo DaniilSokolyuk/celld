@@ -189,6 +189,15 @@ The `tail` and `email` handlers are unavailable.
   node.
 - `fetch()` follows a 301 or a 302 of a `POST` with a stream as the body, and drops the body.
   Cloudflare rejects as for a 307, because it cannot send the stream again.
+- A Worker whose request can never answer gets 500 at once, with the text of workerd, "The
+  Workers runtime canceled this request because it detected that your Worker's code had
+  hung". An example is `await writer.write()` into a `TransformStream` that nobody reads
+  yet. While another event in the same isolate still has work, celld cannot tell and waits,
+  at most until `CELLD_HANDLER_BUDGET_S`. That can be the caller, when a Worker calls an
+  entrypoint of its own script. As in workerd, the request of a Durable Object is not ended
+  so, because another one can wake it. A cron runs in an object of celld, so it waits too.
+- An answer whose stream never gives anything stays open until the client leaves. Workers
+  breaks the connection.
 - A write into a `TransformStream` waits until somebody reads, as in workerd.
   `CompressionStream` and `DecompressionStream` do not wait there either, so
   their output is in memory until it is read. `TextEncoderStream` and
