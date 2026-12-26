@@ -199,6 +199,9 @@ Values, in `args` and in rows:
   for a transaction of the application, and the events of the object wait until the write is
   proven. The request and the answer are kept on the disk meanwhile, so a slow caller
   holds nothing up.
+- The next read of the application sees the write, also `ctx.storage.get()`: celld keeps no
+  copy of a value beside the database. But an object that is in memory still has what it
+  read into its own variables. An eviction starts it anew (`POST /evict/<cell>` at its node).
 - The limits of a statement are those that the application has. `ATTACH`, `VACUUM`,
   `BEGIN` and extensions are refused, and so are the tables of celld (`_cf_*`). Their
   names can be seen in `sqlite_schema`.
