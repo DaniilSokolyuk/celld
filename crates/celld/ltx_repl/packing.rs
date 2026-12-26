@@ -7,7 +7,13 @@
 //! for a proof was over. Now the loop packs such a cell beside the round. The cell is in no
 //! round meanwhile, and in the next one it only sends what is packed.
 //!
+//! The bundles for the bucket pass such a cell over as well. A bundle takes its cells one
+//! after the other, so one that is packed held the rows of all others back. They were on the
+//! nodes alone for that time, and lost if all of these died at once.
+//!
 //! Litestream has no such round: each of its databases has a monitor of its own.
+
+use std::sync::atomic::AtomicU32;
 
 use super::*;
 
@@ -35,9 +41,16 @@ enum State {
     Failed,
 }
 
+/// So many bundles in a row can pass a cell over. Then its rows go up by themselves.
+const PASSED_OVER: u32 = 5;
+
 /// The packing of one cell.
 #[derive(Debug, Default)]
-pub(super) struct Packing(Mutex<State>);
+pub(super) struct Packing {
+    state: Mutex<State>,
+    /// The bundles in a row that went without the cell.
+    passed_over: AtomicU32,
+}
 
 /// What a round does with a cell.
 pub(super) enum Way {
@@ -50,7 +63,7 @@ pub(super) enum Way {
 
 impl Packing {
     pub(super) fn way(&self, new_pages: u32, places: &Arc<Semaphore>) -> Way {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         match *state {
             State::Runs => Way::Wait,
             State::Packed(tickets) => {
@@ -74,10 +87,32 @@ impl Packing {
         }
     }
 
+    /// Whether a bundle goes without the cell, because a round has it packed or will. Without
+    /// rounds nobody else packs it.
+    pub(super) fn is_left_to_the_rounds(&self, new_pages: u32, rounds_run: bool) -> bool {
+        *self.state.lock().unwrap() == State::Runs || (rounds_run && new_pages >= LARGE_PAGES)
+    }
+
+    /// What is passed over is not in the bucket, and nothing may say so.
+    pub(super) fn pass_over(&self) {
+        self.passed_over.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn went_up(&self) {
+        self.passed_over.store(0, Ordering::SeqCst);
+    }
+
+    /// Whether the cell needs an upload of its own. One that never stops writing much can be
+    /// packed whenever a bundle comes, and the followers keep its rows until the bucket has
+    /// them.
+    pub(super) fn is_passed_over_too_often(&self) -> bool {
+        self.passed_over.load(Ordering::SeqCst) >= PASSED_OVER
+    }
+
     /// Keep the cell out of the rounds for a packing that its caller waits for, unless one
     /// runs already.
     fn claim(&self) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let free = *state != State::Runs;
         if free {
             *state = State::Runs;
@@ -96,7 +131,7 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        *self.handle.packing.0.lock().unwrap() = self.end;
+        *self.handle.packing.state.lock().unwrap() = self.end;
         // The loop looks for a place as soon as it wakes.
         drop(self.place.take());
         self.dirty_ship.notify_one();
@@ -183,7 +218,7 @@ mod tests {
         assert!(matches!(cell.way(0, &places), Way::Wait));
         assert!(matches!(other.way(LARGE_PAGES, &places), Way::Wait));
         assert!(!cell.claim());
-        *cell.0.lock().unwrap() = State::Packed(7);
+        *cell.state.lock().unwrap() = State::Packed(7);
         drop(place);
         // More was written meanwhile. What is packed goes first.
         assert!(matches!(
@@ -191,8 +226,28 @@ mod tests {
             Way::Round(Some(7))
         ));
         assert!(matches!(cell.way(LARGE_PAGES, &places), Way::Beside(_)));
-        *cell.0.lock().unwrap() = State::Failed;
+        *cell.state.lock().unwrap() = State::Failed;
         assert!(matches!(cell.way(LARGE_PAGES, &places), Way::Round(None)));
+    }
+
+    #[test]
+    fn a_bundle_goes_without_a_cell_that_the_rounds_pack() {
+        let cell = Packing::default();
+        assert!(!cell.is_left_to_the_rounds(LARGE_PAGES - 1, true));
+        assert!(cell.is_left_to_the_rounds(LARGE_PAGES, true));
+        assert!(!cell.is_left_to_the_rounds(LARGE_PAGES, false));
+        *cell.state.lock().unwrap() = State::Runs;
+        assert!(cell.is_left_to_the_rounds(0, false));
+        *cell.state.lock().unwrap() = State::Packed(1);
+        assert!(!cell.is_left_to_the_rounds(0, true));
+
+        for _ in 0..PASSED_OVER {
+            assert!(!cell.is_passed_over_too_often());
+            cell.pass_over();
+        }
+        assert!(cell.is_passed_over_too_often());
+        cell.went_up();
+        assert!(!cell.is_passed_over_too_often());
     }
 
     #[test]

@@ -4849,6 +4849,54 @@ fn a_repeated_seal_takes_the_proof_that_runs() {
     });
 }
 
+/// A cell that is packed whenever a bundle comes would have its rows on the followers for
+/// ever. After five bundles without it, it goes up by itself.
+#[test]
+fn a_cell_that_no_bundle_takes_goes_up_by_itself() {
+    run(async {
+        let Leader {
+            fleet,
+            manager,
+            shipper,
+        } = Leader::new(&["f1"]).await;
+        let manager = Arc::new(manager);
+        let ltx = manager.ltx.clone();
+        let _registration = ltx.register_durability(manager.clone());
+        ltx.activate(crate::replication::ActivationOptions {
+            cell: "c",
+            epoch: 1,
+            fresh: true,
+            took_over: false,
+            resume_local: false,
+            prior: None,
+        })
+        .await
+        .unwrap();
+        let connection = rusqlite::Connection::open(ltx.db_path("c", 1)).unwrap();
+        let write = |sql| {
+            connection.execute_batch(sql).unwrap();
+            let ltx = ltx.clone();
+            crate::asyncrt::spawn(async move { ltx.await_durable("c", 1, 0).await })
+        };
+        let seconds = |count| crate::asyncrt::sleep(std::time::Duration::from_secs(count));
+        write("CREATE TABLE t (value)").await.unwrap().unwrap();
+        seconds(5).await;
+        let bundles = fleet.keys("log/n0/g1/bundle/").await;
+        assert!(!bundles.is_empty(), "no bundle has the cell");
+        assert_eq!(fleet.keys("cells/c/").await, [""; 0]);
+
+        // A bundle comes every two seconds.
+        let packing = ltx.hold_packing("c", 1);
+        write("INSERT INTO t VALUES (1)").detach();
+        seconds(13).await;
+        assert_eq!(fleet.keys("log/n0/g1/bundle/").await, bundles);
+        drop(packing);
+        seconds(3).await;
+        assert_ne!(fleet.keys("cells/c/").await, [""; 0]);
+        assert!(shipper.is_active(), "without followers each cell goes up");
+    });
+}
+
 /// The bundle loop looks whether it may flush, reads the rows from the disk, and
 /// uploads them. A stop can begin between the first and the last. The bundle then
 /// lands after the look at the bucket that allows the seal, and before the lease
