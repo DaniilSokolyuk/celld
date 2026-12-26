@@ -293,6 +293,10 @@ async function __drainBody(target) {
     const told = Number(target.headers.get("content-length"));
     if (told > 0 && told <= 128 << 20) length = told;
   }
+  // The body of a public request waits here for the memory that it takes. One without a
+  // length counts as a large one.
+  const id = CelldHttpBodyStream.idOf(body);
+  if (id !== undefined && !(length < 1 << 20)) await __body_room(id, length ?? 32 << 20);
   const bytes = await __readWhole(body, length);
   target._bodyBytes = bytes;
   target._sole = true;
@@ -8862,6 +8866,15 @@ class D1Database {
   }
   async _batch(statements) {
     try {
+      const size = (value) => typeof value === "string" ? value.length
+        : ArrayBuffer.isView(value) ? value.byteLength : 8;
+      let bytes = 0;
+      for (const { _sql, _params } of statements) {
+        bytes += _sql.length;
+        for (const value of _params ?? []) bytes += size(value);
+      }
+      const refused = __d1_refuse_batch(bytes, statements.length);
+      if (refused !== undefined) throw __d1Error(refused);
       const blobs = [];
       const request = JSON.stringify({
         mode: "batch",

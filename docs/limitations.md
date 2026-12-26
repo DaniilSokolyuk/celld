@@ -43,6 +43,29 @@ APIs, and Wrangler configuration.
   connection intent and reconnect.
 - A node limits the resident cells and outbound WebSockets.
 
+## Large values share the memory
+
+A large value is several times in the memory of a node while it goes through: in the host, in
+the isolate of the Worker, in the one of the object. A node of 256 MiB passes every size
+that Cloudflare documents, many times in a row. When more come at once than fit, the others
+wait, first come first served, and for at most `CELLD_MEMORY_WAIT_MS`. A large one is not
+passed by small ones.
+
+| What | Who waits, and for what | In 256 MiB |
+| --- | --- | --- |
+| A public request with a body below 1 MiB | The request, before the node reads the body. It keeps its place until its client has sent all | 25 MB |
+| The same body when it has come | The request, before the Worker runs | 4 MB |
+| A larger body, or one without a length | The Worker, when it collects the body: `arrayBuffer()`, `text()` and the others. As a stream it waits for nothing | 102 MB, and a body counts twice |
+| A value from 1 MiB on for KV, D1 or a queue | The call | 51 MB, and a value counts twice |
+| `/data/` for [KV and R2](data-services.md#memory) | The request | `CELLD_DATA_SERVICES_MEMORY_MB` |
+| WebSocket messages | Nobody. The node [closes a socket](cloudflare-compat.md#websockets) that holds too much | 51 MB |
+
+A body of at most 4 KiB never waits. Calls between objects and Workers never wait either,
+because the caller can have room already: two that wait for each other would never end. So a
+Worker that holds many large values itself can still fill a node.
+
+Buffers that nobody uses any more wait for a collection of V8. See `CELLD_BUFFER_GARBAGE_MB`.
+
 ## Platforms
 
 - The installer supplies binaries for Linux x86-64, Linux ARM64, and Apple

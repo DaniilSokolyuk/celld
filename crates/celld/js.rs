@@ -8100,6 +8100,8 @@ ops! { OP_NAMES, install_op_functions,
         "__actor_abort" => op_actor_abort,
         "__cron_plan" => op_cron_plan,
         "__kv_blob" => op_kv_blob,
+        "__body_room" => op_body_room,
+        "__d1_refuse_batch" => op_d1_refuse_batch,
         "__process_exit" => op_process_exit,
         "__storage_delete" => storage_ops::op_storage_delete,
         "__storage_delete_many" => storage_ops::op_storage_delete_many,
@@ -8295,6 +8297,39 @@ fn op_kv_blob(
         }
     });
     rv.set(promise_for(scope, id));
+}
+
+/// `__body_room(streamId, bytes)` -> Promise, or undefined if nobody has to wait: before a
+/// Worker collects a large body.
+fn op_body_room(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let number = |place| args.get(place).number_value(scope).unwrap_or(0.0) as u64;
+    let (stream, bytes) = (number(0), number(1));
+    let Some(room) = crate::body_budget::collect(stream, bytes) else {
+        return;
+    };
+    let id = asyncrt::enqueue(async move {
+        room.await.map_err(|_| {
+            format!("The node has no memory for a body of {bytes} bytes now. It was not read.")
+        })?;
+        Ok(asyncrt::OpOut::Str(String::new()))
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// `__d1_refuse_batch(bytes, statements)` -> why the batch cannot run here, or undefined.
+fn op_d1_refuse_batch(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let number = |place| args.get(place).number_value(scope).unwrap_or(0.0) as u64;
+    if let Some(why) = crate::body_budget::refuse_batch(number(0), number(1)) {
+        rv.set(v8::String::new(scope, &why).unwrap().into());
+    }
 }
 
 /// Create a JS promise for an async op `id` and return it to JS.
@@ -10901,6 +10936,13 @@ fn op_rpc_call(
     let args = RpcData::V8(take_bytes(scope, args.get(3)).unwrap_or_default());
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::CellRpc);
+    // These cells call nobody, so who waits for their room holds up none that has it.
+    let services = ["__KvNamespace:", "__D1Database:", "__Queue:"];
+    let service = services.iter().any(|class| cell.starts_with(class));
+    let bytes = match &args {
+        RpcData::V8(bytes) if service => bytes.len() as u64,
+        _ => 0,
+    };
     let request = RpcCallReq {
         scope: cell,
         name,
@@ -10910,6 +10952,7 @@ fn op_rpc_call(
         reply: tx,
     };
     let id = asyncrt::enqueue(async move {
+        let _room = crate::body_budget::value(bytes).await?;
         gated_channel_send(gate, &RPC_CALL_TX, request, "no RPC channel").await?;
         match rx.await {
             Ok(Ok(RpcData::V8(bytes))) => Ok(asyncrt::OpOut::Shared(bytes)),
