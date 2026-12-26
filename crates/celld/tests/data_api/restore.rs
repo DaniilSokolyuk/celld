@@ -958,3 +958,67 @@ async fn a_restore_and_sql_are_work_on_both_nodes() {
     assert_eq!(status, 200, "{end}");
     until(false).await;
 }
+
+/// A restore that is undone gives the same file, byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_that_is_undone_gives_the_same_file() {
+    let fleet = Fleet::deployed().await;
+    let env = [("CELLD_DURABILITY", "bucket")];
+    let node = fleet.node_with("a", &env).await;
+    let scope = fleet.numbered(&node).await;
+    fleet.exec_ok(&node, "INSERT INTO kept VALUES (1)").await;
+    let first = fleet.point(&scope).await;
+    for sql in [
+        "CREATE VIRTUAL TABLE docs USING fts5(body)",
+        "CREATE VIRTUAL TABLE vecs USING vec0(embedding float[2])",
+        "CREATE TABLE large (id INTEGER PRIMARY KEY, n, body BLOB)",
+        "INSERT INTO docs VALUES ('call me ishmael')",
+        "INSERT INTO vecs (rowid, embedding) VALUES (7, '[1,2]')",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
+         INSERT INTO large SELECT i, 9007199254740993 + i, randomblob(1000) FROM n",
+        "DELETE FROM large WHERE id % 3 = 0",
+    ] {
+        fleet.exec_ok(&node, sql).await;
+    }
+    let bucket = fleet.s3.open();
+    let file = async |name: &str, bookmark: &Value| {
+        let path = fleet.root.path().join(name);
+        let point = bookmark.as_str().unwrap().parse().unwrap();
+        let at = celld::cell_file::At::Point(point);
+        let written = celld::cell_file::write(&bucket, &scope, at, &path).await;
+        written.unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let text = async || {
+        let answer = fleet.export(&node, &scope, "").await;
+        assert_eq!(answer.status(), 200);
+        answer.text().await.unwrap()
+    };
+    let before = text().await;
+    let (_, done) = fleet.restore(&node, &scope, "one", &first).await;
+    assert_eq!(done["done"], true, "{done}");
+    assert_eq!(fleet.numbers(&node).await, [1]);
+    assert_ne!(text().await, before);
+    let previous = &done["previous_bookmark"];
+    let old = file("old.sqlite3", previous).await;
+    let (_, undone) = fleet
+        .restore(&node, &scope, "two", previous.as_str().unwrap())
+        .await;
+    assert_eq!(undone["done"], true, "{undone}");
+    let new = file("new.sqlite3", &undone["now"]).await;
+    assert!(
+        old.len() > 2_000_000 && old == new,
+        "{} {}",
+        old.len(),
+        new.len()
+    );
+    // The export ends with the bookmark of its own point.
+    let rows = |text: &str| text.lines().filter(|line| !line.starts_with("--")).count();
+    let after = text().await;
+    assert_eq!(rows(&after), rows(&before));
+    let same = after
+        .lines()
+        .zip(before.lines())
+        .all(|(a, b)| a == b || a.starts_with("--"));
+    assert!(same);
+}
