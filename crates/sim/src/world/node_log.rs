@@ -484,6 +484,9 @@ impl World {
         if waits && self.is_packed_now(node, None) {
             return;
         }
+        if self.keeps_a_slow_cell(node) {
+            return;
+        }
         // A packing has the database of its cell, and the others do not wait for it.
         let rows = self.pass_over_packed(node, rows);
         let log = self.machines[node].proc_mut().log.as_mut();

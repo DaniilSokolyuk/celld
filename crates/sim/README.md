@@ -106,3 +106,6 @@ Known differences, each left on purpose:
 - A node knows at once that a leader is dead. celld learns it from silence and a question,
   which `crates/celld/tests/rolling_restart.rs` covers with real nodes.
 - Without `--packings` a write is packed at once, and a follower gets a large one too.
+- A bundle leaves a cell behind that takes long, at most four at a time, and has a time for
+  all of them. Here each packing is left out at once and there is no such bound.
+  `crates/celld/l0_retention_tests.rs` covers both.

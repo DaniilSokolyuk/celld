@@ -9,7 +9,10 @@
 //!
 //! The loops that write to the bucket take the database of a cell for the capture too. So
 //! while a cell is packed its upload waits, and a bundle passes over it, also when its large
-//! write waits for a place. Until a bundle takes the cell only the followers have its writes,
+//! write waits for a place. A bundle can have begun with the cell just before that shows.
+//! Then it waits for a short time and goes on without the cell, which counts as packed until
+//! the end of that capture (`ltx_repl/bundling.rs`). The next tick is later than that, so here
+//! it is the same as if the bundle had passed over the cell. Until a bundle takes the cell only the followers have its writes,
 //! so after five in a row without it the cell gets an upload of its own.
 //!
 //! No follower gets a large write: the bucket alone proves it, by an upload in parts that
@@ -47,6 +50,9 @@ const HUGE_MS: u64 = 4_000;
 /// In a fleet without a fault a small write is in the bucket after this time: the next
 /// bundle takes it, or the one after a flush that was on its way.
 const BROUGHT_MS: u64 = 8_000;
+/// In how many cases a bundle has begun with a cell before its packing showed. In celld that
+/// is rare, because it is a moment.
+const UNSEEN: f64 = 0.2;
 /// So many bundles in a row can pass a cell over.
 const PASSED_OVER: u32 = 5;
 /// The upload of a large write has so many parts at most.
@@ -95,6 +101,8 @@ pub(super) struct ProcPacks {
     large_at: BTreeMap<Key, u64>,
     /// The oldest write of each cell that the bucket does not have, and since when.
     behind: BTreeMap<Key, (usize, u64)>,
+    /// The cell that a bundle has begun with and does not leave. Only a planted bug has one.
+    kept: Option<Key>,
     /// What the bundle on its way passed over. Only a planted bug looks at it.
     passed_over: Vec<(String, Epoch, usize)>,
 }
@@ -216,6 +224,25 @@ impl World {
         for (cell, ms) in late {
             self.checker.only_on_the_nodes(self.t, &who, &cell, ms);
         }
+    }
+
+    /// The planted bug: the last bundle still waits for a cell that takes long.
+    pub(super) fn keeps_a_slow_cell(&mut self, node: usize) -> bool {
+        if self.config.mutation != Some(Mutation::BundleKeepsASlowCell) {
+            return false;
+        }
+        let packs = &mut self.machines[node].proc_mut().packs;
+        let runs = |cell: &Cell| cell.state == State::Runs;
+        let kept = packs.kept.take();
+        packs.kept = match kept.filter(|key| packs.cells.get(key).is_some_and(runs)) {
+            Some(key) => Some(key),
+            None => {
+                let mut packed = packs.cells.iter().filter(|(_, cell)| runs(cell));
+                let packed = packed.next().map(|(key, _)| key.clone());
+                packed.filter(|_| self.pack_rng.chance(UNSEEN))
+            }
+        };
+        packs.kept.is_some()
     }
 
     /// The rows of a bundle without those of the cells that are packed now.

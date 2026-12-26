@@ -271,6 +271,8 @@ pub fn validate() -> anyhow::Result<()> {
 
     for name in [
         "CELLD_ADMISSION_WAIT_MS",
+        "CELLD_LOG_BUNDLE_CELL_MS",
+        "CELLD_LOG_BUNDLE_MAX_MS",
         "CELLD_ALARM_RESIDENT_MS",
         "CELLD_ASSET_CACHE_BYTES",
         "CELLD_BUCKET_WAIT_S",
