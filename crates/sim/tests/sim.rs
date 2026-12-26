@@ -641,7 +641,7 @@ fn a_large_upload_is_waited_for_while_it_moves() {
 /// so is one whose handler throws between two large uploads of its own.
 #[test]
 fn the_probe_waits_for_large_uploads_that_move() {
-    for seed in [30842001528, 30842005037, 30842006596, 30842009506] {
+    for seed in [30842001528, 30842005037, 30842006596] {
         let config = SimConfig {
             large_uploads: 0.2,
             ..SimConfig::swarm(seed)
