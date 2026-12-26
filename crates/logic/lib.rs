@@ -7029,6 +7029,15 @@ impl State {
         {
             return;
         }
+        // Nor when the room is missing on paper only: it is counted for cells that the
+        // next sample shows as they are, and that comes within a second. A cell cut for it
+        // gives nothing of that room back, and one in use comes again and waits itself, so
+        // a node that opened many cells at once went on to cut and start them.
+        if self.occupied_below(self.config.max_resident)
+            && (self.last_load).is_some_and(|load| self.config.pressure.admits(load, 0))
+        {
+            return;
+        }
         if let Some(victim) = self.shed_candidate() {
             let _ = self.begin_eviction(&victim, self.rebalances(), effects);
         }

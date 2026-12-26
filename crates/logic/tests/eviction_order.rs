@@ -130,3 +130,75 @@ fn a_cell_that_cannot_leave_does_not_keep_the_others() {
     }
     assert_eq!(tried, ["stuck", "busy", "stuck", "busy"]);
 }
+
+/// Many cells come within one sample, and what the node expects of them does not fit. They
+/// wait for the next sample, and nobody leaves for them.
+#[test]
+fn a_burst_of_new_cells_evicts_nobody() {
+    let mib = |bytes: u64| bytes << 20;
+    let mut shell = Shell::new(Config {
+        max_resident: 1_000,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        pressure: PressureConfig {
+            high_bytes: Some(mib(204)),
+            rss_hard_bytes: None,
+            limit_bytes: Some(mib(256)),
+        },
+        ..config()
+    });
+    let sample = |shell: &mut Shell, used: u64| {
+        let load = Load {
+            resident_cells: 1,
+            rss_bytes: mib(used),
+            in_use_bytes: mib(used),
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: None,
+            cgroup_unreclaimable_bytes: None,
+            container_reserved_bytes: 0,
+            grown_bytes: 0,
+        };
+        let now_mono_ms = shell.now;
+        shell.send(Event::LoadSampled { load, now_mono_ms });
+        shell.settle();
+    };
+    let evictions = |shell: &mut Shell| {
+        let mut count = 0;
+        while (shell.take(|effect| match effect {
+            Effect::EnsureDurable { op, .. } => Some(*op),
+            _ => None,
+        }))
+        .is_some()
+        {
+            count += 1;
+        }
+        count
+    };
+    sample(&mut shell, 120);
+    let resident = |shell: &Shell| {
+        let cells = (0..60).map(|n| shell.state.phase(&format!("c{n}")));
+        cells
+            .filter(|phase| matches!(phase, Some(Phase::Resident { .. })))
+            .count()
+    };
+    for n in 0..60 {
+        let request = shell.request(&format!("c{n}"));
+        shell.finish(request);
+    }
+    let first = resident(&shell);
+    assert!(
+        (10..60).contains(&first),
+        "{first} fit into the first sample"
+    );
+    assert!(!shell.state.has_memory_for_a_cell() && !shell.state.shedding());
+    assert_eq!(evictions(&mut shell), 0);
+    for _ in 0..5 {
+        shell.tick(1_000);
+        sample(&mut shell, 120);
+    }
+    assert_eq!((resident(&shell), evictions(&mut shell)), (60, 0));
+    // Without the room itself one leaves for the next, as before.
+    shell.tick(1_000);
+    sample(&mut shell, 203);
+    shell.request("late");
+    assert_eq!(evictions(&mut shell), 1);
+}
