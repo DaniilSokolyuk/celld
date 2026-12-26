@@ -178,3 +178,98 @@ fn a_streamed_answer_has_the_time_of_a_handler() {
         hand_off(&mut shell, "a");
     }
 }
+
+/// Ask for the gate of an effect of the handler that runs on `a`.
+fn gate(shell: &mut Shell, request: RequestId) -> bool {
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::GateRequestAt {
+        request,
+        cell: "a".into(),
+        now_mono_ms,
+    });
+    is_routed(shell, request)
+}
+
+/// The cell of a stopping node, whose drain waits for a handler that began after the
+/// stop.
+fn last_handler() -> (Shell, RequestId) {
+    let mut shell = shell();
+    let first = shell.request("a");
+    stop(&mut shell);
+    let last = shell.request("a");
+    assert!(is_routed(&mut shell, last));
+    shell.finish(first);
+    assert!(
+        cut(&mut shell).is_empty(),
+        "the drain waits for the handler"
+    );
+    (shell, last)
+}
+
+/// A handler that wrote and then calls `fetch()` cannot end before the gate of that
+/// call answers. The drain waits for the handler, so the gate must not wait for the
+/// drain. The effect still goes out only after the proof of the write.
+#[test]
+fn the_last_handler_gets_its_own_effect_out() {
+    let (mut shell, last) = last_handler();
+    let effect = 1_000;
+    assert!(gate(&mut shell, effect), "the gate waits for the drain");
+    shell.send(Event::Output {
+        request: effect,
+        channel: Channel::Fetch,
+        position: Some(1),
+        observed: None,
+        epoch: None,
+    });
+    let released = |shell: &mut Shell| {
+        let release = shell.take(|out| match out {
+            Effect::Release {
+                request, result, ..
+            } => (*request == effect).then_some(*result),
+            _ => None,
+        });
+        release.is_some_and(|result| result.is_ok())
+    };
+    assert!(!released(&mut shell), "the write is not proven yet");
+    let op = shell.expect("the proof of the write", |out| match out {
+        Effect::AwaitDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurableReached {
+        op,
+        result: Ok(1),
+        source: ProofSource::Bucket,
+    });
+    let op = shell.expect("a look at the owner", |out| match out {
+        Effect::VerifyOwnership { op, .. } => Some(*op),
+        _ => None,
+    });
+    assert!(!released(&mut shell));
+    shell.send(Event::OwnershipVerified { op, result: Ok(()) });
+    assert!(released(&mut shell));
+    shell.finish(effect);
+    shell.finish(last);
+    assert_eq!(cut(&mut shell), [("a".to_string(), vec![])]);
+    hand_off(&mut shell, "a");
+}
+
+/// Its effects give the handler no more time, and an effect alone keeps no cell.
+#[test]
+fn the_effects_of_the_last_handler_do_not_hold_the_stop() {
+    let (mut shell, last) = last_handler();
+    assert!(gate(&mut shell, 1_000));
+    later(&mut shell, 10_000);
+    assert_eq!(cut(&mut shell), [("a".to_string(), vec![last, 1_000])]);
+    assert!(!gate(&mut shell, 1_001), "the handler is cut");
+    shell.finish(1_000);
+    shell.finish(last);
+    hand_off(&mut shell, "a");
+
+    let (mut shell, last) = last_handler();
+    assert!(gate(&mut shell, 1_000));
+    shell.finish(last);
+    assert!(!gate(&mut shell, 1_001), "no handler runs");
+    shell.finish(1_000);
+    assert_eq!(cut(&mut shell), [("a".to_string(), vec![])]);
+    hand_off(&mut shell, "a");
+}

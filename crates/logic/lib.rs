@@ -4120,8 +4120,9 @@ impl State {
     ///
     /// The cell must have the work that raised the gate: an active request
     /// that is not itself an admitted gate, or a firing alarm. Otherwise the
-    /// gate takes the ordinary route. A drain cancels the cell's work instead
-    /// of waiting for it, so it has no cycle to break.
+    /// gate takes the ordinary route. A drain has the same cycle for as long as
+    /// it waits for the last handlers of the cell. After that it cancels them,
+    /// so there is none.
     ///
     /// A forced swap admits no further gate. It cancels the cell's activity
     /// once, from a snapshot of the active requests, so a gate admitted after
@@ -4130,7 +4131,7 @@ impl State {
     /// gate costs nothing.
     fn gate_request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
         let admitted = self.node_authoritative()
-            && !self.draining
+            && (!self.draining || self.last_handlers.contains_key(&id))
             && self.cells.get(&id).is_some_and(|cell| {
                 matches!(cell.phase, Phase::Resident { .. })
                     && !cell.swap_cancelled
