@@ -149,6 +149,8 @@ export class Room extends DurableObject {
     if (params.has("ms")) {
       await new Promise((done) => setTimeout(done, Number(params.get("ms"))));
     }
+    const effect = params.get("effect");
+    if (effect) await (await fetch(`http://${effect}/.well-known/celld/health`)).text();
     // The write is done, and the answer does not come.
     if (params.has("stay")) await new Promise(() => setTimeout(() => {}, 1e6));
     const rows = this.sql.exec("SELECT value FROM kept ORDER BY rowid").toArray();
@@ -3050,6 +3052,39 @@ fn a_stop_lets_the_handlers_end_that_another_node_waits_for() {
         assert_eq!(slow.unwrap(), (200, "a,b".into()));
         assert_eq!(next, (200, "a,b".into()));
         assert!(took < Duration::from_millis(1500), "{took:?}");
+        caller.assert_rows(0, "a,b").await;
+    });
+}
+
+/// A request comes to a busy cell after the stop has begun. It writes, and calls `fetch()`
+/// when the earlier requests have ended. There is time for that, so it gets its answer.
+#[test]
+fn a_stop_lets_the_last_handler_call_fetch_after_its_write() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        deploy(root.path()).await;
+        let env = [
+            ("CELLD_DURABILITY", "bucket"),
+            ("CELLD_SHUTDOWN_TOTAL_MS", "24000"),
+        ];
+        let start = |name| Node::start_with(root.path(), name, &env);
+        let (owner, caller) = tokio::join!(start("owner"), start("caller"));
+        assert_eq!(owner.get("/0").await.unwrap().0, 200);
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            owner.stop().await
+        };
+        let first = caller.get("/0?put=a&ms=3000");
+        let last = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let started = Instant::now();
+            let path = format!("/0?put=b&ms=3000&effect={}", caller.address);
+            (caller.get(&path).await.unwrap(), started.elapsed())
+        };
+        let (log, first, (last, took)) = tokio::join!(stop, first, last);
+        assert_eq!(first.unwrap().0, 200);
+        assert_eq!(last, (200, "a,b".into()), "{log}");
+        assert!(took < Duration::from_secs(6), "{took:?}");
         caller.assert_rows(0, "a,b").await;
     });
 }
