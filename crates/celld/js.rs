@@ -4238,6 +4238,10 @@ impl InFlight {
     /// - V8, which compiles WebAssembly beside the isolate and posts a task.
     /// - Another event that runs. Between turns it needs an operation for that, but one that
     ///   the isolate has admitted and that has not begun has none yet.
+    /// - The client, when it leaves. The host then aborts `request.signal` in a turn of its own
+    ///   (`Worker::turn_cancel`), which has no resolver. It does not count, because the event
+    ///   ends with that turn in any case. workerd does not count it either, with
+    ///   `enable_request_signal` or without.
     /// - An event that comes later. In workerd it cannot settle the promise of another
     ///   request, so it does not count here either. An object is different: its events may
     ///   wait for each other, and for its alarm. Neither workerd nor celld judges those

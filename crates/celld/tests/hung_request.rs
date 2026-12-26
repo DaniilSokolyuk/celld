@@ -51,12 +51,16 @@ export class Cell extends DurableObject {
   async slow() { await sleep(300); return "ok"; }
 }
 export class Inner extends WorkerEntrypoint {
-  async fetch() { await sleep(300); return new Response("ok"); }
+  async fetch(request) {
+    await (request.url.endsWith("/signal") ? aborted(request.signal) : sleep(300));
+    return new Response("ok");
+  }
   async slow() { await sleep(300); return "ok"; }
   async never() { await never(); }
 }
 
 let wake;
+const aborted = (signal) => new Promise((resolve) => signal.addEventListener("abort", resolve));
 const text = async (answer) => (await answer).text();
 const HANGS = {
   // The writer waits for a reader, who gets the stream only afterwards.
@@ -74,6 +78,8 @@ const HANGS = {
   },
   never,
   read: () => new ReadableStream({}).getReader().read(),
+  // The client is still there, and leaves only when it has an answer.
+  client: (env, ctx, request) => aborted(request.signal),
   // What waitUntil() has does not wake it either, but it has its time first.
   async background(env, ctx) { ctx.waitUntil(sleep(700)); await never(); },
   async afterwards() { await sleep(300); await never(); },
@@ -118,6 +124,15 @@ const ANSWERS = {
   other: () => new Promise((resolve) => { wake = resolve; }),
   waker: async () => { await sleep(900); wake?.(); await sleep(50); },
   body: (env, ctx, request) => request.text(),
+  timeout: () => aborted(AbortSignal.any([AbortSignal.timeout(300)])),
+  // Another Worker waits for the signal of this one.
+  handed: async (env) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error("enough")), 300);
+    const { signal } = controller;
+    const error = await env.INNER.fetch("http://inner/signal", { signal }).catch((error) => error);
+    if (error.message !== "enough") throw error;
+  },
   socket: async (env) => {
     const [client, server] = Object.values(new WebSocketPair());
     client.accept();
@@ -176,6 +191,7 @@ async fn a_request_that_nothing_can_wake_ends_at_once() {
         "write",
         "identity",
         "never",
+        "client",
         "read",
         "background",
         "afterwards",
@@ -196,6 +212,8 @@ async fn a_request_that_nothing_can_wake_ends_at_once() {
 async fn a_request_that_something_can_wake_goes_on() {
     let dev = Dev::start(CONFIG, WORKER, &[]).await;
     for name in [
+        "timeout",
+        "handed",
         "timer",
         "compile",
         "kv",
