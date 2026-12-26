@@ -55,6 +55,9 @@ export class Child extends DurableObject {
 }
 export class Room extends DurableObject {
   born = crypto.randomUUID();
+  alarm() {
+    this.ctx.storage.sql.exec("INSERT INTO kept VALUES (7777)");
+  }
   async fetch(request) {
     let kept;
     const url = new URL(request.url);
@@ -70,7 +73,10 @@ export class Room extends DurableObject {
       }));
       kept = await child.use(request.url);
     } else {
-      kept = use(this.ctx.storage.sql, new URL(request.url));
+      kept = use(this.ctx.storage.sql, url);
+      const alarm = url.searchParams.get("alarm");
+      if (alarm === "none") await this.ctx.storage.deleteAlarm();
+      else if (alarm) await this.ctx.storage.setAlarm(Date.now() + Number(alarm));
     }
     return Response.json({ kept, born: this.born, id: this.ctx.id.toString() });
   }
@@ -266,7 +272,8 @@ impl Node {
             let reply = self.client.post(&url).send().await.unwrap();
             let status = reply.status();
             let body = reply.text().await.unwrap_or_default();
-            if !body.contains("eviction_limit") {
+            // The entry of an alarm is on its way.
+            if !body.contains("eviction_limit") && !body.contains("alarm_uncovered") {
                 assert!(status.is_success(), "{status} {body}");
                 return;
             }
@@ -1245,5 +1252,310 @@ fn database_the_memory_that_a_node_keeps_for_each_sleep() {
             );
             before = after;
         }
+    });
+}
+
+/// A test needs `OPENINGS` of each object, and `CELLD_OPENINGS=100` measures more.
+fn openings() -> usize {
+    std::env::var("CELLD_OPENINGS").map_or(12, |count| count.parse().unwrap())
+}
+
+/// The objects of a cell in the bucket, below its history.
+fn history(s3: &S3, object: &Reply) -> Vec<String> {
+    let of = |below| s3.keys(&format!("{}{below}/", object.cell()));
+    [of("ltx"), of("facets")].concat()
+}
+
+fn middle(times: &mut [Duration]) -> Duration {
+    times.sort();
+    times[times.len() / 2]
+}
+
+/// Open objects again and again and read, and then write to them in new epochs.
+async fn opened_and_read(pair: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let s3 = deploy(root).await;
+    // The last object is read from the bucket page by page.
+    let env = [
+        ("CELLD_IDLE_EVICT_S", "600"),
+        ("CELLD_LTX_PAGED_MIN_MB", "30"),
+    ];
+    let node = Node::start(root, &s3, "node", &env).await;
+    let second = match pair {
+        true => Some(Node::start(root, &s3, "second", &env).await),
+        false => None,
+    };
+    if pair {
+        node.logs("fleet acks enabled").await;
+    }
+    for node in std::iter::once(&node).chain(&second) {
+        let url = format!("http://{}/rebalance/pause", node.internal);
+        node.client.post(url).send().await.unwrap();
+    }
+    let mut rooms = Vec::new();
+    for (room, megabytes, how) in [
+        ("small", 0, ""),
+        ("large", 12, ""),
+        ("facet", 0, ""),
+        ("facet-large", 6, ""),
+        ("paged", 40, ""),
+        ("armed", 0, "&alarm=86400000"),
+        ("disarmed", 0, "&alarm=86400000"),
+    ] {
+        let reply = node
+            .ask(&format!("/{room}?put=1&fill={megabytes}{how}"))
+            .await;
+        rooms.push((room, reply));
+    }
+    node.ask("/disarmed?alarm=none").await;
+    // Either node can own an object.
+    let evict = async |object: &Reply| {
+        node.evict(object).await;
+        if let Some(second) = &second {
+            second.evict(object).await;
+        }
+    };
+    // What the first sleep leaves to do, a fold above all, ends before the count.
+    for _ in 0..2 {
+        for (room, reply) in &rooms {
+            evict(reply).await;
+            node.ask(&format!("/{room}")).await;
+        }
+    }
+    let mut quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if s3.take_calls().iter().any(|call| call.key.contains("/ltx")) {
+            quiet = Instant::now();
+        }
+    }
+    if let Ok(ms) = std::env::var("CELLD_S3_MS") {
+        let answer = Duration::from_millis(ms.parse().unwrap());
+        s3.misbehave(move |_| Fault::Slow(answer));
+    }
+    let count = openings();
+    let mut changed = Vec::new();
+    for (room, reply) in &rooms {
+        let before = history(&s3, reply);
+        assert!(!before.is_empty(), "{room}");
+        s3.take_calls();
+        let (mut opened, mut lives) = (Vec::new(), BTreeSet::new());
+        for _ in 0..count {
+            evict(reply).await;
+            let started = Instant::now();
+            let read = node.ask(&format!("/{room}")).await;
+            opened.push(started.elapsed());
+            assert_eq!(read.kept, [1], "{room}");
+            lives.insert(read.born);
+        }
+        assert_eq!(lives.len(), count, "{room} is opened each time");
+        let calls = s3.take_calls();
+        let of = calls.iter().filter(|call| call.key.contains(&reply.id));
+        let of: Vec<Call> = of.cloned().collect();
+        eprintln!("pair {pair}, {room}, {count} openings: {:?}", table(&of));
+        let after = history(&s3, reply);
+        if before != after {
+            changed.push(room.to_string());
+        }
+        // The first write of an epoch, each time.
+        let mut wrote = Vec::new();
+        let mut kept = vec![1];
+        for value in 2..2 + count.min(20) as u64 {
+            evict(reply).await;
+            node.ask(&format!("/{room}")).await;
+            let started = Instant::now();
+            kept.push(value);
+            let written = node.ask(&format!("/{room}?put={value}")).await;
+            wrote.push(started.elapsed());
+            assert_eq!(written.kept, kept, "{room}");
+        }
+        evict(reply).await;
+        assert_eq!(node.ask(&format!("/{room}")).await.kept, kept, "{room}");
+        eprintln!(
+            "pair {pair}, {room}: an open {:?}, a first write {:?}",
+            middle(&mut opened),
+            middle(&mut wrote)
+        );
+    }
+    assert!(
+        changed.is_empty(),
+        "a read changed the history of {changed:?}"
+    );
+}
+
+/// `CELLD_OPENINGS=100 cargo test --test short_sleep_database without_a_write -- --nocapture`
+/// counts the requests, and `CELLD_S3_MS=30` makes the bucket answer after that time.
+#[test]
+fn database_an_open_without_a_write_leaves_the_history_alone() {
+    run(opened_and_read(false));
+}
+
+#[test]
+fn database_an_open_without_a_write_leaves_the_history_alone_in_a_pair() {
+    run(opened_and_read(true));
+}
+
+/// The bucket takes no row, so the first write of an epoch, and the marker before it, are
+/// on this node and on its follower alone. The follower confirms the write all the same.
+/// Then the node dies. The next owner has the row from the log, nobody writes to it, and
+/// the owner after that one has only the bucket.
+#[test]
+fn database_a_first_write_that_only_a_follower_has_outlives_openings_without_a_write() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let s3 = deploy(root).await;
+        let env = [
+            ("CELLD_IDLE_EVICT_S", "600"),
+            ("CELLD_LTX_PAGED_MIN_MB", "30"),
+            ("CELLD_TTL_MS", "4000"),
+        ];
+        let first = Node::start(root, &s3, "first", &env).await;
+        let second = Node::start(root, &s3, "second", &env).await;
+        first.logs("fleet acks enabled").await;
+        second.logs("fleet acks enabled").await;
+        for node in [&first, &second] {
+            let url = format!("http://{}/rebalance/pause", node.internal);
+            node.client.post(url).send().await.unwrap();
+        }
+        let rooms = [
+            ("small", 0),
+            ("large", 12),
+            ("facet-large", 6),
+            ("paged", 40),
+        ];
+        let mut objects = Vec::new();
+        for (room, megabytes) in rooms {
+            let reply = first.ask(&format!("/{room}?put=1&fill={megabytes}")).await;
+            // Either node can own it. The first one does from here on.
+            second.evict(&reply).await;
+            first.evict(&reply).await;
+            objects.push((room, reply));
+        }
+        for (room, reply) in &objects {
+            assert_eq!(first.ask(&format!("/{room}")).await.kept, [1]);
+            // An opening without a write comes before the one with it.
+            first.evict(reply).await;
+            second.evict(reply).await;
+            assert_eq!(first.ask(&format!("/{room}")).await.kept, [1]);
+        }
+        let is_row = |call: &Call| {
+            let row = call.key.ends_with(".ltx") || call.key.ends_with(".ltxb");
+            row && !call.is_read()
+        };
+        s3.take_calls();
+        s3.misbehave(move |call| match is_row(call) {
+            true => Fault::Slow(Duration::from_secs(100)),
+            false => Fault::None,
+        });
+        for (room, _) in &objects {
+            let started = Instant::now();
+            assert_eq!(first.ask(&format!("/{room}?put=2")).await.kept, [1, 2]);
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(3), "{room}: {took:?}");
+        }
+        drop(first);
+        s3.behave();
+        for (room, reply) in &objects {
+            let path = format!("/{room}");
+            let started = Instant::now();
+            let kept = loop {
+                let (status, body) = second.get(&path).await;
+                if status == 200 {
+                    break serde_json::from_str::<Reply>(&body).unwrap().kept;
+                }
+                assert!(started.elapsed().as_secs() < 60, "{room}: {body}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            assert_eq!(kept, [1, 2], "{room}");
+            let before = history(&s3, reply);
+            for _ in 0..3 {
+                second.evict(reply).await;
+                assert_eq!(second.ask(&path).await.kept, [1, 2], "{room}");
+            }
+            second.evict(reply).await;
+            assert_eq!(history(&s3, reply), before, "{room}");
+        }
+        second.stop().await;
+        let third = Node::start(root, &s3, "third", &env).await;
+        for (room, reply) in &objects {
+            assert_eq!(third.ask(&format!("/{room}")).await.kept, [1, 2], "{room}");
+            assert_eq!(third.ask(&format!("/{room}?put=3")).await.kept, [1, 2, 3]);
+            third.evict(reply).await;
+            assert_eq!(third.ask(&format!("/{room}")).await.kept, [1, 2, 3]);
+        }
+    });
+}
+
+/// The scan for alarms opens an object for an entry that nobody deleted. The alarm is long
+/// gone, so nothing is written, and the entry goes all the same. An alarm that is set stays
+/// known through openings without a write, and rings once.
+#[test]
+fn database_an_open_for_an_old_entry_deletes_it() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let s3 = deploy(root).await;
+        let env = [
+            ("CELLD_IDLE_EVICT_S", "1"),
+            ("CELLD_WAKER_TICK_MS", "1000"),
+            ("CELLD_ALARM_RESIDENT_MS", "1000"),
+        ];
+        let node = Node::start(root, &s3, "node", &env).await;
+        let gone = node.ask("/gone?put=1&alarm=86400000").await;
+        node.ask("/gone?alarm=none").await;
+        node.all_sleep().await;
+        let entries = |object: &Reply| {
+            let mut keys = s3.keys("wake/entries/");
+            keys.retain(|key| key.contains(&object.id));
+            keys
+        };
+        let started = Instant::now();
+        while !entries(&gone).is_empty() {
+            assert!(started.elapsed().as_secs() < 30, "{:?}", entries(&gone));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let before = history(&s3, &gone);
+        let id = celld_logic::wake::PublicationId {
+            epoch: 1,
+            sequence: 1,
+        };
+        let cell = format!("Room:{}", gone.id);
+        let due = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let due = due.as_millis() as i64 - 120_000;
+        let key = celld_logic::wake::entry_key(due, &cell, id);
+        let body = serde_json::json!({
+            "format": 2, "cell": cell, "due_ms": due, "identity": id.to_string(),
+        });
+        let body = serde_json::to_vec(&body).unwrap();
+        s3.open().put(&key, body).await.unwrap();
+        let started = Instant::now();
+        while !entries(&gone).is_empty() {
+            assert!(started.elapsed().as_secs() < 60, "{:?}", entries(&gone));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        node.all_sleep().await;
+        assert_eq!(history(&s3, &gone), before);
+
+        let armed = node.ask("/armed?put=1&alarm=40000").await;
+        for _ in 0..4 {
+            node.evict(&armed).await;
+            assert_eq!(node.ask("/armed").await.kept, [1]);
+            // The one of the epoch before goes a moment later.
+            assert!(!entries(&armed).is_empty());
+        }
+        let started = Instant::now();
+        while entries(&armed).len() != 1 {
+            assert!(started.elapsed().as_secs() < 20, "{:?}", entries(&armed));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        node.all_sleep().await;
+        tokio::time::sleep(Duration::from_secs(41)).await;
+        assert_eq!(node.ask("/armed").await.kept, [1, 7777]);
+        node.all_sleep().await;
+        assert_eq!(node.ask("/armed").await.kept, [1, 7777]);
     });
 }

@@ -70,7 +70,7 @@ perhaps the node ended before it answered its client.
 | `lease_record_missing` | `loss` | Somebody deleted `nodes/<node>.json`, and nobody can tell if the log of that node was recovered. Every cell of the node gets a case, `possible` | By hand |
 | `bundle_unreadable` | `loss` | A node cannot read back a part of its log in the bucket. `possible` | By hand |
 | `rows_behind_a_gap` | `loss` | A recovery found rows after a missing one. The database ends before the gap. `proven` | By hand. `kept` has [the rows](guarantees.md#rows-past-a-missing-one) |
-| `history_gap` | `loss` and `unavailable`, one case each | An object in the history of the cell is missing, so the cell does not open. The loss is `proven` | Put the object back, and both are resolved. Or restore the cell to `from` with `celld cell restore`: then it opens, and the loss stays |
+| `history_gap` | `loss` and `unavailable`, one case each | An object in the history of the cell is missing, so the cell does not open. The loss is `proven`. While the log of a dead owner is not recovered there is no such case, because its bundles can have the rows | Put the object back, and both are resolved. Or restore the cell to `from` with `celld cell restore`: then it opens, and the loss stays |
 | `owner_record_missing` | `unavailable` | `cells/<cell>/own.json` is gone, and the history is there | [Repair the record](guarantees.md#the-ownership-record) |
 | `cannot_open` | `unavailable` | The cell does not open for another reason: its files cannot be read, or the log of its last node cannot be recovered. It has failed again and again for `CELLD_LOSS_UNAVAILABLE_MS`, with less than ten minutes between two tries, while the bucket answers. The log says why | When the cell opens |
 

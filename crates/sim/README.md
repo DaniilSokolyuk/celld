@@ -85,3 +85,24 @@ does not model the sweep of dead sessions, facets, queues or D1. The logs that k
 pod unready are recovered beside its readiness gate, by the rollout
 (`src/world/replace.rs`), and no bound of the gate ends a recovery there: that one can cut
 it off is a matter for the tests of `crates/celld/node_log/gate_logs.rs`.
+
+**An open gap:** the log of a node sends several rounds at once, credits them in their
+order, and throws away what came after one that failed (`apply_round` in `ltx_repl.rs`).
+Here each frame is confirmed by itself, so a round that is credited before an earlier one
+has failed would not show. Nothing else checks that against a fleet with faults.
+
+Known differences, each left on purpose:
+
+- An upload counts as a whole. celld goes in windows of 16 MB and keeps each one that has
+  arrived, so here a node brings its rows later than in celld, never earlier.
+- A bundle takes all rows at once. celld stops at 16 MB and goes on behind the last cell:
+  a matter of speed, and each bundle counts by itself in both.
+- There is no limit on uploads at the same time. celld has slots that all cells share, so
+  a node with many cells waits longer than here.
+- A follower that does not answer makes celld flush a bundle at once. Here it comes with
+  the next tick, two seconds later at most.
+- After a failed upload that nobody waits for celld pauses for up to a minute. Here the
+  next try comes within 300 ms, which gives a wrong order more chances.
+- A node knows at once that a leader is dead. celld learns it from silence and a question,
+  which `crates/celld/tests/rolling_restart.rs` covers with real nodes.
+- Without `--packings` a write is packed at once, and a follower gets a large one too.

@@ -414,6 +414,8 @@ impl World {
             + 2 * of(c.stalls, c.max_stall_ms)
             // A bounded stop ends one attempt after its deadline, at the latest.
             + 2 * of(c.failing_stops, OPERATION_DEADLINE_MS)
+            // What a cell reveals can wait for a large write of it that is packed.
+            + self.longest_packing_ms()
     }
 
     /// How long an idle cell can wait for the actor, and for the turn of a neighbour.

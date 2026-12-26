@@ -67,7 +67,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use celld_logic::log_evict::{EvictionPolicy, FollowerHealth};
-use celld_logic::log_tier::LogState;
+use celld_logic::log_tier::{LogState, ShipLedger};
 use celld_logic::{Epoch, Event, OpId};
 
 pub(super) use self::recovery::{Recovery, Step as RecoveryStep, CLAIM_TTL_MS};
@@ -139,6 +139,12 @@ pub(super) struct Log {
     /// was shipped when it reopened, which its barrier put in the bucket.
     /// A joiner holds only the rows from there on.
     floor: BTreeMap<(String, Epoch), usize>,
+    /// The frames that the bucket may not cover yet, and what it covers: the followers
+    /// drop that (`covered_seq` in the ship loop).
+    ledger: ShipLedger<((String, Epoch), usize)>,
+    covered: BTreeMap<(String, Epoch), usize>,
+    /// What the bundle in flight carries. Only a planted bug looks at it.
+    flying: BTreeMap<(String, Epoch), usize>,
     /// A bundle flush is in flight: the loop awaits it before its next.
     bundling: bool,
     /// Whether this log epoch's record says it may have fleet acks.
@@ -267,6 +273,8 @@ pub(super) enum LogWork {
         epoch: Epoch,
         /// Where the fragment starts (`Log::floor`).
         from: usize,
+        /// What the bucket covers of each cell epoch in this log epoch (`truncate_to`).
+        covered: BTreeMap<(String, Epoch), usize>,
         content: Vec<WriteId>,
         /// The follower's disk has written it: it waited its turn there.
         written: bool,
@@ -361,6 +369,7 @@ impl World {
                 cell,
                 epoch,
                 from,
+                covered,
                 content,
                 written,
             } => {
@@ -376,6 +385,7 @@ impl World {
                         cell,
                         epoch,
                         from,
+                        covered,
                         content,
                         written: true,
                     });
@@ -383,7 +393,9 @@ impl World {
                     return;
                 }
                 let at = (log_epoch, frame);
-                self.append(node, session, leader, at, cell, epoch, from, content)
+                self.append(
+                    node, session, leader, at, cell, epoch, from, covered, content,
+                )
             }
             LogWork::Confirmed {
                 follower,
@@ -457,14 +469,33 @@ impl World {
         if self.closing(node) && !flushes_on {
             return;
         }
+        self.judge_brought(node);
         let rows = self.flush_rows(node);
-        let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
+        let log = self.machines[node].proc().log.as_ref();
+        if rows.is_empty() || log.is_none_or(|log| log.bundling) {
             return;
-        };
-        if log.bundling || rows.is_empty() {
+        }
+        // The planted bugs are what celld did up to ds.6: a bundle took one cell after the
+        // other, and waited for the one that was packed.
+        let waits = matches!(
+            self.config.mutation,
+            Some(Mutation::RoundWaitsForTheLargest | Mutation::BundleWaitsForThePacking)
+        );
+        if waits && self.is_packed_now(node, None) {
+            return;
+        }
+        // A packing has the database of its cell, and the others do not wait for it.
+        let rows = self.pass_over_packed(node, rows);
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("checked");
+        if rows.is_empty() {
             return;
         }
         log.bundling = true;
+        let lens = rows
+            .iter()
+            .map(|(cell, epoch, rows)| ((cell.clone(), *epoch), rows.len()));
+        log.flying = lens.collect();
         let req = StoreReq::Bundle {
             session: log.session.clone(),
             log_epoch: log.epoch,
@@ -479,9 +510,13 @@ impl World {
             return;
         };
         log.bundling = false;
+        log.flying.clear();
         match flushed {
             Flushed::Failed => {}
-            Flushed::Credited(rows) => self.bundled(node, rows),
+            Flushed::Credited(mut rows) => {
+                rows.extend(self.passed_over(node));
+                self.bundled(node, rows)
+            }
             // Only the shipper that owned the flush's epoch.
             Flushed::Refused { log_epoch } if log_epoch == log.epoch => {
                 self.degrade(node, "the record moved under a bundle flush");
@@ -543,6 +578,9 @@ impl World {
             confirmed: BTreeMap::new(),
             shipped: BTreeMap::new(),
             floor: BTreeMap::new(),
+            ledger: ShipLedger::default(),
+            covered: BTreeMap::new(),
+            flying: BTreeMap::new(),
             bundling: false,
             activation: Activation::Idle,
             closing: None,
@@ -571,11 +609,18 @@ impl World {
     pub(super) fn upload_due(&self, node: usize, why: Upload) -> bool {
         self.machines[node].proc().log.is_none()
             || (self.closing(node) && self.config.mutation != Some(Mutation::FlushWhileClosing))
+            || self.uploads_alone(node)
             || match why {
                 Upload::Commit => false,
                 Upload::Wait { evict } => evict,
                 Upload::Landed { stopping } => stopping,
             }
+    }
+
+    /// The log has no follower that takes what is written, so each cell goes to the bucket by
+    /// itself and at once, beside the bundles (`sync_loop` when it is not `paced`).
+    pub(super) fn uploads_alone(&self, node: usize) -> bool {
+        !self.closing(node) && !self.log_ships(node)
     }
 
     /// The process stops and closes its log.
@@ -633,7 +678,7 @@ impl World {
         log.open = true;
         let open: Vec<_> = self.open_epochs(node);
         for (cell, epoch) in open {
-            self.ship(node, &cell, epoch);
+            self.pack_and_ship(node, &cell, epoch, false);
         }
     }
 
@@ -668,28 +713,54 @@ impl World {
         );
     }
 
+    /// Whether what a cell writes goes to the followers.
+    pub(super) fn log_ships(&self, node: usize) -> bool {
+        let log = self.machines[node].proc().log.as_ref();
+        log.is_some_and(|log| log.open && log.posture == Posture::Shipping)
+    }
+
+    /// A cell wrote (`written`), or the log has new followers: the next round takes it, or
+    /// it is packed at once in a run without rounds.
+    pub(super) fn pack_and_ship(&mut self, node: usize, cell: &str, epoch: Epoch, written: bool) {
+        match self.packs_in_rounds() {
+            true => self.ask_to_pack(node, cell, epoch, written),
+            false => self.ship(node, cell, epoch, usize::MAX),
+        }
+    }
+
     /// Ship a cell epoch's database to every follower.
-    pub(super) fn ship(&mut self, node: usize, cell: &str, epoch: Epoch) {
-        let Some(content) = self.seen(node, cell, epoch).map(<[WriteId]>::to_vec) else {
+    /// The first `writes` of them are packed.
+    pub(super) fn ship(&mut self, node: usize, cell: &str, epoch: Epoch, writes: usize) {
+        let Some(content) = self.seen(node, cell, epoch) else {
             return;
         };
+        let content = content[..writes.min(content.len())].to_vec();
         let leader = (node, self.machines[node].inc);
-        let Some(log) = self.machines[node].proc_mut().log.as_mut() else {
-            return;
-        };
-        if !log.open || log.posture != Posture::Shipping {
+        if !self.log_ships(node) {
             return;
         }
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("a log that ships");
         let len = log.shipped.entry((cell.to_string(), epoch)).or_default();
         *len = (*len).max(content.len());
         let (session, log_epoch) = (log.session.clone(), log.epoch);
+        let covered = self.frames_covered(node);
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("a log that ships");
         let from = log.floor.get(&(cell.to_string(), epoch)).copied();
         let from = from.unwrap_or(0);
         let entry = self.session_mut(&session);
         entry.frames += 1;
+        let key = (cell.to_string(), epoch);
         let (frame, ensemble) = (entry.frames, entry.ensemble.clone());
         let backstop = Work::Log(LogWork::Backstop { log_epoch, frame });
         self.work(node, append_deadline_ms(), backstop);
+        // A frame without a new write says nothing about this epoch in the bucket.
+        if self.wrote(node, &key, content.len()) {
+            let log = self.machines[node].proc_mut().log.as_mut();
+            let log = log.expect("a log that ships");
+            log.ledger.shipped(frame, (key, content.len()));
+        }
         let mono = self.mono(node);
         let names: Vec<String> = (ensemble.iter())
             .map(|&f| self.machines[f].name.clone())
@@ -712,11 +783,46 @@ impl World {
                 cell: cell.to_string(),
                 epoch,
                 from,
+                covered: covered.clone(),
                 content: content.clone(),
                 written: false,
             });
             self.peer_send(node, follower, None, work);
         }
+    }
+
+    /// How much of each cell epoch the bucket covers, by the frames up to the first one that
+    /// it does not cover.
+    fn frames_covered(&mut self, node: usize) -> BTreeMap<(String, Epoch), usize> {
+        let mutation = self.config.mutation;
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("a log that ships");
+        let (epoch, flying) = (log.epoch, log.flying.clone());
+        let mut ledger = std::mem::take(&mut log.ledger);
+        ledger.observe_epoch(epoch);
+        let mut done = Vec::new();
+        ledger.advance(|(key, len)| {
+            let covers = match mutation {
+                Some(Mutation::CoveredBeforeTheBundle) => {
+                    flying.get(key).is_some_and(|flying| flying >= len)
+                }
+                Some(Mutation::CoveredWithPassedOver) => self.is_passed_over(node, key),
+                _ => false,
+            };
+            let covers = covers || self.durable_len(node, key) >= *len;
+            if covers {
+                done.push((key.clone(), *len));
+            }
+            covers
+        });
+        let log = self.machines[node].proc_mut().log.as_mut();
+        let log = log.expect("a log that ships");
+        log.ledger = ledger;
+        for (key, len) in done {
+            let covered = log.covered.entry(key).or_default();
+            *covered = (*covered).max(len);
+        }
+        log.covered.clone()
     }
 
     /// A follower receives a cell epoch's database. It keeps it on its disk
@@ -734,6 +840,7 @@ impl World {
         cell: String,
         epoch: Epoch,
         from: usize,
+        covered: BTreeMap<(String, Epoch), usize>,
         content: Vec<WriteId>,
     ) {
         if self.has_left(node) {
@@ -755,6 +862,14 @@ impl World {
             };
             disk.copies.retain(|(s, _, _), _| *s != session);
         }
+        let mut dropped = Vec::new();
+        for ((of, cell, epoch), copy) in &mut disk.copies {
+            let covered = covered.get(&(cell.clone(), *epoch));
+            if let Some(covered) = covered.filter(|to| *of == session && copy.from < **to) {
+                copy.from = *covered;
+                dropped.push((cell.clone(), *epoch, *covered));
+            }
+        }
         let frames = disk.joined.get_mut(&session).expect("joined");
         frames.held += 1;
         frames.highest = frames.highest.max(frame);
@@ -771,6 +886,11 @@ impl World {
         }
         let held = copy.rows.clone();
         let len = held.len();
+        let who = self.who(node);
+        self.stats.dropped_rows += dropped.len() as u64;
+        for (cell, epoch, to) in dropped {
+            (self.checker).follower_dropped(self.t, &who, &cell, epoch, to);
+        }
         let leader_who = self.who_at(leader.0, leader.1);
         // The oracle counts a copy of the record's epoch only: what a
         // member holds of an earlier one, the reopen's barrier tiered.

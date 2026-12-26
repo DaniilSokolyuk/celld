@@ -1106,6 +1106,35 @@ impl Checker {
         self.violation(t, "proof-without-progress", detail);
     }
 
+    /// **A follower drops only what the bucket has.** The leader says how far the bucket covers
+    /// its log, and nobody else has the rows below that.
+    pub fn follower_dropped(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch, to: usize) {
+        let held = self.held(cell, epoch).len();
+        if held < to {
+            let detail = format!(
+                "{who} dropped {to} writes of {cell} epoch {epoch}, but the bucket holds {held}"
+            );
+            self.violation(t, "dropped-before-the-bucket", detail);
+        }
+    }
+
+    /// **A large write holds back no other cell.** In a fleet without a fault each small
+    /// write is proven in time, also while the node packs a large one.
+    pub fn refused_beside_a_packing(&mut self, t: u64, who: &str, cell: &str, other: &str) {
+        let detail =
+            format!("{who} refused a write of {cell} while it packed a large one of {other}");
+        self.violation(t, "refused-beside-a-packing", detail);
+    }
+
+    /// **The nodes are not the only ones with an older write.** In a fleet without a fault a
+    /// bundle brings each small write to the bucket within seconds, also while the node
+    /// packs a large one. All nodes that have it can die at once.
+    pub fn only_on_the_nodes(&mut self, t: u64, who: &str, cell: &str, ms: u64) {
+        self.fail_once(t, "only-on-the-nodes", format!("{who} {cell}"), || {
+            format!("{who} has a write of {cell} since {ms} ms that is not in the bucket")
+        });
+    }
+
     /// **No local route without a runtime.** When the core tells a request
     /// to run here, a runtime for the cell must be published here.
     pub fn routed_local(&mut self, t: u64, node: &str, cell: &str, published: bool) {

@@ -644,6 +644,47 @@ fn a_follower_whose_lease_record_cannot_be_read_is_never_given_up() {
     });
 }
 
+/// The last confirmed rows of a node that died are in the bucket, but only in a bundle.
+#[test]
+fn rows_that_only_a_bundle_has_are_no_loss() {
+    run(async {
+        let leader = Leader::new(&["f1"]).await;
+        let fleet = &leader.fleet;
+        let store = fleet.listen("f1", "f1", "f1:1");
+        fleet.dead_lease("f1/g1", "f1:1", &[]).await;
+        fleet.expire("f1", u64::MAX / 2).await;
+        // The follower dropped what the bundle has.
+        acknowledge(&store, &[5]).await;
+        fleet.own("n0", &["c"]).await;
+        fleet.foreign("c", &[(1, 2)]).await;
+        fleet.bundle("n0/g1", "c", &[3, 4, 5]).await;
+        fleet.expire("n0", 1).await;
+        fleet.manager("f1/g1").recover("n0/g1").await.unwrap();
+        assert!(fleet.sealed("n0").await);
+        assert_eq!(fleet.restorable("c").await, Ok(5));
+        assert_eq!(fleet.losses().await, [""; 0]);
+        assert_eq!(fleet.cases().await, [""; 0]);
+    });
+}
+
+/// The followers of a dead node are gone too, so a row after the bundle can be missing.
+/// What the bundle has is not: the case begins after it.
+#[test]
+fn a_loss_begins_after_the_rows_of_the_bundles() {
+    run(async {
+        let fleet = Fleet::new();
+        fleet.dead_lease("n0/g1", "n0:1", &["n1"]).await;
+        fleet.dead_lease("n1/g1", "n1:1", &[]).await;
+        fleet.own("n0", &["c"]).await;
+        fleet.foreign("c", &[(1, 2)]).await;
+        fleet.bundle("n0/g1", "c", &[3, 4]).await;
+        fleet.listen("n1", "empty", "n1:1");
+        fleet.manager("n0/g2").recover_self().await.unwrap();
+        assert_eq!(fleet.restorable("c").await, Ok(4));
+        assert_eq!(fleet.cases().await, ["c LogEpochLost Possible 4-?"]);
+    });
+}
+
 /// A declared loss can leave rows past the lost ones. A restore refuses an
 /// epoch whose files skip a txid, so uploading them would take the whole
 /// cell down for good.
@@ -4805,6 +4846,54 @@ fn a_repeated_seal_takes_the_proof_that_runs() {
         assert_eq!(read(&disk), 0);
         follower.seal(&seal_of_n0()).await.unwrap();
         assert!(read(&disk) >= whole);
+    });
+}
+
+/// A cell that is packed whenever a bundle comes would have its rows on the followers for
+/// ever. After five bundles without it, it goes up by itself.
+#[test]
+fn a_cell_that_no_bundle_takes_goes_up_by_itself() {
+    run(async {
+        let Leader {
+            fleet,
+            manager,
+            shipper,
+        } = Leader::new(&["f1"]).await;
+        let manager = Arc::new(manager);
+        let ltx = manager.ltx.clone();
+        let _registration = ltx.register_durability(manager.clone());
+        ltx.activate(crate::replication::ActivationOptions {
+            cell: "c",
+            epoch: 1,
+            fresh: true,
+            took_over: false,
+            resume_local: false,
+            prior: None,
+        })
+        .await
+        .unwrap();
+        let connection = rusqlite::Connection::open(ltx.db_path("c", 1)).unwrap();
+        let write = |sql| {
+            connection.execute_batch(sql).unwrap();
+            let ltx = ltx.clone();
+            crate::asyncrt::spawn(async move { ltx.await_durable("c", 1, 0).await })
+        };
+        let seconds = |count| crate::asyncrt::sleep(std::time::Duration::from_secs(count));
+        write("CREATE TABLE t (value)").await.unwrap().unwrap();
+        seconds(5).await;
+        let bundles = fleet.keys("log/n0/g1/bundle/").await;
+        assert!(!bundles.is_empty(), "no bundle has the cell");
+        assert_eq!(fleet.keys("cells/c/").await, [""; 0]);
+
+        // A bundle comes every two seconds.
+        let packing = ltx.hold_packing("c", 1);
+        write("INSERT INTO t VALUES (1)").detach();
+        seconds(13).await;
+        assert_eq!(fleet.keys("log/n0/g1/bundle/").await, bundles);
+        drop(packing);
+        seconds(3).await;
+        assert_ne!(fleet.keys("cells/c/").await, [""; 0]);
+        assert!(shipper.is_active(), "without followers each cell goes up");
     });
 }
 

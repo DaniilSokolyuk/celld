@@ -144,6 +144,10 @@ pub struct SimConfig {
     /// The share of uploads that are large. One goes to the bucket in parts, each within
     /// seconds, and sometimes the bucket takes no more after one of them for a while.
     pub large_uploads: f64,
+    /// The node packs what its cells write in rounds, and this share of the writes is large:
+    /// its packing takes up to half a minute (`world/packing.rs`). At 0 there are no rounds,
+    /// and a write is packed at once.
+    pub packings: f64,
     /// A bug planted in the simulated shell or bucket.
     pub mutation: Option<Mutation>,
     /// Keep a human-readable line for every event and effect.
@@ -348,6 +352,14 @@ pub enum Mutation {
     /// and not only the one its marker names, as celld did before 8f3aca8.
     /// Caught by `torn-restore`.
     LinkByCut,
+    /// The eviction snapshot of an epoch in which nobody wrote names that epoch as the
+    /// end of its chain, and it has no object. The next one goes on from nothing. Caught
+    /// by `unrestorable`.
+    CopyNamesItsEpoch,
+    /// The replicator does not see the first writes of an epoch, and takes it for one in
+    /// which nobody wrote. The followers confirm them, and the stop lets the cell go
+    /// without them. Caught by `lost-write`.
+    WriteTakenForNone,
     /// The shell does not end the handler of a firing that the core gave up
     /// (`Effect::AbortAlarm`). Caught by `alarm-copies`.
     LostAlarmAbort,
@@ -420,6 +432,30 @@ pub enum Mutation {
     /// After a clean stop has failed, nobody looks for idle cells again. Caught by
     /// `idle-not-evicted`.
     IdleForgotten,
+    /// A leader without a follower counts what it uploads by itself as brought to the bucket
+    /// before the bucket has answered. Caught by `ack-before-durable`.
+    UploadCountsEarly,
+    /// A round of the log packs large writes too, and the small ones of all other cells wait
+    /// for them, also for the next bundle, as in celld up to ds.6. Caught by `refused-beside-a-packing`.
+    RoundWaitsForTheLargest,
+    /// The round that sends a write which was packed beside it credits what the cell wrote
+    /// since. Caught by `fleet-proof-unbacked`.
+    LaterWritesCredited,
+    /// The leader tells its followers to drop the rows of a bundle that is still on its way
+    /// to the bucket. Caught by `dropped-before-the-bucket`.
+    CoveredBeforeTheBundle,
+    /// The leader tells its followers to drop the rows of a cell that the bundle passed over.
+    /// Caught by `dropped-before-the-bucket`.
+    CoveredWithPassedOver,
+    /// A round counts a large write, which it gives to the bucket alone, as sent to the
+    /// followers. Caught by `fleet-proof-unbacked`.
+    DirectCountsAsShipped,
+    /// A bundle waits for a cell that is packed beside the round, and brings no row of the
+    /// others meanwhile. Caught by `only-on-the-nodes`.
+    BundleWaitsForThePacking,
+    /// A bundle passed over a cell that was packed, and counts its rows as brought to the
+    /// bucket. Caught by `bundle-credit-unheld`.
+    PassedOverCounts,
     /// An upload that failed and begins again counts the parts that the bucket had
     /// already as progress, so the write behind it never gives up. Caught by
     /// `proof-without-progress`.
@@ -447,7 +483,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 71] = [
+    pub const ALL: [Mutation; 81] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -489,6 +525,8 @@ impl Mutation {
         Mutation::LostFetchRelease,
         Mutation::KeepConsumedAlarm,
         Mutation::LinkByCut,
+        Mutation::CopyNamesItsEpoch,
+        Mutation::WriteTakenForNone,
         Mutation::LostAlarmAbort,
         Mutation::CleanupRetriesUnreadable,
         Mutation::LostRelease,
@@ -512,6 +550,14 @@ impl Mutation {
         Mutation::StopWaitsForTurn,
         Mutation::PlaceNotReturned,
         Mutation::IdleForgotten,
+        Mutation::UploadCountsEarly,
+        Mutation::RoundWaitsForTheLargest,
+        Mutation::LaterWritesCredited,
+        Mutation::CoveredBeforeTheBundle,
+        Mutation::CoveredWithPassedOver,
+        Mutation::DirectCountsAsShipped,
+        Mutation::BundleWaitsForThePacking,
+        Mutation::PassedOverCounts,
         Mutation::RepeatedPartMoves,
         Mutation::LaterWriteMoves,
         Mutation::StayUntold,
@@ -715,6 +761,7 @@ impl SimConfig {
             epoch_gc_grace_ms: None,
             paged: 0.0,
             large_uploads: 0.0,
+            packings: 0.0,
             mutation: None,
             trace: false,
         }
@@ -1143,11 +1190,21 @@ pub struct Stats {
     /// Databases restored from the bucket: each one is checked for lost
     /// writes.
     pub restored: u64,
+    /// Databases that went on with their chain from an eviction snapshot.
+    pub went_on: u64,
     /// Of those, the ones that paged their cell.
     pub paged: u64,
     /// Parts of large uploads that the bucket refused, and proofs of a write that took
     /// longer than one budget because something moved.
     pub refused_parts: u64,
+    /// Large writes that the log packed beside its rounds.
+    /// Cell epochs of which a follower dropped rows that the bucket has.
+    pub dropped_rows: u64,
+    pub packed_beside: u64,
+    /// And those that went to the bucket alone.
+    pub went_direct: u64,
+    /// Cells that a bundle passed over, because they were packed.
+    pub passed_over: u64,
     pub long_proofs: u64,
     /// How often the probe went on past its end: large uploads still moved, or a process
     /// that slept past its lease was started again.

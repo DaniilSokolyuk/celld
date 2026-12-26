@@ -8,7 +8,13 @@ use super::*;
 
 impl Fleet {
     /// The status and the lines of the answer.
-    async fn sql(&self, node: &Node, scope: &str, query: &str, body: String) -> (u16, Vec<Value>) {
+    pub(super) async fn sql(
+        &self,
+        node: &Node,
+        scope: &str,
+        query: &str,
+        body: String,
+    ) -> (u16, Vec<Value>) {
         let url = format!("{}/data/{scope}/sql{query}", node.internal);
         let answer = self.http.post(url).bearer_auth("first").body(body);
         let answer = answer.send().await.unwrap();
@@ -363,6 +369,22 @@ async fn the_data_of_a_class_that_was_removed_is_there() {
     };
     // Both rows, and the one that its constructor adds.
     assert_eq!(text, format!("{scope} 3"));
+}
+
+/// celld keeps no copy of a value beside the database. The object has its own variables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_read_of_the_application_sees_a_write_from_outside() {
+    let fleet = Fleet::deployed().await;
+    let node = fleet.node("a").await;
+    let (scope, _) = fleet.visit(&node).await;
+    for (word, seen) in [("old", "old,old,old"), ("new", "new,new,old")] {
+        let put = json!({"kv": "put", "key": "word", "value": word}).to_string();
+        let (_, answer) = fleet.sql(&node, &scope, "?write=1", put).await;
+        assert_eq!(answer.last().unwrap()["done"], true, "{answer:?}");
+        assert_eq!(fleet.room(&node, "/word").await, seen);
+    }
+    assert_eq!(fleet.evict(&node, &scope).await, 200);
+    assert_eq!(fleet.room(&node, "/word").await, "new,new,new");
 }
 
 /// What the application keeps comes out as JSON, and V8 reads what JSON made as the same

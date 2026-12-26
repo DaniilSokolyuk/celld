@@ -19,6 +19,9 @@ use crate::ltx::HEADER_SIZE;
 use crate::TXID;
 use async_trait::async_trait;
 
+/// The level of a file with the transactions of several epochs. Nothing else is there.
+pub const FOLD_LEVEL: i32 = crate::replica::SNAPSHOT_LEVEL - 1;
+
 struct Span<C> {
     epoch: u64,
     client: C,
@@ -190,13 +193,10 @@ async fn walk<C: ReplicaClient>(epochs: &mut [Listed<C>], last: TXID) -> Result<
         let mut joined = None;
         source = None;
         if lo != TXID(1) {
-            let marker = levels[0]
-                .iter()
-                .any(|f| (f.min_txid, f.max_txid) == (lo, lo));
             source = source_of(&epoch.client, &levels, lo).await?;
-            if !marker && source.is_some() {
-                let first = |files: &Vec<FileInfo>| files.iter().any(|f| f.min_txid == lo);
-                joined = levels.iter().rposition(first).map(|level| (level, lo));
+            let fold = levels.get(FOLD_LEVEL as usize);
+            if source.is_some() && fold.into_iter().flatten().any(|f| f.min_txid == lo) {
+                joined = Some((FOLD_LEVEL as usize, lo));
             }
         }
         spans.push(Walked {
@@ -213,8 +213,8 @@ async fn walk<C: ReplicaClient>(epochs: &mut [Listed<C>], last: TXID) -> Result<
 }
 
 /// The epoch that the first file of a continuation names, `None` when it names none.
-/// That is the marker, the level-0 object at the epoch's first txid alone, or a file
-/// that joined the epochs before this one.
+/// That is the marker at the epoch's first txid, alone or merged with the rows after it,
+/// or a file that joined the epochs before this one.
 async fn source_of<C: ReplicaClient>(
     client: &C,
     levels: &[Vec<FileInfo>],
@@ -224,16 +224,23 @@ async fn source_of<C: ReplicaClient>(
     let marker = levels[0]
         .iter()
         .find(|f| (f.min_txid, f.max_txid) == (lo, lo));
-    let joined = || levels[1..].iter().rev().find_map(|files| first(files));
-    let Some(file) = marker.cloned().or_else(joined) else {
-        return Ok(None);
+    let merged = levels.iter().rev().filter_map(|files| first(files));
+    // The marker alone answers. A merge of an older version forgot what it began with.
+    let files: Vec<FileInfo> = match marker {
+        Some(marker) => vec![marker.clone()],
+        None => merged.collect(),
     };
-    let len = HEADER_SIZE as u64;
-    let header = client
-        .read_range(file.level, file.min_txid, file.max_txid, 0, len)
-        .await?;
-    let source = Header::parse(&header)?.node_id;
-    Ok((source != 0).then_some(source))
+    for file in files {
+        let len = HEADER_SIZE as u64;
+        let header = client
+            .read_range(file.level, file.min_txid, file.max_txid, 0, len)
+            .await?;
+        let source = Header::parse(&header)?.node_id;
+        if source != 0 {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
 }
 
 #[async_trait]

@@ -748,6 +748,12 @@ celld cell list --all --json --bucket "$CELLD_BUCKET" |
   jq -r 'select(.reserved | not) | .scope'
 ```
 
+With `--sizes` each line also has the size of the database (`bytes`) and of its history
+(`history_bytes`), without those of facets. They are `null` for a cell that has no history
+in the bucket yet. No node has to run. This costs at least one `LIST` and one `GET` for each
+cell, so give a class, or do not ask often. A database that a pair has open can have grown
+since its last merge.
+
 The command stops at 1000 instances and prints the continuation on stderr:
 
 ```
@@ -799,14 +805,39 @@ celld cell history "$SCOPE" --timestamp 2026-01-31T12:00:00Z --json --bucket "$C
 
 A point is the end of an object under `cells/SCOPE/ltx/`. A node that proves its
 writes in the bucket has about one for each write. Nodes that prove them to each
-other write such an object at the latest after `CELLD_LTX_COMPACTION_MIN_TXIDS`
-transactions, and when the cell leaves its node. So their points are further
-apart, and an open cell can have writes that are newer than its last point. The
-`at` of the point says how far it is from the time that you asked for.
+other upload the writes of all their cells in bundles, every
+`CELLD_LOG_FLUSH_MS`, and each transaction there is a point too, until some of them
+become one object: [settings say when](#what-points-cost). The `at` of the point says
+how far it is from the time that you asked for.
 
-The command costs a few
-`LIST` requests, one or more for each 1000 objects, and about ten small `GET`
-requests.
+A cell that leaves its node writes a snapshot, which is a point as well, also when nobody
+wrote to the cell. Its data is that of the point before it.
+
+A point that only a bundle has is gone once the cell has left its node, unless
+`CELLD_LTX_POINT_SECS` is set, so `celld cell restore` cannot go back to it. A
+[restore through the node](data-api.md#put-a-cell-back-to-a-point) can. Writes that
+are not in the bucket yet are no points for the command. If a node dies while it stops, its last
+points can be missing until another node has recovered its log.
+
+The command costs a few `LIST` requests, one or more for each 1000 objects, and
+about ten small `GET` requests. If a node has the cell, there is one `GET` more for
+each bundle that this node keeps, because the name of a bundle does not say whose
+transactions it has. The command says on stderr how many they are, and reads 16 at
+once.
+
+`celld cell file` writes the database of a cell to an SQLite file, to read it or to keep
+it: as it was at a `--bookmark` or at a `--timestamp`, or without either the last state that
+the bucket has. It also reads the bucket alone, and the cell stays as it is:
+
+```sh
+celld cell file "$SCOPE" --bookmark 0000000000000002-0000000000000007 \
+  --output point.sqlite3 --bucket "$CELLD_BUCKET"
+sqlite3 point.sqlite3 'SELECT count(*) FROM messages'
+```
+
+It reads the objects of the history up to the point once. Its memory does not depend on
+the size of the database. The file has the tables of celld too: the KV of an object is in
+`_cf_KV`, with the values as V8 stores them. The databases of facets are not in it.
 
 `celld cell restore` puts the database of one cell back to such a point. In place
 of `--bookmark` it takes `--epoch` and `--txid`, as they stand in the names of the
@@ -843,6 +874,38 @@ needs room for the compressed database twice in the temporary directory. The
 alarm of a Durable Object is part of its database, but the bucket's index of
 alarms is not restored with it: a request must open the cell before a restored
 alarm can run.
+
+#### What points cost
+
+Three settings decide which points a cell on a pair has, and for how long:
+
+| Setting | What it does |
+|---|---|
+| `CELLD_LTX_COMPACTION_MIN_TXIDS` | So many transactions become one object. The end of the object is a point, and the ones inside it are not any more |
+| `CELLD_LTX_POINT_SECS` | An object ends earlier, when its transactions are so many seconds apart. What waits becomes an object also before a cell leaves its node |
+| `CELLD_LTX_RETENTION_SECS` | How long the objects of older epochs stay, and their points with them |
+
+The first two work side by side, and the one that is reached first ends the object.
+Transactions that are not in such an object yet are each a point, in their bundle. Those
+are lost when the cell leaves its node without `CELLD_LTX_POINT_SECS`: then only the end is
+left.
+
+These are the uploads of one cell, counted and not measured. The bundles of the node come on
+top, and they are the same in each case:
+
+| Writes | `MIN_TXIDS=256`, `POINT_SECS=60` | `MIN_TXIDS=16`, `POINT_SECS=0` |
+|---|---|---|
+| One each second | 60 in an hour, a point each minute | 225 in an hour, a point each 16 seconds |
+| In a month | 43,800, 0.22 USD | 164,250, 0.82 USD |
+| Objects after a day | 1,440 | 5,400 |
+| Two in a day | 2 in a day at most: each write is an object of its own, and stays a point | 1 in eight days while the cell stays open. A cell that leaves keeps only its last state as a point |
+| In a month | 61, less than 0.001 USD | 4, less than 0.001 USD |
+
+A cell that leaves its node uploads a snapshot in both cases. The price is 0.005 USD for
+1000 uploads; see [the prices of S3](https://aws.amazon.com/s3/pricing/) for your region.
+
+The objects also count when another node opens the cell, because it reads all of them since
+the last snapshot.
 
 ## Hot-cell overload
 
@@ -942,6 +1005,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_LTX_BACKGROUND_SYNC_MS` | How long a write that no answer waits for, for example from `waitUntil()` or a timer, may be on the disk of its node alone (default: 1000). It then goes to the other nodes or to the bucket by itself, together with all that the object wrote meanwhile. An object without other nodes that writes all the time costs one upload for each such time |
 | `CELLD_LTX_COMPACTION` | `1` (default) creates additive L1 objects, so a takeover reads tens of objects instead of thousands. Set `0` on every node of a mixed fleet until all nodes read v0.5.2 block objects |
 | `CELLD_LTX_COMPACTION_MIN_TXIDS` | The TXID distance that queues an L1 compaction (default: 256) |
+| `CELLD_LTX_POINT_SECS` | `0` (default): off. The most seconds of transactions that one L1 object joins, at least 10. A cell can go back to the end of an object and not into it, so with `60` the [points of its history](#list-durable-objects) are about a minute apart while it is written to. A write that finds an older one waiting starts the merge, so a cell without writes costs nothing. See [how the settings work together](#what-points-cost) |
 | `CELLD_LTX_COMPACTION_MIN_MB` | The L0 MiB that queue an L1 compaction (default: 32, at most 64) |
 | `CELLD_LTX_COMPACTIONS` | Concurrent L1 compactions per node (default: 2) |
 | `CELLD_LTX_PAGED` | `1` (default): a takeover of a chain of at least `CELLD_LTX_PAGED_MIN_MB` reads pages from the bucket on first use instead of a full download. Until the background fill completes, a page fault blocks the cell's isolate, so a large query can take minutes. Set `0` to download every chain. |

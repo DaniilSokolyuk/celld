@@ -4,11 +4,16 @@
 use celld_logic::wake::{AlarmSnapshot, AlarmSource, PublicationId};
 use rusqlite::{params, Connection, OptionalExtension as _};
 
-/// The ownership protocol advances the epoch before a restored image can
-/// write. A same-epoch reopen retains this row, including consumed tombstones.
-/// Resetting its sequence would let an old DELETE name a new installation.
-/// A new epoch also preserves the sequence: zero then means this image has no
-/// alarm history, so an empty cell needs retirement only when a scan finds it.
+/// An installation is named by the epoch of the connection that has it open and by the
+/// sequence in this row ([`snapshot`]). The ownership protocol advances the epoch before
+/// a restored image can write, so an old DELETE never names what a later owner has, and
+/// the sequence is never reset. Zero means that this image has no alarm history, so an
+/// empty cell needs retirement only when a scan finds it.
+///
+/// The row is written when a database is made, and by the triggers. An open writes
+/// nothing: each one would be a transaction in the history of the cell, and a snapshot
+/// in the bucket. The epoch in the row is only the one that made it. It does not name an
+/// alarm: a restore to a point brings an old row back, whose name can be retired.
 pub(crate) fn initialize(c: &Connection, scope: &str, epoch: u64) -> anyhow::Result<()> {
     anyhow::ensure!(epoch > 0, "wake writer epoch must be positive");
     c.execute_batch(
@@ -40,8 +45,7 @@ pub(crate) fn initialize(c: &Connection, scope: &str, epoch: u64) -> anyhow::Res
         c.execute(
             "INSERT INTO _cf_WAKE(scope,epoch,sequence,at_ms)
              VALUES(?1,?2,0,(SELECT at_ms FROM _cf_ALARM WHERE scope=?1))
-             ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch
-               WHERE excluded.epoch>_cf_WAKE.epoch",
+             ON CONFLICT(scope) DO NOTHING",
             params![scope, epoch],
         )?;
         // Triggers also cover handler consumption, retry, and transaction
@@ -78,6 +82,7 @@ pub(crate) fn initialize(c: &Connection, scope: &str, epoch: u64) -> anyhow::Res
 pub(crate) fn snapshot(
     c: &Connection,
     scope: &str,
+    epoch: u64,
     position: u64,
 ) -> anyhow::Result<AlarmSnapshot> {
     anyhow::ensure!(
@@ -88,12 +93,11 @@ pub(crate) fn snapshot(
     // implicit write open. Publishing that sequence before rollback would
     // let the next installation reuse an already published key.
     super::ensure_no_unfinished_write_cursor(c)?;
-    let (epoch, sequence, at_ms): (String, u64, Option<i64>) = c.query_row(
-        "SELECT epoch,sequence,at_ms FROM _cf_WAKE WHERE scope=?1",
+    let (sequence, at_ms): (u64, Option<i64>) = c.query_row(
+        "SELECT sequence,at_ms FROM _cf_WAKE WHERE scope=?1",
         [scope],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let epoch = u64::from_str_radix(&epoch, 16)?;
     anyhow::ensure!(epoch > 0, "invalid wake writer epoch");
     Ok(AlarmSnapshot::committed(
         at_ms,
@@ -102,4 +106,68 @@ pub(crate) fn snapshot(
             position,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CELL: &str = "Room:a";
+
+    fn open(path: &std::path::Path, epoch: u64) -> Connection {
+        let c = Connection::open(path).unwrap();
+        crate::storage::schema(&c).unwrap();
+        initialize(&c, CELL, epoch).unwrap();
+        c
+    }
+
+    fn name(c: &Connection, epoch: u64) -> (PublicationId, Option<i64>) {
+        let alarm = snapshot(c, CELL, epoch, 0).unwrap();
+        (alarm.source().unwrap().id, alarm.at_ms())
+    }
+
+    fn id(epoch: u64, sequence: u64) -> PublicationId {
+        PublicationId { epoch, sequence }
+    }
+
+    /// An open writes nothing and still gives the alarm the name of its epoch. So a DELETE
+    /// of an earlier owner names nothing that this one has, also when the database went
+    /// back to an earlier state: its row then has a name that is retired already.
+    #[test]
+    fn an_open_names_the_alarm_and_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cell.db");
+        let c = open(&path, 3);
+        assert_eq!(name(&c, 3), (id(3, 0), None));
+        c.execute(
+            "INSERT INTO _cf_ALARM(scope, at_ms) VALUES (?1, 500)",
+            [CELL],
+        )
+        .unwrap();
+        assert_eq!(name(&c, 3), (id(3, 1), Some(500)));
+        drop(c);
+        let armed = std::fs::read(&path).unwrap();
+
+        let c = open(&path, 7);
+        assert_eq!(c.total_changes(), 0);
+        assert_eq!(name(&c, 7), (id(7, 1), Some(500)));
+        drop(c);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            armed,
+            "the file is as it was"
+        );
+
+        let c = open(&path, 8);
+        c.execute("DELETE FROM _cf_ALARM", []).unwrap();
+        let retired = name(&c, 8);
+        assert_eq!(retired, (id(8, 2), None));
+        drop(c);
+
+        std::fs::write(&path, &armed).unwrap();
+        let c = open(&path, 9);
+        let (back, at_ms) = name(&c, 9);
+        assert_eq!((back, at_ms), (id(9, 1), Some(500)));
+        assert!(back > retired.0);
+    }
 }

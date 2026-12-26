@@ -199,6 +199,9 @@ Values, in `args` and in rows:
   for a transaction of the application, and the events of the object wait until the write is
   proven. The request and the answer are kept on the disk meanwhile, so a slow caller
   holds nothing up.
+- The next read of the application sees the write, also `ctx.storage.get()`: celld keeps no
+  copy of a value beside the database. But an object that is in memory still has what it
+  read into its own variables. An eviction starts it anew (`POST /evict/<cell>` at its node).
 - The limits of a statement are those that the application has. `ATTACH`, `VACUUM`,
   `BEGIN` and extensions are refused, and so are the tables of celld (`_cf_*`). Their
   names can be seen in `sqlite_schema`.
@@ -336,15 +339,27 @@ database is as before, when:
 SQLite cannot be interrupted while it sorts for a `CREATE INDEX`, so such a statement ends
 before a limit is seen.
 
+## Find a point of a cell
+
+`GET /data/<cell>/history` gives the last point that the cell can go back to, and with
+`?timestamp=2026-01-31T12:00:00Z`, or a Unix time, the last one that is not later than that
+time. The answer is that of [`celld cell history --json`](README.md#list-durable-objects).
+
+Any node answers. If the cell is open, its node waits until the bucket has all that is
+committed, which its next upload brings (`CELLD_LOG_FLUSH_MS`). So without `timestamp` the answer
+is the state of now. The request writes nothing and does not open a cell. It costs a
+`LIST` for each 1000 objects of the history, and about ten small `GET`.
+
 ## Put a cell back to a point
 
 `POST /data/<cell>/restore?id=<id>&bookmark=<bookmark>&seen=<bookmark>` puts a D1
-database or a Durable Object back to a point of its history. `celld cell history` prints the bookmarks
-([points of a cell](README.md#list-durable-objects)). The caller chooses the id, 1 to 100
+database or a Durable Object back to a point of its history. [Its
+history](#find-a-point-of-a-cell) has the bookmarks. The caller chooses the id, 1 to 100
 visible ASCII characters, and a new one for each restore. `seen` is the last bookmark of the
-history that it knows. If the cell was restored or opened anew and written since, the answer
-is 409 and nothing runs. So a request that comes late does not throw away what was written
-after it.
+history that it knows. If the cell was restored since, or was opened again and has a write
+from after that, the answer is 409 and nothing runs. So a request that comes late does not
+throw away what was written after it. An opening alone gives no 409, but for one: a node that
+started again uploads a small database that it finds on its disk. Then read the history again.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -X POST \

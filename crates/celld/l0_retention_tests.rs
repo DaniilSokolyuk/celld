@@ -10,6 +10,9 @@ use celld_ltx::object_store::{self, memory::InMemory, path::Path as ObjPath};
 use futures_util::{stream::BoxStream, TryStreamExt};
 use std::future::Future;
 
+#[path = "pack_round_tests.rs"]
+mod pack_round;
+
 const CELL: &str = "Room:a";
 
 fn run(test: impl Future<Output = ()>) {
@@ -296,6 +299,7 @@ fn start_with(
             min_txids: u64::MAX,
             min_bytes: u64::MAX,
             concurrency: 1,
+            span_ms: None,
         }),
         // Under a shipper the sync loop leaves a cell alone this long.
         3_600_000,
@@ -329,7 +333,26 @@ impl Node {
     async fn start(cell: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::default());
-        let ltx = Arc::new(start(&directory.path().join("node"), store.clone()));
+        let ltx = start(&directory.path().join("node"), store.clone());
+        Self::start_on(directory, store, ltx, cell).await
+    }
+
+    /// A node whose folds join the transactions of `span_ms` at most.
+    async fn start_with_span(cell: &str, span_ms: u64) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let mut ltx = start(&directory.path().join("node"), store.clone());
+        ltx.compaction_span_ms = Some(span_ms);
+        Self::start_on(directory, store, ltx, cell).await
+    }
+
+    async fn start_on(
+        directory: tempfile::TempDir,
+        store: Arc<Store>,
+        ltx: LtxRepl,
+        cell: &str,
+    ) -> Self {
+        let ltx = Arc::new(ltx);
         activate(&ltx, cell, 1, true, false).await;
         let node = Self {
             directory,
@@ -392,6 +415,34 @@ impl Node {
         assert!(matches!(synced, SyncWait::Durable));
     }
 
+    /// Let this shipper prove the writes of the node.
+    fn ship_to(&self, shipper: Arc<Shipped>) -> Option<DurabilityRegistration> {
+        let bucket = self.directory.path().join("bucket.sqlite");
+        let bucket = crate::bucket::Bucket::open_dev(&bucket).unwrap();
+        let ownership = crate::ownership_store::BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            "node".into(),
+            String::new(),
+        );
+        let manager = crate::node_log::NodeLogManager::new(
+            "node/generation",
+            Arc::new(bucket),
+            Arc::new(crate::node_log::OwnLog {
+                ownership: Arc::new(ownership),
+                nudge: Box::new(|| {}),
+                write_lock: tokio::sync::Mutex::new(()),
+            }),
+            self.ltx.clone(),
+            Arc::new(crate::peer_auth::PeerAuth::new([0; 32], "node").unwrap()),
+            celld_logic::log_evict::EvictionPolicy::default(),
+        );
+        self.ltx.register_targets(RegisteredTargets {
+            shipper,
+            manager: Arc::new(manager),
+        })
+    }
+
     /// Put captured rows where a fold finds them without moving the replica's
     /// position, as a bundle flush does.
     async fn tiered(&self, txids: std::ops::RangeInclusive<u64>) {
@@ -422,9 +473,9 @@ impl Node {
 
     fn local(&self) -> Vec<u64> {
         let meta = Db::meta_path_for_path(self.ltx.db_path(&self.cell, self.epoch));
+        // There is none before the first write.
         let entries = std::fs::read_dir(celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0));
-        let mut txids: Vec<u64> = entries
-            .unwrap()
+        let mut txids: Vec<u64> = (entries.into_iter().flatten())
             .filter_map(|entry| {
                 let name = entry.unwrap().file_name();
                 let parsed = celld_ltx::ltx::parse_filename(&name.to_string_lossy());
@@ -482,6 +533,69 @@ fn a_steady_writer_ships_its_rows_and_not_its_database() {
             .map(|file| file.unwrap().metadata().unwrap().len())
             .sum();
         assert!(shipped < 3 * 800 * 4000, "{shipped} bytes for 3200000");
+    });
+}
+
+/// Three groups of transactions with a pause between them. Each is an object, so the end
+/// of each stays a point, and a cell that leaves folds the last one before its snapshot.
+#[test]
+fn a_fold_joins_no_more_than_its_time() {
+    const SPAN_MS: u64 = 2_000;
+    run(async {
+        let node = Node::start_with_span(CELL, SPAN_MS).await;
+        let mut ends = Vec::new();
+        for group in 0..3 {
+            let first = 1 + 3 * group;
+            ends.push(node.write(first..=first + 2));
+            asyncrt::sleep(Duration::from_millis(SPAN_MS + 200)).await;
+        }
+        let top = ends[2];
+        node.tiered(1..=top).await;
+        node.credit(top);
+        assert_eq!(node.fold().await, CompactionOutcome::Advanced);
+        assert_eq!(node.objects(1).await, [(1, ends[0])]);
+        assert_eq!(node.fold().await, CompactionOutcome::Advanced);
+        let artifact = node.ltx.evict(CELL, 1, false, None).await.unwrap();
+        assert_eq!(artifact, EvictionRestoreArtifact::Snapshot);
+        let folds = [(1, ends[0]), (ends[0] + 1, ends[1]), (ends[1] + 1, top)];
+        assert_eq!(node.objects(1).await, folds);
+    });
+}
+
+/// There is no timer: the next write sees that the first one has waited long enough.
+/// Without the setting only the number and the bytes count.
+#[test]
+fn a_write_starts_the_fold_of_an_older_one() {
+    run(async {
+        let with = Node::start_with_span(CELL, 500).await;
+        let without = Node::start(CELL).await;
+        for node in [&with, &without] {
+            let first = node.write(1..=1);
+            node.tiered(1..=first).await;
+            node.credit(first);
+            maybe_queue_compaction(&node.handle(), first);
+        }
+        asyncrt::sleep(Duration::from_millis(1_000)).await;
+        for node in [&with, &without] {
+            assert_eq!(node.objects(1).await, []);
+            let second = node.write(2..=2);
+            node.tiered(second..=second).await;
+            node.credit(second);
+            maybe_queue_compaction(&node.handle(), second);
+        }
+        for _ in 0..200 {
+            if !with.objects(1).await.is_empty() {
+                break;
+            }
+            asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+        // The second one is young, so it waits for its own turn and is no upload yet.
+        asyncrt::sleep(Duration::from_millis(200)).await;
+        assert_eq!(with.objects(1).await.len(), 1);
+        let covered = with.objects(1).await[0].1;
+        let last = with.handle().durable_txid.load(Ordering::SeqCst);
+        assert!(covered < last, "{covered} {last}");
+        assert_eq!(without.objects(1).await, []);
     });
 }
 
@@ -814,31 +928,8 @@ fn a_ship_round_skips_deleted_files_and_still_proves_the_tail() {
         assert_eq!(node.local(), [folded]);
         let top = node.write(7..=8);
 
-        let bucket = node.directory.path().join("bucket.sqlite");
-        let bucket = crate::bucket::Bucket::open_dev(&bucket).unwrap();
-        let ownership = crate::ownership_store::BucketOwnership::new(
-            bucket.clone(),
-            bucket.clone(),
-            "node".into(),
-            String::new(),
-        );
-        let manager = crate::node_log::NodeLogManager::new(
-            "node/generation",
-            Arc::new(bucket),
-            Arc::new(crate::node_log::OwnLog {
-                ownership: Arc::new(ownership),
-                nudge: Box::new(|| {}),
-                write_lock: tokio::sync::Mutex::new(()),
-            }),
-            node.ltx.clone(),
-            Arc::new(crate::peer_auth::PeerAuth::new([0; 32], "node").unwrap()),
-            celld_logic::log_evict::EvictionPolicy::default(),
-        );
         let shipper = Arc::new(Shipped::default());
-        let _registration = node.ltx.register_targets(RegisteredTargets {
-            shipper: shipper.clone(),
-            manager: Arc::new(manager),
-        });
+        let _registration = node.ship_to(shipper.clone());
         let handle = node.handle();
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         node.ltx.dirty_ship.notify_one();
@@ -851,6 +942,122 @@ fn a_ship_round_skips_deleted_files_and_still_proves_the_tail() {
         .expect("the ship round credits the ticket");
         assert_eq!(*shipper.0.lock().unwrap(), [folded, folded + 1, top]);
         assert_eq!(handle.shipped_txid.load(Ordering::SeqCst), top);
+    });
+}
+
+/// The packing of a large write can take many seconds. Here it takes as long as the test
+/// wants, and another cell gets its proofs meanwhile: beside a second request of the large
+/// one, beside a large write that writes over the WAL of the one before, and beside one that
+/// nobody waits for.
+#[test]
+#[allow(clippy::await_holding_lock)] // This is what holds the packing up.
+fn no_cell_waits_for_the_packing_of_another() {
+    const SMALL: &str = "Room:b";
+    run(async {
+        let node = Node::start(CELL).await;
+        activate(&node.ltx, SMALL, 1, true, false).await;
+        let connection = node.connect();
+        let handle = node.handle();
+        crate::commit_signal::watch(&connection, &handle.commits);
+        let small = rusqlite::Connection::open(node.ltx.db_path(SMALL, 1)).unwrap();
+        small.execute_batch("CREATE TABLE t (value)").unwrap();
+        let _registration = node.ship_to(Arc::default());
+        let proof = |cell: &'static str| {
+            let ltx = node.ltx.clone();
+            asyncrt::spawn(async move { ltx.await_durable(cell, 1, 0).await })
+        };
+        connection
+            .execute_batch("CREATE TABLE blobs (value)")
+            .unwrap();
+        proof(CELL).await.unwrap().unwrap();
+        for asked in [true, true, false] {
+            let packing = handle.replica.lock().unwrap();
+            connection
+                .execute_batch("INSERT INTO blobs VALUES (randomblob(8000000))")
+                .unwrap();
+            let mut proofs = Vec::new();
+            if asked {
+                proofs.push(proof(CELL));
+                asyncrt::sleep(Duration::from_millis(200)).await;
+                connection
+                    .execute_batch("INSERT INTO t VALUES (1)")
+                    .unwrap();
+                proofs.push(proof(CELL));
+            }
+            // Longer than a write without a request waits for its upload.
+            for _ in 0..15 {
+                small.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+                let proven = asyncrt::timeout(Duration::from_secs(5), proof(SMALL)).await;
+                proven
+                    .expect("it waits for the large one")
+                    .unwrap()
+                    .unwrap();
+                asyncrt::sleep(Duration::from_millis(100)).await;
+            }
+            let ticket = handle.req_seq.load(Ordering::SeqCst);
+            assert!(handle.shipped_seq.load(Ordering::SeqCst) < ticket);
+            drop(packing);
+            for proof in proofs {
+                let proven = asyncrt::timeout(Duration::from_secs(20), proof).await;
+                proven.expect("no proof of the large one").unwrap().unwrap();
+            }
+            let proven = async {
+                while handle.synced_seq.load(Ordering::SeqCst) < ticket
+                    && handle.shipped_seq.load(Ordering::SeqCst) < ticket
+                {
+                    asyncrt::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            asyncrt::timeout(Duration::from_secs(20), proven)
+                .await
+                .expect("a write that nobody asked about is not proven");
+        }
+    });
+}
+
+/// A packing leaves its tickets for the next round, which then packs nothing of the cell.
+/// One that failed leaves the cell to the round, and its rows still count as new.
+#[test]
+fn a_packing_tells_the_round_what_it_has() {
+    use std::os::unix::fs::PermissionsExt;
+    run(async {
+        let node = Node::start(CELL).await;
+        let handle = node.handle();
+        let connection = node.connect();
+        crate::commit_signal::watch(&connection, &handle.commits);
+        let meta = Db::meta_path_for_path(node.ltx.db_path(CELL, 1));
+        let packed = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
+        let may_write = |mode| {
+            std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let places = Arc::new(Semaphore::new(1));
+        for mode in [0o700, 0o500] {
+            connection
+                .execute_batch("INSERT INTO t VALUES (randomblob(8000000))")
+                .unwrap();
+            let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let new_pages = handle.commits.new_pages();
+            let Way::Beside(place) = handle.packing.way(new_pages, &places) else {
+                panic!("the cell is not packed beside the round");
+            };
+            may_write(mode);
+            let ended = Arc::new(Notify::new());
+            packing::pack_beside(handle.clone(), place, ended.clone());
+            asyncrt::timeout(Duration::from_secs(20), ended.notified())
+                .await
+                .expect("the packing does not end");
+            may_write(0o700);
+            let new_pages = handle.commits.new_pages();
+            let Way::Round(tickets) = handle.packing.way(new_pages, &places) else {
+                panic!("the round does not get the cell");
+            };
+            if mode == 0o700 {
+                assert_eq!((tickets, new_pages), (Some(ticket), 0));
+            } else {
+                assert_eq!(tickets, None);
+                assert!(new_pages >= packing::LARGE_PAGES);
+            }
+        }
     });
 }
 
@@ -994,10 +1201,11 @@ impl Node {
         files.iter().map(|f| (f.min_txid.0, f.max_txid.0)).collect()
     }
 
-    /// The epoch that the marker at `cut` names in the bucket.
-    async fn marker_source(&self, cut: u64) -> u64 {
+    /// The epoch that the marker at `cut` names in the bucket, in the fold of the rows
+    /// up to `top`.
+    async fn marker_source(&self, cut: u64, top: u64) -> u64 {
         let client = self.ltx.client_for(&self.cell, self.epoch);
-        let marker = client.open_ltx_file(0, TXID(cut), TXID(cut)).await.unwrap();
+        let marker = client.open_ltx_file(1, TXID(cut), TXID(top)).await.unwrap();
         celld_ltx::ltx::Header::parse(&marker).unwrap().node_id
     }
 
@@ -1063,9 +1271,7 @@ fn paged_epochs_restore_after_their_local_markers_are_deleted() {
             node.evict().await;
             for epoch in 2..=4 {
                 let paged = node.page_in(hydrate_mbps).await;
-                let [cut] = paged.local()[..] else {
-                    panic!("only the marker: {:?}", paged.local());
-                };
+                assert!(paged.local().is_empty(), "nothing before the first write");
                 assert_eq!(paged.image(), image, "epoch {epoch} paged in");
 
                 let first = epoch as i64 * 10;
@@ -1073,6 +1279,7 @@ fn paged_epochs_restore_after_their_local_markers_are_deleted() {
                     "UPDATE base SET written = {epoch} WHERE id = {epoch};"
                 ));
                 let top = paged.write(first..=first + 2);
+                let cut = paged.local()[0];
                 paged.synced().await;
                 assert_eq!(paged.fold().await, CompactionOutcome::Advanced);
                 assert_eq!(paged.objects(1).await, [(cut, top)]);
@@ -1083,7 +1290,7 @@ fn paged_epochs_restore_after_their_local_markers_are_deleted() {
                 assert_eq!(image.base[epoch - 1].1, epoch as i64);
                 assert_eq!(image.values.len(), 3 + 5 * (epoch - 1));
                 assert_eq!(paged.evict().await, EvictionRestoreArtifact::L0Chain);
-                assert_eq!(paged.marker_source(cut).await, epoch as u64 - 1);
+                assert_eq!(paged.marker_source(cut, top).await, epoch as u64 - 1);
                 assert_eq!(paged.restored().await, image);
                 node = paged;
             }
@@ -1099,9 +1306,9 @@ fn a_paged_handoff_after_a_fold_uploads_only_the_tail() {
         let first = Node::start_large().await;
         first.evict().await;
         let paged = first.page_in("0").await;
-        let cut = paged.local()[0];
         let top = paged.write(4..=8);
-        paged.tiered(cut + 1..=top).await;
+        let cut = paged.local()[0];
+        paged.tiered(cut..=top).await;
         paged.credit(top);
         paged.fold().await;
         assert_eq!(paged.local(), [top]);
@@ -1112,11 +1319,11 @@ fn a_paged_handoff_after_a_fold_uploads_only_the_tail() {
         assert_eq!(paged.objects(1).await, [(cut, top)]);
         assert_eq!(paged.objects(0).await.last(), Some(&(top + 1, end)));
 
-        // A bundle keeps no per-cell object: only the marker, L1 and the tail.
-        for txid in cut + 1..=top {
+        // A bundle keeps no per-cell object: only L1 and the tail.
+        for txid in cut..=top {
             paged.store.delete(&paged.l0_key(txid)).await.unwrap();
         }
-        assert_eq!(paged.objects(0).await, [(cut, cut), (top + 1, end)]);
+        assert_eq!(paged.objects(0).await, [(top + 1, end)]);
         assert_eq!(paged.restored().await, image);
         assert_eq!(paged.page_in("0").await.image(), image);
         assert_eq!(image.values, values(10));
@@ -1134,10 +1341,9 @@ fn a_recovery_after_retention_continues_from_l1() {
                 node.evict().await;
                 node = node.page_in("0").await;
             }
-            let opener = if paged { node.local()[0] } else { 1 };
             let folded = node.write(11..=15);
-            let unfolded = if paged { opener + 1 } else { opener };
-            node.tiered(unfolded..=folded).await;
+            let opener = if paged { node.local()[0] } else { 1 };
+            node.tiered(opener..=folded).await;
             node.credit(folded);
             let shipped = node.rows(folded - 3..=folded - 2);
             node.fold().await;
@@ -1149,8 +1355,6 @@ fn a_recovery_after_retention_continues_from_l1() {
             let mut gathered = shipped;
             gathered.extend(node.rows(folded..=end));
 
-            let marker = node.store.get(&node.l0_key(opener)).await.unwrap();
-            let marker = marker.bytes().await.unwrap();
             for txid in opener..=folded {
                 node.store.delete(&node.l0_key(txid)).await.unwrap();
             }
@@ -1174,11 +1378,7 @@ fn a_recovery_after_retention_continues_from_l1() {
                 assert!(chain.rows.is_empty());
             }
 
-            // Upload as the recovery does. A paged epoch keeps its marker.
-            if paged {
-                let key = node.l0_key(opener);
-                node.store.put(&key, marker.into()).await.unwrap();
-            }
+            // Upload as the recovery does. The fold says what the marker said.
             let merged = LtxRepl::merge_l0_rows(&tail).unwrap();
             node.ltx
                 .upload_raw_l0(CELL, node.epoch, folded + 1, end, &merged)
@@ -1238,7 +1438,7 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let capture = |max_bytes| {
             let work = vec![((node.cell.clone(), node.epoch), handle.clone())];
-            capture_bundle(work, max_bytes, &node.ltx.direct)
+            capture_bundle(work, max_bytes, &node.ltx.direct, true)
         };
         let first = capture(1);
         assert_eq!((first.entries.len(), first.credits[0].1), (1, None));
@@ -1249,6 +1449,49 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         assert_eq!((all.credits[0].1, all.credits[0].2), (Some(ticket), top));
         assert!(all.full.is_none());
         assert_eq!(handle.capture_seq.load(Ordering::SeqCst), ticket);
+    });
+}
+
+/// A bundle does not wait for a cell that is packed, and says nothing of it: the next owner
+/// and the followers go by what the bucket has. After the packing the cell is in the bundle.
+#[test]
+#[allow(clippy::await_holding_lock)] // This is what holds the packing up.
+fn a_bundle_passes_over_a_cell_that_is_packed() {
+    const SMALL: &str = "Room:b";
+    run(async {
+        let node = Node::start(CELL).await;
+        activate(&node.ltx, SMALL, 1, true, false).await;
+        let small = rusqlite::Connection::open(node.ltx.db_path(SMALL, 1)).unwrap();
+        small.execute_batch("CREATE TABLE t (value)").unwrap();
+        node.write(1..=3);
+        let cells = node.ltx.cells.clone();
+        let (sent, bundles) = std::sync::mpsc::channel();
+        let bundle = || {
+            let cells = cells.lock().unwrap();
+            let work = cells.iter().map(|(key, cell)| (key.clone(), cell.clone()));
+            let (work, direct, sent) = (work.collect(), node.ltx.direct.clone(), sent.clone());
+            std::thread::spawn(move || {
+                let _ = sent.send(capture_bundle(work, usize::MAX, &direct, true));
+            });
+        };
+        let named = |bundle: &BundleCapture| {
+            let rows = bundle.entries.iter().map(|entry| entry.cell.clone());
+            let rows: std::collections::BTreeSet<_> = rows.collect();
+            (rows, bundle.credits.len())
+        };
+        let handle = node.handle();
+        let packing = handle.replica.lock().unwrap();
+        bundle();
+        let first = bundles.recv_timeout(Duration::from_secs(10));
+        let first = first.expect("the bundle waits for the packing");
+        assert_eq!(named(&first), ([SMALL.to_string()].into(), 1));
+        drop(packing);
+        bundle();
+        let next = bundles.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            named(&next),
+            ([CELL.to_string(), SMALL.to_string()].into(), 2)
+        );
     });
 }
 

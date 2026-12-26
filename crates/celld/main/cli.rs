@@ -289,6 +289,7 @@ USAGE:
   celld cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell history SCOPE [--timestamp TIME] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell file SCOPE [--bookmark BOOKMARK | --timestamp TIME] --output FILE --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell restore SCOPE --bookmark BOOKMARK --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld node disk NAME --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
@@ -484,6 +485,7 @@ TUNING:
   CELLD_LTX_COMPACTION            Merge small uploads for a faster takeover
                                   (default: 1; 0: off)
   CELLD_LTX_COMPACTION_MIN_TXIDS  Transactions that queue such a merge (default: 256)
+  CELLD_LTX_POINT_SECS            The most seconds of writes that one merge joins (default: 0, no limit)
   CELLD_LTX_COMPACTION_MIN_MB     MiB that queue such a merge (default: 32, at most 64)
   CELLD_LTX_COMPACTIONS           Concurrent merges per node (default: 2)
   CELLD_LTX_PAGED                 Open a large database before it is downloaded

@@ -1,6 +1,6 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm | --rollout]
 //! [--killed SHARE] [--pod-start LO..HI] [--nodes N] [--surge true|false] [--fleet] [--memory ROOM] [--page-cache] [--mutation NAME] [--coverage] [--trace]
-//! [--strict] [--stays SHARE] [--slow-store] [--short-sleep] [--releases PER_MINUTE]`
+//! [--strict] [--stays SHARE] [--slow-store] [--short-sleep] [--releases PER_MINUTE] [--packings]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
 //! with its first violation or panic, and one line per watched property a
@@ -39,6 +39,7 @@ fn main() {
     let mut strict = false;
     let mut slow_store = false;
     let mut large_uploads = false;
+    let mut packings = false;
     let mut short_sleep = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -94,6 +95,8 @@ fn main() {
             "--slow-store" => slow_store = true,
             // Uploads in parts, some of which the bucket refuses for a while.
             "--large-uploads" => large_uploads = true,
+            // The log packs in rounds, and some writes take long to pack.
+            "--packings" => packings = true,
             "--chaos" => config = SimConfig::chaos(),
             "--crashes" => {
                 let rate = args.next().and_then(|s| s.parse().ok());
@@ -130,6 +133,7 @@ fn main() {
         SimConfig {
             trace,
             mutation,
+            packings: if packings { 0.01 } else { base.packings },
             large_uploads: if large_uploads {
                 0.2
             } else {
@@ -291,7 +295,8 @@ fn main() {
     );
     println!(
         "crashes {}, pauses {}, partitions {}, bucket failures {}, restores from the bucket {} \
-         ({} paged, {} epochs passed by a marker's source), from an eviction snapshot {}\n\
+         ({} paged, {} epochs passed by a marker's source), from an eviction snapshot {} \
+         ({} went on with their chain)\n\
          clean stop retries {}, evictions abandoned {}, memory surges {}\n\
          drain token claims {}, bypassed {}, processes ready {}",
         stats.crashes,
@@ -302,6 +307,7 @@ fn main() {
         stats.paged,
         stats.passed_by_source,
         stats.reused,
+        stats.went_on,
         stats.stop_retries,
         stats.stops_abandoned,
         stats.surges,

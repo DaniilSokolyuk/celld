@@ -48,6 +48,7 @@ pub mod body_budget;
 pub mod bucket;
 pub mod cell_cli;
 pub mod cell_dispatch;
+pub mod cell_file;
 pub mod cell_history;
 mod cell_host;
 pub mod cell_restore;

@@ -64,6 +64,9 @@ use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use celld_logic::durability::{Furthest, ProofProgress, ProofWait};
 
+mod packing;
+use packing::Way;
+
 #[cfg(test)]
 #[path = "facet_tail_tests.rs"]
 mod facet_tail_tests;
@@ -641,6 +644,8 @@ pub struct CompactionConfig {
     /// distance, so large rows do not accumulate a long uncompacted tail.
     pub min_bytes: u64,
     pub concurrency: usize,
+    /// The most time between the transactions of one fold. None joins them all.
+    pub span_ms: Option<u64>,
 }
 
 /// The node settings that [`LtxRepl`] fixes at construction from the
@@ -767,6 +772,11 @@ struct CellCompaction {
     base_txid: u64,
     min_txids: u64,
     min_bytes: u64,
+    /// See [`CompactionConfig::span_ms`].
+    span_ms: Option<u64>,
+    /// Since when a transaction waits for its fold, or 0. The next write of the cell looks
+    /// at it, so there is no timer, and a cell without writes costs nothing.
+    waiting_since_ms: AtomicU64,
     /// L0 bytes uploaded since the last fold, the size trigger's measure.
     pending_bytes: AtomicU64,
     compacted_txid: AtomicU64,
@@ -961,6 +971,7 @@ struct Cell {
     /// nobody asked about.
     awaited_seq: AtomicU64,
     commits: Arc<CommitSignal>,
+    packing: packing::Packing,
     /// When a failed upload that nobody waits for is tried again, on the monotonic
     /// clock, and the pause before that.
     background_retry_ms: AtomicU64,
@@ -1029,6 +1040,8 @@ struct Cell {
     /// The chain that this epoch goes on with. The objects that this epoch uploads are
     /// counted in `uploaded`.
     below: Below,
+    /// The end of the chain that the database was when it opened, if that is proven.
+    began: Option<ChainEnd>,
     uploaded: [AtomicU64; 2],
     /// The handoff snapshot is in the bucket: the chain begins and ends with it.
     handed_off_whole: AtomicBool,
@@ -1066,6 +1079,16 @@ impl Cell {
             self.commits.asked();
             self.req_seq.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Capture what the cell has committed, and note that it is no longer new. The capture
+    /// of another loop keeps the replica for as long as it lasts, so until its end the cell
+    /// still counts as large.
+    fn capture(&self, db: &mut celld_ltx::Db) -> celld_ltx::Result<()> {
+        let mark = self.commits.mark();
+        db.sync()?;
+        self.commits.captured(mark);
+        Ok(())
     }
 
     fn is_awaited(&self) -> bool {
@@ -1221,6 +1244,13 @@ fn continued(base: u64, rows: &[(u64, Vec<u8>)]) -> usize {
         .zip(base.saturating_add(1)..)
         .take_while(|((txid, _), next)| txid == next)
         .count()
+}
+
+/// Is this the row of a marker, which names the epoch that its own one goes on from?
+fn is_marker(row: &[u8]) -> bool {
+    let header = row.get(..celld_ltx::ltx::HEADER_SIZE);
+    let header = header.and_then(|header| celld_ltx::ltx::Header::parse(header).ok());
+    header.is_some_and(|header| header.node_id != 0)
 }
 
 /// Credit an upload that the per-cell prefix holds through `txid`. A per-cell
@@ -1839,6 +1869,7 @@ pub struct LtxRepl {
     restore_slots: Arc<Semaphore>,
     compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
     compaction_min_txids: u64,
+    compaction_span_ms: Option<u64>,
     compaction_min_bytes: u64,
     /// Restore a taken-over cell by paging its pages in on demand (a fault-in
     /// SQLite VFS) instead of downloading the whole chain, and continue its
@@ -2034,6 +2065,7 @@ impl LtxRepl {
             None,
             Some(CompactionConfig {
                 min_txids,
+                span_ms: None,
                 min_bytes: COMPACTION_MAX_INPUT_BYTES / 2,
                 concurrency,
             }),
@@ -2214,6 +2246,7 @@ impl LtxRepl {
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
             compaction_queue,
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
+            compaction_span_ms: compaction.and_then(|config| config.span_ms),
             compaction_min_bytes: compaction.map_or(u64::MAX, |config| config.min_bytes),
             paged_restore: AtomicBool::new(config.paged_restore),
             paged_min_bytes: AtomicU64::new(config.paged_min_bytes),
@@ -2327,6 +2360,21 @@ impl LtxRepl {
             shipper: manager.clone(),
             manager,
         })
+    }
+
+    /// Hold the packing of a cell up until the sender goes.
+    #[cfg(test)]
+    pub(crate) fn hold_packing(&self, cell: &str, epoch: u64) -> std::sync::mpsc::Sender<()> {
+        let handle = self.cells.lock().unwrap()[&(cell.to_string(), epoch)].clone();
+        let (release, held) = std::sync::mpsc::channel();
+        let (began, begins) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _packing = handle.replica.lock().unwrap();
+            began.send(()).unwrap();
+            let _ = held.recv();
+        });
+        begins.recv().unwrap();
+        release
     }
 
     #[cfg(all(test, celld_internal_tests))]
@@ -2547,12 +2595,16 @@ impl LtxRepl {
             through: last,
             hole: None,
         };
-        let watermark = self.covered_txid(cell, epoch, last).await;
+        // An epoch that goes on from another one begins with a marker, not with
+        // transaction 1.
+        let marker = rows.first().filter(|(_, row)| is_marker(row));
+        let below = marker.map_or(0, |(txid, _)| txid - 1);
+        let watermark = self.covered_txid(cell, epoch, last).await.max(below);
         rows.retain(|(txid, _)| *txid > watermark);
         if continued(watermark, &rows) == rows.len() {
             return Ok(whole(rows));
         }
-        let end = self.listed_txid(cell, epoch).await?;
+        let end = self.listed_txid(cell, epoch).await?.max(below);
         rows.retain(|(txid, _)| *txid > end);
         let kept = continued(end, &rows);
         if kept == rows.len() {
@@ -2892,9 +2944,8 @@ impl LtxRepl {
         let cells = self.cells.lock().unwrap();
         let handle = cells.get(&(cell.to_string(), epoch))?;
         let compaction = handle.compaction.as_ref()?;
-        (compaction.base_txid == 1
-            && compaction.compacted_txid.load(Ordering::SeqCst) == 0
-            && handle.durable_txid.load(Ordering::SeqCst) > 0)
+        (percell_coverage(handle) < compaction.base_txid
+            && handle.durable_txid.load(Ordering::SeqCst) >= compaction.base_txid)
             .then(|| handle.clone())
     }
 
@@ -2990,7 +3041,7 @@ impl LtxRepl {
         }
     }
 
-    fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
+    pub(crate) fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
         self.watch
             .join(cell)
             .join("ltx")
@@ -3137,6 +3188,7 @@ impl LtxRepl {
         // changed since the close is of no use at any size: the size it has now is not
         // the size of the database.
         let whole_image_bytes = self.whole_image_bytes.load(Ordering::Relaxed);
+        let mut small = false;
         let local_snapshot = local_snapshot.and_then(|path| {
             let bytes = self.ltx_host.metadata(&path).map_or(0, |file| file.len);
             let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
@@ -3147,11 +3199,10 @@ impl LtxRepl {
                 );
             } else {
                 // Of a facet only this process can know that nobody wrote to the file.
-                if bytes <= whole_image_bytes && !is_facet(cell) {
-                    return Some((path, None));
-                }
-                if let Some(end) = preserved.end(&path) {
-                    return Some((path, Some(end)));
+                let end = preserved.end(&path);
+                small = bytes <= whole_image_bytes && !is_facet(cell);
+                if small || end.is_some() {
+                    return Some((path, end));
                 }
                 info!(
                     cell,
@@ -3177,12 +3228,14 @@ impl LtxRepl {
         let mut remote_restore = None;
         let mut paged_vfs_name: Option<String> = None;
         let mut registration = PagedRegistration(None);
-        // A paged activation continues its chain from the cut: (last txid of
-        // the chain, page count at the cut, newest epoch of the chain).
-        let mut continuation: Option<(TXID, u32, u64)> = None;
+        // The end of the chain that the database is, if that is proven. Then the epoch
+        // has no object until somebody writes.
+        let mut began: Option<ChainEnd> = None;
+        // Does the first write go on from there? A small database begins a chain.
+        let mut goes_on = false;
         let mut below = Below::Nothing;
-        // The end of the chain that a local copy continues, and its size.
-        let mut copied: Option<(TXID, BucketChain)> = None;
+        // The database is a local copy whose chain is known.
+        let mut copied = false;
         // A facet activates on first use, so the root can leave this node before
         // its facet folds a tail of its own. The next owner recovers no node log
         // for a released record, and would open the facet without the rows. Fold
@@ -3236,11 +3289,15 @@ impl LtxRepl {
             );
             info!(cell, epoch, "resumed clean local replica");
         } else if let Some(end) = local_snapshot {
-            let continued = end.is_some();
+            // Nobody proved to this process what a file of an earlier one is.
+            goes_on = !small;
+            let continued = goes_on;
             if let Some(end) = end {
-                continuation = Some((TXID(end.txid.0 + 1), end.commit, epoch - 1));
-                copied = Some((end.txid, end.chain.clone()));
-                below = Below::Chain(end.chain);
+                if goes_on {
+                    copied = true;
+                    below = Below::Chain(end.chain.clone());
+                }
+                began = Some(end);
             }
             info!(cell, epoch, continued, "reused local eviction snapshot");
             restored = true;
@@ -3248,9 +3305,10 @@ impl LtxRepl {
             // The objects of the cut are still there: epoch GC deletes none while the
             // owner reads from them, and none of a cell that sleeps.
             let hydration = cut.hydration();
-            continuation = Some((TXID(end.txid.0 + 1), end.commit, epoch - 1));
-            copied = Some((end.txid, end.chain.clone()));
-            below = Below::Chain(end.chain);
+            goes_on = true;
+            copied = true;
+            below = Below::Chain(end.chain.clone());
+            began = Some(end);
             let name = celld_ltx::paged_vfs::next_registration_name();
             celld_ltx::paged_vfs::register_paged_vfs(&name, self.vfs_name.as_deref(), &dst, cut)
                 .map_err(|error| anyhow!("register paged vfs {cell}: {error}"))?;
@@ -3386,18 +3444,25 @@ impl LtxRepl {
                             })?;
                         readers.push((*lo, reader));
                     }
-                    // The epoch continues at the txid after the cut. Its
-                    // marker, a zero-page object at that txid, is uploaded
-                    // before the cell serves: an empty epoch could not pass
-                    // the eviction barrier, and a fenced owner's late
-                    // snapshot in a lower epoch would outrank its chain
+                    // The epoch continues at the txid after the cut, with a
+                    // marker, a row without a page. It goes before the first
+                    // write, to the followers and to the bucket alike: without
+                    // it a fenced owner's late snapshot in a lower epoch would
+                    // outrank the chain of this one
                     // (CelldPersistencePaged.tla, `BreakNoMarker`).
-                    continuation = Some((TXID(chain.max_txid().0 + 1), map.commit, from));
-                    below = Below::Chain(BucketChain::new(ChainSize {
+                    let size = BucketChain::new(ChainSize {
                         epochs: spans.len() as u64,
                         objects: plan.len() as u64,
                         bytes: plan.iter().map(|info| info.size.max(0) as u64).sum(),
-                    }));
+                    });
+                    goes_on = true;
+                    below = Below::Chain(size.clone());
+                    began = Some(ChainEnd {
+                        epoch: from,
+                        txid: chain.max_txid(),
+                        commit: map.commit,
+                        chain: size,
+                    });
                     joinable = Some(plan.clone());
                     let reader = celld_ltx::paged::EpochChainReader::new(readers);
                     let reader = ReaderOfTurns(reader);
@@ -3468,15 +3533,23 @@ impl LtxRepl {
                     // A small database opens the epoch with the whole of it. A larger
                     // one goes on after the state that the restore wrote.
                     let bytes = self.ltx_host.metadata(&dst)?.len;
-                    if bytes > whole_image_bytes && stats.plan.end == chain.max_txid() {
-                        let commit = database_pages(&self.ltx_host, &dst)?;
-                        continuation = Some((TXID(stats.plan.end.0 + 1), commit, from));
-                        below = Below::Chain(BucketChain::new(ChainSize {
+                    if stats.plan.end == chain.max_txid() {
+                        let size = BucketChain::new(ChainSize {
                             epochs: spans.len() as u64,
                             objects: stats.plan.objects as u64,
                             bytes: stats.plan.bytes,
-                        }));
-                        if is_facet(cell) {
+                        });
+                        goes_on = bytes > whole_image_bytes;
+                        if goes_on {
+                            below = Below::Chain(size.clone());
+                        }
+                        began = Some(ChainEnd {
+                            epoch: from,
+                            txid: stats.plan.end,
+                            commit: database_pages(&self.ltx_host, &dst)?,
+                            chain: size,
+                        });
+                        if goes_on && is_facet(cell) {
                             let plan = replica::calc_restore_plan(&chain, TXID(0)).await?;
                             joinable = Some(plan);
                         }
@@ -3488,21 +3561,23 @@ impl LtxRepl {
                     let listed = chain_end::Listed::new(chain, plan);
                     let size = listed.size();
                     let listed = async { Ok(listed) };
-                    let size = self.fold_opening(cell, epoch, size, listed).await;
-                    below = Below::Chain(BucketChain::new(size));
+                    let folded = self.fold_opening(cell, epoch, size, listed).await;
+                    below = Below::Chain(self.folded_below(&mut began, epoch, size, folded));
                 }
             }
         }
 
         // A root that goes on from its copy has a shorter chain since it stopped.
-        if let Some((end, chain)) = copied.filter(|_| is_facet(cell)) {
+        if let Some(end) = began.clone().filter(|_| copied && is_facet(cell)) {
             let client = self.clients_of(cell);
-            let at = (epoch - 1, end);
+            let at = (end.epoch, end.txid);
             let listed =
                 chain_end::Listed::read(self.store.as_ref(), &self.prefix, cell, at, &client);
-            let size = self.fold_opening(cell, epoch, chain.size(), listed).await;
-            below = Below::Chain(BucketChain::new(size));
+            let size = end.chain.size();
+            let folded = self.fold_opening(cell, epoch, size, listed).await;
+            below = Below::Chain(self.folded_below(&mut began, epoch, size, folded));
         }
+        let goes_on = began.as_ref().filter(|_| goes_on).map(ChainEnd::goes_on);
 
         let remote_seed = if !restored && dst_existed {
             Some(self.contiguous_covered_txid(cell, epoch).await?)
@@ -3531,8 +3606,10 @@ impl LtxRepl {
         // let capture resume from a stale LTX cursor after a crash.
         let captures = Arc::<Mutex<Furthest>>::default();
         let captures_ = captures.clone();
-        let (db, mut seed, marker) = asyncrt::blocking(move || {
+        let proven = began.is_some();
+        let (db, mut seed) = asyncrt::blocking(move || {
             let open_db = |ltx_host: LtxHost| match vfs_name.as_deref() {
+                vfs if proven => Db::open_unwritten(&dst_, ltx_host, vfs, goes_on),
                 Some(vfs_name) => Db::open_with_host_and_vfs(&dst_, ltx_host, vfs_name),
                 None => Db::open_with_host(&dst_, ltx_host),
             };
@@ -3547,32 +3624,16 @@ impl LtxRepl {
                     db.min_checkpoint_page_n = db.min_checkpoint_page_n.min(pages);
                 }
             }
-            let marker = match continuation {
-                Some((txid, commit, from)) => {
-                    Some((txid, db.seed_continuation(txid, commit, from)?))
-                }
-                None => None,
+            // The marker is the first row that the bucket and the followers lack.
+            let seed = match goes_on {
+                Some(goes_on) => Some(Pos::new(TXID(goes_on.txid.0 - 1), 0)),
+                None => db.pos().ok(),
             };
-            let seed = db.pos().ok();
-            anyhow::Ok((db, seed, marker))
+            anyhow::Ok((db, seed))
         })
         .await?
         .map_err(|error| anyhow!("open managed db {}: {error}", dst.display()))?;
         let client = SharedObjectStoreClient(Arc::new(self.client_for(cell, epoch)));
-        if let Some((txid, bytes)) = marker {
-            let written = client.write_ltx_file(0, txid, txid, &bytes).await;
-            if let Err(error) = written {
-                // The upload can still arrive, so the epoch may not begin in another
-                // way. The next activation has an epoch of its own, and reads the
-                // bucket. Nothing would remove these files.
-                drop(db);
-                let _ = self.ltx_host.remove_dir_all(dst.parent().unwrap());
-                return Err(anyhow!(
-                    "upload the epoch marker for {cell} e{epoch}: {error}"
-                ));
-            }
-            self.note_covered(cell, epoch, txid.0);
-        }
         if let Some(covered) = remote_seed {
             let local = seed.ok_or_else(|| {
                 anyhow!("cannot prove local replica position for {cell} epoch {epoch}")
@@ -3616,6 +3677,7 @@ impl LtxRepl {
             .map(|_| Arc::<CellHydration>::default());
         let handle = Arc::new(Cell {
             below,
+            began,
             uploaded: Default::default(),
             handed_off_whole: AtomicBool::new(false),
             snapshot_declined: AtomicBool::new(false),
@@ -3627,6 +3689,7 @@ impl LtxRepl {
             req_seq: AtomicU64::new(0),
             awaited_seq: AtomicU64::new(0),
             commits: Arc::default(),
+            packing: Default::default(),
             background_retry_ms: AtomicU64::new(0),
             background_pause_ms: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
@@ -3686,8 +3749,10 @@ impl LtxRepl {
                     local_path: Db::meta_path_for_path(&dst),
                     host: self.ltx_host.clone(),
                     queue: queue.clone(),
-                    base_txid: continuation.map_or(1, |(txid, _, _)| txid.0),
+                    base_txid: goes_on.map_or(1, |goes_on| goes_on.txid.0),
                     min_txids: self.compaction_min_txids,
+                    span_ms: self.compaction_span_ms,
+                    waiting_since_ms: AtomicU64::new(0),
                     min_bytes: self.compaction_min_bytes,
                     pending_bytes: AtomicU64::new(0),
                     compacted_txid: AtomicU64::new(0),
@@ -3768,6 +3833,22 @@ impl LtxRepl {
             .map_err(|error| anyhow!("fold bundle tail for {stream}: {error}"))?;
         self.dirty_tails.lock().unwrap().remove(stream);
         Ok(())
+    }
+
+    /// The chain below an epoch after the look at its length while it opens. A fold is an
+    /// object of this epoch, so a copy goes on from here even if nobody writes.
+    fn folded_below(
+        &self,
+        began: &mut Option<ChainEnd>,
+        epoch: u64,
+        size: ChainSize,
+        folded: ChainSize,
+    ) -> BucketChain {
+        if let Some(began) = began.as_mut().filter(|_| folded != size) {
+            began.chain = BucketChain::new(folded.continued());
+            began.epoch = epoch;
+        }
+        BucketChain::new(folded)
     }
 
     /// The paged VFS name of a resident activation, when its restore paged.
@@ -4071,6 +4152,38 @@ impl LtxRepl {
         Ok((position, source))
     }
 
+    /// The transactions of an open cell that only the bundles of this node have.
+    pub(crate) async fn bundled_rows(
+        &self,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<Vec<celld_ltx::LocatedRow>> {
+        let targets = registered_durability(&self.registration);
+        let Some(manager) = targets.map(|targets| targets.manager.clone()) else {
+            return Ok(Vec::new());
+        };
+        manager.rows_for(cell, epoch).await
+    }
+
+    /// Wait until the bucket has all that a cell has committed. Its next upload brings it,
+    /// and this makes none.
+    pub(crate) async fn in_the_bucket(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        // What is committed is captured with this ticket.
+        self.await_durable(cell, epoch, 0).await?;
+        let handle = self.handle(cell, epoch);
+        let handle = handle.ok_or_else(|| anyhow!("ltx cell not resident: {cell}"))?;
+        let wanted = handle.req_seq.load(Ordering::SeqCst);
+        let deadline = asyncrt::mono_ms().saturating_add(self.durability_timeout_ms);
+        while handle.synced_seq.load(Ordering::SeqCst) < wanted {
+            anyhow::ensure!(
+                asyncrt::mono_ms() < deadline,
+                "the bucket does not have the last transactions of {cell} yet"
+            );
+            asyncrt::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
     /// Pack what a cell has committed, before a proof is asked for. The log packs all cells
     /// that wait for a proof in one round, so a large transaction in it makes the writes of
     /// the other cells wait. Packed already, it takes the round no time.
@@ -4078,24 +4191,8 @@ impl LtxRepl {
         let key = (cell.to_string(), epoch);
         let handle = self.cells.lock().unwrap().get(&key).cloned();
         let handle = handle.ok_or_else(|| anyhow!("ltx cell not resident: {cell}"))?;
-        let packed = asyncrt::blocking(move || {
-            let mut replica = handle.replica.lock().unwrap();
-            let Some(db) = managed_db_mut(&mut replica) else {
-                return Ok(());
-            };
-            db.sync()?;
-            let took = db.last_sync_timing();
-            info!(
-                event = "cell_packed",
-                read_ms = took.wal_read_us / 1000,
-                encode_ms = took.ltx_encode_us / 1000,
-                write_ms = took.file_write_us / 1000,
-                fsync_ms = took.fsync_us / 1000,
-                checkpoint_ms = took.checkpoint_us / 1000,
-                "a cell was packed before its proof"
-            );
-            Ok::<_, celld_ltx::Error>(())
-        });
+        let dirty_ship = self.dirty_ship.clone();
+        let packed = asyncrt::blocking(move || packing::pack_for_a_caller(handle, dirty_ship));
         Ok(packed.await??)
     }
 
@@ -4174,6 +4271,7 @@ impl LtxRepl {
         let proof = self.handoff_wait(cell, epoch).await?;
         if revocable
             && matches!(proof, celld_logic::ProofSource::Bucket)
+            && !self.is_unwritten(cell, epoch).await
             && !self.epoch_replicated(cell, epoch).await
         {
             return Err(anyhow!(
@@ -4182,6 +4280,19 @@ impl LtxRepl {
             ));
         }
         Ok(())
+    }
+
+    /// Is the database of this activation still what the bucket had when it opened?
+    pub(crate) async fn is_unwritten(&self, cell: &str, epoch: u64) -> bool {
+        let Some(handle) = self.handle(cell, epoch) else {
+            return false;
+        };
+        let unwritten = asyncrt::blocking(move || {
+            let mut replica = handle.replica.lock().unwrap();
+            let db = replica.as_mut()?.db_mut()?;
+            db.is_unwritten().ok()
+        });
+        unwritten.await.ok().flatten() == Some(true)
     }
 
     async fn wait_for_durability_ticket(
@@ -4551,12 +4662,20 @@ impl LtxRepl {
                     return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
                 }
                 self.capture_the_end(cell, epoch, &handle, deadline).await;
-                if !self.epoch_replicated(cell, epoch).await {
+                let unwritten = self.is_unwritten(cell, epoch).await;
+                if unwritten {
+                    // The next owner reads the epochs below, so they must have all rows.
+                    self.fold_dirty_tail(cell).await?;
+                }
+                if !unwritten && !self.epoch_replicated(cell, epoch).await {
                     return Err(anyhow!(
                         "no replica objects for {cell} epoch {epoch}; refusing to evict state the bucket cannot restore"
                     ));
                 }
-                EvictionRestoreArtifact::L0Chain
+                match unwritten {
+                    true => EvictionRestoreArtifact::Unwritten,
+                    false => EvictionRestoreArtifact::L0Chain,
+                }
             }
         };
         info!(
@@ -4633,6 +4752,9 @@ impl LtxRepl {
                 if let Some(handle) = handle {
                     let deadline = barrier_started_mono_ms.saturating_add(10_000);
                     self.capture_the_end(cell, epoch, &handle, deadline).await;
+                }
+                if self.is_unwritten(cell, epoch).await {
+                    self.fold_dirty_tail(cell).await?;
                 }
             }
             SyncWait::Unsupported => {
@@ -4821,7 +4943,8 @@ impl LtxRepl {
         }
         let db = self.db_path(cell, epoch);
         let bytes = self.ltx_host.metadata(&db).map_or(0, |file| file.len);
-        let mut end = closed.end(chain.as_ref(), bytes);
+        let mut end =
+            (removed.as_ref()).and_then(|handle| closed.end(epoch, handle, chain.as_ref(), bytes));
         if preserve_local && is_facet(cell) {
             // The handler of a facet writes through a connection of its own, which can
             // outlive this stop when the turn that closes it fails. A connection that has
@@ -5143,6 +5266,29 @@ impl LtxRepl {
         }
     }
 
+    /// The snapshot of a cell that leaves joins everything. What waits for its fold is
+    /// folded before that, so that its points stay. A cell has little of it: the time of
+    /// one fold, and what an outage of the bucket has left.
+    async fn fold_before_leaving(&self, handle: &CellHandle) {
+        const LONGEST_MS: u64 = 2_000;
+        let Some(compaction) = &handle.compaction else {
+            return;
+        };
+        if compaction.span_ms.is_none() {
+            return;
+        }
+        let until = asyncrt::mono_ms().saturating_add(LONGEST_MS);
+        while asyncrt::mono_ms() < until
+            && waiting_txids(compaction, handle.durable_txid.load(Ordering::SeqCst)) > 0
+        {
+            let now = asyncrt::mono_ms();
+            let round = compact_cell(handle.clone(), now, "leaving", true, None).await;
+            if round != CompactionOutcome::Advanced {
+                return;
+            }
+        }
+    }
+
     /// Capture one full snapshot after the runtime closes.
     ///
     /// A retry reuses these bytes. Recreating the image for each failed PUT
@@ -5170,6 +5316,7 @@ impl LtxRepl {
         if handle.paged_vfs.is_some() {
             return Ok((None, None));
         }
+        self.fold_before_leaving(handle).await;
         let pause = HandoffCompactionPause::new(handle);
         let _compaction_run = match &handle.compaction {
             Some(compaction) => Some(compaction.run.lock().await),
@@ -5483,7 +5630,9 @@ impl LtxRepl {
     /// Can the next process open the files of this epoch again after a clean reload?
     pub(crate) fn resumes_in_place(&self, cell: &str, epoch: u64) -> bool {
         self.handle(cell, epoch).is_none_or(|handle| {
-            handle.paged_vfs.is_none() && matches!(handle.below, Below::Nothing)
+            handle.paged_vfs.is_none()
+                && matches!(handle.below, Below::Nothing)
+                && handle.began.is_none()
         })
     }
 
@@ -5600,7 +5749,7 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
         note_capture(&handle_, captured);
         let mut replica = handle_.replica.lock().unwrap();
         let db = replica.as_mut()?.db_mut()?;
-        if let Err(error) = db.sync() {
+        if let Err(error) = handle_.capture(db) {
             warn!(%error, "ltx wal capture failed");
             return Some(Err(anyhow::Error::new(error).context("ltx wal capture")));
         }
@@ -5674,6 +5823,7 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
         }
     }
     handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
+    handle.packing.went_up();
     maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
     handle
         .last_sync_ms
@@ -5990,9 +6140,20 @@ fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
     let Some(compaction) = &handle.compaction else {
         return;
     };
-    let due_by_txids = waiting_txids(compaction, durable_txid) >= compaction.min_txids;
+    let waiting = waiting_txids(compaction, durable_txid);
+    let due_by_txids = waiting >= compaction.min_txids;
+    let due_by_time = compaction.span_ms.is_some_and(|span| {
+        let now = asyncrt::mono_ms().max(1);
+        if waiting == 0 {
+            compaction.waiting_since_ms.store(0, Ordering::SeqCst);
+            return false;
+        }
+        let since = &compaction.waiting_since_ms;
+        let since = since.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
+        since.is_err_and(|since| now.saturating_sub(since) >= span)
+    });
     let due_by_bytes = compaction.pending_bytes.load(Ordering::SeqCst) >= compaction.min_bytes;
-    if due_by_txids || due_by_bytes {
+    if due_by_txids || due_by_bytes || due_by_time {
         enqueue_compaction(handle, "threshold");
     }
 }
@@ -6127,7 +6288,8 @@ async fn compact_cell(
         .with_local_path(&compaction.local_path)
         .with_limits(COMPACTION_MAX_FILES, COMPACTION_MAX_INPUT_BYTES)
         .with_base(TXID(compaction.base_txid))
-        .with_destination_tail(destination_tail);
+        .with_destination_tail(destination_tail)
+        .with_max_span(compaction.span_ms.map(|span| span as i64));
     let result = {
         let worker = compactor.compact_with_progress(1);
         tokio::pin!(worker);
@@ -6161,8 +6323,15 @@ async fn compact_cell(
     let outcome = match result {
         Some(Ok(CompactionResult {
             output: Some(output),
+            left_from_ms,
             ..
         })) => {
+            // What is left waits since it was written, and not since now.
+            let since = left_from_ms.map_or(0, |left| {
+                let age = asyncrt::wall_ms().saturating_sub(left).max(0) as u64;
+                asyncrt::mono_ms().saturating_sub(age).max(1)
+            });
+            compaction.waiting_since_ms.store(since, Ordering::SeqCst);
             let info = output.info;
             count_uploads(&handle, 1, info.size.max(0) as u64);
             compaction
@@ -6328,6 +6497,7 @@ fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
     }
 
     let min_txids = crate::env_vars::with_default("CELLD_LTX_COMPACTION_MIN_TXIDS", 256)?;
+    let span_secs: u64 = crate::env_vars::with_default("CELLD_LTX_POINT_SECS", 0)?;
     let min_mb: u64 = crate::env_vars::with_default("CELLD_LTX_COMPACTION_MIN_MB", 32)?;
     let concurrency = crate::env_vars::with_default("CELLD_LTX_COMPACTIONS", 2)?;
     anyhow::ensure!(
@@ -6336,12 +6506,17 @@ fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
         COMPACTION_MAX_INPUT_BYTES >> 20
     );
     anyhow::ensure!(
+        span_secs == 0 || span_secs >= 10,
+        "CELLD_LTX_POINT_SECS must be 0 (off) or at least 10"
+    );
+    anyhow::ensure!(
         min_txids >= 2,
         "CELLD_LTX_COMPACTION_MIN_TXIDS must be at least 2"
     );
     anyhow::ensure!(concurrency > 0, "CELLD_LTX_COMPACTIONS must be positive");
     Ok(Some(CompactionConfig {
         min_txids: min_txids as u64,
+        span_ms: (span_secs > 0).then(|| span_secs.saturating_mul(1_000)),
         min_bytes: min_mb << 20,
         concurrency,
     }))
@@ -6411,7 +6586,9 @@ async fn sync_loop(
                     // tickets by themselves.
                     c.ask_for_commits(mono, background_sync_ms);
                     c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
-                        && (!bundling || c.waits_for_bucket())
+                        && (!bundling
+                            || c.waits_for_bucket()
+                            || c.packing.is_passed_over_too_often())
                         && !c.pauses(mono)
                         && (!paced
                             || c.waits_for_bucket()
@@ -6517,10 +6694,13 @@ struct BundleCapture {
 /// the one that brings them to `max_bytes`.
 ///
 /// A row for the bucket alone ends the rows of its cell. The upload of the cell takes it.
+///
+/// No cell is waited for: one that is packed or busy comes with the next bundle.
 fn capture_bundle(
     work: Vec<((String, u64), CellHandle)>,
     max_bytes: usize,
     direct: &Direct,
+    rounds_run: bool,
 ) -> BundleCapture {
     let mut entries = Vec::new();
     let mut credits = Vec::new();
@@ -6532,11 +6712,22 @@ fn capture_bundle(
         }
         let tickets = handle.req_seq.load(Ordering::SeqCst);
         let began_ms = asyncrt::mono_ms();
-        let mut replica = handle.replica.lock().unwrap();
+        if (handle.packing).is_left_to_the_rounds(handle.commits.new_pages(), rounds_run) {
+            handle.packing.pass_over();
+            continue;
+        }
+        let mut replica = match handle.replica.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => {
+                handle.packing.pass_over();
+                continue;
+            }
+            replica => replica.unwrap(),
+        };
         let Some(db) = managed_db_mut(&mut replica) else {
             continue;
         };
-        let synced = db.sync();
+        handle.packing.went_up();
+        let synced = handle.capture(db);
         let pos = synced.and_then(|_| db.pos());
         let Ok(pos) = pos else {
             note_capture_at(&handle, tickets, began_ms);
@@ -6643,10 +6834,11 @@ async fn bundle_loop(
             break;
         }
         let behind = full_at.take();
-        let installed = registered_durability(&registration).map(|targets| targets.manager.clone());
-        let Some(active) = installed else {
+        let Some(targets) = registered_durability(&registration) else {
             continue;
         };
+        let rounds_run = targets.shipper.active();
+        let active = targets.manager.clone();
         let Some(_flush) = active.begin_flush() else {
             continue;
         };
@@ -6672,7 +6864,7 @@ async fn bundle_loop(
             full,
         } = asyncrt::blocking({
             let direct = direct.clone();
-            move || capture_bundle(work, BUNDLE_BYTES, &direct)
+            move || capture_bundle(work, BUNDLE_BYTES, &direct, rounds_run)
         })
         .await
         .unwrap_or_default();
@@ -6752,6 +6944,7 @@ async fn ship_loop(
     let mut current: Option<Arc<dyn Shipper>> = None;
     let mut current_epoch = None;
     let mut last_submit = asyncrt::mono_ms();
+    let places = Arc::new(Semaphore::new(packing::PLACES));
     const CAPTURE_WORKERS: usize = 8;
     // The loop's own time ledger: idle (nothing to do), stall (admission
     // or depth closed, waiting on a round), apply, scan, capture wall,
@@ -6908,7 +7101,8 @@ async fn ship_loop(
             current_epoch = Some(capture_epoch);
         }
         ledger.observe_epoch(capture_epoch);
-        let work: Vec<((String, u64), CellHandle)> = {
+        type Work = Vec<((String, u64), CellHandle, Option<u64>)>;
+        let work: Work = {
             let map = cells.lock().unwrap();
             map.iter()
                 .filter(|(_, cell)| {
@@ -6918,7 +7112,16 @@ async fn ship_loop(
                         // An outage can begin while it waits.
                         && (!cell.waits_for_bucket() || direct.is_refused())
                 })
-                .map(|(key, cell)| (key.clone(), cell.clone()))
+                .filter_map(|(key, cell)| {
+                    match cell.packing.way(cell.commits.new_pages(), &places) {
+                        Way::Round(packed) => Some((key.clone(), cell.clone(), packed)),
+                        Way::Beside(place) => {
+                            packing::pack_beside(cell.clone(), place, dirty_ship.clone());
+                            None
+                        }
+                        Way::Wait => None,
+                    }
+                })
                 .collect()
         };
         scan_us += lap_us(&mut lap);
@@ -6932,8 +7135,7 @@ async fn ship_loop(
         // free — and the fan-out is what keeps a network disk's per-cell
         // sync latency out of the round's serial cost (#140, stage 2).
         let workers = work.len().clamp(1, CAPTURE_WORKERS);
-        let mut chunks: Vec<Vec<((String, u64), CellHandle)>> =
-            (0..workers).map(|_| Vec::new()).collect();
+        let mut chunks: Vec<Work> = (0..workers).map(|_| Vec::new()).collect();
         for (index, item) in work.into_iter().enumerate() {
             chunks[index % workers].push(item);
         }
@@ -6965,10 +7167,10 @@ async fn ship_loop(
                     std::hint::black_box(asyncrt::mono_us());
                 }
                 let probe_us = asyncrt::mono_us().saturating_sub(probe_started);
-                for ((cell, epoch), handle) in chunk {
+                for ((cell, epoch), handle, packed) in chunk {
                     // Tickets taken before the capture are covered by it —
                     // the same discipline as sync_cell.
-                    let tickets = handle.req_seq.load(Ordering::SeqCst);
+                    let tickets = packed.unwrap_or_else(|| handle.req_seq.load(Ordering::SeqCst));
                     note_capture(&handle, tickets);
                     let lock_started = asyncrt::mono_us();
                     let mut replica = handle.replica.lock().unwrap();
@@ -6977,9 +7179,16 @@ async fn ship_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    let synced = db.sync();
+                    let synced = match packed {
+                        None => handle.capture(db),
+                        Some(_) => Ok(()),
+                    };
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
-                    let cell_timing = db.last_sync_timing();
+                    // The work of a packing beside the round is not that of the round.
+                    let cell_timing = match packed {
+                        None => db.last_sync_timing(),
+                        Some(_) => Default::default(),
+                    };
                     timing.prepare_us += cell_timing.prepare_us;
                     timing.verify_us += cell_timing.verify_us;
                     timing.encode_write_us += cell_timing.encode_write_us;
@@ -7149,6 +7358,11 @@ async fn ship_loop(
                 handle.begin_fleet_capture_for_world(*tickets, *position, count, capture_epoch)
             })
             .collect::<Vec<_>>();
+        // Before the round goes: a cell that stops at this moment must know of it.
+        for (handle, tickets, position) in &credits {
+            handle.submitted_txid.fetch_max(*position, Ordering::SeqCst);
+            handle.submitted_seq.fetch_max(*tickets, Ordering::SeqCst);
+        }
         let append = if entries.is_empty() {
             None
         } else {
@@ -7158,10 +7372,6 @@ async fn ship_loop(
             // future is queued, so pipelined rounds stay ordered per member.
             Some(active.ship_at_epoch(capture_epoch, entries, covered_seq))
         };
-        for (handle, tickets, position) in &credits {
-            handle.submitted_txid.fetch_max(*position, Ordering::SeqCst);
-            handle.submitted_seq.fetch_max(*tickets, Ordering::SeqCst);
-        }
         let submitted = asyncrt::mono_ms();
         inflight.push_back(Box::pin(async move {
             ShipRound {
@@ -7530,12 +7740,24 @@ impl Closed {
     }
 
     /// What the next epoch needs to go on from the closed file, which must have
-    /// `bytes` bytes.
-    fn end(&self, chain: Option<&(TXID, BucketChain)>, bytes: u64) -> Option<ChainEnd> {
+    /// `bytes` bytes. Of an epoch in which nobody wrote that is what it began with, and
+    /// not this epoch, which has no object.
+    fn end(
+        &self,
+        epoch: u64,
+        handle: &Cell,
+        chain: Option<&(TXID, BucketChain)>,
+        bytes: u64,
+    ) -> Option<ChainEnd> {
         let (txid, commit) = self.file?;
-        let (_, chain) = chain.filter(|(end, _)| *end == txid)?;
         let whole = bytes == u64::from(commit) * u64::from(self.page_size);
+        if txid == TXID(0) {
+            let began = handle.began.clone();
+            return began.filter(|began| whole && began.commit == commit);
+        }
+        let (_, chain) = chain.filter(|(end, _)| *end == txid)?;
         whole.then_some(ChainEnd {
+            epoch,
             txid,
             commit,
             chain: chain.clone(),

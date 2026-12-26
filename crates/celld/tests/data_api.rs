@@ -26,6 +26,8 @@ mod sql;
 mod idle;
 #[path = "data_api/leave.rs"]
 mod leave;
+#[path = "data_api/opened.rs"]
+mod opened;
 
 const CONFIG: &str = r#"{
   "name":"data", "main":"index.js", "no_bundle":true,
@@ -134,6 +136,11 @@ export class Room {
         await new Promise((done) => setTimeout(done, Number(url.searchParams.get("ms"))));
         return new Response(`${before} ${count()}`);
       });
+    }
+    if (url.pathname === "/word") {
+      const now = [await this.storage.get("word"), this.storage.kv.get("word")];
+      this.word ??= now[0];
+      return new Response([...now, this.word].join());
     }
     if (url.pathname === "/later") await this.storage.setAlarm(Date.now() + 5000);
     if (url.pathname === "/heard") this.heard(url.searchParams.get("of"));

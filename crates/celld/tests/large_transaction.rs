@@ -283,6 +283,57 @@ fn is_row(call: &Call) -> bool {
     call.key.starts_with("cells/")
 }
 
+/// The first write of an epoch is a large one: of a database that begins with an image, and
+/// of one that goes on with its chain after a marker. What counts the new pages of a large
+/// write and what sees the first commit look at the same WAL. `CELLD_LARGE_MB=400` for more.
+#[test]
+fn a_large_first_write_of_an_opened_object_stays() {
+    run(async {
+        let mb = std::env::var("CELLD_LARGE_MB").unwrap_or("64".into());
+        let pair = Pair::start(&[("CELLD_IDLE_EVICT_S", "1")]).await;
+        let other = pair.first.get("/other?put=x&mb=6").await;
+        assert_eq!(other.as_deref(), Some("x:6"));
+        let asleep = async |count: usize| {
+            let started = Instant::now();
+            loop {
+                let (first, second) = (pair.first.log(), pair.second.log());
+                let slept = |log: &str| log.matches("artifact=Unwritten").count();
+                if slept(&first) + slept(&second) >= count {
+                    return;
+                }
+                assert!(started.elapsed().as_secs() < 60, "{first}\n{second}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for round in 1..=2 {
+            assert_eq!(pair.first.kept("room").await, "a:1");
+            assert_eq!(pair.first.kept("other").await, "x:6");
+            asleep(2 * round).await;
+        }
+        for (room, before) in [("room", "a:1"), ("other", "x:6")] {
+            assert_eq!(pair.first.kept(room).await, before);
+            let started = Instant::now();
+            let kept = pair.first.get(&format!("/{room}?put=b&mb={mb}")).await;
+            let took = started.elapsed();
+            let log = pair.first.log();
+            assert_eq!(kept, Some(format!("{before},b:{mb}")), "{room}: {log}");
+            eprintln!("{room}: a first write of {mb} MB took {took:?}");
+        }
+        let expected = [format!("a:1,b:{mb}"), format!("x:6,b:{mb}")];
+        let Pair {
+            root: _root,
+            s3,
+            mut first,
+            second,
+        } = pair;
+        first.child.kill().await.unwrap();
+        assert_eq!(second.kept("room").await, expected[0]);
+        assert_eq!(second.kept("other").await, expected[1]);
+        assert_eq!(s3.keys("log/").iter().filter(is_loss).count(), 0);
+    });
+}
+
 /// Neither node holds the transaction, not even once.
 #[test]
 fn a_large_transaction_takes_no_memory_of_its_size() {

@@ -22,7 +22,7 @@ use super::bucket::StoreReq;
 use super::node_log::{FollowerDisk, Upload};
 use super::stop::Stop;
 use super::{AgendaKey, Work, World, OPERATION_DEADLINE_MS};
-use crate::store::{Chain, Row};
+use crate::store::{Chain, End, Row};
 use crate::{Mutation, WriteId};
 
 /// The budget for one durability proof (`DEFAULT_DURABILITY_TIMEOUT_SECS`
@@ -34,6 +34,11 @@ const MOST_PARTS: u64 = 8;
 /// And each takes at most this long, so that one is longer than a budget, and shorter
 /// than the time in which the fleet has to serve a cell again.
 pub(super) const PART_MS: u64 = 2_500;
+/// How long a write that nobody waits for stays on the disk of its node alone
+/// (`CELLD_LTX_BACKGROUND_SYNC_MS`).
+const BACKGROUND_SYNC_MS: u64 = 1_000;
+/// How long an upload waits before it looks again whether its cell is still packed.
+const PACKED_NOW_MS: u64 = 200;
 /// How many credited bundle rows past the per-cell coverage queue a
 /// compaction round (`CELLD_LTX_COMPACTION_MIN_TXIDS`, 256 in production,
 /// scaled to the simulator's short histories).
@@ -46,9 +51,15 @@ pub(super) struct Disk {
     /// Eviction snapshots (`db.evicted`): databases an idle eviction or a
     /// cleanup closed once the bucket held all of them. The next activation
     /// here may open one in place of a bucket read.
-    evicted: BTreeMap<(String, Epoch), Vec<WriteId>>,
+    evicted: BTreeMap<(String, Epoch), Evicted>,
     /// What this machine keeps as a follower of other nodes' logs.
     pub(super) log: FollowerDisk,
+}
+
+struct Evicted {
+    content: Vec<WriteId>,
+    /// Where the chain in the bucket ends that this is, if the close proved it.
+    end: Option<End>,
 }
 
 impl Disk {
@@ -86,6 +97,8 @@ pub(super) struct Replica {
     lineage: usize,
     /// Length when the epoch opened: the chain it was restored from.
     start_len: usize,
+    /// Where that chain ends. The epoch has no object until a write (`Cell::began`).
+    began: Option<End>,
     /// Length the bucket is known to hold for this epoch in its prefix.
     uploaded: usize,
     /// Length a credited bundle flush covers (`durable_txid`): durable for
@@ -104,6 +117,14 @@ pub(super) struct Replica {
     /// clock: production's `capture_seq` and `capture_started_ms`.
     capture_len: u64,
     capture_started_ms: u64,
+    /// How many writes the loops were asked to bring to the followers or to the bucket
+    /// (`req_seq`), and since when there is one more.
+    asked: usize,
+    unasked_ms: Option<u64>,
+    /// How far the capture of a large write came, and how many writes are packed. Only
+    /// with rounds.
+    captures: Furthest,
+    packed: u64,
     /// The large transaction that the bucket does not have yet.
     large: Option<Large>,
     /// How far the parts came, as production counts it (`Cell::uploads`), and as it is.
@@ -188,6 +209,8 @@ pub(super) enum ReplicaWork {
     UploadFailed { cell: String, epoch: Epoch },
     /// Upload whatever the bucket does not have yet.
     Upload { cell: String, epoch: Epoch },
+    /// A write may have waited long enough for somebody who asks for its proof.
+    Unasked { cell: String, epoch: Epoch },
     /// The bucket answers for one part of a large upload.
     Part {
         cell: String,
@@ -215,13 +238,6 @@ pub(super) enum ReplicaWork {
         epoch: Epoch,
         chain: Result<Option<Chain>, Failure>,
     },
-    /// A paged activation's marker landed: the cell may serve `content`.
-    Marked {
-        op: OpId,
-        cell: String,
-        epoch: Epoch,
-        content: Vec<WriteId>,
-    },
     /// A paged cell's background fill completed.
     Filled { cell: String, epoch: Epoch },
 }
@@ -232,6 +248,7 @@ impl World {
             ReplicaWork::Uploaded { cell, epoch, len } => self.uploaded(node, cell, epoch, len),
             ReplicaWork::UploadFailed { cell, epoch } => self.upload_failed(node, cell, epoch),
             ReplicaWork::Upload { cell, epoch } => self.upload(node, &cell, epoch),
+            ReplicaWork::Unasked { cell, epoch } => self.unasked(node, &cell, epoch),
             ReplicaWork::Part { cell, epoch, part } => self.part(node, cell, epoch, part),
             ReplicaWork::ProofDeadline { cell, epoch, op } => {
                 self.proof_deadline(node, cell, epoch, op)
@@ -242,21 +259,6 @@ impl World {
                 epoch,
                 chain,
             } => self.chain_read(node, op, cell, epoch, chain),
-            ReplicaWork::Marked {
-                op,
-                cell,
-                epoch,
-                content,
-            } => {
-                self.stats.paged += 1;
-                self.open_restored(node, op, cell.clone(), epoch, Some(content), true);
-                let fill_ms = self.page_rng.range(200, 10_000);
-                self.work(
-                    node,
-                    fill_ms,
-                    Work::Replica(ReplicaWork::Filled { cell, epoch }),
-                );
-            }
             ReplicaWork::Filled { cell, epoch } => {
                 let p = self.machines[node].proc_mut();
                 if let Some(replica) = p.replicas.get_mut(&(cell, epoch)) {
@@ -402,11 +404,19 @@ impl World {
             }
             // The snapshot an eviction here left is the previous epoch's
             // database: renamed into place, with no bucket read and no fold.
-            let content = self.machines[node].disk.evicted.remove(&key);
-            let content = content.expect("the snapshot found above");
+            let snapshot = self.machines[node].disk.evicted.remove(&key);
+            let Evicted { content, end } = snapshot.expect("the snapshot found above");
             self.stats.reused += 1;
-            self.store.reused(&cell, spec.epoch, content.len());
+            let len = content.len();
+            self.store.reused(&cell, spec.epoch, len);
+            // A large database goes on with its chain, a small one begins another.
+            let goes_on = end.filter(|_| len > 0 && self.config.paged > 0.0);
+            if let Some(end) = goes_on.filter(|_| self.page_rng.chance(self.config.paged)) {
+                self.stats.went_on += 1;
+                self.store.goes_on(&cell, spec.epoch, end, len);
+            }
             self.open_replica(node, cell.clone(), spec.epoch, content, false);
+            self.replica_mut(node, &cell, spec.epoch).began = end;
             let delay = self.net_rng.range(1, 5);
             let event = self.restore_completed(node, op, &cell, spec.epoch, true);
             self.deliver(node, delay, event);
@@ -463,21 +473,21 @@ impl World {
         };
         // A paged activation (`CELLD_LTX_PAGED`) faults the chain in on
         // demand, and its epoch continues the chain from the cut instead of
-        // opening at the first position. Its marker lands before it serves.
-        // Its marker names the epoch it continues, the chain's newest.
-        if let Some(paged) = chain.as_ref().filter(|chain| !chain.writes.is_empty()) {
-            if self.config.paged > 0.0 && self.page_rng.chance(self.config.paged) {
-                let req = StoreReq::PutMarker {
-                    op,
-                    cell,
-                    epoch,
-                    chain: paged.clone(),
-                };
-                return self.store_call(node, req);
-            }
+        // opening at the first position. Its marker comes with its first write
+        // and names the epoch it continues, the chain's newest.
+        let whole = chain.as_ref().filter(|chain| !chain.writes.is_empty());
+        let paged =
+            whole.is_some() && self.config.paged > 0.0 && self.page_rng.chance(self.config.paged);
+        if let Some(chain) = whole.filter(|_| paged) {
+            self.stats.paged += 1;
+            (self.store).goes_on(&cell, epoch, chain.end(), chain.writes.len());
         }
-        let content = chain.map(|chain| chain.writes);
-        self.open_restored(node, op, cell, epoch, content, false);
+        self.open_restored(node, op, cell.clone(), epoch, chain, paged);
+        if paged {
+            let fill_ms = self.page_rng.range(200, 10_000);
+            let filled = ReplicaWork::Filled { cell, epoch };
+            self.work(node, fill_ms, Work::Replica(filled));
+        }
     }
 
     /// Open a database the bucket restored, `None` when it held nothing,
@@ -489,14 +499,17 @@ impl World {
         op: OpId,
         cell: String,
         epoch: Epoch,
-        chain: Option<Vec<WriteId>>,
+        chain: Option<Chain>,
         filling: bool,
     ) {
         let restored = chain.is_some();
         self.stats.restored += 1;
-        let chain = chain.unwrap_or_default();
-        self.open_replica(node, cell.clone(), epoch, chain, false);
-        self.replica_mut(node, &cell, epoch).filling = filling;
+        let began = chain.as_ref().map(Chain::end);
+        let content = chain.map_or(Vec::new(), |chain| chain.writes);
+        self.open_replica(node, cell.clone(), epoch, content, false);
+        let replica = self.replica_mut(node, &cell, epoch);
+        replica.filling = filling;
+        replica.began = began;
         let event = self.restore_completed(node, op, &cell, epoch, restored);
         self.drive(node, event);
     }
@@ -522,6 +535,7 @@ impl World {
             content,
             lineage,
             start_len: len,
+            began: None,
             // What it opened with is already in the bucket, below this epoch.
             uploaded: len,
             bundled: 0,
@@ -531,6 +545,10 @@ impl World {
             uploading: false,
             capture_len: 0,
             capture_started_ms: 0,
+            asked: len,
+            unasked_ms: None,
+            captures: Furthest::default(),
+            packed: 0,
             large: None,
             uploads: Furthest::default(),
             moved_ms: 0,
@@ -564,11 +582,54 @@ impl World {
         let position = replica.content.len() as u64;
         let lineage = replica.lineage;
         self.checker.committed(cell, epoch, lineage, write);
-        self.ship(node, cell, epoch);
+        let mono = self.mono(node);
+        let replica = self.replica_mut(node, cell, epoch);
+        if replica.unasked_ms.is_none() {
+            replica.unasked_ms = Some(mono);
+            self.ask_later(node, cell, epoch, BACKGROUND_SYNC_MS);
+        }
+        Some((write, position))
+    }
+
+    /// Somebody waits for a proof, so all that the cell wrote goes with the next capture.
+    fn ask(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        let key = (cell.to_string(), epoch);
+        let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) else {
+            return;
+        };
+        replica.unasked_ms = None;
+        if replica.asked == replica.content.len() {
+            return;
+        }
+        replica.asked = replica.content.len();
+        self.pack_and_ship(node, cell, epoch, true);
         if self.upload_due(node, Upload::Commit) {
             self.upload(node, cell, epoch);
         }
-        Some((write, position))
+    }
+
+    fn ask_later(&mut self, node: usize, cell: &str, epoch: Epoch, delay: u64) {
+        let cell = cell.to_string();
+        let work = Work::Replica(ReplicaWork::Unasked { cell, epoch });
+        self.work(node, delay, work);
+    }
+
+    /// Nobody may have asked for the oldest of these writes for a second
+    /// (`Cell::ask_for_commits`).
+    fn unasked(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        let mono = self.mono(node);
+        let key = (cell.to_string(), epoch);
+        let replica = self.machines[node].proc().replicas.get(&key);
+        let Some(since) = replica.and_then(|replica| replica.unasked_ms) else {
+            return;
+        };
+        match (since + BACKGROUND_SYNC_MS).saturating_sub(mono) {
+            0 => self.ask(node, cell, epoch),
+            left => {
+                let delay = self.agenda_ms(left);
+                self.ask_later(node, cell, epoch, delay)
+            }
+        }
     }
 
     /// What a handler answering now has seen: every write in the epoch's
@@ -668,6 +729,7 @@ impl World {
         self.replica_mut(node, cell, epoch)
             .deadlines
             .insert(op, key);
+        self.ask(node, cell, epoch);
         self.settle_proofs(node, cell, epoch);
         if kick {
             self.upload(node, cell, epoch);
@@ -686,6 +748,7 @@ impl World {
     /// A proof ran out of time.
     pub(super) fn proof_deadline(&mut self, node: usize, cell: String, epoch: Epoch, op: OpId) {
         let mono = self.mono(node);
+        let rounds = self.packs_in_rounds();
         let p = self.machines[node].proc_mut();
         let node_proof_ms = p.node_proof_ms;
         let Some(replica) = p.replicas.get_mut(&(cell.clone(), epoch)) else {
@@ -699,8 +762,11 @@ impl World {
                 node_proof_ms,
                 capture_seq: replica.capture_len,
                 capture_started_ms: replica.capture_started_ms,
-                packed_seq: replica.capture_len,
-                captures_ms: 0,
+                packed_seq: match rounds {
+                    true => replica.packed,
+                    false => replica.capture_len,
+                },
+                captures_ms: replica.captures.at_ms(),
                 uploads_ms: replica.moved_ms,
             };
             let truth = ProofProgress {
@@ -733,34 +799,29 @@ impl World {
                     .insert(op, key);
                 return;
             }
-            replica.waiters.remove(i).answer(Err(Failure::Ambiguous))
+            let waiter = replica.waiters.remove(i);
+            if waiter.asker == Asker::Gate {
+                self.judge_refused(node, &cell, epoch, waiter.wait.started_ms);
+            }
+            waiter.answer(Err(Failure::Ambiguous))
         } else {
             return;
         };
         self.drive(node, event);
     }
 
-    /// Upload the epoch's database if the bucket is behind it and no upload
-    /// is in flight. One upload at a time; its answer starts the next.
-    pub(super) fn upload(&mut self, node: usize, cell: &str, epoch: Epoch) {
+    /// The capture of the first `writes` begins.
+    pub(super) fn capture_begins(&mut self, node: usize, key: &(String, Epoch), writes: usize) {
         let mono = self.mono(node);
-        let Some(replica) = self.machines[node]
-            .proc_mut()
-            .replicas
-            .get_mut(&(cell.to_string(), epoch))
-        else {
+        let forgets = self.config.mutation == Some(Mutation::LaterWriteMoves);
+        let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(key) else {
             return;
         };
-        if replica.uploading || replica.content.len() <= replica.uploaded {
-            return;
-        }
-        replica.uploading = true;
-        let len = replica.content.len() as u64;
+        let len = writes as u64;
         if len > replica.capture_len {
             // A retry of the same writes keeps the budget it already spent.
             replica.capture_len = len;
             replica.capture_started_ms = mono;
-            let forgets = self.config.mutation == Some(Mutation::LaterWriteMoves);
             for waiter in &mut replica.waiters {
                 let progress = ProofProgress {
                     capture_seq: len,
@@ -776,7 +837,74 @@ impl World {
                 waiter.wait.deadline(&progress);
             }
         }
+    }
+
+    /// The capture of the first `writes` came to `amount`.
+    pub(super) fn captured(
+        &mut self,
+        node: usize,
+        key: &(String, Epoch),
+        writes: usize,
+        amount: u64,
+        mono: u64,
+    ) {
+        if let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(key) {
+            replica.captures.note(writes as u64, amount, mono);
+        }
+    }
+
+    pub(super) fn capture_ends(&mut self, node: usize, key: &(String, Epoch), writes: usize) {
+        if let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(key) {
+            replica.packed = replica.packed.max(writes as u64);
+        }
+    }
+
+    /// Upload the epoch's database if the bucket is behind it and no upload
+    /// is in flight. One upload at a time; its answer starts the next.
+    pub(super) fn upload(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        // A packing has the database.
+        let waits = self.is_packed_now(node, Some((cell, epoch)));
+        let Some(replica) = self.machines[node]
+            .proc_mut()
+            .replicas
+            .get_mut(&(cell.to_string(), epoch))
+        else {
+            return;
+        };
+        if replica.uploading || replica.content.len() <= replica.uploaded {
+            return;
+        }
+        // The planted bug does not see the first writes of an epoch, which the followers
+        // have and confirm.
+        if self.config.mutation == Some(Mutation::WriteTakenForNone)
+            && replica.began.is_some()
+            && replica.uploaded == replica.start_len
+        {
+            return;
+        }
+        if waits {
+            let cell = cell.to_string();
+            let again = Work::Replica(ReplicaWork::Upload { cell, epoch });
+            self.work(node, PACKED_NOW_MS, again);
+            return;
+        }
+        replica.uploading = true;
+        let len = replica.content.len() as u64;
         let known = replica.large;
+        let key = (cell.to_string(), epoch);
+        self.capture_begins(node, &key, len as usize);
+        self.capture_ends(node, &key, len as usize);
+        self.upload_takes(node, &key, len as usize);
+        if let Some(parts) = self.direct_parts(node, &key) {
+            let refused = None;
+            let large = Large {
+                len,
+                parts,
+                refused,
+            };
+            self.replica_mut(node, cell, epoch).large = known.or(Some(large));
+            return self.next_part(node, cell, epoch, 1);
+        }
         if self.config.large_uploads > 0.0 {
             let large = known.or_else(|| self.draw_large(len));
             self.replica_mut(node, cell, epoch).large = large;
@@ -789,6 +917,12 @@ impl World {
 
     /// The request that ends an upload, or all of a small one.
     fn upload_whole(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        let early = self.config.mutation == Some(Mutation::UploadCountsEarly);
+        if early && self.uploads_alone(node) {
+            let replica = self.replica_mut(node, cell, epoch);
+            replica.uploaded = replica.content.len();
+            self.settle_proofs(node, cell, epoch);
+        }
         let req = StoreReq::Upload {
             cell: cell.to_string(),
             epoch,
@@ -803,6 +937,7 @@ impl World {
             true => MOST_PARTS * PART_MS,
             false => 0,
         }
+        .saturating_add(self.longest_packing_ms())
     }
 
     fn draw_large(&mut self, len: u64) -> Option<Large> {
@@ -939,11 +1074,37 @@ impl World {
         (replicas.get(&(cell.to_string(), epoch))).map_or(0, |r| r.uploaded.max(r.bundled))
     }
 
+    /// How many writes of a cell epoch the bucket has for sure, also when its database is
+    /// closed here.
+    pub(super) fn durable_len(&self, node: usize, key: &(String, Epoch)) -> usize {
+        let p = self.machines[node].proc();
+        match (p.replicas.get(key), p.tails.get(key)) {
+            (Some(replica), _) => replica.uploaded.max(replica.bundled),
+            (None, Some(tail)) => tail.durable,
+            (None, None) => self.store.percell_len(&key.0, key.1),
+        }
+    }
+
+    /// Whether the epoch has more in its first `len` writes than it opened with.
+    pub(super) fn wrote(&self, node: usize, key: &(String, Epoch), len: usize) -> bool {
+        let replica = self.machines[node].proc().replicas.get(key);
+        replica.is_some_and(|replica| len > replica.start_len)
+    }
+
+    /// Each open database: how many writes it has, and how many of them are in the bucket.
+    pub(super) fn brought(&self, node: usize) -> Vec<((String, Epoch), usize, usize)> {
+        let replicas = self.machines[node].proc().replicas.iter();
+        let brought = |(key, r): (&(String, Epoch), &Replica)| {
+            (key.clone(), r.content.len(), r.uploaded.max(r.bundled))
+        };
+        replicas.map(brought).collect()
+    }
+
     /// The rows the next bundle flush carries: each open database with
     /// writes past what the bucket covers (`req_seq > synced_seq`).
     pub(super) fn flush_rows(&self, node: usize) -> Vec<Row> {
         (self.machines[node].proc().replicas.iter())
-            .filter(|(_, r)| r.content.len() > r.uploaded.max(r.bundled))
+            .filter(|(_, r)| r.asked > r.uploaded.max(r.bundled))
             .map(|((cell, epoch), r)| (cell.clone(), *epoch, r.content.clone()))
             .collect()
     }
@@ -958,6 +1119,9 @@ impl World {
             .get_mut(&(cell.clone(), epoch))
         {
             replica.uploading = false;
+            if self.packs_in_rounds() {
+                self.upload_refused(node);
+            }
             // A stop's attempt fails with it, and its next attempt uploads.
             if self.stop_upload_failed(node, &cell, epoch) {
                 return;
@@ -990,6 +1154,9 @@ impl World {
             replica.large = None;
             replica.uploaded = replica.uploaded.max(len);
             let stopping = replica.stop.is_some();
+            if self.packs_in_rounds() {
+                self.went_up(node, &key, len);
+            }
             self.settle_proofs(node, &cell, epoch);
             if self.upload_due(node, Upload::Landed { stopping }) {
                 self.upload(node, &cell, epoch);
@@ -1042,7 +1209,15 @@ impl World {
         let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) else {
             return;
         };
-        let uploaded = replica.uploaded as u64;
+        // The planted bug takes an epoch without an object for one without a write, when
+        // it stops.
+        let forgets = self.config.mutation == Some(Mutation::WriteTakenForNone)
+            && replica.uploaded == replica.start_len
+            && replica.stop.as_ref().is_some_and(Stop::publishing);
+        let uploaded = match forgets {
+            true => replica.content.len() as u64,
+            false => replica.uploaded as u64,
+        };
         let durable = replica.uploaded.max(replica.bundled) as u64;
         let fleet = replica.fleet as u64;
         let mut answers = Vec::new();
@@ -1073,6 +1248,11 @@ impl World {
             .filter(|stop| stop.publishing())
             .filter(|_| uploaded >= replica.content.len() as u64)
             .map(|stop| (stop.op, stop.snapshot, stop.step, stop.evict));
+        let (len, written) = (
+            replica.content.len(),
+            replica.content.len() > replica.start_len,
+        );
+        let began = replica.began;
         if let Some((op, snapshot, step, evict)) = published {
             if evict {
                 self.judge_evicted(node, cell, epoch);
@@ -1088,10 +1268,20 @@ impl World {
             }
             settled.extend(replica.deadlines.values());
             if snapshot {
-                self.machines[node]
-                    .disk
-                    .evicted
-                    .insert(key, replica.content);
+                // Without a write the epoch has no object, and the chain still ends
+                // where it did.
+                let end = match (written, began) {
+                    // The planted bug names the epoch that closes all the same.
+                    (false, Some(end))
+                        if self.config.mutation == Some(Mutation::CopyNamesItsEpoch) =>
+                    {
+                        Some(End { epoch, ..end })
+                    }
+                    (false, began) => began,
+                    (true, _) => self.store.end(cell, epoch, len),
+                };
+                let content = replica.content;
+                (self.machines[node].disk.evicted).insert(key, Evicted { content, end });
             }
             answers.push(Event::RuntimeStopped { op });
         }

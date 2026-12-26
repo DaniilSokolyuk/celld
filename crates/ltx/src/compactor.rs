@@ -47,8 +47,8 @@ pub struct Compactor<W, R> {
     /// The last transaction and the time of the output, when they are not
     /// those of the last input.
     last: Option<(TXID, i64)>,
-    /// The epoch that the output continues, 0 for none
-    /// ([`crate::client::epochs`]).
+    /// The epoch that the output continues, 0 for the one that its first input
+    /// names ([`crate::client::epochs`]).
     pub(crate) source: u64,
 }
 
@@ -167,16 +167,23 @@ impl<W: Write, R: Read> Compactor<W, R> {
         if max_txid < last.max_txid {
             return Err(Error::LTXCorrupted);
         }
+        let min_txid = range.map_or(first.min_txid, |(min, _)| min);
+        // An output that begins with a marker is one, or nothing tells a restore which
+        // epoch it goes on from.
+        let node_id = match self.source {
+            0 if min_txid == first.min_txid => first.node_id,
+            source => source,
+        };
         self.encoder.encode_header(Header {
             version: VERSION,
             flags: self.header_flags,
             page_size: first.page_size,
             commit: last.commit,
-            min_txid: range.map_or(first.min_txid, |(min, _)| min),
+            min_txid,
             max_txid,
             timestamp,
             pre_apply_checksum: first.pre_apply_checksum,
-            node_id: self.source,
+            node_id,
             ..Header::default()
         })?;
         self.total.store(last.commit, Ordering::Relaxed);

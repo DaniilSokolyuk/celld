@@ -64,3 +64,22 @@ async fn a_named_epoch_that_does_not_end_at_the_cut_links_no_other() {
     // base, so its restore plan fails instead of reading another history.
     assert_eq!(spans(9).await, [(3, TXID(4))]);
 }
+
+/// The marker can come merged with the rows after it. It names its source all the same,
+/// and when that is gone, the epoch is not left out as a fold would be.
+#[tokio::test]
+async fn a_marker_merged_with_the_rows_after_it_names_its_epoch() {
+    let root = tempfile::tempdir().unwrap();
+    let client = |epoch: u64| {
+        FileReplicaClient::new(root.path().join(format!("e{epoch}")).to_str().unwrap())
+    };
+    let chain = || EpochChain::build((1..=3).map(|epoch| (epoch, client(epoch))).collect());
+    put(&client(1), 1, 3, 0).await;
+    put(&client(2), 1, 3, 0).await;
+    put(&client(3), 4, 6, 1).await;
+    let spans = chain().await.unwrap().spans();
+    assert_eq!(spans, [(1, TXID(1)), (3, TXID(4))]);
+    client(1).delete_all().await.unwrap();
+    let spans = chain().await.unwrap().spans();
+    assert_eq!(spans, [(3, TXID(4))]);
+}
