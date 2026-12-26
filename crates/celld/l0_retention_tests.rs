@@ -1514,6 +1514,14 @@ fn a_bundle_passes_over_a_cell_that_is_packed() {
     });
 }
 
+/// Longer than a busy disk takes for a cell that is not slow, or the bundle leaves that one
+/// behind too and is empty.
+const LONG: Patience = Patience {
+    cell_ms: 3_000,
+    all_ms: 0,
+};
+
+/// Only for a test in which every cell is slow.
 const SHORT: Patience = Patience {
     cell_ms: 100,
     all_ms: 0,
@@ -1536,14 +1544,16 @@ fn a_bundle_leaves_a_slow_cell_behind() {
     run(async {
         let node = with_a_small_cell().await;
         let handle = node.handle();
+        // The background loop must not upload the cell, or hold it when a bundle comes.
+        handle.syncing.store(true, Ordering::SeqCst);
         let durable = handle.durable_txid.load(Ordering::SeqCst);
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let bundling = bundling(&node.ltx, SHORT);
+        let bundling = bundling(&node.ltx, LONG);
         let capture = || bundling.capture(all_cells(&node.ltx), usize::MAX, true);
         let release = hold_capture(&node.ltx, CELL);
         for _ in 0..2 {
             // The second one does not begin with the cell again.
-            let bundle = asyncrt::timeout(Duration::from_secs(10), capture()).await;
+            let bundle = asyncrt::timeout(Duration::from_secs(30), capture()).await;
             let bundle = bundle.expect("the bundle waits for the slow cell");
             assert_eq!(named(&bundle), (vec![SMALL], 1));
         }
@@ -1571,7 +1581,7 @@ fn a_bundle_leaves_a_slow_cell_behind() {
 fn a_cell_that_was_left_behind_closes_after_its_capture() {
     run(async {
         let node = with_a_small_cell().await;
-        let bundling = bundling(&node.ltx, SHORT);
+        let bundling = bundling(&node.ltx, LONG);
         let image = node.image();
         let release = hold_capture(&node.ltx, CELL);
         let bundle = bundling.capture(all_cells(&node.ltx), usize::MAX, true);
