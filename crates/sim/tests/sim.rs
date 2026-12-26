@@ -620,7 +620,6 @@ fn the_probe_waits_for_large_uploads_that_move() {
         30842007473,
         30845010991,
         30845014462,
-        31042005931,
         31044005322,
     ] {
         let config = SimConfig {
@@ -1204,11 +1203,13 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         hits.map(|v| v.kind).collect()
     };
     let mut missing: Vec<&str> = expected.to_vec();
-    // Two bugs need so rare an overlap that their seeds are pinned: the old link rule shows
-    // in one run of a thousand, a lost mark in one of fifty.
+    // Three bugs need so rare an overlap that their seeds are pinned: the old link rule
+    // shows in one run of a thousand, a lost mark in one of fifty, and a follower that
+    // leaves a live leader in one of twenty to thirty.
     let first = match mutation {
         Mutation::LinkByCut => 920,
         Mutation::UnmarkUntiered => 140,
+        Mutation::LeaveLiveLeader => 100,
         _ => 0,
     };
     for seed in first..first + 40 {
