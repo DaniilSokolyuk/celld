@@ -177,7 +177,10 @@ The `tail` and `email` handlers are unavailable.
   A request body that still goes out, or whose stream gives nothing for a while,
   does not count as silence.
 - The `signal` of a call to a facet, of a call to static assets, and of a `fetch()` that
-  opens a WebSocket has no effect after the call has begun.
+  opens a WebSocket has no effect after the call has begun. This is not built yet. Such a call
+  ends when it has its answer, or with the event that made it: at `CELLD_HANDLER_BUDGET_S`, or
+  when the node stops. To stop waiting earlier, race the call against a timer. An open WebSocket
+  ends with its `close()`.
 - celld closes an HTTP/2 connection whose host floods it with small frames, and every
   `fetch()` on it fails. That takes about 10,000 unread DATA frames of 12 bytes on one
   connection. Small frames that still arrive for an aborted `fetch()` count until larger
@@ -186,7 +189,12 @@ The `tail` and `email` handlers are unavailable.
   [six can wait for the headers of their answer](https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections),
   and the next one is queued: a `fetch()`, a call of KV, R2, Queues or the Cache, `connect()`,
   or a WebSocket. Here 400 calls of `fetch()` at once open up to 400 connections to the
-  server, so a Worker that must spare a server has to limit them itself.
+  server, so a Worker that must spare a server has to limit them itself. Cloudflare
+  [took the number from Chrome](https://developers.cloudflare.com/workers/platform/changelog/historical-changelog/),
+  to spare the servers and its own machines. A node of celld belongs to one operator, and
+  a queue for each invocation is not built. What bounds the work of a node is
+  `CELLD_MAX_REQUESTS`, the events of a Worker at a time, and `CELLD_FETCH_TIMEOUT_S`, after
+  which a `fetch()` ends.
 - On Linux a `fetch()` fails with `Connection timed out` when the server takes no data
   of the request for 30 seconds (`CELLD_FETCH_WRITE_TIMEOUT_S`). Cloudflare documents
   the same time for the traffic that it proxies to an origin, and does not say whether
@@ -208,8 +216,11 @@ The `tail` and `email` handlers are unavailable.
   at most until `CELLD_HANDLER_BUDGET_S`. That can be the caller, when a Worker calls an
   entrypoint of its own script. As in workerd, the request of a Durable Object is not ended
   so, because another one can wake it. A cron runs in an object of celld, so it waits too.
-- An answer whose stream never gives anything stays open until the client leaves. Workers
-  breaks the connection.
+- An answer whose stream never gives anything stays open until the client leaves or the node
+  stops. Workers breaks the connection. The handler has ended by then, so
+  `CELLD_HANDLER_BUDGET_S` does not count, and celld cannot tell such a stream from one that
+  waits for an event, as an event stream does for hours. A client that leaves calls the
+  `cancel()` of the stream. An application that wants an end sets a timer that closes it.
 - A write into a `TransformStream` waits until somebody reads, as in workerd.
   `CompressionStream` and `DecompressionStream` do not wait there either, so
   their output is in memory until it is read. `TextEncoderStream` and
@@ -296,7 +307,8 @@ REST API. The differences:
   and it was 30 for a Workflow from before September 2026.
 - `version_id` is absent. An instance goes on with the code that is deployed.
 - `rollbackOptions` and `terminate` with `rollback` are not there, so no instance is
-  `rollingBack`.
+  `rollingBack`. They are not built yet. A Workflow can undo its steps itself: catch the error
+  in `run()`, and undo each one in a `step.do()` of its own.
 - A step shows its last 100 attempts, because they are in one record that each attempt writes.
 
 ### [Memory](https://developers.cloudflare.com/workers/platform/limits/#memory)
@@ -392,7 +404,8 @@ by their age as text. Differences from Cloudflare:
 
 - Both work for a Durable Object too. There Cloudflare has methods of `ctx.storage`
   (`getCurrentBookmark`, `getBookmarkForTime`, `onNextSessionRestoreBookmark`), which celld
-  does not have.
+  does not have. They are not built yet, so an application cannot put its own object back. Its
+  operator can, with the command or the request.
 - Cloudflare goes back to any minute. celld goes back to the end of an object in the bucket,
   because it keeps no other copy. `at` in the answer says how far that is from the time.
 - Cloudflare ends the queries that run. celld gives them `CELLD_OPERATION_DEADLINE_MS` to
@@ -401,7 +414,8 @@ by their age as text. Differences from Cloudflare:
 - A restore takes an `id` and `seen`, the last bookmark that its caller knows. A request that
   comes twice or late does not undo what was written since.
 - An object with facets is refused, because each facet has a history of its own.
-- Cloudflare allows ten restores in ten minutes. celld runs one at a time on each node.
+- Cloudflare allows ten restores in ten minutes. celld runs one at a time on each node, because
+  each one needs room on the disk of the node for the compressed database twice.
 - Cloudflare keeps 30 days, or 7 on the free plan. celld keeps everything, or as long as
   `CELLD_LTX_RETENTION_SECS` says. A time before the first point is no error: `point` is
   `null`, and `earliest` names the first one.
@@ -474,8 +488,12 @@ object, write a whole SQLite file with the internal tables, and take `--bookmark
   application, and so does every socket on a compatibility date before 2026-04-07.
   Until the application calls `close()` it can still send. When it never does, the
   connection stays until the peer hangs up or the event ends.
-- After `webSocketClose()` celld answers the close of the peer when the handler has not.
-  Cloudflare leaves the socket half closed, and the client then sees 1006.
+- After `webSocketClose()` celld answers the close of the peer when the handler has not, on
+  every compatibility date. Cloudflare
+  [does it from 2026-04-07 on](https://developers.cloudflare.com/durable-objects/api/base/#websocketclose),
+  before the handler runs. With an earlier date the handler has to call `close()` there, or the
+  client sees 1006. celld has always answered these sockets itself, and an object that forgets
+  the call would leave its clients without an end. A handler that calls `close()` works on both.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect
   with the same application operation ID.
 - A tunneled connection forwards the owner's Close without an additional Close.
@@ -606,7 +624,8 @@ Cloudflare's REST API. These are the differences:
 - KV: a `bulk` that fails says how many entries from the beginning are written, and not which
   keys are missing, because celld writes them in this order.
 - Queues: `messages` takes the content type `bytes` too. `messages/purge`, which deletes single
-  messages by their `ref`, does not exist, and `peek` gives no `ref`. A queue has only
+  messages by their `ref`, is not built yet, so `peek` gives no `ref`. To delete single messages
+  of a queue without a consumer, `pull` them and `ack` those. A queue has only
   `queue_name` and `settings.delivery_paused`: the rest is in the configuration of the
   application. `purge` has ended when its answer comes. `redrive` exists only here.
 - Queues: `pull` works for each queue without a Worker consumer. No configuration turns it on,
