@@ -322,14 +322,28 @@ async fn has_snapshot(store: &Bucket, cell: &str, epoch: u64, txid: u64) -> anyh
     Ok(files.is_some_and(|files| files.iter().any(|file| file.max_txid.0 == txid)))
 }
 
-/// The last point of the cell that this node has open.
-pub async fn last_point(
+/// Whether the cell, which this node has open, has a write or a restore in an epoch after
+/// the one of `seen`.
+pub async fn went_on(
     runtime: &RuntimeManager,
     store: &Bucket,
     cell: &str,
-) -> anyhow::Result<Option<Point>> {
+    seen: Point,
+) -> anyhow::Result<bool> {
+    let epoch = runtime.published_epoch(cell).context("the cell has gone")?;
+    if epoch <= seen.epoch {
+        return Ok(false);
+    }
+    // An epoch has nothing in the bucket before its first write, and in a pair not at once
+    // after it either. So this node says whether there was one.
+    if let Some(replication) = runtime.replication() {
+        if !replication.ltx().is_unwritten(cell, epoch).await {
+            return Ok(true);
+        }
+    }
     let history = open_history(runtime, store, cell).await?;
-    Ok(history.point(None).await?.map(|found| found.point))
+    let last = history.point(None).await?;
+    Ok(last.is_some_and(|last| last.point.epoch > seen.epoch))
 }
 
 /// The history of the cell that this node has open, with what is in the bundles.

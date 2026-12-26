@@ -26,6 +26,8 @@ mod sql;
 mod idle;
 #[path = "data_api/leave.rs"]
 mod leave;
+#[path = "data_api/opened.rs"]
+mod opened;
 
 const CONFIG: &str = r#"{
   "name":"data", "main":"index.js", "no_bundle":true,

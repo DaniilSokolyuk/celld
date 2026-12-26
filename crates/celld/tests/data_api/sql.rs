@@ -8,7 +8,13 @@ use super::*;
 
 impl Fleet {
     /// The status and the lines of the answer.
-    async fn sql(&self, node: &Node, scope: &str, query: &str, body: String) -> (u16, Vec<Value>) {
+    pub(super) async fn sql(
+        &self,
+        node: &Node,
+        scope: &str,
+        query: &str,
+        body: String,
+    ) -> (u16, Vec<Value>) {
         let url = format!("{}/data/{scope}/sql{query}", node.internal);
         let answer = self.http.post(url).bearer_auth("first").body(body);
         let answer = answer.send().await.unwrap();

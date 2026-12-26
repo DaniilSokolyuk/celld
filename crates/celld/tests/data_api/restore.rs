@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::*;
 
 impl Fleet {
-    async fn exec_ok(&self, node: &Node, sql: &str) {
+    pub(super) async fn exec_ok(&self, node: &Node, sql: &str) {
         let url = format!("{}/exec", node.public);
         let answer = self.http.post(url).body(sql.to_owned()).send().await;
         let answer = answer.unwrap();
@@ -15,14 +15,14 @@ impl Fleet {
         assert_eq!(status, 200, "{sql}: {text}");
     }
 
-    async fn numbers(&self, node: &Node) -> Vec<i64> {
+    pub(super) async fn numbers(&self, node: &Node) -> Vec<i64> {
         let answer = self.http.get(format!("{}/rows", node.public)).send().await;
         let rows: Vec<Value> = answer.unwrap().json().await.unwrap();
         rows.iter().map(|row| row["x"].as_i64().unwrap()).collect()
     }
 
     /// The database of the application, and its scope.
-    async fn numbered(&self, node: &Node) -> String {
+    pub(super) async fn numbered(&self, node: &Node) -> String {
         self.exec_ok(node, "CREATE TABLE kept (x INTEGER PRIMARY KEY)")
             .await;
         let keys = self.s3.keys("cells/__D1Database:");
@@ -30,7 +30,7 @@ impl Fleet {
     }
 
     /// The last point that `celld cell history` finds, without a node.
-    async fn point(&self, scope: &str) -> String {
+    pub(super) async fn point(&self, scope: &str) -> String {
         let found = self.cli(&["cell", "history", scope, "--json"]).await;
         found["point"]["bookmark"].as_str().unwrap().to_owned()
     }
@@ -49,7 +49,7 @@ impl Fleet {
     }
 
     /// What a command prints, one line of JSON at most.
-    async fn cli(&self, arguments: &[&str]) -> Value {
+    pub(super) async fn cli(&self, arguments: &[&str]) -> Value {
         let done = self.command("cli", arguments).output().await.unwrap();
         let stderr = String::from_utf8_lossy(&done.stderr);
         assert!(done.status.success(), "{stderr}");
@@ -57,12 +57,18 @@ impl Fleet {
     }
 
     /// The status and the last line of a restore, by a caller that has just looked.
-    async fn restore(&self, node: &Node, scope: &str, id: &str, to: &str) -> (u16, Value) {
+    pub(super) async fn restore(
+        &self,
+        node: &Node,
+        scope: &str,
+        id: &str,
+        to: &str,
+    ) -> (u16, Value) {
         let seen = self.point(scope).await;
         self.restore_seen(node, scope, id, to, &seen).await
     }
 
-    async fn restore_seen(
+    pub(super) async fn restore_seen(
         &self,
         node: &Node,
         scope: &str,
@@ -133,7 +139,7 @@ impl Fleet {
     }
 
     /// The epoch in the record of a cell.
-    async fn epoch(&self, scope: &str) -> u64 {
+    pub(super) async fn epoch(&self, scope: &str) -> u64 {
         let key = format!("cells/{scope}/own.json");
         let (record, _) = self.s3.open().get(&key).await.unwrap().unwrap();
         let record: Value = serde_json::from_slice(&record).unwrap();
@@ -461,7 +467,7 @@ impl Fleet {
         }
     }
 
-    async fn numbers_soon(&self, node: &Node) -> Vec<i64> {
+    pub(super) async fn numbers_soon(&self, node: &Node) -> Vec<i64> {
         let begun = Instant::now();
         loop {
             let answer = self.http.get(format!("{}/rows", node.public)).send().await;
