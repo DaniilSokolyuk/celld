@@ -152,8 +152,12 @@ async fn a_thousand_databases_cost_no_request_and_stay_open() {
     assert!(slowest < Duration::from_secs(1), "{slowest:?}");
     let calls = fleet.s3.take_calls();
     let calls: Vec<_> = (calls.iter())
-        // A node reads and writes these on its own.
-        .filter(|call| !call.key.starts_with("nodes/") && !call.key.starts_with("fleet/"))
+        // A node reads and writes these on its own: the leases, and each 30 s the
+        // deployment and the bundles of its log.
+        .filter(|call| {
+            let own = ["nodes/", "fleet/", "deploy/current.json", "log/node/"];
+            !own.iter().any(|own| call.key.starts_with(own))
+        })
         .map(|call| (call.op, call.key.clone()))
         .collect();
     assert_eq!(calls, [], "the answers cost requests");
