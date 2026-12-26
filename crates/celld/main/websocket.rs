@@ -1603,16 +1603,6 @@ pub(super) async fn serve_upgrade(
 /// Finish the client upgrade through the same owned response value that
 /// survives validation. Keeping this work in one future makes a failed client
 /// upgrade and a cancelled executor task drop the same owned response.
-/// Serve the socket of an object as a local client has it, over a tunnel.
-pub(super) async fn serve_upgrade(
-    app: AppHandle,
-    upgrade: fastwebsockets::upgrade::UpgradeFut,
-    websocket: HttpResponseWebSocket,
-) -> anyhow::Result<()> {
-    run_websocket_upgrade(app, upgrade, PendingWebSocket::new(websocket)?).await;
-    Ok(())
-}
-
 async fn run_websocket_upgrade(
     task_app: AppHandle,
     upgrade: fastwebsockets::upgrade::UpgradeFut,
