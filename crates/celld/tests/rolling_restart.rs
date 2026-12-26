@@ -1519,6 +1519,8 @@ fn a_stop_that_waits_for_an_alarm_refuses_and_answers_what_it_accepted() {
         let node = Node::start_with(root.path(), "node", &env).await;
         let url = format!("http://{}/1?alarm", node.address);
         let accepted = tokio::spawn(node.client.get(url).send());
+        // An object that starts only in the stop gets no alarm any more.
+        node.wait_for("cell runtime published").await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let clients = Clients::of(&node);
         let began = Instant::now();
