@@ -1510,22 +1510,25 @@ pub(super) fn op_webcrypto_digest(
 ) {
     use sha2::Digest;
     let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
-    let Some(bytes) = view_bytes(args.get(1)) else {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(1)) else {
         return;
     };
+    // No JavaScript runs before the digest is there, so the bytes are read in place.
+    let mut on_heap = [0; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
+    let bytes = view.get_contents(&mut on_heap);
     let digest = match algorithm.as_str() {
-        "MD5" => md5::Md5::digest(&bytes).to_vec(),
+        "MD5" => md5::Md5::digest(bytes).to_vec(),
         // Not digests, but DigestStream accepts them: the AWS SDKs and S3
         // checksum with these, so a Worker computing an upload checksum
         // needs them. Big-endian, as the checksum headers carry them.
-        "CRC32" => CRC32.checksum(&bytes).to_be_bytes().to_vec(),
-        "CRC32C" => CRC32C.checksum(&bytes).to_be_bytes().to_vec(),
-        "CRC64NVME" => CRC64NVME.checksum(&bytes).to_be_bytes().to_vec(),
-        "SHA-1" => sha1::Sha1::digest(&bytes).to_vec(),
-        "SHA-224" => sha2::Sha224::digest(&bytes).to_vec(),
-        "SHA-256" => sha2::Sha256::digest(&bytes).to_vec(),
-        "SHA-384" => sha2::Sha384::digest(&bytes).to_vec(),
-        "SHA-512" => sha2::Sha512::digest(&bytes).to_vec(),
+        "CRC32" => CRC32.checksum(bytes).to_be_bytes().to_vec(),
+        "CRC32C" => CRC32C.checksum(bytes).to_be_bytes().to_vec(),
+        "CRC64NVME" => CRC64NVME.checksum(bytes).to_be_bytes().to_vec(),
+        "SHA-1" => sha1::Sha1::digest(bytes).to_vec(),
+        "SHA-224" => sha2::Sha224::digest(bytes).to_vec(),
+        "SHA-256" => sha2::Sha256::digest(bytes).to_vec(),
+        "SHA-384" => sha2::Sha384::digest(bytes).to_vec(),
+        "SHA-512" => sha2::Sha512::digest(bytes).to_vec(),
         _ => return,
     };
     webcrypto_return_bytes(scope, rv, &digest);

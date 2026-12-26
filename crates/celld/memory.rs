@@ -32,6 +32,17 @@ pub fn sample() -> Sample {
     }
 }
 
+/// The time of the CPU that this thread has had, in microseconds.
+pub(crate) fn thread_cpu_us() -> u64 {
+    // SAFETY: the call fills the value, and this clock exists on Linux and macOS.
+    let time = unsafe {
+        let mut time = std::mem::zeroed::<libc::timespec>();
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time);
+        time
+    };
+    time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1_000
+}
+
 /// Only what the kernel charges, without the statistics of the allocator: cheap
 /// enough to take several times a second. `None` outside a cgroup.
 pub(crate) fn sample_cgroup() -> Option<Sample> {

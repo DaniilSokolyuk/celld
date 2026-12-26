@@ -428,6 +428,16 @@ impl Slot {
         self.turn_in(TurnLane::Stateless, f).await
     }
 
+    /// Collect in this isolate for its buffers.
+    pub(crate) async fn collect_buffers(&self) {
+        let asked = |worker: &mut js::Worker| {
+            if let Some(heap) = worker.heap_gauge() {
+                heap.buffers.ask();
+            }
+        };
+        self.turn_unless_freed(asked).await;
+    }
+
     /// Enter one cell turn through a round-robin lane for that cell. A hot
     /// cell can retain its next place, but it cannot take the next place from
     /// another cell that already waits on the same isolate.
@@ -1133,6 +1143,18 @@ impl Pool {
         self.free_retired();
     }
 
+    /// The isolates that need a turn to collect for their buffers, with how many bytes.
+    /// One in a long turn is left out: nobody waits for it.
+    pub(crate) fn wait_to_collect(&self) -> Vec<(usize, Arc<Slot>)> {
+        let now_us = crate::asyncrt::mono_us();
+        let slots = self.slots.read().expect("pool poisoned");
+        let waiting = slots.iter().filter_map(|slot| {
+            let bytes = slot.heap.as_ref()?.buffers.waiting(now_us)?;
+            (!slot.in_long_turn()).then(|| (bytes, slot.clone()))
+        });
+        waiting.collect()
+    }
+
     /// The isolates that house a cell.
     pub(crate) fn housing(&self) -> Vec<Arc<Slot>> {
         let slots = self.slots.read().expect("pool poisoned");
@@ -1246,8 +1268,9 @@ impl Pool {
                 }
                 Err(_) => {}
             }
-            if slot.heap.as_ref().is_some_and(|heap| heap.over_memory()) {
-                census.over_memory += 1;
+            if let Some(heap) = &slot.heap {
+                census.over_memory += usize::from(heap.over_memory());
+                census.buffer_collections += heap.buffers.collections();
             }
             if load.retiring {
                 census.retiring += 1;

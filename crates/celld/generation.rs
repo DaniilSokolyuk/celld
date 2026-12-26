@@ -688,6 +688,15 @@ impl Generation {
         pools.flat_map(|pool| pool.housing()).collect()
     }
 
+    /// The isolate that has the most buffers to collect for.
+    pub(crate) fn most_buffers(&self) -> Option<(usize, Arc<crate::pool::Slot>)> {
+        let services = self.services.values().map(|service| &service.isolates);
+        let pools = services.chain(self.cell_isolates.values());
+        let pools = pools.chain(std::iter::once(&self.stateless.isolates));
+        let all = pools.flat_map(|pool| pool.wait_to_collect());
+        all.max_by_key(|(bytes, _)| *bytes)
+    }
+
     /// One maintenance pass over the cell pools: retire and free every empty
     /// isolate. An empty cell heap carries no warm request capacity worth
     /// preserving, unlike a stateless one. Returns whether a heap went.

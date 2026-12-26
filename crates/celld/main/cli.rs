@@ -449,6 +449,7 @@ TUNING:
   CELLD_ALARM_RESIDENT_MS         An alarm within this time keeps its object in
                                   memory (default: 3600000; 0: it can sleep)
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
+  CELLD_BUFFER_GARBAGE_MB         ArrayBuffers of all isolates that may be dead before one collects
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
   CELLD_FETCH_TIMEOUT_S           Outbound fetch: the wait for the response, and
                                   for more of its body (default: 120)

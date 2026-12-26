@@ -801,7 +801,7 @@ mod pragma_tests {
             let request = serde_json::json!({
                 "mode": "migrate", "name": number.to_string(), "table": "done", "sql": sql + end,
             });
-            let reply = d1_run_json("db", &request.to_string());
+            let reply = d1_run_json("db", &request.to_string(), &mut []);
             assert_eq!(reply.starts_with(r#"{"ok""#), number == 0, "{reply}");
             assert_eq!(settings(), before, "{reply}");
         }
@@ -2832,8 +2832,6 @@ pub enum D1Request {
         #[serde(default)]
         first: bool,
     },
-    /// `batch(statements)`: prepared statements in one transaction.
-    Batch { statements: Vec<D1PreparedRequest> },
     /// `exec(sql)`: multi-statement, SQLite decides where statements end.
     Exec {
         sql: String,
@@ -2954,7 +2952,10 @@ const D1_INCOMPLETE: &str =
 /// route reaches this function without that client. The previous adapter
 /// mapped anything unrecognized to SQL NULL, so a `Uint8Array` bind stored
 /// NULL and nothing said so.
-fn d1_bind_value(value: &serde_json::Value) -> Result<rusqlite::types::Value, D1Failure> {
+fn d1_bind_value(
+    value: &serde_json::Value,
+    blobs: &mut [bytes::Bytes],
+) -> Result<rusqlite::types::Value, D1Failure> {
     use rusqlite::types::Value;
     match value {
         serde_json::Value::Null => Ok(Value::Null),
@@ -2964,13 +2965,15 @@ fn d1_bind_value(value: &serde_json::Value) -> Result<rusqlite::types::Value, D1
         }
         serde_json::Value::Number(number) => Ok(Value::Real(number.as_f64().unwrap_or(0.0))),
         serde_json::Value::String(text) => Ok(Value::Text(text.clone())),
+        // The bytes are beside the JSON, and this is their place in the list. Each has one
+        // statement, and is freed before the next one runs.
         serde_json::Value::Object(object) if object.contains_key(D1_BYTES) => object[D1_BYTES]
-            .as_str()
-            .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
-            .map(Value::Blob)
+            .as_u64()
+            .and_then(|place| blobs.get_mut(usize::try_from(place).ok()?))
+            .map(|bytes| Value::Blob(std::mem::take(bytes).into()))
             .ok_or_else(|| D1Failure {
                 family: "D1_TYPE_ERROR",
-                message: "a BLOB bind is not base64".to_string(),
+                message: "a BLOB bind has no bytes".to_string(),
             }),
         serde_json::Value::Array(items) => {
             // Upstream's wire format for a BLOB bind: an array of bytes. The
@@ -3393,14 +3396,14 @@ unsafe fn d1_run_prepared(
     scope: &str,
     connection: &mut Connection,
     sql: &str,
-    params: &[serde_json::Value],
+    (params, blobs): (&[serde_json::Value], &mut [bytes::Bytes]),
     keep: usize,
     budget: &mut usize,
     started: std::time::Instant,
 ) -> Result<D1PreparedResult, D1Failure> {
     let mut binds = Vec::with_capacity(params.len());
     for value in params {
-        binds.push(d1_bind_value(value)?);
+        binds.push(d1_bind_value(value, blobs)?);
     }
     let source =
         CString::new(sql).map_err(|error| d1_error(format!("invalid SQL text: {error}")))?;
@@ -3654,44 +3657,22 @@ fn sql_settings(connection: &Connection) -> rusqlite::Result<[bool; SQL_SETTINGS
     Ok(settings)
 }
 
-impl D1Request {
-    /// Whether the request can hold a PRAGMA. SQL has no other way to write the word, and
-    /// one that is only text or a name costs no more than reading the settings.
-    fn names_a_pragma(&self) -> bool {
-        let named = |sql: &str| {
-            let mut words = sql.as_bytes().windows(6);
-            words.any(|word| word.eq_ignore_ascii_case(b"pragma"))
-        };
-        match self {
-            Self::Prepared { sql, .. } | Self::Exec { sql, .. } | Self::Migrate { sql, .. } => {
-                named(sql)
-            }
-            Self::Batch { statements } => statements.iter().any(|one| named(&one.sql)),
-        }
-    }
+/// Whether SQL can hold a PRAGMA. There is no other way to write the word, and one that is
+/// only text or a name costs no more than reading the settings.
+fn names_a_pragma(sql: &str) -> bool {
+    let mut words = sql.as_bytes().windows(6);
+    words.any(|word| word.eq_ignore_ascii_case(b"pragma"))
 }
 
-/// Run one D1 request against a cell's SQLite: the binding's single seam
-/// into the engine.
-///
-/// All requests share one connection, and a PRAGMA of D1 applies to its own transaction
-/// only (developers.cloudflare.com/d1/sql-api/sql-statements/). So what the request sets
-/// is put back here, where each one ends, also one that failed: SQLite sets most of them
-/// while it prepares the statement. `foreign_keys` then never changes anything, as on
-/// Cloudflare: SQLite ignores it inside a transaction, and a statement alone has nothing
-/// after it.
-pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure> {
-    if !request.names_a_pragma() {
-        return d1_run_request(scope, request);
-    }
-    require_sql_healthy(scope).map_err(d1_error)?;
-    let settings = |connection: &mut Connection| {
-        without_sql_authorizer(connection, |connection| sql_settings(connection))
-    };
-    let before = with_mut(scope, settings)
-        .unwrap_or(Err(rusqlite::Error::InvalidQuery))
-        .map_err(|error| d1_error(format!("read the settings of the connection: {error}")))?;
-    let response = d1_run_request(scope, request);
+type SqlSettings = [bool; SQL_SETTINGS.len()];
+
+fn settings_before(connection: &mut Connection) -> Result<SqlSettings, D1Failure> {
+    without_sql_authorizer(connection, |connection| sql_settings(connection))
+        .map_err(|error| d1_error(format!("read the settings of the connection: {error}")))
+}
+
+/// Put back what a request has set.
+fn put_back_settings(scope: &str, before: &SqlSettings) {
     let put_back = with_mut(scope, |connection| {
         without_sql_authorizer(connection, |connection| {
             let after = sql_settings(connection)?;
@@ -3708,16 +3689,140 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
         let error = format!("put back what a PRAGMA of D1 had set: {error}");
         latch_critical_error(scope, &error);
     }
+}
+
+/// Whether the application may run a request now.
+fn d1_is_open(scope: &str) -> Result<(), D1Failure> {
+    require_sql_healthy(scope).map_err(d1_error)?;
+    match crate::data_api::import::closed_to_application(scope) {
+        Some(closed) => Err(d1_error(closed)),
+        None => Ok(()),
+    }
+}
+
+/// `batch(statements)`: prepared statements in one transaction. Each is parsed when its
+/// turn comes. As a list of structures they took 1.9 KB each, and a batch can have 100,000.
+fn d1_run_batch(
+    scope: &str,
+    statements: &[&serde_json::value::RawValue],
+    blobs: &mut [bytes::Bytes],
+) -> Result<D1Response, D1Failure> {
+    d1_is_open(scope)?;
+    // Read before the first statement that can change them.
+    let mut before = None;
+    let response = with_mut(scope, |connection| {
+        if !connection.is_autocommit() {
+            return Err(d1_error("batch cannot start inside an open transaction"));
+        }
+        d1_transaction_control(scope, connection, D1TransactionOperation::Begin, d1_error)?;
+        let ran = as_user_sql(|| {
+            let mut results = String::new();
+            let mut budget = D1_MAX_RESULT_BYTES;
+            let mut described = 0;
+            for statement in statements {
+                let statement_started = std::time::Instant::now();
+                let statement: D1PreparedRequest = serde_json::from_str(statement.get())
+                    .map_err(|error| d1_error(format!("invalid D1 request: {error}")))?;
+                if before.is_none() && names_a_pragma(&statement.sql) {
+                    before = Some(settings_before(connection)?);
+                }
+                // SAFETY: as for the prepared mode above. Every statement
+                // uses this connection inside the same transaction.
+                let result = unsafe {
+                    d1_run_prepared(
+                        scope,
+                        connection,
+                        &statement.sql,
+                        (&statement.params, blobs),
+                        D1_MAX_ROWS,
+                        &mut budget,
+                        statement_started,
+                    )
+                }?;
+                let begin = results.len();
+                if begin > 0 {
+                    results.push(',');
+                }
+                results += "{\"columns\":";
+                results += &d1_text(&result.columns);
+                results += ",\"meta\":";
+                results += &d1_text(&result.meta);
+                results += ",\"rows\":";
+                described += results.len() - begin;
+                if described + (D1_MAX_RESULT_BYTES - budget) > D1_MAX_BATCH_BYTES {
+                    return Err(d1_error(d1_result_limit_error(D1_MAX_BATCH_BYTES)));
+                }
+                results += &d1_text(&result.rows);
+                results.push('}');
+            }
+            Ok(results)
+        });
+        match ran {
+            Ok(results) => {
+                d1_transaction_control(
+                    scope,
+                    connection,
+                    D1TransactionOperation::Commit,
+                    d1_error,
+                )?;
+                Ok(D1Response::Batch(results))
+            }
+            Err(failure) => {
+                if !connection.is_autocommit() {
+                    let _ = d1_transaction_control(
+                        scope,
+                        connection,
+                        D1TransactionOperation::Rollback,
+                        d1_error,
+                    );
+                }
+                Err(failure)
+            }
+        }
+    })
+    .unwrap_or_else(|| Err(d1_error(format!("no db for {scope}"))));
+    if let Some(before) = before {
+        put_back_settings(scope, &before);
+    }
+    response
+}
+
+/// Run one D1 request against a cell's SQLite: the binding's single seam
+/// into the engine.
+///
+/// All requests share one connection, and a PRAGMA of D1 applies to its own transaction
+/// only (developers.cloudflare.com/d1/sql-api/sql-statements/). So what the request sets
+/// is put back here, where each one ends, also one that failed: SQLite sets most of them
+/// while it prepares the statement. `foreign_keys` then never changes anything, as on
+/// Cloudflare: SQLite ignores it inside a transaction, and a statement alone has nothing
+/// after it. [`d1_run_batch`] does the same.
+pub fn d1_run(
+    scope: &str,
+    request: &D1Request,
+    blobs: &mut [bytes::Bytes],
+) -> Result<D1Response, D1Failure> {
+    let (D1Request::Prepared { sql, .. }
+    | D1Request::Exec { sql, .. }
+    | D1Request::Migrate { sql, .. }) = request;
+    if !names_a_pragma(sql) {
+        return d1_run_request(scope, request, blobs);
+    }
+    require_sql_healthy(scope).map_err(d1_error)?;
+    let before = with_mut(scope, settings_before);
+    let before = before.unwrap_or_else(|| Err(d1_error(format!("no db for {scope}"))))?;
+    let response = d1_run_request(scope, request, blobs);
+    put_back_settings(scope, &before);
     response
 }
 
 /// Everything a statement's `meta` needs is read here, inside the same execution, on the
 /// same connection.
-fn d1_run_request(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure> {
-    require_sql_healthy(scope).map_err(d1_error)?;
-    if let Some(closed) = crate::data_api::import::closed_to_application(scope) {
-        return Err(d1_error(closed));
-    }
+fn d1_run_request(
+    scope: &str,
+    request: &D1Request,
+    blobs: &mut [bytes::Bytes],
+) -> Result<D1Response, D1Failure> {
+    d1_is_open(scope)?;
     let started = std::time::Instant::now();
     match request {
         D1Request::Prepared { sql, params, first } => {
@@ -3728,6 +3833,7 @@ fn d1_run_request(scope: &str, request: &D1Request) -> Result<D1Response, D1Fail
                     // SAFETY: the connection lives in DBS until close(), and
                     // the helper finalizes its statement on every path.
                     unsafe {
+                        let params = (&params[..], blobs);
                         d1_run_prepared(scope, connection, sql, params, keep, &mut budget, started)
                     }
                     .map(D1Response::Prepared)
@@ -3735,72 +3841,6 @@ fn d1_run_request(scope: &str, request: &D1Request) -> Result<D1Response, D1Fail
             })
             .unwrap_or_else(|| Err(d1_error(format!("no db for {scope}"))))
         }
-        D1Request::Batch { statements } => with_mut(scope, |connection| {
-            if !connection.is_autocommit() {
-                return Err(d1_error("batch cannot start inside an open transaction"));
-            }
-            d1_transaction_control(scope, connection, D1TransactionOperation::Begin, d1_error)?;
-            let ran = as_user_sql(|| {
-                let mut results = String::new();
-                let mut budget = D1_MAX_RESULT_BYTES;
-                let mut described = 0;
-                for statement in statements {
-                    let statement_started = std::time::Instant::now();
-                    // SAFETY: as for the prepared mode above. Every statement
-                    // uses this connection inside the same transaction.
-                    let result = unsafe {
-                        d1_run_prepared(
-                            scope,
-                            connection,
-                            &statement.sql,
-                            &statement.params,
-                            D1_MAX_ROWS,
-                            &mut budget,
-                            statement_started,
-                        )
-                    }?;
-                    let begin = results.len();
-                    if begin > 0 {
-                        results.push(',');
-                    }
-                    results += "{\"columns\":";
-                    results += &d1_text(&result.columns);
-                    results += ",\"meta\":";
-                    results += &d1_text(&result.meta);
-                    results += ",\"rows\":";
-                    described += results.len() - begin;
-                    if described + (D1_MAX_RESULT_BYTES - budget) > D1_MAX_BATCH_BYTES {
-                        return Err(d1_error(d1_result_limit_error(D1_MAX_BATCH_BYTES)));
-                    }
-                    results += &d1_text(&result.rows);
-                    results.push('}');
-                }
-                Ok(results)
-            });
-            match ran {
-                Ok(results) => {
-                    d1_transaction_control(
-                        scope,
-                        connection,
-                        D1TransactionOperation::Commit,
-                        d1_error,
-                    )?;
-                    Ok(D1Response::Batch(results))
-                }
-                Err(failure) => {
-                    if !connection.is_autocommit() {
-                        let _ = d1_transaction_control(
-                            scope,
-                            connection,
-                            D1TransactionOperation::Rollback,
-                            d1_error,
-                        );
-                    }
-                    Err(failure)
-                }
-            }
-        })
-        .unwrap_or_else(|| Err(d1_error(format!("no db for {scope}")))),
         D1Request::Exec { sql, rows } => {
             let source = CString::new(sql.as_str())
                 .map_err(|error| d1_exec_error(format!("invalid SQL text: {error}")))?;
@@ -3971,14 +4011,31 @@ fn d1_text(value: &impl serde::Serialize) -> String {
 
 /// The string-in, string-out wrapper the V8 op calls: `{ok: ...}` or
 /// `{error: {family, message, cut}}`.
-pub fn d1_run_json(scope: &str, request: &str) -> String {
-    let response = match serde_json::from_str::<D1Request>(request) {
-        Ok(request) => d1_run(scope, &request),
-        Err(error) => Err(d1_error(format!("invalid D1 request: {error}"))),
+/// `blobs` has the bytes that the parameters name by their place.
+pub fn d1_run_json(scope: &str, request: &str, blobs: &mut [bytes::Bytes]) -> String {
+    #[derive(serde::Deserialize)]
+    struct Batch<'a> {
+        #[serde(borrow)]
+        mode: std::borrow::Cow<'a, str>,
+        #[serde(borrow, default)]
+        statements: Vec<&'a serde_json::value::RawValue>,
+    }
+    let invalid = |error| d1_error(format!("invalid D1 request: {error}"));
+    let response = match serde_json::from_str::<Batch>(request).map_err(invalid) {
+        Ok(batch) if batch.mode == "batch" => d1_run_batch(scope, &batch.statements, blobs),
+        Ok(_) => (serde_json::from_str::<D1Request>(request).map_err(invalid))
+            .and_then(|request| d1_run(scope, &request, blobs)),
+        Err(error) => Err(error),
     };
     match response {
         Ok(D1Response::Batch(results)) => format!("{{\"ok\":[{results}]}}"),
-        Ok(response) => format!("{{\"ok\":{}}}", d1_text(&response)),
+        Ok(response) => {
+            // Written once: the rows can have 32 MiB.
+            let mut text = b"{\"ok\":".to_vec();
+            serde_json::to_writer(&mut text, &response).expect("a D1 result serializes");
+            text.push(b'}');
+            String::from_utf8(text).expect("JSON is UTF-8")
+        }
         Err(failure) => {
             let (message, cut) = crate::engine_api::take_mark(&failure.message);
             serde_json::json!({

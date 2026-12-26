@@ -80,7 +80,7 @@ fn both(sql: &str) -> [Result<String, String>; 2] {
         format!("{row:?}")
     });
     let request = serde_json::json!({ "mode": "prepared", "sql": sql }).to_string();
-    let reply = d1_run_json("chain", &request);
+    let reply = d1_run_json("chain", &request, &mut []);
     let d1 = match reply.starts_with(r#"{"ok""#) {
         true => Ok(reply),
         false => Err(reply),
@@ -109,7 +109,7 @@ fn chains_end() {
     let batch = serde_json::json!({ "mode": "batch", "statements": [
         { "sql": "INSERT INTO a0 VALUES ('gone')" }, { "sql": write },
     ]});
-    let reply = d1_run_json("chain", &batch.to_string());
+    let reply = d1_run_json("chain", &batch.to_string(), &mut []);
     assert!(reply.contains(ERROR), "{reply}");
     assert_eq!((count("SELECT count(*) FROM a0"), rows()), (1, 0));
 

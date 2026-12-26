@@ -5441,6 +5441,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             loop {
                 tick.tick().await;
                 checked += 1;
+                if let Some(runtime) = &cache_runtime {
+                    runtime.collect_dead_buffers();
+                }
                 // The node opens no cell while it sheds, so what an isolate leaves
                 // behind goes at once, and the sample after it follows at once. So
                 // does the full heap of a condemned isolate.

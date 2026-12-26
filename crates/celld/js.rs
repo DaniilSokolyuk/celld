@@ -932,7 +932,7 @@ fn encode_subrequest_response(
     mut response: HttpResponse,
     caller: &std::sync::Weak<IoContext>,
     stream_service: &Arc<HttpStreamService>,
-) -> Result<String, String> {
+) -> Result<asyncrt::OpOut, String> {
     response.websocket = match response.websocket.take() {
         Some(HttpResponseWebSocket::Worker(socket)) => {
             let caller = caller
@@ -1581,6 +1581,18 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
         Ok(asyncrt::OpOut::Bytes(b)) => {
             let v = bytes_value(tc, b);
             r.resolve(tc, v);
+        }
+        Ok(asyncrt::OpOut::Shared(bytes)) => {
+            let v = shared_bytes_value(tc, bytes);
+            r.resolve(tc, v);
+        }
+        Ok(asyncrt::OpOut::Reply(json, body)) => {
+            let parts = [
+                v8::String::new(tc, &json).unwrap().into(),
+                bytes_value(tc, body),
+            ];
+            let parts = v8::Array::new_with_elements(tc, &parts);
+            r.resolve(tc, parts.into());
         }
         Err(e) => {
             let gone = crate::engine_api::text_of_a_caller_gone(&e);
@@ -2804,6 +2816,7 @@ pub(crate) struct HeapLimitState {
     over_memory: AtomicBool,
     /// When the next collection may look whether they are.
     next_memory_look: Mutex<Option<Instant>>,
+    pub(crate) buffers: crate::dead_buffers::Buffers,
     script: String,
     /// An explicit admission refusal cannot use the condemnation flag because
     /// recovery clears that flag at the next turn.
@@ -2879,6 +2892,30 @@ impl HeapLimitState {
                  together; workerd replaces such an isolate"
             );
         }
+    }
+
+    /// Collect at the end of a turn if the node needs it: see [`crate::dead_buffers`].
+    fn free_dead_buffers(&self, isolate: &mut v8::Isolate, held: &mut v8::HeapStatistics) {
+        let now_us = crate::asyncrt::mono_us();
+        if !self.buffers.look(held.external_memory(), now_us) {
+            return;
+        }
+        let began_us = crate::memory::thread_cpu_us();
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::None);
+        let before = held.external_memory();
+        *held = isolate.get_heap_statistics();
+        let took_us = crate::memory::thread_cpu_us().saturating_sub(began_us);
+        let now_us = crate::asyncrt::mono_us();
+        (self.buffers).collected(held.external_memory(), took_us, now_us);
+        tracing::debug!(
+            event = "dead_buffers_collected",
+            script = self.script,
+            before,
+            after = held.external_memory(),
+            took_us,
+            "an isolate collected for the buffers that nobody uses"
+        );
     }
 
     pub(crate) fn over_memory(&self) -> bool {
@@ -5086,7 +5123,8 @@ impl Worker {
             return;
         }
         let mut isolate = inner.isolate.lock();
-        let held = isolate.get_heap_statistics();
+        let mut held = isolate.get_heap_statistics();
+        inner.heap.free_dead_buffers(&mut isolate, &mut held);
         let used = held.used_heap_size();
         inner.heap.used.store(used, Ordering::Relaxed);
         inner
@@ -6045,14 +6083,14 @@ fn begin_queue(
 fn rpc_data_value<'s>(scope: &mut v8::PinScope<'s, '_>, data: RpcData) -> v8::Local<'s, v8::Value> {
     match data {
         RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
-        RpcData::V8(bytes) => bytes_value(scope, bytes.into()),
+        RpcData::V8(bytes) => shared_bytes_value(scope, bytes),
     }
 }
 
 /// The inverse: `__dispatchRpc` answers in the flavor it was asked in.
 fn rpc_data_ret(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> RpcData {
-    match view_bytes(ret) {
-        Some(bytes) => RpcData::V8(bytes.into()),
+    match take_bytes(scope, ret) {
+        Some(bytes) => RpcData::V8(bytes),
         None => RpcData::Json(ret.to_rust_string_lossy(scope)),
     }
 }
@@ -7032,6 +7070,7 @@ impl Worker {
             last_gc_nudge: Mutex::new(None),
             over_memory: AtomicBool::new(false),
             next_memory_look: Mutex::new(None),
+            buffers: crate::dead_buffers::Buffers::new(),
             script: script_name.to_string(),
             #[cfg(celld_internal_tests)]
             forced_admission_refusal: AtomicBool::new(false),
@@ -8235,7 +8274,8 @@ fn op_kv_blob(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let request = args.get(0).to_rust_string_lossy(scope);
-    let value = view_bytes(args.get(1));
+    // The cell has decoded it for itself.
+    let value = internal_bytes(args.get(1));
     // Bucket I/O is egress, so it waits on the same gate a service call does
     // rather than escaping the shed the node applies under pressure.
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
@@ -8250,7 +8290,7 @@ fn op_kv_blob(
             authority.ok_or_else(|| "KV blob I/O requires active cell storage".to_string())?;
         await_egress_gate(gate).await?;
         match crate::kv_blob::run(&cell, activation_epoch, &request, value).await? {
-            crate::kv_blob::BlobReply::Bytes(bytes) => Ok(asyncrt::OpOut::Bytes(bytes)),
+            crate::kv_blob::BlobReply::Bytes(bytes) => Ok(asyncrt::OpOut::Shared(bytes)),
             crate::kv_blob::BlobReply::Json(reply) => Ok(asyncrt::OpOut::Str(reply.to_string())),
         }
     });
@@ -10858,7 +10898,7 @@ fn op_rpc_call(
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let method = args.get(2).to_rust_string_lossy(scope);
-    let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default().into());
+    let args = RpcData::V8(take_bytes(scope, args.get(3)).unwrap_or_default());
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::CellRpc);
     let request = RpcCallReq {
@@ -10872,7 +10912,7 @@ fn op_rpc_call(
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &RPC_CALL_TX, request, "no RPC channel").await?;
         match rx.await {
-            Ok(Ok(RpcData::V8(bytes))) => Ok(Vec::<u8>::from(bytes)),
+            Ok(Ok(RpcData::V8(bytes))) => Ok(asyncrt::OpOut::Shared(bytes)),
             Ok(Ok(RpcData::Json(_))) => Err("RPC answered JSON to a structured-clone call".into()),
             Ok(Err(e)) => Err(crate::engine_api::call_error(&e)),
             Err(e) => Err(format!("RPC proxy dropped: {e}")),
@@ -12013,6 +12053,93 @@ fn op_do_id(
             .unwrap()
             .into(),
     );
+}
+
+/// Below this a copy costs less than to share.
+const SHARED_BYTES: usize = 64 << 10;
+
+/// The bytes of a view, shared with V8.
+struct StoreBytes {
+    store: v8::SharedRef<v8::BackingStore>,
+    from: usize,
+    length: usize,
+}
+
+// SAFETY: a store lives for as long as somebody has a reference to it, also when its
+// isolate has ended or its `ArrayBuffer` is detached, and it can be freed on any thread.
+// Who makes one of these promises that no JavaScript writes to the bytes any more.
+unsafe impl Send for StoreBytes {}
+
+impl AsRef<[u8]> for StoreBytes {
+    fn as_ref(&self) -> &[u8] {
+        let Some(data) = self.store.data() else {
+            return &[];
+        };
+        // SAFETY: the view was inside of its store, which does not move or shrink: these
+        // are never resizable. Nobody writes, as said above.
+        unsafe {
+            let data = data.as_ptr().cast::<u8>().add(self.from);
+            std::slice::from_raw_parts(data, self.length)
+        }
+    }
+}
+
+/// The bytes of a view that the harness made and no application can reach, without a copy.
+/// A value of an application can change after the call, so it is copied, as workerd copies
+/// it (`api/kv.c++`, `put()`).
+fn internal_bytes(value: v8::Local<v8::Value>) -> Option<bytes::Bytes> {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
+    let length = view.byte_length();
+    let store = view.get_backing_store().filter(|_| length >= SHARED_BYTES);
+    let Some(store) = store.filter(|store| !store.is_shared()) else {
+        return view_bytes(value).map(Into::into);
+    };
+    let from = view.byte_offset();
+    Some(bytes::Bytes::from_owner(StoreBytes {
+        store,
+        from,
+        length,
+    }))
+}
+
+/// [`internal_bytes`] of a view that nobody reads again. Its isolate has them no longer, so
+/// they go with the last reader and not with a collection.
+fn take_bytes(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<bytes::Bytes> {
+    let bytes = internal_bytes(value)?;
+    forget_bytes(scope, value);
+    Some(bytes)
+}
+
+fn forget_bytes(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok();
+    let view = view.filter(|view| view.byte_length() >= SHARED_BYTES);
+    if let Some(buffer) = view.and_then(|view| view.buffer(scope)) {
+        buffer.detach(None);
+    }
+}
+
+/// A `Uint8Array` over bytes that stay where they are. Only the harness gets it, and it
+/// does not write to it.
+fn shared_bytes_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: bytes::Bytes,
+) -> v8::Local<'s, v8::Value> {
+    if bytes.len() < SHARED_BYTES {
+        return bytes_value(scope, bytes.into());
+    }
+    unsafe extern "C" fn free(_: *mut std::ffi::c_void, _: usize, owner: *mut std::ffi::c_void) {
+        // SAFETY: V8 calls this once, with the pointer from below.
+        drop(unsafe { Box::from_raw(owner.cast::<bytes::Bytes>()) });
+    }
+    let length = bytes.len();
+    let data = bytes.as_ptr().cast_mut().cast();
+    let owner = Box::into_raw(Box::new(bytes)).cast();
+    // SAFETY: the bytes do not move with their owner, which `free` drops.
+    let store = unsafe { v8::ArrayBuffer::new_backing_store_from_ptr(data, length, free, owner) };
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store.make_shared());
+    v8::Uint8Array::new(scope, buffer, 0, length)
+        .unwrap()
+        .into()
 }
 
 fn view_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {

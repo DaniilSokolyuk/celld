@@ -194,33 +194,47 @@ function __iterableBody(body) {
   }
   return bytes;
 }
-// Read a stream to one `Uint8Array`.
-async function __readWhole(stream) {
+const __transferBuffer = ArrayBuffer.prototype.transfer;
+// Read a stream to one `Uint8Array`. With the length that somebody has told, the bytes go
+// to their place at once. The length can be wrong.
+async function __readWhole(stream, length = __remainingLength(stream) ?? 0) {
   // The host gives each chunk away. An application can fill its buffer again for
   // the next one, so a chunk of its own is copied at the read, as in workerd.
-  const own = stream instanceof CelldHttpBodyStream || stream instanceof CelldBodyStream;
-  const chunks = [];
-  let length = 0;
+  const fromHost = stream instanceof CelldHttpBodyStream;
+  const own = fromHost || stream instanceof CelldBodyStream;
+  const bytes = new Uint8Array(length);
+  let filled = 0;
+  const rest = [];
+  let restLength = 0;
   const reader = stream.getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       const chunk = __streamChunkBytes(value);
-      chunks.push(own ? chunk : chunk.slice());
-      length += chunk.byteLength;
+      if (rest.length === 0 && filled + chunk.byteLength <= length) {
+        bytes.set(chunk, filled);
+        filled += chunk.byteLength;
+        // Nobody else has it, so its memory goes now and not with a collection.
+        if (fromHost) __transferBuffer.call(chunk.buffer, 0);
+      } else {
+        rest.push(own ? chunk : chunk.slice());
+        restLength += chunk.byteLength;
+      }
     }
   } catch (error) {
     reader.cancel(error).catch(() => {});
     throw error;
   }
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
+  if (filled === length && rest.length === 0) return bytes;
+  const whole = new Uint8Array(filled + restLength);
+  whole.set(bytes.subarray(0, filled));
+  for (const chunk of rest) {
+    whole.set(chunk, filled);
+    filled += chunk.byteLength;
+    if (fromHost) __transferBuffer.call(chunk.buffer, 0);
   }
-  return bytes;
+  return whole;
 }
 // The words and the types are workerd's (api/http.c++, api/js-readable-stream.c++).
 const __BODY_IS_USED = "Body has already been used. " +
@@ -244,6 +258,16 @@ const __useBodyBytes = (owner) => {
     owner.body._disturbed = owner.body._locked = true;
   return owner._bodyBytes;
 };
+const __NO_BYTES = new Uint8Array();
+// The body as an `ArrayBuffer` of the application. Bytes that came from the stream of the
+// host are in no other hands, and a body is read once, so these are given away.
+const __bodyBuffer = async (owner) => {
+  const bytes = await __consumeBody(owner);
+  if (!owner._sole || bytes.byteLength !== bytes.buffer.byteLength)
+    return bytes.slice().buffer;
+  owner._bodyBytes = __NO_BYTES;
+  return bytes.buffer;
+};
 const __consumeBody = async (owner) => {
   __useBody(owner);
   return owner._bodyBytes !== null ? __useBodyBytes(owner) : __drainBody(owner);
@@ -261,8 +285,17 @@ const __streamAsBody = (stream) => {
 // Drain a Request/Response body stream, caching the result on the
 // instance so later consumers see the materialized bytes.
 async function __drainBody(target) {
-  const bytes = await __readWhole(target.body);
+  const { body } = target;
+  let length = __remainingLength(body);
+  // A request says its length in a header. A large number there costs nothing: memory
+  // that nobody has written to is not there yet.
+  if (length === undefined && body instanceof CelldHttpBodyStream) {
+    const told = Number(target.headers.get("content-length"));
+    if (told > 0 && told <= 128 << 20) length = told;
+  }
+  const bytes = await __readWhole(body, length);
   target._bodyBytes = bytes;
+  target._sole = true;
   // text() memoizes into _body on demand. Decoding here charges every
   // binary passthrough the cost of a string it never reads.
   target._body = undefined;
@@ -343,6 +376,10 @@ const __dropWrongLength = (req) => {
   if (length === undefined || String(given) !== String(length))
     req.headers.delete("content-length");
 };
+// The answer of a call that the host carried: JSON, and beside it the bytes of a body that
+// is no text.
+const __reply = (raw) => typeof raw === "string"
+  ? JSON.parse(raw) : { ...JSON.parse(raw[0]), bodyBytes: raw[1] };
 class CelldHttpBodyStream extends ReadableStream {
   #id;
   // The host stream behind `body`, if there is one. The ids are numbers in a
@@ -425,7 +462,7 @@ const __endBodiesOfSignal = (signal) => {
 // goes on to hold for the body after the head has come.
 const __callResponseBody = (r, signal, length = undefined) => {
   if (r.streamId === undefined)
-    return r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+    return r.body ?? r.bodyBytes;
   if (!signal) return new CelldHttpBodyStream(r.streamId, length);
   if (signal.aborted) {
     __http_stream_cancel(r.streamId);
@@ -555,7 +592,7 @@ globalThis.Response = class Response {
       await __consumeBody(this), this.headers.get('content-type'));
   }
   async arrayBuffer() {
-    return (await __consumeBody(this)).slice().buffer;
+    return await __bodyBuffer(this);
   }
   async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
@@ -720,7 +757,7 @@ globalThis.Request = class Request {
       await __consumeBody(this), this.headers.get('content-type'));
   }
   async arrayBuffer() {
-    return (await __consumeBody(this)).slice().buffer;
+    return await __bodyBuffer(this);
   }
   async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
@@ -1063,7 +1100,7 @@ const __outboundFetch = async (input, init, keepHost) => {
     }
     throw error;
   }
-  const r = JSON.parse(raw);
+  const r = __reply(raw);
   // Direct network responses always carry a stream id. A transferred
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
@@ -1143,15 +1180,13 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
 __celld.__makeAssetsBinding = (script) => ({
   async fetch(input, init) {
     const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
-    const r = JSON.parse(await __asset_fetch(
+    const r = __reply(await __asset_fetch(
       script,
       req.method,
       req.url,
       JSON.stringify(Array.from(req.headers)),
     ));
-    const responseBody = r.streamId !== undefined
-      ? new CelldHttpBodyStream(r.streamId)
-      : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+    const responseBody = __callResponseBody(r);
     const response = new Response(
       responseBody,
       { status: r.status, headers: r.headers, __received: true },
@@ -1413,7 +1448,9 @@ const __r2WriteOptions = (binding, method, options) => {
 };
 // A `put` body, as either the bytes to send in one request or the stream
 // to feed the host chunk by chunk. R2 takes all of these.
-const __r2Value = async (binding, value) => {
+// Bytes come back at once and not as a promise, so that the host copies them in the turn
+// of the call: the caller can change its buffer afterwards.
+const __r2Value = (binding, value) => {
   if (value === undefined || value === null) return new Uint8Array(0);
   if (typeof value === "string") return new TextEncoder().encode(value);
   if (value instanceof Uint8Array) return value;
@@ -1422,7 +1459,7 @@ const __r2Value = async (binding, value) => {
   }
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (typeof Blob !== "undefined" && value instanceof Blob) {
-    return new Uint8Array(await value.arrayBuffer());
+    return value.arrayBuffer().then((buffer) => new Uint8Array(buffer));
   }
   if (value && typeof value.getReader === "function") return value;
   return __r2Reject(
@@ -1489,7 +1526,8 @@ const __r2Multipart = (binding, bucketName, key, uploadId) => ({
       __r2Reject(binding, "uploadPart(ssecKey)", "celld has no customer-key encryption");
     }
     const number = __r2PartNumber(partNumber);
-    const body = await __r2Value(binding, value);
+    let body = __r2Value(binding, value);
+    if (body instanceof Promise) body = await body;
     const part = body instanceof Uint8Array ? body : await __r2PartBody(body);
     return JSON.parse(await __r2_mp_part(bucketName, key, uploadId, number, part));
   },
@@ -1532,7 +1570,8 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
   async put(key, value, options) {
     const name = __r2Key(binding, "put", key);
     const write = __r2WriteOptions(binding, "put", options);
-    const body = await __r2Value(binding, value);
+    let body = __r2Value(binding, value);
+    if (body instanceof Promise) body = await body;
     const r = body instanceof Uint8Array
       ? JSON.parse(await __r2_put(bucketName, name, body, JSON.stringify(write)))
       : await __r2PutStream(bucketName, name, body, write);
@@ -2726,14 +2765,11 @@ class DurableObjectFacets {
         __dropWrongLength(req);
         const headers = JSON.stringify(req.headers.__celldHeaderList);
         const sent = await __subrequestBody(req);
-        const response = JSON.parse(await __callWithBody(sent, null, () =>
+        const response = __reply(await __callWithBody(sent, null, () =>
           __facet_fetch(
             loader, className, manager._state._scope, record.owner, name, id,
             propsSc, req.url, req.method, sent.body, headers, sent.streamId)));
-        const responseBody = response.streamId !== undefined
-          ? new CelldHttpBodyStream(response.streamId)
-          : response.body !== undefined ? response.body
-          : Uint8Array.from(response.bodyBytes || []);
+        const responseBody = __callResponseBody(response);
         // The facet's socket lives in the facet's isolate. The target lets
         // the root return the upgrade, or accept the client end that the
         // wrapper binds to the facet's socket.
@@ -3873,7 +3909,7 @@ __celld.__makeLoader = () => {
           // its IoContext cannot retire and abort the report operation.
           __registerWaitUntil(delivery);
         }
-        const r = JSON.parse(await response);
+        const r = __reply(await response);
         const responseBody = __callResponseBody(r, signal);
         return __wrapServiceResponse(
           new Response(responseBody, {
@@ -4212,7 +4248,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     // its casing survive the crossing.
     const headers = JSON.stringify(req.headers.__celldHeaderList);
     const sent = await __subrequestBody(req);
-    const r = JSON.parse(await __callWithBody(sent, signal, () => signal
+    const r = __reply(await __callWithBody(sent, signal, () => signal
       ? __awaitCancellableDoCall(
         __svc_call_cancellable(
           script, req.url, req.method, sent.body, headers, sent.streamId,
@@ -5657,18 +5693,18 @@ const __rpcRun = async (body, lift) => {
 };
 const __rpcDesArgs = (bytes) => {
   if (bytes[0] === 0xff)
-    return { args: __sc_decode(bytes), received: [] };
-  const revived = __stubRevive(__sc_decode(bytes.subarray(1)));
+    return { args: __sc_decode(bytes, true), received: [] };
+  const revived = __stubRevive(__sc_decode(bytes.subarray(1), true));
   return { args: revived.value, received: revived.handles };
 };
 // The caller half: decode a reply, rebuilding stubs and rethrowing
 // callee exceptions as real Errors with the callee's own
 // properties, `.remote`, and a local (caller-side) stack.
 const __rpcDes = (bytes) => {
-  if (bytes[0] === 0xff) return __sc_decode(bytes);
+  if (bytes[0] === 0xff) return __sc_decode(bytes, true);
   if (bytes[0] === 1 || bytes[0] === 2) {
     const { value, handles, disposers } =
-      __stubRevive(__sc_decode(bytes.subarray(1)));
+      __stubRevive(__sc_decode(bytes.subarray(1), true));
     if (value !== null && typeof value === "object" &&
         !__stubMeta.has(value) &&
         (handles.length > 0 || disposers.length > 0)) {
@@ -5831,7 +5867,7 @@ class DurableObjectNamespace {
         const headersJson = req._headersJson !== undefined
           ? req._headersJson
           : JSON.stringify(req.headers.__celldHeaderList);
-        const r = JSON.parse(await invoke(() => __callWithBody(sent, signal, () => {
+        const r = __reply(await invoke(() => __callWithBody(sent, signal, () => {
           if (!signal) return __do_call(
             scope, dispatchName ?? null, req.url, req.method, sent.body,
             headersJson, sent.streamId,
@@ -8521,8 +8557,10 @@ const __d1Failure = (failure) => {
 // BLOB of 1 MB added 200 MiB to the node, and one of 1.05 MB was over the
 // result limit.
 const __D1_BYTES = "__celld_base64";
-const __d1Params = (params) => (params || []).map((value) =>
-  ArrayBuffer.isView(value) ? { [__D1_BYTES]: value.toBase64() } : value);
+// On the way to the engine a BLOB stays bytes, in a list beside the JSON, which has its
+// place there.
+const __d1Params = (params, blobs) => (params || []).map((value) =>
+  ArrayBuffer.isView(value) ? { [__D1_BYTES]: blobs.push(value) - 1 } : value);
 const __d1MapRows = (result, map) => {
   for (const { rows } of Array.isArray(result) ? result : [result]) {
     for (const row of rows || []) {
@@ -8536,8 +8574,18 @@ const __d1FromEngine = (value) => value !== null && typeof value === "object"
 const __d1ToPublic = (value) =>
   ArrayBuffer.isView(value) ? Array.from(value) : value;
 
-const __d1Run = (scope, request) =>
-  __d1Answer(__d1_run(scope, JSON.stringify(request)));
+const __d1Prepared = (statement) => {
+  const blobs = [];
+  const request = JSON.stringify({
+    mode: "prepared",
+    sql: String(statement.sql),
+    params: __d1Params(statement.params, blobs),
+    first: !!statement.first,
+  });
+  return [request, blobs];
+};
+const __d1Run = (scope, request, blobs = []) =>
+  __d1Answer(__d1_run(scope, JSON.stringify(request), blobs));
 const __d1Answer = (text) => {
   const response = JSON.parse(text);
   if (response.error) throw __d1Failure(response.error);
@@ -8552,19 +8600,15 @@ class __D1DatabaseCell {
   // same turn, when it lands.
   __d1Query(statements) {
     const scope = this.ctx.storage.sql._scope;
-    return statements.map((statement) =>
-      __d1Run(scope, {
-        mode: "prepared",
-        sql: String(statement.sql),
-        params: __d1Params(statement.params),
-        first: !!statement.first,
-      })
-    );
+    return statements.map((statement) => {
+      const [request, blobs] = __d1Prepared(statement);
+      return __d1Answer(__d1_run(scope, request, blobs));
+    });
   }
   // The request and the answer cross this isolate as text. As objects, each
   // statement of a batch was copied four times here. An error is thrown here,
   // because the call has to fail.
-  __d1Batch(request) {
+  __d1Batch(request, blobs = []) {
     const scope = this.ctx.storage.sql._scope;
     // Code in applications that are built already calls this with an array of statements
     // and reads objects, so that form stays.
@@ -8573,11 +8617,11 @@ class __D1DatabaseCell {
         mode: "batch",
         statements: request.map((statement) => ({
           sql: String(statement.sql),
-          params: __d1Params(statement.params),
+          params: __d1Params(statement.params, blobs),
         })),
-      });
+      }, blobs);
     }
-    const text = __d1_run(scope, request);
+    const text = __d1_run(scope, request, blobs);
     return text.startsWith('{"error"') ? __d1Answer(text) : text;
   }
   // The CLI's way in. `celld d1` signs each request with the fleet secret
@@ -8808,6 +8852,9 @@ class D1Database {
   }
   async _query(statements) {
     try {
+      // Only the application reads the rows, so the cell passes them on as text.
+      if (statements.length === 1)
+        return [__d1Answer(await this._stub.__d1Batch(...__d1Prepared(statements[0])))];
       return await this._stub.__d1Query(statements);
     } catch (error) {
       throw __d1CallError(error);
@@ -8815,14 +8862,15 @@ class D1Database {
   }
   async _batch(statements) {
     try {
+      const blobs = [];
       const request = JSON.stringify({
         mode: "batch",
         statements: statements.map((statement) => ({
           sql: String(statement._sql),
-          params: __d1Params(statement._params),
+          params: __d1Params(statement._params, blobs),
         })),
       });
-      const results = __d1Answer(await this._stub.__d1Batch(request));
+      const results = __d1Answer(await this._stub.__d1Batch(request, blobs));
       return results.map(__d1PublicResult);
     } catch (error) {
       throw __d1CallError(error);

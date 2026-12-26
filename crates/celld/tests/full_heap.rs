@@ -291,11 +291,8 @@ async fn an_alarm_that_fills_the_heap_runs_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_of_d1_ends_and_the_database_goes_on() {
     let dev = start().await;
-    let error = ask(&dev, "/d1/60000").await;
-    assert_eq!(
-        error["message"],
-        "D1_ERROR: D1 DB's isolate exceeded its memory limit and was reset."
-    );
+    // The rows become objects in the Worker that asked for them, and only there.
+    assert_worker_ends(&dev, "/d1/60000").await;
     // The transaction had been committed when the answer did not fit.
     assert_eq!(ask(&dev, "/d1").await, 60_000);
     assert_eq!(ask(&dev, "/d1/3").await, 60_003);
