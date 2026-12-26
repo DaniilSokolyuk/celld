@@ -266,6 +266,31 @@ enum Completion {
     Open { since_ms: u64 },
 }
 
+/// A node that stops waits for the requests that run. For a completion no longer than for
+/// every other request to the bucket: the store goes on without the node.
+const WAIT_AT_A_STOP_MS: u64 = 15_000;
+
+/// Wait for `completion`, which can take minutes, unless the node stops.
+pub(crate) async fn unless_the_node_stops<T>(
+    completion: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    let began = crate::asyncrt::mono_ms();
+    tokio::pin!(completion);
+    loop {
+        let look = Duration::from_millis(250);
+        if let Ok(done) = crate::asyncrt::timeout(look, &mut completion).await {
+            return Ok(done);
+        }
+        let waited = crate::asyncrt::mono_ms().saturating_sub(began);
+        if crate::statement_limit::stop().is_some() && waited >= WAIT_AT_A_STOP_MS {
+            return Err(format!(
+                "the node stops, and {NO_ANSWER_TO_A_COMPLETION}; it may still be putting the \
+                 object together"
+            ));
+        }
+    }
+}
+
 /// How long a completion without an answer is remembered.
 const REMEMBERED_MS: u64 = 3_600_000;
 
@@ -336,7 +361,7 @@ where
             }
         }
     };
-    answer.await
+    unless_the_node_stops(answer).await?
 }
 
 /// One entry of the list that `complete` takes.
