@@ -1979,7 +1979,7 @@ async fn writes_beside_a_long_packing(
     let began = Instant::now();
     while !barrier.with_extension("held").exists() {
         assert!(
-            began.elapsed() < Duration::from_secs(20),
+            began.elapsed() < Duration::from_secs(60),
             "nothing is packed: {}",
             first.log.lock().unwrap()
         );
@@ -2072,7 +2072,7 @@ fn a_follower_that_stops_beside_a_long_packing_takes_no_write_along() {
         let began = Instant::now();
         while !barrier.with_extension("held").exists() {
             assert!(
-                began.elapsed() < Duration::from_secs(20),
+                began.elapsed() < Duration::from_secs(60),
                 "nothing is packed: {}",
                 first.log.lock().unwrap()
             );

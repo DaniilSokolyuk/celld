@@ -165,16 +165,16 @@ impl Walk {
             return None;
         };
         turn.packed = Some(tickets);
-        if turn.is_left_behind() {
-            // The rows of a bundle are in memory, and nobody waits for these.
-            note_packed(&handle, tickets);
-            return None;
-        }
         let mut captured = Captured::default();
         let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
         let mut complete = true;
         let mut through = pos.txid.0;
         for txid in from..=pos.txid.0 {
+            if turn.is_left_behind() {
+                // Nobody waits for these rows any more, and they would stay in memory.
+                note_packed(&handle, tickets);
+                return None;
+            }
             match handle.read_row(db, txid, &self.direct) {
                 Ok(None) => {
                     through = txid - 1;
