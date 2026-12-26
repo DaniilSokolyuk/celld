@@ -477,12 +477,10 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
 /// The limits of the isolates that hold D1 databases and nothing else.
 ///
 /// A statement of a database holds the thread of its isolate, so each one has its own while
-/// the node has room, and few share one then. `CELLD_D1_ISOLATES` and
-/// `CELLD_D1_PER_ISOLATE` change both numbers.
+/// the node has room. More of them share those isolates evenly, because one isolate takes
+/// as much memory as sixteen databases. `CELLD_D1_ISOLATES` changes the number.
 fn database_pool_limits() -> celld_logic::isolate::PoolLimits {
-    const TOGETHER: usize = 4;
     celld_logic::isolate::PoolLimits {
-        max_cells: env_usize("CELLD_D1_PER_ISOLATE").unwrap_or(TOGETHER),
         cells_apart: crate::env_vars::optional("CELLD_D1_ISOLATES")
             .expect("validated CELLD_D1_ISOLATES")
             .unwrap_or_else(|| isolates_apart(crate::memory::limit_bytes())),

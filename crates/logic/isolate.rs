@@ -120,11 +120,13 @@ pub struct PoolLimits {
     /// single OOM taking every cell in it down together. Spreading is the
     /// whole point, so the bound has to be per-isolate.
     pub max_cells: usize,
-    /// Isolates that the pool may have before two cells share one. Zero packs the cells.
+    /// Isolates that the pool may have before two cells share one. More cells spread over
+    /// that many evenly, and only when these are full there are more. Zero packs the cells.
     ///
     /// The cells of an isolate also share its thread, and a long statement of one holds
-    /// the others. An isolate has a cost of its own, though, and a node that is short of
-    /// memory packs its new cells however few isolates there are.
+    /// the others. An isolate has a cost of its own, though, so their number is what a
+    /// node can afford, and not the number of its cells. A node that is short of memory
+    /// packs its new cells however few isolates there are.
     pub cells_apart: usize,
 }
 
@@ -294,7 +296,7 @@ pub fn place(load: &PoolLoad) -> Placement {
 /// the per-isolate limit.
 ///
 /// A pool with [`PoolLimits::cells_apart`] gives each cell an isolate of its own until it has
-/// that many. Cells that share one by then stay together.
+/// that many, and the emptiest of them then. Cells that share one stay together.
 pub fn place_cell(load: &PoolLoad) -> Placement {
     if load.limits.cells_apart > 0 && !load.short_of_memory {
         let empty = load.live().find(|(_, l)| l.cells == 0);
@@ -304,6 +306,11 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
         if load.live().count() < load.limits.cells_apart {
             return Placement::Grow;
         }
+        let emptiest = load
+            .live()
+            .filter(|(_, l)| l.cells < load.limits.max_cells && !l.crowded())
+            .min_by_key(|(id, l)| (l.cells, *id));
+        return emptiest.map_or(Placement::Grow, |(id, _)| Placement::Existing(id));
     }
     // The fullest isolate that still has room, not the emptiest.
     //

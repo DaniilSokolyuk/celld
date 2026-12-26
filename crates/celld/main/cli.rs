@@ -429,7 +429,6 @@ TUNING:
                                   CPU count)
   CELLD_D1_ISOLATES               Isolates for D1 databases before two share one
                                   (default: for an eighth of the memory, at most 64)
-  CELLD_D1_PER_ISOLATE            D1 databases that may share one then (default: 4)
   CELLD_MAX_OUTBOUND_WEBSOCKETS   Open outbound WebSockets per object (default: 32)
   CELLD_REQUEST_BODY_BUDGET_MB    What the bodies of all requests in work may hold
                                   (default: 1/64 of the memory; 0 for no limit)

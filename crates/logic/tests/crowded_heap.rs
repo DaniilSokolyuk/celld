@@ -85,17 +85,42 @@ fn cells_have_isolates_of_their_own_while_there_is_room() {
     // One that has become empty comes first, also when there are many.
     let load = apart(vec![one(), cells(0, false), one(), one()], false);
     assert_eq!(place_cell(&load), Placement::Existing(1));
-    // Then they share, up to the limit of one isolate.
-    let load = apart(vec![cells(4, false), cells(2, false), one()], false);
-    assert_eq!(place_cell(&load), Placement::Existing(1));
+    // Then they spread over those that are there, and past one in a long turn.
+    let load = apart(
+        vec![cells(2, false), cells(1, true), cells(2, false)],
+        false,
+    );
+    assert_eq!(place_cell(&load), Placement::Existing(0));
+    let load = apart(
+        vec![cells(4, false), cells(3, false), cells(2, false)],
+        false,
+    );
+    assert_eq!(place_cell(&load), Placement::Existing(2));
     let load = apart(vec![cells(4, false); 3], false);
     assert_eq!(place_cell(&load), Placement::Grow);
 }
 
+/// Their number follows the memory of the node, and not the databases.
+#[test]
+fn many_cells_do_not_bring_many_isolates() {
+    let mut load = apart(Vec::new(), false);
+    load.limits.max_cells = 32;
+    load.limits.cells_apart = 10;
+    for _ in 0..200 {
+        match place_cell(&load) {
+            Placement::Existing(id) => load.isolates[id].cells += 1,
+            Placement::Grow => load.isolates.push(cells(1, false)),
+        }
+    }
+    let cells: Vec<usize> = load.isolates.iter().map(|isolate| isolate.cells).collect();
+    assert_eq!(cells, [20; 10]);
+}
+
 #[test]
 fn cells_share_at_once_on_a_node_that_is_short_of_memory() {
-    let load = apart(vec![cells(1, false)], true);
-    assert_eq!(place_cell(&load), Placement::Existing(0));
+    // In the fullest one, so that the others can become empty and give their memory back.
+    let load = apart(vec![cells(1, false), cells(2, false)], true);
+    assert_eq!(place_cell(&load), Placement::Existing(1));
     assert_eq!(
         place_cell(&apart(vec![cells(4, false)], true)),
         Placement::Grow
