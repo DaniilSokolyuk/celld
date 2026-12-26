@@ -8,13 +8,17 @@
 //! the node with every object on it. So near the end of the memory the limit of Cloudflare
 //! holds:
 //!
-//! - V8 asks for the memory of each `ArrayBuffer` here ([`allocator`]). When the node gets
+//! - V8 asks for the memory of an ordinary `ArrayBuffer` here ([`allocator`]). When the node gets
 //!   short, the isolate looks at what it has as soon as the call is done, and ends if that
 //!   is over its limit after a collection. A large buffer for which there is no room at all
 //!   is refused. V8 then collects and asks again, and at last throws a `RangeError`.
 //! - A heap that comes to its limit gets only as much more as the node has
 //!   ([`heap_may_grow`]).
 //! - The sampler of the node looks for one that holds too much and does nothing.
+//!
+//! Three kinds go past this: a resizable `ArrayBuffer` and the memory of WebAssembly, which
+//! V8 takes from the kernel itself, and a `SharedArrayBuffer`, which it does not count to an
+//! isolate. An application can still fill a node with them.
 //!
 //! The host has the memory of its own buffers already, so none of them is refused, but the
 //! isolate looks after a large one too ([`is_short_with`]). The host never calls
@@ -31,8 +35,16 @@ const LARGE_BYTES: usize = 1 << 20;
 /// No memory has smaller pages.
 const PAGE_BYTES: usize = 4096;
 
-/// What the node may use, or `None` without a limit.
-static LIMIT: LazyLock<Option<u64>> = LazyLock::new(crate::memory::limit_bytes);
+/// Where the memory of the node ends: at the limit of its container or at
+/// `CELLD_MEMORY_LIMIT_MB`, the smaller one. `None` without either. `CELLD_MAX_RSS_MB` is
+/// not the end: the node sheds there, and an object can still have its answer.
+static LIMIT: LazyLock<Option<u64>> = LazyLock::new(|| {
+    // The start of the node has reported a wrong value.
+    let configured = crate::env_vars::positive::<u64>("CELLD_MEMORY_LIMIT_MB").unwrap_or(None);
+    let configured = configured.map(|megabytes| megabytes.saturating_mul(1 << 20));
+    let container = crate::memory::cgroup_limit_bytes();
+    container.into_iter().chain(configured).min()
+});
 
 /// The node is short with less than this. A value of 25 MiB is there several times.
 fn near(limit: u64) -> u64 {
@@ -152,6 +164,10 @@ impl Guard {
     pub(crate) fn watch(&self, heap: &Arc<HeapLimitState>) {
         let heap = Arc::as_ptr(heap).cast_mut();
         self.heap.store(heap, Ordering::Release);
+    }
+
+    pub(crate) fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::Relaxed)
     }
 
     pub(crate) fn looked(&self) {

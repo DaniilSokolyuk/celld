@@ -357,6 +357,8 @@ pub struct Slot {
     /// drained. `None` for a standalone slot: nothing frees or replaces it,
     /// so [`Slot::condemn`] cannot apply to it.
     reclaim: Option<Arc<tokio::sync::Notify>>,
+    /// Behind the worker, so that it goes after it.
+    unfreed: OnceLock<Unfreed>,
     /// The slot holds a Worker Loader's Worker, so the facets it runs belong
     /// to the root that started them rather than to this isolate.
     loaded_worker: bool,
@@ -523,6 +525,7 @@ impl Slot {
             let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
             let result = f(worker);
             worker.record_heap_use();
+            worker.look_before_the_turn_ends();
             CURRENT_SLOT.set(previous);
             result
         }))
@@ -592,6 +595,7 @@ impl Slot {
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: None,
+            unfreed: OnceLock::new(),
             when_full: OnceLock::new(),
             loaded_worker,
             cells: AtomicUsize::new(0),
@@ -628,6 +632,7 @@ impl Slot {
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: None,
+            unfreed: OnceLock::new(),
             when_full: OnceLock::new(),
             loaded_worker: false,
             cells: AtomicUsize::new(0),
@@ -712,6 +717,7 @@ impl Slot {
         if !self.condemned.swap(true, Ordering::Relaxed) {
             tracing::warn!(isolate = %self.heap_id, slot = self.id, reason, "isolate condemned");
             NEWLY_CONDEMNED.store(true, Ordering::Relaxed);
+            self.unfreed.get_or_init(Unfreed::new);
         }
         reclaim.notify_one();
         true
@@ -764,6 +770,43 @@ impl Affiliation {
 /// An isolate was condemned, and the Actor has not moved its cells yet.
 pub(crate) static NEWLY_CONDEMNED: AtomicBool = AtomicBool::new(false);
 static LEFT_CONDEMNED: AtomicBool = AtomicBool::new(false);
+
+/// The condemned isolates that are still in the memory.
+static UNFREED: AtomicU64 = AtomicU64::new(0);
+
+/// One of [`UNFREED`].
+struct Unfreed;
+
+impl Unfreed {
+    fn new() -> Self {
+        UNFREED.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Unfreed {
+    fn drop(&mut self) {
+        UNFREED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// An isolate that ended because its heap was full leaves up to all the memory of a small
+/// node behind, for the moment until another thread has taken it apart. The next one would
+/// start beside it. So in a node that is short a request waits for that, but not for long:
+/// an isolate goes only when its last event has ended.
+async fn wait_for_ended_isolates() {
+    const LONGEST_MS: u64 = 2_000;
+    if UNFREED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let until_ms = crate::asyncrt::mono_ms() + LONGEST_MS;
+    while UNFREED.load(Ordering::Relaxed) > 0
+        && crate::asyncrt::mono_ms() < until_ms
+        && crate::node_room::is_short()
+    {
+        crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
 
 /// Whether an event or a cell has left a condemned isolate since the last question.
 pub fn left_a_condemned_isolate() -> bool {
@@ -950,6 +993,7 @@ impl Pool {
             requests: AtomicUsize::new(0),
             freed: self.freed.clone(),
             reclaim: Some(self.reclaim.clone()),
+            unfreed: OnceLock::new(),
             when_full: OnceLock::new(),
             loaded_worker: false,
             cells: AtomicUsize::new(0),
@@ -1025,6 +1069,7 @@ impl Pool {
     /// refuses at once: pressure means give resources back, not hold
     /// callers.
     pub async fn admit_or_wait(&self, shedding: bool) -> Result<Affiliation, AdmitError> {
+        wait_for_ended_isolates().await;
         let deadline_ms =
             crate::asyncrt::mono_ms().saturating_add(self.admission_wait.as_millis() as u64);
         loop {

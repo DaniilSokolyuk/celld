@@ -431,6 +431,7 @@ TUNING:
   CELLD_D1_ISOLATES               Isolates for D1 databases before two share one
                                   (default: for an eighth of the memory, at most 64)
   CELLD_MAX_OUTBOUND_WEBSOCKETS   Open outbound WebSockets per object (default: 32)
+  CELLD_MEMORY_LIMIT_MB           Where the memory ends (default: at the limit of the container)
   CELLD_MEMORY_WAIT_MS            How long a large body or value waits for memory
   CELLD_REQUEST_BODY_BUDGET_MB    What the bodies of all requests in work may hold
                                   (default: 1/64 of the memory; 0 for no limit)

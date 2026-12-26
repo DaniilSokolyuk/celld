@@ -332,7 +332,8 @@ Differences from Cloudflare:
   holds while the node has room. When less than an eighth of its memory is left, at least
   16 MB, an isolate whose heap and buffers are over the limit together ends as above. A
   buffer that does not fit into the node at all throws `RangeError: Array buffer
-  allocation failed`.
+  allocation failed`. A resizable `ArrayBuffer`, a `SharedArrayBuffer` and the memory of
+  WebAssembly are not counted, so an application can still fill a node with them.
 - An alarm that ends because another object filled the heap comes again and does not count
   against its retries. workerd counts it.
 - V8 cannot end a single call, such as one `JSON.parse()` or a very large array. Such a

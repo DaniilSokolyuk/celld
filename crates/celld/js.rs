@@ -5212,6 +5212,16 @@ impl Worker {
         inner.heap.look_at_memory(&mut isolate, held);
     }
 
+    /// V8 forgets an interrupt that did not come before the end of the turn: the next
+    /// thread that locks the isolate begins with none (`StackGuard::ThreadLocal`). So a
+    /// look that is still open is taken here.
+    pub(crate) fn look_before_the_turn_ends(&mut self) {
+        let inner = self.inner.as_ref();
+        if inner.is_some_and(|inner| inner.heap.guard.is_asked()) {
+            self.leave_the_node_alive();
+        }
+    }
+
     /// In a turn of its own: see [`HeapLimitState::leave_the_node_alive`].
     pub(crate) fn leave_the_node_alive(&mut self) {
         let Some(inner) = self.inner.as_ref() else {

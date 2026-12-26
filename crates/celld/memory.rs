@@ -171,7 +171,7 @@ pub(crate) fn cgroup_limit_bytes() -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn cgroup_limit_bytes() -> Option<u64> {
+pub(crate) fn cgroup_limit_bytes() -> Option<u64> {
     None
 }
 

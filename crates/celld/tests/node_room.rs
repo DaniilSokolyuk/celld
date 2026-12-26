@@ -80,7 +80,7 @@ export default {
 const NODE_MB: &str = "500";
 
 async fn start() -> Dev {
-    Dev::start(CONFIG, WORKER, &[("CELLD_MAX_RSS_MB", NODE_MB)]).await
+    Dev::start(CONFIG, WORKER, &[("CELLD_MEMORY_LIMIT_MB", NODE_MB)]).await
 }
 
 fn ended(dev: &Dev) -> usize {
