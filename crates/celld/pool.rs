@@ -438,6 +438,16 @@ impl Slot {
         self.turn_unless_freed(asked).await;
     }
 
+    /// End this isolate if it takes the node with it: see [`crate::node_room`].
+    pub(crate) async fn leave_the_node_alive(&self) {
+        // One that is in a turn looks there.
+        if let Some(heap) = &self.heap {
+            heap.look_soon();
+        }
+        self.turn_unless_freed(|worker| worker.leave_the_node_alive())
+            .await;
+    }
+
     /// Enter one cell turn through a round-robin lane for that cell. A hot
     /// cell can retain its next place, but it cannot take the next place from
     /// another cell that already waits on the same isolate.
@@ -1153,6 +1163,16 @@ impl Pool {
             (!slot.in_long_turn()).then(|| (bytes, slot.clone()))
         });
         waiting.collect()
+    }
+
+    /// The isolates over the limit of one isolate, with what they hold.
+    pub(crate) fn over_their_limit(&self) -> Vec<(usize, Arc<Slot>)> {
+        let slots = self.slots.read().expect("pool poisoned");
+        let over = slots.iter().filter_map(|slot| {
+            let heap = slot.heap.as_ref()?;
+            heap.over_its_limit().then(|| (heap.held(), slot.clone()))
+        });
+        over.collect()
     }
 
     /// The isolates that house a cell.

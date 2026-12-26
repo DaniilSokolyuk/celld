@@ -688,12 +688,15 @@ impl Generation {
         pools.flat_map(|pool| pool.housing()).collect()
     }
 
-    /// The isolate that has the most buffers to collect for.
-    pub(crate) fn most_buffers(&self) -> Option<(usize, Arc<crate::pool::Slot>)> {
+    /// The isolate with the most bytes of those that `which` finds in a pool.
+    pub(crate) fn most(
+        &self,
+        which: impl Fn(&crate::pool::Pool) -> Vec<(usize, Arc<crate::pool::Slot>)>,
+    ) -> Option<(usize, Arc<crate::pool::Slot>)> {
         let services = self.services.values().map(|service| &service.isolates);
         let pools = services.chain(self.cell_isolates.values());
         let pools = pools.chain(std::iter::once(&self.stateless.isolates));
-        let all = pools.flat_map(|pool| pool.wait_to_collect());
+        let all = pools.flat_map(|pool| which(pool));
         all.max_by_key(|(bytes, _)| *bytes)
     }
 

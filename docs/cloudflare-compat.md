@@ -328,7 +328,11 @@ the next request gets a new isolate:
 Differences from Cloudflare:
 
 - Cloudflare's limit is 128 MB for the heap and all buffers together. celld limits the
-  heap alone. Between one and two times the limit a turn can still end well.
+  heap alone, and between one and two times the limit a turn can still end well. This
+  holds while the node has room. When less than an eighth of its memory is left, at least
+  16 MB, an isolate whose heap and buffers are over the limit together ends as above. A
+  buffer that does not fit into the node at all throws `RangeError: Array buffer
+  allocation failed`.
 - An alarm that ends because another object filled the heap comes again and does not count
   against its retries. workerd counts it.
 - V8 cannot end a single call, such as one `JSON.parse()` or a very large array. Such a

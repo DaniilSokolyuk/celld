@@ -97,6 +97,7 @@ pub mod ltx_replication;
 pub mod machine;
 pub mod memory;
 pub mod node_log;
+pub mod node_room;
 mod old_leases;
 pub(crate) mod operator_cell;
 #[doc(hidden)]
