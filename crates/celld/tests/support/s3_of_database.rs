@@ -90,15 +90,30 @@ pub struct S3 {
     inner: Arc<Mutex<Inner>>,
     rule: Arc<Mutex<Option<Rule>>>,
     pub endpoint: String,
+    client: celld::bucket::Bucket,
+}
+
+/// One for each store. On macOS a new client asks the system for its certificates, which
+/// can take a second beside other tests and blocks the thread: the time of a test runs out.
+fn client(endpoint: &str) -> celld::bucket::Bucket {
+    let credentials = celld::bucket::StaticCredentials {
+        access_key_id: "id".into(),
+        secret_access_key: "secret".into(),
+        session_token: None,
+    };
+    let credentials = Some(credentials);
+    celld::bucket::Bucket::open(BUCKET, Some(endpoint), "us-east-1", credentials, None).unwrap()
 }
 
 impl S3 {
     pub async fn serve() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let s3 = Self {
             inner: Arc::default(),
             rule: Arc::default(),
-            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            client: client(&endpoint),
+            endpoint,
         };
         let app = axum::Router::new()
             .fallback(answer)
@@ -118,13 +133,7 @@ impl S3 {
     }
 
     pub fn open(&self) -> celld::bucket::Bucket {
-        let credentials = celld::bucket::StaticCredentials {
-            access_key_id: "id".into(),
-            secret_access_key: "secret".into(),
-            session_token: None,
-        };
-        let endpoint = Some(self.endpoint.as_str());
-        celld::bucket::Bucket::open(BUCKET, endpoint, "us-east-1", Some(credentials), None).unwrap()
+        self.client.clone()
     }
 
     /// The requests since the last call of this.
