@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use celld::bucket::Bucket;
+use celld::cell_file::{self, At};
 use celld::cell_history::history;
 use celld::cell_restore::{restore, Point};
 use celld::ltx_repl::{scan_epochs, EpochGcOutcome};
@@ -236,6 +237,17 @@ fn a_time_has_the_last_point_that_is_not_later() {
                 assert_eq!(found.earliest.point, answer.earliest.point);
                 let found = found.point.unwrap();
                 assert!(found.at_ms <= *at && found.bytes >= 4096, "{found:?}");
+                let file = fleet.root.path().join("point.sqlite3");
+                let written = cell_file::write(&fleet.bucket, CELL, At::Point(found.point), &file);
+                assert_eq!(written.await.unwrap().bytes, found.bytes);
+                assert_eq!(rows(&Connection::open(&file).unwrap()), *words);
+                // It does not overwrite a file.
+                let again = cell_file::write(&fleet.bucket, CELL, At::Point(found.point), &file);
+                again.await.unwrap_err();
+                std::fs::remove_file(&file).unwrap();
+                let written = cell_file::write(&fleet.bucket, CELL, At::Time(*at), &file);
+                assert_eq!(written.await.unwrap().point, found.point);
+                std::fs::remove_file(&file).unwrap();
                 restore(&fleet.bucket, CELL, found.point).await.unwrap();
                 assert_eq!(fleet.rows(&node).await, *words, "paged: {paged}");
                 let text = found.point.to_string();
@@ -250,6 +262,43 @@ fn a_time_has_the_last_point_that_is_not_later() {
             let last = last.point.unwrap();
             assert_eq!(last.point.epoch, 3 + 2 * times.len() as u64);
             assert!(last.at_ms > times.last().unwrap().0);
+            let file = fleet.root.path().join("last.sqlite3");
+            let written = cell_file::write(&fleet.bucket, CELL, At::Last, &file);
+            assert_eq!(written.await.unwrap().point, last.point);
+            let file = fleet.root.path().join("none.sqlite3");
+            let early = cell_file::write(&fleet.bucket, CELL, At::Time(begin), &file);
+            early.await.unwrap_err();
+        }
+    });
+}
+
+/// Each opening leaves a snapshot when it ends, and so a point. The state of each time is
+/// still the one that it was, and the last write is not hidden behind them.
+#[test]
+fn a_hundred_openings_without_a_write_change_no_state() {
+    RUNTIME.block_on(async {
+        for paged in [false, true] {
+            let fleet = Fleet::new();
+            let node = fleet.node("node", paged);
+            visit(&node, 1, &["a", "b"]).await;
+            let before = history(&fleet.bucket, CELL, None).await.unwrap().point;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (mut times, written) = (Vec::new(), now_ms());
+            for epoch in 2..=101 {
+                let active = open(&node, epoch).await;
+                assert_eq!(rows(&active.db), "a b");
+                active.evict(&node).await;
+                times.push(now_ms());
+            }
+            let then = history(&fleet.bucket, CELL, Some(written)).await.unwrap();
+            assert_eq!(then.point, before, "paged: {paged}");
+            for at in [written, times[0], times[49], times[99]] {
+                let file = fleet.root.path().join("point.sqlite3");
+                let written = cell_file::write(&fleet.bucket, CELL, At::Time(at), &file);
+                written.await.unwrap();
+                assert_eq!(rows(&Connection::open(&file).unwrap()), "a b");
+                std::fs::remove_file(&file).unwrap();
+            }
         }
     });
 }

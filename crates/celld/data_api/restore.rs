@@ -31,6 +31,7 @@ use crate::cell_restore::{
     build, check_facets, goes_above, place, Built, Point, Restored, Spare, GAP,
 };
 use crate::ownership_store::{read_free_owner, take_free_epoch, BucketOwnership, FreeOwner};
+use crate::runtime::RuntimeManager;
 
 /// What a restore does now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,10 +322,27 @@ async fn has_snapshot(store: &Bucket, cell: &str, epoch: u64, txid: u64) -> anyh
     Ok(files.is_some_and(|files| files.iter().any(|file| file.max_txid.0 == txid)))
 }
 
-/// The last point of the history of a cell.
-pub async fn last_point(store: &Bucket, cell: &str) -> anyhow::Result<Option<Point>> {
-    let last = History::read(store, cell).await?.point(None).await?;
-    Ok(last.map(|found| found.point))
+/// The last point of the cell that this node has open.
+pub async fn last_point(
+    runtime: &RuntimeManager,
+    store: &Bucket,
+    cell: &str,
+) -> anyhow::Result<Option<Point>> {
+    let history = open_history(runtime, store, cell).await?;
+    Ok(history.point(None).await?.map(|found| found.point))
+}
+
+/// The history of the cell that this node has open, with what is in the bundles.
+async fn open_history<'a>(
+    runtime: &RuntimeManager,
+    store: &'a Bucket,
+    cell: &'a str,
+) -> anyhow::Result<History<'a>> {
+    let epoch = runtime.published_epoch(cell).context("the cell has gone")?;
+    match runtime.replication() {
+        Some(replication) => History::read_open(store, cell, &replication.ltx(), epoch).await,
+        None => History::read(store, cell).await,
+    }
 }
 
 /// Let the scan for alarms open the cell if this node dies: the restored database can have
@@ -341,9 +359,16 @@ async fn wake_later(store: &Bucket, cell: &str, epoch: u64) -> anyhow::Result<()
 }
 
 /// Build the database at `to`, while the application goes on.
-pub async fn prepare(store: &Bucket, cell: &str, to: Point) -> anyhow::Result<Built> {
+///
+/// Now, because a point that only a bundle has is gone once the cell has left its node.
+pub async fn prepare(
+    runtime: &RuntimeManager,
+    store: &Bucket,
+    cell: &str,
+    to: Point,
+) -> anyhow::Result<Built> {
     check_facets(store, cell, false).await?;
-    let history = History::read(store, cell).await?;
+    let history = open_history(runtime, store, cell).await?;
     let last = history.end().await?;
     let txid = last.txid.max(to.txid) + 2 * GAP;
     build(&history, cell, to, txid, Spare::OfANode).await

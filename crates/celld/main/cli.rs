@@ -289,6 +289,7 @@ USAGE:
   celld cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell history SCOPE [--timestamp TIME] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld cell file SCOPE [--bookmark BOOKMARK | --timestamp TIME] --output FILE --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell restore SCOPE --bookmark BOOKMARK --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld node disk NAME --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
