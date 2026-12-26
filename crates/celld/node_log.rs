@@ -6969,17 +6969,20 @@ impl NodeLogManager {
                             && !live.contains(&(member.node.clone(), member.addr.clone()))
                     })
                 };
+                let leaves = self.a_member_leaves();
                 // Same strength available: nothing to improve.
-                if current.is_active()
-                    && !gone
-                    && !self.a_member_leaves()
-                    && members.len() <= current.members.len()
+                if current.is_active() && !gone && !leaves && members.len() <= current.members.len()
                 {
                     return Ok(());
                 }
                 // Deactivate first: acks fall to the bucket and pacing
                 // stops, so the drain below converges.
-                current.degraded.store(true, Ordering::SeqCst);
+                let why = match (gone, leaves) {
+                    (true, _) => "a member is gone",
+                    (_, true) => "a member leaves",
+                    _ => "more members are there",
+                };
+                degrade_shared(&current.degraded, current.epoch, why);
                 self.ltx.flush_soon.notify_one();
                 // The reconfiguration barrier is a core decision: a batch
                 // between capture and credit is invisible to the coverage
