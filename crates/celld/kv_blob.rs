@@ -9,12 +9,13 @@
 //! activation epoch are the caller's authority: one activation cannot prove
 //! another activation's live set, so it collects only from its own prefix.
 
+use bytes::Bytes;
 use std::collections::HashSet;
 
 use crate::host_channels::kv_blob_store;
 
 pub(crate) enum BlobReply {
-    Bytes(Vec<u8>),
+    Bytes(Bytes),
     Json(serde_json::Value),
 }
 
@@ -24,7 +25,7 @@ pub(crate) async fn run(
     cell: &str,
     activation_epoch: u64,
     request: &str,
-    value: Option<Vec<u8>>,
+    value: Option<Bytes>,
 ) -> Result<BlobReply, String> {
     use celld_logic::kv::BlobRef;
     let request: serde_json::Value =
@@ -56,7 +57,7 @@ pub(crate) async fn run(
                 .await
                 .map_err(|error| error.to_string())?
             {
-                Some((bytes, _etag)) => return Ok(BlobReply::Bytes(bytes.to_vec())),
+                Some((bytes, _etag)) => return Ok(BlobReply::Bytes(bytes)),
                 None => serde_json::json!({ "found": false }),
             }
         }

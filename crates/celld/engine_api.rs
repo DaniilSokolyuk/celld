@@ -874,6 +874,8 @@ pub struct PoolCensus {
     /// External memory those isolates track: array buffer stores and the
     /// like, which live outside the V8 heap.
     pub external_bytes: u64,
+    /// How often the isolates collected because of these buffers.
+    pub buffer_collections: u64,
     /// Isolates that were over `CELLD_V8_HEAP_LIMIT_MB` at the end of a turn, with their
     /// heap and these buffers together. Nothing happens to them.
     pub over_memory: usize,

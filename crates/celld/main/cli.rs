@@ -431,6 +431,7 @@ TUNING:
   CELLD_D1_ISOLATES               Isolates for D1 databases before two share one
                                   (default: for an eighth of the memory, at most 64)
   CELLD_MAX_OUTBOUND_WEBSOCKETS   Open outbound WebSockets per object (default: 32)
+  CELLD_MEMORY_WAIT_MS            How long a large body or value waits for memory
   CELLD_REQUEST_BODY_BUDGET_MB    What the bodies of all requests in work may hold
                                   (default: 1/64 of the memory; 0 for no limit)
   CELLD_TEE_BUFFER_MB             What may wait for the slower half of a body after
@@ -449,6 +450,7 @@ TUNING:
   CELLD_ALARM_RESIDENT_MS         An alarm within this time keeps its object in
                                   memory (default: 3600000; 0: it can sleep)
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
+  CELLD_BUFFER_GARBAGE_MB         ArrayBuffers of all isolates that may be dead before one collects
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
   CELLD_FETCH_TIMEOUT_S           Outbound fetch: the wait for the response, and
                                   for more of its body (default: 120)

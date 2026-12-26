@@ -497,6 +497,10 @@ pub fn interval_at(start_ms: u64, period: Duration) -> Interval {
 pub enum OpOut {
     Str(String),
     Bytes(Vec<u8>),
+    /// Bytes that only the harness sees. They stay where they are.
+    Shared(bytes::Bytes),
+    /// An HTTP answer: JSON, and the bytes of its body, which move into V8.
+    Reply(String, Vec<u8>),
 }
 
 impl From<String> for OpOut {

@@ -1785,7 +1785,7 @@ pub(crate) fn encode_http_response(
     mut response: HttpResponse,
     ws_target: bool,
     stream_service: &Arc<HttpStreamService>,
-) -> Result<String, String> {
+) -> Result<asyncrt::OpOut, String> {
     let mut obj = serde_json::json!({
         "status": response.status,
         "headers": response.headers,
@@ -1806,10 +1806,12 @@ pub(crate) fn encode_http_response(
     } else {
         match std::str::from_utf8(&response.body) {
             Ok(text) => obj["body"] = serde_json::Value::String(text.into()),
-            Err(_) => obj["bodyBytes"] = serde_json::json!(response.body),
+            // As JSON each byte was a number, with 32 bytes of memory in the host. That
+            // this can go beside the JSON is from a patch series for ds.5 (0012).
+            Err(_) => return Ok(asyncrt::OpOut::Reply(obj.to_string(), response.body)),
         }
     }
-    Ok(obj.to_string())
+    Ok(obj.to_string().into())
 }
 
 /// Reclaims a streamed request body if a host dispatch fails before the

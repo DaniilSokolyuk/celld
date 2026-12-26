@@ -650,8 +650,22 @@ pub(super) fn op_d1_run(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let request = args.get(1).to_rust_string_lossy(scope);
-    let out = storage::d1_run_json(&cell, &request);
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    // The cell has decoded the BLOBs for itself.
+    let blobs = v8::Local::<v8::Array>::try_from(args.get(2)).ok();
+    let mut blobs = blobs.map_or_else(Vec::new, |blobs| {
+        let blob = |place| {
+            let blob = blobs.get_index(scope, place)?;
+            take_bytes(scope, blob)
+        };
+        (0..blobs.length()).filter_map(blob).collect()
+    });
+    let out = storage::d1_run_json(&cell, &request, &mut blobs);
+    // V8 takes ASCII as it is, without a copy in its heap.
+    let out = match out.is_ascii() && out.len() >= SHARED_BYTES {
+        true => v8::String::new_external_onebyte(scope, out.into_bytes().into()),
+        false => v8::String::new(scope, &out),
+    };
+    rv.set(out.unwrap().into());
 }
 #[cfg(celld_internal_tests)]
 pub(super) fn op_sql_set_max_page_count_for_test(
@@ -1043,17 +1057,21 @@ pub(super) fn deserialize_storage_value<'s>(
             let json = v8::String::new(scope, &json)?;
             v8::json::parse(scope, json)
         }
-        storage::StoredValue::V8(bytes) => {
-            let context = scope.get_current_context();
-            let deserializer =
-                v8::ValueDeserializer::new(scope, Box::new(StorageValueDelegate), &bytes);
-            deserializer.set_supports_legacy_wire_format(true);
-            if !deserializer.read_header(context).unwrap_or(false) {
-                return None;
-            }
-            deserializer.read_value(context)
-        }
+        storage::StoredValue::V8(bytes) => deserialize_clone(scope, &bytes),
     }
+}
+
+fn deserialize_clone<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Option<v8::Local<'s, v8::Value>> {
+    let context = scope.get_current_context();
+    let deserializer = v8::ValueDeserializer::new(scope, Box::new(StorageValueDelegate), bytes);
+    deserializer.set_supports_legacy_wire_format(true);
+    if !deserializer.read_header(context).unwrap_or(false) {
+        return None;
+    }
+    deserializer.read_value(context)
 }
 
 /// First byte of a stored-stub row: a durable stub marker tree follows
@@ -1103,20 +1121,29 @@ pub(super) fn op_sc_encode(
     }
 }
 
-/// `__sc_decode(bytes)` -> value: inverse of `__sc_encode`.
+/// `__sc_decode(bytes, last)` -> value: inverse of `__sc_encode`. With `last` nobody reads
+/// the bytes again, and they are freed at once.
 pub(super) fn op_sc_decode(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(bytes) = view_bytes(args.get(0)) else {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
         let message = v8::String::new(scope, "__sc_decode expects bytes").unwrap();
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
         return;
     };
-    match deserialize_storage_value(scope, storage::StoredValue::V8(bytes)) {
-        Some(value) => rv.set(value),
+    // No JavaScript runs while the value is read, so the bytes stay.
+    let mut on_heap = [0; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
+    let bytes = view.get_contents(&mut on_heap);
+    match deserialize_clone(scope, bytes) {
+        Some(value) => {
+            rv.set(value);
+            if args.get(1).is_true() {
+                forget_bytes(scope, args.get(0));
+            }
+        }
         None => throw_storage_error(scope, "rpc", "corrupt clone payload"),
     }
 }

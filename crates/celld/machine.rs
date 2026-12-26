@@ -282,6 +282,13 @@ pub(crate) fn recovery_window_bytes() -> u64 {
     (shed_bytes().unwrap_or(1 << 30) / 16).max(8 << 20)
 }
 
+/// What a node that uses so much may still use before it sheds cells.
+pub(crate) fn room_bytes(used_bytes: u64) -> u64 {
+    static SHED: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(|| shed_bytes().unwrap_or(1 << 30));
+    SHED.saturating_sub(used_bytes)
+}
+
 /// What the bodies of the public requests in work may hold together. Each of them
 /// is copied several times: 4 MiB in a container of 256 MiB.
 pub(crate) fn request_body_bytes() -> u64 {

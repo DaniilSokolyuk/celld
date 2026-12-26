@@ -938,6 +938,20 @@ impl RuntimeManager {
         freed
     }
 
+    /// Give a turn to one idle isolate that has to collect for its buffers: see
+    /// [`crate::dead_buffers`].
+    pub fn collect_dead_buffers(&self) {
+        let generations: Vec<_> = {
+            let generations = self.generations.read().expect("generation lock poisoned");
+            let all = std::iter::once(&generations.current).chain(&generations.draining);
+            all.cloned().collect()
+        };
+        let most = generations.iter().filter_map(|all| all.most_buffers());
+        if let Some((_, slot)) = most.max_by_key(|(bytes, _)| *bytes) {
+            crate::asyncrt::spawn(async move { slot.collect_buffers().await });
+        }
+    }
+
     /// Spawn the maintenance loop for one generation's cell pools.
     ///
     /// The loop holds a weak reference. A strong one would keep a superseded

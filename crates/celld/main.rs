@@ -2179,6 +2179,8 @@ async fn ingress_payload(
             "request body too large",
         )));
     }
+    let turn = request.extensions().get().cloned();
+    let turn: Option<celld::body_budget::BodyTurn> = turn;
     let (url, method, body, headers, held) =
         ingress_payload_parts(request, trust_forwarded_headers, max_body_bytes).map_err(
             |error| {
@@ -2193,11 +2195,22 @@ async fn ingress_payload(
     // because that body fails while the handler reads it. The failure
     // surfaces there instead.
     let body = match held {
-        None => body,
-        Some(held) => match collect_limited_body(held, max_body_bytes).await {
-            Ok(collected) => celld::js::RequestBody::Bytes(collected),
-            Err(error) => return Err(Box::new(body_read_error("request", error))),
-        },
+        None => {
+            if let (Some(turn), celld::js::RequestBody::Stream(id)) = (&turn, &body) {
+                turn.is_stream(*id);
+            }
+            body
+        }
+        Some(held) => {
+            let collected = collect_limited_body(held, max_body_bytes).await;
+            let collected =
+                collected.map_err(|error| Box::new(body_read_error("request", error)))?;
+            if let Some(turn) = &turn {
+                let room = turn.work().await;
+                room.map_err(|no_room| Box::new(no_room_response(no_room)))?;
+            }
+            celld::js::RequestBody::Bytes(collected)
+        }
     };
     Ok((url, method, body, headers))
 }
@@ -2820,35 +2833,44 @@ use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade
 /// then answer it. A node that stops serves those that wait as well: they are among
 /// its public requests in flight.
 async fn handle_ingress(
-    request: Request<ClientBody>,
+    mut request: Request<ClientBody>,
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> HttpReply {
     let upgrade = fastwebsockets::upgrade::is_upgrade_request(&request);
-    let bytes = match request.body().size_hint().exact() {
-        Some(length) if length < INGRESS_STREAM_THRESHOLD => length,
-        _ => celld::body_budget::STREAM_BYTES,
+    let length = request.body().size_hint().exact();
+    let length = length.filter(|length| *length < INGRESS_STREAM_THRESHOLD);
+    let turn = match app.request_bodies.begin(length).await {
+        Ok(turn) => turn,
+        Err(no_room) => return no_room_response(no_room),
     };
-    let bodies = app.request_bodies.clone();
-    let Ok(room) = bodies.room(bytes).await else {
+    // The one that collects the body, or makes a stream of it, takes this.
+    request.extensions_mut().insert(turn.clone());
+    let answer = if upgrade {
+        handle_websocket(request, app).await
+    } else {
+        answer_ingress(request, app, connection).await
+    };
+    drop(turn);
+    answer
+}
+
+fn no_room_response(no_room: celld::body_budget::NoRoom) -> HttpReply {
+    if no_room == celld::body_budget::NoRoom::Closed {
         return draining_response();
-    };
-    let answer = async {
-        if upgrade {
-            handle_websocket(request, app).await
-        } else {
-            answer_ingress(request, app, connection).await
-        }
-    };
-    if room.is_none() {
-        return answer.await;
     }
-    tokio::pin!(answer);
-    if let Ok(answer) = tokio::time::timeout(celld::body_budget::HOLD, &mut answer).await {
-        return answer;
-    }
-    drop(room);
-    answer.await
+    let mut refused = response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the node has no memory for this body now; nothing ran",
+    );
+    let headers = refused.headers_mut();
+    let second = hyper::header::HeaderValue::from_static("1");
+    headers.insert(hyper::header::RETRY_AFTER, second.clone());
+    headers.insert(
+        hyper::header::HeaderName::from_static("celld-not-run"),
+        second,
+    );
+    refused
 }
 
 async fn answer_ingress(
@@ -5441,6 +5463,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             loop {
                 tick.tick().await;
                 checked += 1;
+                if let Some(runtime) = &cache_runtime {
+                    runtime.collect_dead_buffers();
+                }
                 // The node opens no cell while it sheds, so what an isolate leaves
                 // behind goes at once, and the sample after it follows at once. So
                 // does the full heap of a condemned isolate.

@@ -322,6 +322,8 @@ pub fn validate() -> anyhow::Result<()> {
     }
 
     header_name("CELLD_REQUEST_ID_HEADER")?;
+    positive::<usize>("CELLD_BUFFER_GARBAGE_MB")?;
+    positive::<u64>("CELLD_MEMORY_WAIT_MS")?;
 
     if let Some(megabytes) = positive::<usize>("CELLD_V8_HEAP_LIMIT_MB")? {
         if megabytes.checked_mul(1024 * 1024).is_none() {

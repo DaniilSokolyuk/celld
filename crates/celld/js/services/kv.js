@@ -287,7 +287,8 @@ function kvService(host) {
                 `bucket (blob ${row.blob_id})`,
             );
           }
-          value = new Uint8Array(blob.value);
+          // `new Uint8Array()` of a view would copy it.
+          value = blob.value instanceof Uint8Array ? blob.value : new Uint8Array(blob.value);
         }
         const entry = { key, found: true, value, tag: row.tag };
         if (withMetadata) entry.metadata = row.metadata ?? null;
@@ -958,6 +959,15 @@ function kvService(host) {
   const __kvEncoder = new TextEncoder();
   const __kvDecoder = new TextDecoder();
 
+  // The call to the cell encodes a value before `put()` returns, so what a caller does to
+  // its buffer afterwards does not matter, and a second copy is not needed. A part of a
+  // buffer is copied all the same, because V8 would encode the whole of it, and a
+  // resizable or a shared one, because it can change meanwhile.
+  const __kvBytesOf = (buffer, from, length) =>
+    buffer instanceof ArrayBuffer && !buffer.resizable && length === buffer.byteLength
+      ? new Uint8Array(buffer)
+      : new Uint8Array(new Uint8Array(buffer, from, length));
+
   // A value becomes bytes plus a tag, once, at the public boundary. Storing the
   // tag is what lets `get(key, "text")` and `get(key)` answer differently from
   // the same row without the cell parsing anything.
@@ -966,17 +976,11 @@ function kvService(host) {
       return { value: __kvEncoder.encode(value), tag: __KV_TAG_TEXT };
     }
     if (value instanceof ArrayBuffer) {
-      return { value: new Uint8Array(value.slice(0)), tag: __KV_TAG_BYTES };
+      return { value: __kvBytesOf(value, 0, value.byteLength), tag: __KV_TAG_BYTES };
     }
     if (ArrayBuffer.isView(value)) {
-      // Copied, not referenced. `sendBatch`'s resizable-ArrayBuffer regression
-      // upstream is the same hazard: a caller may resize or reuse the buffer
-      // between this call and the write, and a shallow view would then read
-      // decommitted pages.
       return {
-        value: new Uint8Array(
-          value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
-        ),
+        value: __kvBytesOf(value.buffer, value.byteOffset, value.byteLength),
         tag: __KV_TAG_BYTES,
       };
     }
@@ -1038,7 +1042,10 @@ function kvService(host) {
     const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     switch (type) {
       case "arrayBuffer":
-        return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
+        // The value was decoded for this call, so its buffer is nobody else's.
+        return view.byteLength === view.buffer.byteLength
+          ? view.buffer
+          : view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
       case "json":
         return JSON.parse(__kvDecoder.decode(view));
       case "stream":
