@@ -95,6 +95,89 @@ fn a_cell_whose_proof_is_out_serves_again() {
     assert_eq!(epoch(&shell, "a"), before);
 }
 
+/// A node that leaves has a place for one cell, and gives it to the busiest one, "a". An
+/// alarm that no entry covers yet ends the last proof of "a", and "b", which was asked more
+/// meanwhile, gets the place. So "a" is in service again and nominated for nothing. The
+/// request that waits for its move is still parked in it.
+fn a_parked_request_in_a_cell_that_lost_its_place(shell: &mut Shell) -> RequestId {
+    resident(shell, &["b", "a", "a"]);
+    leave(shell);
+    proof(shell, "a");
+    resident(shell, &["b", "b"]);
+    let waits = shell.request("a");
+    let now = shell.tick(1);
+    shell.send(Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: AlarmSnapshot::without_wake(Some((now + 60_000) as i64)),
+        covered: false,
+        now_ms: now,
+        now_mono_ms: now,
+    });
+    assert!(epoch(shell, "a").is_some() && epoch(shell, "b").is_none());
+    assert!(!is_routed(shell, waits));
+    waits
+}
+
+#[test]
+fn a_request_parked_in_a_cell_that_lost_its_place_is_answered() {
+    let mut shell = shell(1);
+    let waits = a_parked_request_in_a_cell_that_lost_its_place(&mut shell);
+    shell.send(Event::Stay);
+    assert!(is_routed(&mut shell, waits));
+}
+
+/// Without that the drain goes on. The place is free again when "b" has gone, "a" gets it,
+/// and the request follows the cell to its new owner.
+#[test]
+fn a_request_parked_in_a_cell_that_lost_its_place_follows_it_when_the_drain_goes_on() {
+    let mut shell = shell(1);
+    let waits = a_parked_request_in_a_cell_that_lost_its_place(&mut shell);
+    // The entry of its alarm is there now.
+    let now = shell.tick(1);
+    shell.send(Event::AlarmObserved {
+        cell: "a".into(),
+        alarm: AlarmSnapshot::without_wake(Some((now + 60_000) as i64)),
+        covered: true,
+        now_ms: now,
+        now_mono_ms: now,
+    });
+    for cell in ["b", "a"] {
+        let op = proof(&mut shell, cell);
+        shell.send(Event::DurabilityChecked { op, result: Ok(()) });
+        let op = stop_of(&mut shell, cell).expect("a stop");
+        shell.send(Event::RuntimeStopped { op });
+        let op = release_of(&mut shell, cell).expect("a release");
+        let result = Ok(CasOutcome::Applied);
+        shell.send(Event::OwnerReleased { op, result });
+        let (op, released_epoch) = shell.expect("an offer to a peer", |effect| match effect {
+            Effect::AdoptReleased {
+                op,
+                cell: c,
+                released_epoch,
+                ..
+            } => (c == cell).then_some((*op, *released_epoch)),
+            _ => None,
+        });
+        shell.send(Event::SuccessorAdopted {
+            op,
+            result: Ok(AdoptedCell {
+                node: "peer".into(),
+                addr: "peer:1".into(),
+                epoch: released_epoch + 1,
+                peer_protocol: 1,
+            }),
+        });
+    }
+    let follows = shell.take(|effect| match effect {
+        Effect::Complete {
+            request,
+            result: Ok(Route::Remote { node, .. }),
+        } => (*request == waits).then(|| node.clone()),
+        _ => None,
+    });
+    assert_eq!(follows.as_deref(), Some("peer"));
+}
+
 /// A cell that waits for its last handlers takes new requests again, and nobody cuts
 /// it when the time of the stop is over.
 #[test]

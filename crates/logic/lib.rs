@@ -6523,7 +6523,10 @@ impl State {
             // The drain ended the replacement of a broken instance before it was done.
             cell.replaced_mono_ms = None;
             match cell.phase {
-                Phase::Resident { .. } if cell.quiescing => {
+                // Also one that is nominated no more: an alarm ended its last proof, and
+                // another cell has its place. A request that waited for its move is still
+                // parked in it.
+                Phase::Resident { .. } if cell.quiescing || !cell.requests.is_empty() => {
                     cell.quiescing = false;
                     self.quiescing_cells.remove(&id);
                     self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);

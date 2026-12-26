@@ -307,6 +307,7 @@ impl World {
                 }
                 immediate.push_back(Event::Published { op, result });
             }
+            Effect::Complete { .. } if self.loses_answers => {}
             Effect::Complete { request, result } => {
                 match self.machines[node].proc().pending.get(&request) {
                     Some(Pending::Offer(_)) => self.offer_routed(node, request, &result, immediate),

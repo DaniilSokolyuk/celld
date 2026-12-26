@@ -817,7 +817,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::DrainWindowOver => &["cut-in-window"],
         Mutation::BackgroundUnreported => &["work-cut-by-sleep"],
         Mutation::DeadCodeCalls | Mutation::DeadCallWithoutEpoch => &["dead-call"],
-        Mutation::MailboxLost => &["request-lost"],
+        Mutation::MailboxLost | Mutation::StayForgetsParked => &["request-lost"],
         Mutation::StopGivesUp => &["request-lost"],
         Mutation::StopWaitsForTurn => &["evictions-held-by-a-turn"],
         Mutation::PlaceNotReturned | Mutation::IdleForgotten => &["idle-not-evicted"],
@@ -1110,6 +1110,9 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::StayUntold | Mutation::StayForgetsAlarms | Mutation::StayAfterClose => {
             taken_back(0)
         }
+        // Few requests wait for a move at the moment when the node stays. With these
+        // settings it is so in one run of six.
+        Mutation::StayForgetsParked => taken_back(20),
         Mutation::LeftForGood => asked_first(0),
         // The rows of a pair are for a while on the other node alone, and nodes die.
         Mutation::LeaveUnmarksEarly => {
