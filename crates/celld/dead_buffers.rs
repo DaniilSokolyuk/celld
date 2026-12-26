@@ -122,6 +122,11 @@ impl Buffers {
         self.collections.load(Ordering::Relaxed)
     }
 
+    /// What V8 counted at the end of the last turn, or after a collection.
+    pub(crate) fn external(&self) -> usize {
+        self.external.load(Ordering::Relaxed)
+    }
+
     /// The bytes for which an idle isolate has to get a turn.
     pub(crate) fn waiting(&self, now_us: u64) -> Option<usize> {
         if !self.may_collect(now_us) {

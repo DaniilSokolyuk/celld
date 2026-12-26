@@ -2817,6 +2817,9 @@ pub(crate) struct HeapLimitState {
     /// When the next collection may look whether they are.
     next_memory_look: Mutex<Option<Instant>>,
     pub(crate) buffers: crate::dead_buffers::Buffers,
+    guard: Arc<crate::node_room::Guard>,
+    /// Up to here the heap may grow. See [`crate::node_room`].
+    reserve: AtomicUsize,
     script: String,
     /// An explicit admission refusal cannot use the condemnation flag because
     /// recovery clears that flag at the next turn.
@@ -2829,8 +2832,58 @@ impl HeapLimitState {
         self.runtime_state.heap_full.load(Ordering::Relaxed)
     }
 
+    /// Twice the limit, or less if the node does not have that much.
     fn reserve(&self) -> usize {
-        self.limit.saturating_mul(2)
+        self.reserve.load(Ordering::Relaxed)
+    }
+
+    /// Look at the memory of the node when the call that runs now is done, or with the
+    /// next one. Any thread may ask.
+    pub(crate) fn look_soon(&self) {
+        let data = self as *const Self as *mut std::ffi::c_void;
+        self.isolate.request_interrupt(look_at_the_node, data);
+    }
+
+    /// The heap and the buffers outside of it at the end of the last turn.
+    pub(crate) fn held(&self) -> usize {
+        self.used.load(Ordering::Relaxed) + self.buffers.external()
+    }
+
+    pub(crate) fn over_its_limit(&self) -> bool {
+        !self.full() && self.held() > self.limit
+    }
+
+    /// End the isolate if it is over its limit and the node is near the end of its memory.
+    fn leave_the_node_alive(&self, isolate: &mut v8::Isolate) -> bool {
+        self.guard.looked();
+        let held = |isolate: &mut v8::Isolate| {
+            let held = isolate.get_heap_statistics();
+            held.used_heap_size() + held.external_memory()
+        };
+        let before = held(isolate);
+        if self.full() || before <= self.limit || !crate::node_room::is_short() {
+            return false;
+        }
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::None);
+        let live = held(isolate);
+        if live <= self.limit {
+            return false;
+        }
+        crate::memory::give_back_free_pages();
+        if !crate::node_room::is_short() {
+            return false;
+        }
+        tracing::warn!(
+            event = "isolate_ended_for_the_node",
+            script = self.script,
+            held_bytes = live,
+            limit_bytes = self.limit,
+            "the node is near the end of its memory, so an isolate over \
+             CELLD_V8_HEAP_LIMIT_MB ends"
+        );
+        self.end();
+        true
     }
 
     /// Take the room for the largest object back. V8 leaves a quarter above what is in use.
@@ -3530,6 +3583,11 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
+    if current_heap_limit <= state.limit {
+        let more = crate::node_room::heap_may_grow(state.limit);
+        let reserve = state.limit.saturating_add(more);
+        state.reserve.store(reserve, Ordering::Relaxed);
+    }
     // V8 aborts the process when the allocation that brought it here does not fit. It
     // does not say how large that one is, and does not always ask again, so the limit
     // makes room for the largest one there is. V8 gets to `look_at_reserve` as soon as
@@ -3554,6 +3612,16 @@ unsafe extern "C" fn look_at_reserve(
         return state.end();
     }
     state.lower_the_limit(isolate);
+}
+
+unsafe extern "C" fn look_at_the_node(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: as in `look_at_reserve`.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    let state = unsafe { &*(data as *const HeapLimitState) };
+    state.leave_the_node_alive(isolate);
 }
 
 /// Live heap use, as a share of `limit`.
@@ -5131,6 +5199,24 @@ impl Worker {
             .heap
             .keep_no_more_than_the_reserve(&mut isolate, &held);
         inner.heap.look_at_memory(&mut isolate, held);
+    }
+
+    /// In a turn of its own: see [`HeapLimitState::leave_the_node_alive`].
+    pub(crate) fn leave_the_node_alive(&mut self) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        if !inner.heap.leave_the_node_alive(&mut locker) {
+            return;
+        }
+        let realm = &inner.realm;
+        v8::scope!(let hs, &mut *locker);
+        let context = v8::Local::new(hs, &realm.context);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let _ = take_execution_termination(tc);
     }
 
     /// The configured limit, and the one that V8 has now.
@@ -7054,7 +7140,10 @@ impl Worker {
         let do_classes = config.do_classes.as_slice();
         let node = config.node.as_str();
         let compat = config.compat;
-        let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
+        let guard = crate::node_room::Guard::new();
+        let params = v8::CreateParams::default()
+            .heap_limits(0, v8_heap_limit_bytes())
+            .array_buffer_allocator(crate::node_room::allocator(&guard));
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
@@ -7071,10 +7160,13 @@ impl Worker {
             over_memory: AtomicBool::new(false),
             next_memory_look: Mutex::new(None),
             buffers: crate::dead_buffers::Buffers::new(),
+            guard: guard.clone(),
+            reserve: AtomicUsize::new(original_heap_limit.saturating_mul(2)),
             script: script_name.to_string(),
             #[cfg(celld_internal_tests)]
             forced_admission_refusal: AtomicBool::new(false),
         });
+        guard.watch(&heap_limit_state);
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
@@ -7346,7 +7438,8 @@ impl Worker {
                 //   state is a raw pointer into the `HeapLimitState` above;
                 // - `host_import_module_dynamically`, a bare fn pointer that
                 //   captures nothing;
-                // - a default `CreateParams` allocator, owned by V8.
+                // - the allocator of `node_room`, whose `Guard` is `Send + Sync` and
+                //   points to the same state.
                 //
                 // Nothing else is attached, and the assertion fails the build
                 // if a slot type ever stops being thread-safe.

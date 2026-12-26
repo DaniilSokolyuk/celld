@@ -941,15 +941,32 @@ impl RuntimeManager {
     /// Give a turn to one idle isolate that has to collect for its buffers: see
     /// [`crate::dead_buffers`].
     pub fn collect_dead_buffers(&self) {
+        if let Some(slot) = self.most(|pool| pool.wait_to_collect()) {
+            crate::asyncrt::spawn(async move { slot.collect_buffers().await });
+        }
+    }
+
+    /// End the isolate that holds the most, if it is over its limit and the node is near
+    /// the end of its memory: see [`crate::node_room`].
+    pub fn leave_the_node_alive(&self) {
+        let over = self.most(|pool| pool.over_their_limit());
+        if let Some(slot) = over.filter(|_| crate::node_room::is_short()) {
+            crate::asyncrt::spawn(async move { slot.leave_the_node_alive().await });
+        }
+    }
+
+    fn most(
+        &self,
+        which: impl Fn(&crate::pool::Pool) -> Vec<(usize, Arc<crate::pool::Slot>)>,
+    ) -> Option<Arc<crate::pool::Slot>> {
         let generations: Vec<_> = {
             let generations = self.generations.read().expect("generation lock poisoned");
             let all = std::iter::once(&generations.current).chain(&generations.draining);
             all.cloned().collect()
         };
-        let most = generations.iter().filter_map(|all| all.most_buffers());
-        if let Some((_, slot)) = most.max_by_key(|(bytes, _)| *bytes) {
-            crate::asyncrt::spawn(async move { slot.collect_buffers().await });
-        }
+        let most = generations.iter().filter_map(|all| all.most(&which));
+        let (_, slot) = most.max_by_key(|(bytes, _)| *bytes)?;
+        Some(slot)
     }
 
     /// Spawn the maintenance loop for one generation's cell pools.

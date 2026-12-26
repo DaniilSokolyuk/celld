@@ -61,10 +61,10 @@ passed by small ones.
 | WebSocket messages | Nobody. The node [closes a socket](cloudflare-compat.md#websockets) that holds too much | 51 MB |
 
 A body of at most 4 KiB never waits. Calls between objects and Workers never wait either,
-because the caller can have room already: two that wait for each other would never end. So a
-Worker that holds many large values itself can still fill a node. A Worker that holds a
-large body and sends another one to its own public address can wait for itself: that request
-gets the 503.
+because the caller can have room already: two that wait for each other would never end. A
+Worker that holds many large values itself [ends when the node gets
+short](cloudflare-compat.md#memory). A Worker that holds a large body and sends another one to
+its own public address can wait for itself: that request gets the 503.
 
 Buffers that nobody uses any more wait for a collection of V8. See `CELLD_BUFFER_GARBAGE_MB`.
 

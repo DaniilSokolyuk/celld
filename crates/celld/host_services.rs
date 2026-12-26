@@ -230,6 +230,7 @@ impl HostServices {
             ..HostMetricsSample::default()
         };
         crate::dead_buffers::note_used(now.used_bytes());
+        crate::node_room::note_used(now.used_bytes());
         pressure.ran_out(before.load(0), now.load(0))
     }
 
@@ -244,6 +245,7 @@ impl HostServices {
     ) -> HostMetricsSample {
         let sample = self.sample_metrics();
         crate::dead_buffers::note_used(sample.used_bytes());
+        crate::node_room::note_used(sample.used_bytes());
         let shedding = (self.node_load())
             .is_some_and(|load| load.pressured.load(std::sync::atomic::Ordering::Relaxed));
         let load = sample.load(0).since(before.map(|before| before.load(0)));
