@@ -178,3 +178,29 @@ fn a_streamed_answer_has_the_time_of_a_handler() {
         hand_off(&mut shell, "a");
     }
 }
+
+/// A handler that wrote and then calls `fetch()` cannot end before the gate of that
+/// call answers. The drain waits for the handler, so the gate must not wait for the
+/// drain, also when the handler began after the stop.
+#[test]
+fn the_last_handler_gets_its_own_effect_out() {
+    let mut shell = shell();
+    let first = shell.request("a");
+    stop(&mut shell);
+    let last = shell.request("a");
+    assert!(is_routed(&mut shell, last));
+    shell.finish(first);
+    assert!(cut(&mut shell).is_empty(), "the drain waits for the handler");
+    let gate = 1_000;
+    let now_mono_ms = shell.tick(1);
+    shell.send(Event::GateRequestAt {
+        request: gate,
+        cell: "a".into(),
+        now_mono_ms,
+    });
+    assert!(is_routed(&mut shell, gate), "the gate waits for the drain");
+    shell.finish(gate);
+    shell.finish(last);
+    assert_eq!(cut(&mut shell), [("a".to_string(), vec![])]);
+    hand_off(&mut shell, "a");
+}
