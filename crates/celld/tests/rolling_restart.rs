@@ -2004,6 +2004,62 @@ fn a_pair_that_dies_beside_a_long_packing_loses_no_older_write() {
     });
 }
 
+/// A node packs a large transaction, and meanwhile its small writes are confirmed by the
+/// follower alone until a bundle brings them to the bucket. The follower is told to stop, and
+/// takes its disk with it. Then the leader dies too, still packing. Nothing that was
+/// confirmed is missing.
+#[test]
+fn a_follower_that_stops_beside_a_long_packing_takes_no_write_along() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let _store = deploy(root.path()).await;
+        let barrier = root.path().join("packed");
+        let held = [("CELLD_TEST_PACKING_BARRIER", barrier.to_str().unwrap())];
+        let env = [&POD[..], &held[..]].concat();
+        let (first, second) = tokio::join!(
+            Node::start_with(root.path(), "first", &env),
+            Node::start_with(root.path(), "second", &POD)
+        );
+        first.wait_for("fleet acks enabled").await;
+        second.wait_for("fleet acks enabled").await;
+        for cell in 0..CELLS {
+            let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
+            assert_eq!(reply, (200, "a".into()));
+        }
+
+        let url = format!("http://{}/large?mb=8", first.address);
+        let large = tokio::spawn(first.client.get(url).send());
+        let began = Instant::now();
+        while !barrier.with_extension("held").exists() {
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "nothing is packed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for cell in 0..CELLS {
+            let path = format!("/{cell}?put=b");
+            let reply = tokio::time::timeout(Duration::from_secs(5), first.get(&path)).await;
+            let reply = reply.expect("a small write waits for the packing").unwrap();
+            assert_eq!(reply, (200, "a,b".into()));
+        }
+
+        let (log, took) = stop_pod(root.path(), "second", second).await;
+        assert!(
+            !log.contains("shutdown_leaves_the_last_copy"),
+            "{took:?}: {log}"
+        );
+        first.kill().await;
+        std::fs::remove_dir_all(root.path().join("first")).unwrap();
+        large.abort();
+
+        let third = Node::start_with(root.path(), "third", &POD).await;
+        for cell in 0..CELLS {
+            third.assert_rows(cell, "a,b").await;
+        }
+    });
+}
+
 /// Nobody waits for the readiness of the successor: the stop itself recovers
 /// the log of the dead pod before it takes the last copy away.
 #[test]
