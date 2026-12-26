@@ -296,8 +296,10 @@ async function __drainBody(target) {
   // The body of a public request waits here for the memory that it takes. One without a
   // length counts as a large one.
   const id = CelldHttpBodyStream.idOf(body);
-  if (id !== undefined && !(length < 1 << 20)) await __body_room(id, length ?? 32 << 20);
+  const waits = id !== undefined && !(length < 1 << 20);
+  if (waits) await __body_room(id, length ?? 32 << 20);
   const bytes = await __readWhole(body, length);
+  if (waits) __body_collected(id, bytes.byteLength);
   target._bodyBytes = bytes;
   target._sole = true;
   // text() memoizes into _body on demand. Decoding here charges every

@@ -13,7 +13,8 @@
 //! - `reading`, for a small body while its client sends it. It is there once.
 //! - `working`, for the same body from then on. Who has this room waits for no other one,
 //!   and `reading` is given back as soon as this one is there.
-//! - `whole`, for a large body that a Worker collects. A body that it reads as a stream
+//! - `whole`, for a large body that a Worker collects: twice its size until it is there, and
+//!   once from then on. A body that it reads as a stream
 //!   takes none. Only the body of a public request waits here, and a request has one.
 //! - `values`, for a call to a cell of KV, D1 or a queue. These cells call nobody.
 //!
@@ -221,8 +222,34 @@ pub(crate) fn collect(
         let whole = budget.whole.take(bytes.saturating_mul(2), budget.wait);
         let whole = whole.await?;
         turn.taken.lock().unwrap().whole = whole;
+        COLLECTING
+            .lock()
+            .unwrap()
+            .insert(stream, Arc::downgrade(&turn));
         Ok(())
     })
+}
+
+/// The turns whose Worker collects a body from this stream now.
+static COLLECTING: LazyLock<Mutex<HashMap<u64, Weak<Turn>>>> = LazyLock::new(Mutex::default);
+
+/// The body is there, with so many bytes, and no longer twice. The rest of the room goes to
+/// the next one, however long the handler still works.
+pub(crate) fn collected(stream: u64, bytes: u64) {
+    let turn = {
+        let mut collecting = COLLECTING.lock().unwrap();
+        let turn = collecting.remove(&stream);
+        collecting.retain(|_, turn| turn.strong_count() > 0);
+        turn
+    };
+    let Some(turn) = turn.and_then(|turn| turn.upgrade()) else {
+        return;
+    };
+    let mut taken = turn.taken.lock().unwrap();
+    if let Some(whole) = &mut taken.whole {
+        let holds = usize::try_from(bytes.div_ceil(UNIT)).unwrap_or(usize::MAX);
+        drop(whole.split(whole.num_permits().saturating_sub(holds)));
+    }
 }
 
 /// The room for values on their way to KV, D1 and the queues.
@@ -341,6 +368,32 @@ mod tests {
                 budget.begin(Some(8 << 10)).await.err(),
                 Some(NoRoom::Closed)
             );
+        });
+    }
+
+    #[test]
+    fn a_body_that_is_there_gives_the_room_of_its_second_copy_back() {
+        run(async {
+            // `whole` has 512 KiB. The first body takes all of it for a moment.
+            let budget = Arc::new(BodyBudget::new(1 << 20, 1 << 20, WAIT));
+            let (works, next) = (budget.begin(None).await, budget.begin(None).await);
+            let (works, next) = (works.unwrap(), next.unwrap());
+            works.is_stream(2_000_001);
+            collect(2_000_001, 256 << 10).unwrap().await.unwrap();
+            next.is_stream(2_000_002);
+            let mut waits = Box::pin(collect(2_000_002, 128 << 10).unwrap());
+            assert!(futures_util::poll!(&mut waits).is_pending());
+            // The handler goes on with its body, and the next one does not wait for that.
+            collected(2_000_001, 256 << 10);
+            assert_eq!(waits.await, Ok(()));
+            // What the first one still holds is not given away.
+            let third = budget.begin(None).await.unwrap();
+            third.is_stream(2_000_003);
+            let waits = collect(2_000_003, 128 << 10).unwrap();
+            assert_eq!(waits.await, Err(NoRoom::Busy));
+            drop(works);
+            third.is_stream(2_000_003);
+            assert_eq!(collect(2_000_003, 128 << 10).unwrap().await, Ok(()));
         });
     }
 

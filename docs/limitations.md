@@ -55,14 +55,16 @@ passed by small ones.
 | --- | --- | --- |
 | A public request with a body below 1 MiB | The request, before the node reads the body. It keeps its place until its client has sent all | 25 MB |
 | The same body when it has come | The request, before the Worker runs | 4 MB |
-| A larger body, or one without a length | The Worker, when it collects the body: `arrayBuffer()`, `text()` and the others. As a stream it waits for nothing | 102 MB, and a body counts twice |
+| A larger body, or one without a length | The Worker, when it collects the body: `arrayBuffer()`, `text()` and the others. As a stream it waits for nothing | 102 MB. A body counts twice until it is there, and then once until the answer |
 | A value from 1 MiB on for KV, D1 or a queue | The call | 51 MB, and a value counts twice |
 | `/data/` for [KV and R2](data-services.md#memory) | The request | `CELLD_DATA_SERVICES_MEMORY_MB` |
 | WebSocket messages | Nobody. The node [closes a socket](cloudflare-compat.md#websockets) that holds too much | 51 MB |
 
 A body of at most 4 KiB never waits. Calls between objects and Workers never wait either,
 because the caller can have room already: two that wait for each other would never end. So a
-Worker that holds many large values itself can still fill a node.
+Worker that holds many large values itself can still fill a node. A Worker that holds a
+large body and sends another one to its own public address can wait for itself: that request
+gets the 503.
 
 Buffers that nobody uses any more wait for a collection of V8. See `CELLD_BUFFER_GARBAGE_MB`.
 

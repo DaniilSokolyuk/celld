@@ -101,6 +101,22 @@ async fn long_handlers_do_not_shut_the_node() {
     }
 }
 
+/// While a Worker collects a large body it is there twice, and then once. So the next one
+/// waits for the collecting, and not for all of the handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_handler_keeps_the_room_of_one_body_and_not_of_two() {
+    // Large bodies have the half of it, 250 MiB: enough for three times 70, not for four.
+    let dev = Dev::start(CONFIG, WORKER, &[("CELLD_MAX_RSS_MB", "500")]).await;
+    let send = |ms| tokio::spawn(post(dev.url.clone(), 70 * KIB * KIB, ms));
+    let long = send(20_000);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let (status, body, took) = send(0).await.unwrap();
+    assert_eq!((status, body.as_str()), (200, "73400320"));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(!long.is_finished());
+    assert_eq!(long.await.unwrap().0, 200);
+}
+
 /// A client that goes away gives up its place, and what it held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_goes_away_holds_no_place() {

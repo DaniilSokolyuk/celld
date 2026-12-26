@@ -8101,6 +8101,7 @@ ops! { OP_NAMES, install_op_functions,
         "__cron_plan" => op_cron_plan,
         "__kv_blob" => op_kv_blob,
         "__body_room" => op_body_room,
+        "__body_collected" => op_body_collected,
         "__d1_refuse_batch" => op_d1_refuse_batch,
         "__process_exit" => op_process_exit,
         "__storage_delete" => storage_ops::op_storage_delete,
@@ -8318,6 +8319,16 @@ fn op_body_room(
         Ok(asyncrt::OpOut::Str(String::new()))
     });
     rv.set(promise_for(scope, id));
+}
+
+/// `__body_collected(streamId, bytes)`: the body of `__body_room` is there.
+fn op_body_collected(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let number = |place| args.get(place).number_value(scope).unwrap_or(0.0) as u64;
+    crate::body_budget::collected(number(0), number(1));
 }
 
 /// `__d1_refuse_batch(bytes, statements)` -> why the batch cannot run here, or undefined.
