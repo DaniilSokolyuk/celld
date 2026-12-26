@@ -23,7 +23,12 @@ impl Fleet {
     async fn opened_again(&self, nodes: &[&Node], node: &Node, scope: &str) -> Vec<i64> {
         let epoch = self.epoch(scope).await;
         for each in nodes {
-            self.evict(each, scope).await;
+            // A node refuses while something still asks the object.
+            let begun = std::time::Instant::now();
+            while self.evict(each, scope).await != 200 {
+                assert!(begun.elapsed().as_secs() < 20, "it does not close");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
         let rows = self.numbers_soon(node).await;
         assert!(self.epoch(scope).await > epoch, "it was not closed");
@@ -66,7 +71,13 @@ async fn a_caller_that_has_looked_may_restore(pair: bool) {
     for (name, megabytes) in PADS {
         let fleet = Fleet::deployed().await;
         let durability = if pair { "fleet" } else { "bucket" };
-        let env = [("CELLD_DURABILITY", durability)];
+        // A restore leaves an entry for the scan for alarms. If the scan of the other node
+        // comes while the next restore has the object closed, that node opens it, and the
+        // restore says "nothing is changed, try again".
+        let env = [
+            ("CELLD_DURABILITY", durability),
+            ("CELLD_WAKER_TICK_MS", "3600000"),
+        ];
         let first = fleet.node_with("a", &env).await;
         let second = fleet.node_with("b", &env).await;
         let nodes = [&first, &second];
