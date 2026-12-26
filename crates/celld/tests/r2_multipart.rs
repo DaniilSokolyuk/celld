@@ -504,6 +504,35 @@ fn a_completion_without_an_answer_can_be_asked_for_again() {
     });
 }
 
+/// A completion that runs for minutes does not keep a node that stops: its request ends with
+/// the others. The store goes on, and any node finds the object later.
+#[test]
+fn a_stop_does_not_wait_for_a_slow_completion() {
+    run(async {
+        let (_root, s3, mut a, b) = two_nodes().await;
+        let (_, id) = a.get("/begin/one").await;
+        let parts = list(&[&a.part(&id, 1, b'a').await]);
+        first_is_late(&s3, Duration::from_secs(50), Fault::Deny("NoSuchUpload"));
+        let url = format!("http://{}/complete/one?id={id}", a.address);
+        let asked = a.client.post(url).body(parts.clone()).send();
+        let asked = tokio::spawn(asked);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = Instant::now();
+        let pid = a.child.id().unwrap().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(kill.unwrap().success());
+        a.child.wait().await.unwrap();
+        let took = started.elapsed();
+        eprintln!("the stop took {took:?}");
+        // It waited a second before the signal, and has 15 as every request to the bucket.
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        let open = asked.await.unwrap().unwrap().text().await.unwrap();
+        assert!(open.contains("may still be putting"), "{open}");
+        tokio::time::sleep(Duration::from_secs(50).saturating_sub(started.elapsed())).await;
+        assert_eq!(b.complete(&id, &parts).await, whole(5));
+    });
+}
+
 /// S3 can answer 200 and mean an error.
 #[test]
 fn an_answer_that_says_nothing_good_is_an_error() {

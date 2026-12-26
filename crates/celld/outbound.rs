@@ -115,7 +115,7 @@ pub async fn connect(host: &str, port: u16, socket: Socket) -> std::io::Result<C
         .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
     let Some(proxy) = PROXIES.get_or_init(Matcher::from_env).intercept(&target) else {
         return Ok(Connection {
-            stream: TcpStream::connect((unbracketed(host), port)).await?,
+            stream: crate::names::connect(unbracketed(host), port).await?,
             proxied: false,
         });
     };
@@ -155,7 +155,7 @@ async fn tunnel(proxy: &Intercept, authority: &str, socket: Socket) -> std::io::
         ));
     }
     let host = unbracketed(uri.host().unwrap_or_default());
-    let mut stream = TcpStream::connect((host, uri.port_u16().unwrap_or(80)))
+    let mut stream = crate::names::connect(host, uri.port_u16().unwrap_or(80))
         .await
         .map_err(|error| Error::new(error.kind(), format!("connect to proxy: {error}")))?;
 

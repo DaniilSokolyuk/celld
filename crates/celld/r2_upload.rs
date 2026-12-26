@@ -15,10 +15,9 @@ use async_trait::async_trait;
 use celld_ltx::client::object_store::NO_ANSWER_TO_A_COMPLETION;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
-    ReqwestConnector,
 };
 use object_store::multipart::{MultipartStore, PartId};
-use object_store::{ClientOptions, Error, PutMultipartOptions, PutPayload};
+use object_store::{ClientConfigKey, ClientOptions, Error, PutMultipartOptions, PutPayload};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -33,9 +32,9 @@ impl UploadIdSlot {
     }
 }
 
-/// The default HTTP client of `object_store` with the same options. It looks at the
-/// answer to a request that carries an [`UploadIdSlot`], and has another time for the
-/// request that completes an upload.
+/// The HTTP client of `object_store` as its own connector builds it, except that the names
+/// go through [`crate::names`]. It looks at the answer to a request that carries an
+/// [`UploadIdSlot`], and has another time for the request that completes an upload.
 ///
 /// A store can need minutes to make one object of the parts. AWS says so, and sends white
 /// space meanwhile (`CompleteMultipartUpload` in the API reference). The other requests
@@ -47,13 +46,52 @@ pub(crate) struct Uploads {
 
 impl HttpConnector for Uploads {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let patient = options.clone().with_timeout(self.complete_within);
+        let build = |options: &ClientOptions| -> object_store::Result<HttpClient> {
+            let client = client(options).map_err(|error| Error::Generic {
+                store: "HTTP client",
+                source: error.into(),
+            })?;
+            Ok(HttpClient::new(client))
+        };
         Ok(HttpClient::new(UploadClient {
-            client: ReqwestConnector::default().connect(options)?,
-            patient: ReqwestConnector::default().connect(&patient)?,
+            client: build(options)?,
+            patient: build(&options.clone().with_timeout(self.complete_within))?,
             complete_within: self.complete_within,
         }))
     }
+}
+
+/// `object_store` 0.12 takes no resolver, and its own client asks for a name on Tokio's
+/// blocking threads. This one has the options that `bucket.rs` sets, that `object_store`
+/// changes for the endpoints of credentials, and that differ from reqwest's by default.
+fn client(options: &ClientOptions) -> anyhow::Result<reqwest::Client> {
+    let text = |key| options.get_config_value(&key);
+    let time = |key| -> anyhow::Result<Option<Duration>> {
+        let time = text(key).map(|time| humantime::parse_duration(&time));
+        time.transpose().context("time of an object store client")
+    };
+    let is_on = |key| text(key).is_some_and(|value| value == "true");
+    let mut client = crate::names::of_node(reqwest::Client::builder())
+        .user_agent(text(ClientConfigKey::UserAgent).unwrap_or_else(|| "object_store".into()))
+        .https_only(!is_on(ClientConfigKey::AllowHttp))
+        // Compression would change the length of an object.
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate();
+    if is_on(ClientConfigKey::Http1Only) {
+        client = client.http1_only();
+    }
+    if let Some(time) = time(ClientConfigKey::Timeout)? {
+        client = client.timeout(time);
+    }
+    if let Some(time) = time(ClientConfigKey::ConnectTimeout)? {
+        client = client.connect_timeout(time);
+    }
+    if let Some(time) = time(ClientConfigKey::PoolIdleTimeout)? {
+        client = client.pool_idle_timeout(time);
+    }
+    Ok(client.build()?)
 }
 
 #[derive(Debug)]
@@ -228,6 +266,31 @@ enum Completion {
     Open { since_ms: u64 },
 }
 
+/// A node that stops waits for the requests that run. For a completion no longer than for
+/// every other request to the bucket: the store goes on without the node.
+const WAIT_AT_A_STOP_MS: u64 = 15_000;
+
+/// Wait for `completion`, which can take minutes, unless the node stops.
+pub(crate) async fn unless_the_node_stops<T>(
+    completion: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    let began = crate::asyncrt::mono_ms();
+    tokio::pin!(completion);
+    loop {
+        let look = Duration::from_millis(250);
+        if let Ok(done) = crate::asyncrt::timeout(look, &mut completion).await {
+            return Ok(done);
+        }
+        let waited = crate::asyncrt::mono_ms().saturating_sub(began);
+        if crate::statement_limit::stop().is_some() && waited >= WAIT_AT_A_STOP_MS {
+            return Err(format!(
+                "the node stops, and {NO_ANSWER_TO_A_COMPLETION}; it may still be putting the \
+                 object together"
+            ));
+        }
+    }
+}
+
 /// How long a completion without an answer is remembered.
 const REMEMBERED_MS: u64 = 3_600_000;
 
@@ -298,7 +361,7 @@ where
             }
         }
     };
-    answer.await
+    unless_the_node_stops(answer).await?
 }
 
 /// One entry of the list that `complete` takes.
@@ -433,6 +496,22 @@ mod tests {
     use super::*;
 
     const MARK: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The lease of the node counts on the times that `bucket.rs` sets.
+    #[tokio::test]
+    async fn the_client_keeps_the_options_of_the_bucket() {
+        let options = ClientOptions::new()
+            .with_timeout(Duration::from_millis(300))
+            .with_connect_timeout(Duration::from_secs(3))
+            .with_pool_idle_timeout(Duration::from_secs(3));
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let https_only = client(&options).unwrap().get(&url).send().await;
+        assert!(https_only.unwrap_err().is_builder());
+        let client = client(&options.with_allow_http(true)).unwrap();
+        let error = client.get(&url).send().await.unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+    }
 
     #[test]
     fn only_a_name_of_ours_goes_to_the_store() {

@@ -825,9 +825,9 @@ impl PutStream {
             }
             return Err(error);
         }
-        let result = upload
-            .complete()
+        let result = crate::r2_upload::unless_the_node_stops(upload.complete())
             .await
+            .and_then(|done| done.map_err(|error| error.to_string()))
             .map_err(|error| format!("R2 put of {}: {error}", self.key))?;
         let meta = BlobMeta {
             size: self.size,

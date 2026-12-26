@@ -737,7 +737,7 @@ const REDIRECT_MODE_IS_ERROR: &str = "fetch redirect mode is error";
 /// that is alive and does not read. Cloudflare's proxy gives the same time to a write to
 /// an origin. The option also replaces the count of the keepalive probes.
 fn fetch_client() -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder();
+    let builder = crate::names::of_application(reqwest::Client::builder());
     #[cfg(target_os = "linux")]
     let builder = {
         let seconds = crate::env_vars::optional::<u64>("CELLD_FETCH_WRITE_TIMEOUT_S")

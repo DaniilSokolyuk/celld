@@ -175,6 +175,11 @@ The `tail` and `email` handlers are unavailable.
   `fetch()` on it fails. That takes about 10,000 unread DATA frames of 12 bytes on one
   connection. Small frames that still arrive for an aborted `fetch()` count until larger
   frames make up for them.
+- celld does not limit the connections of one invocation. On Cloudflare
+  [six can wait for the headers of their answer](https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections),
+  and the next one is queued: a `fetch()`, a call of KV, R2, Queues or the Cache, `connect()`,
+  or a WebSocket. Here 400 calls of `fetch()` at once open up to 400 connections to the
+  server, so a Worker that must spare a server has to limit them itself.
 - On Linux a `fetch()` fails with `Connection timed out` when the server takes no data
   of the request for 30 seconds (`CELLD_FETCH_WRITE_TIMEOUT_S`). Cloudflare documents
   the same time for the traffic that it proxies to an origin, and does not say whether
