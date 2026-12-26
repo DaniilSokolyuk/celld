@@ -754,14 +754,16 @@ fn an_instance_that_was_reset_does_nothing_more() {
 #[test]
 fn code_of_an_instance_that_slept_does_nothing_more() {
     run(async {
-        let node = Node::start(&[CUT_WORK]).await;
+        // The objects sleep once. With an idle time of one second they slept again between
+        // two steps on a busy machine, and their isolate, which has the parked code, ended.
+        let node = Node::start(&[CUT_WORK, ("CELLD_IDLE_EVICT_S", "3")]).await;
         let node = &node;
         join_all((0..ROUNDS).map(|round| async move {
             let name = format!("parked-{round}");
             let mut socket = node.socket(&format!("{name}/hibernate?value=1")).await;
             node.json::<State>(&format!("{name}/park?value={round}"))
                 .await;
-            sleep(ASLEEP).await;
+            sleep(ASLEEP + Duration::from_secs(2)).await;
             let next = node.state(&name).await;
             assert_eq!(next.births, 2, "the object did not sleep");
             node.json::<State>(&format!("other-{round}/resume?value={round}"))
