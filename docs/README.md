@@ -958,6 +958,8 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_DATA_READ_WAL_MB` | How many MiB the WAL of a database may grow on the disk while one read under `/data/` holds its snapshot (default: 512). Above that the read ends as not complete, because the disk belongs to all cells of the node |
 | `CELLD_DATA_SERVICES_MEMORY_MB` | The memory that the large requests to [KV and R2 from outside](data-services.md#memory) may take together (default: 64). A part of an upload cannot be larger |
 | `CELLD_DATA_SERVICES_WAIT_MS` | How long such a request waits for its memory before it gets 503, and how long its body may pause (default: 30000) |
+| `CELLD_CONSOLE_JSON` | Set to `1` for one line of JSON for each `console` call and each uncaught error of a Worker, with the event that wrote it. `0`, the default, writes text. See [Telemetry](telemetry.md) |
+| `CELLD_REQUEST_ID_HEADER` | The name of the request header with the id that your proxy gives a request (default: none). With `CELLD_CONSOLE_JSON=1` each line of that request has it as `request_id`, also on other nodes. The proxy has to overwrite the header, or a visitor chooses the id. See [Telemetry](telemetry.md) |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
 | `CELLD_TRUST_FORWARDED_HEADERS` | Set to `1` only behind a proxy that replaces `X-Forwarded-Host` and `X-Forwarded-Proto` ([Security](security.md)). The same as `--trust-forwarded-headers` |
 | `CELLD_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |
