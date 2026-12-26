@@ -1222,23 +1222,21 @@ impl Db {
     /// Ported from `DB.Sync` (db.go:994-1056). The public entry point of the
     /// capture loop. This function is synchronous as described in the module docs.
     pub fn sync(&mut self) -> Result<()> {
-        #[cfg(debug_assertions)]
-        self.hold_a_large_capture();
         self.sync_with_verify_hook(None)
     }
 
-    /// Hold the capture of a WAL of 4 MiB or more until a file is there that
+    /// Hold a capture of 4 MiB or more of commits until a file is there that
     /// `CELLD_TEST_PACKING_BARRIER` names, and say so in one beside it. A test shows with it
     /// what a node does while it packs a large transaction, which takes seconds only on a
-    /// small node.
+    /// small node. A transaction that has no commit yet holds no capture up.
     #[cfg(debug_assertions)]
     #[allow(clippy::disallowed_methods)] // The files belong to the test and not to the node.
-    fn hold_a_large_capture(&self) {
+    fn hold_a_large_capture(committed: u64) {
         let Some(barrier) = std::env::var_os("CELLD_TEST_PACKING_BARRIER") else {
             return;
         };
         let barrier = PathBuf::from(barrier);
-        let large = std::fs::metadata(self.wal_path()).is_ok_and(|wal| wal.len() >= 4 << 20);
+        let large = committed >= 4 << 20;
         while large && !barrier.exists() {
             let _ = std::fs::write(barrier.with_extension("held"), "");
             std::thread::sleep(Duration::from_millis(10));
@@ -1604,6 +1602,8 @@ impl Db {
             return Ok(None);
         }
         let wal = scanned.map_err(Error::from)?;
+        #[cfg(debug_assertions)]
+        Self::hold_a_large_capture((wal.end - info.offset).max(0) as u64);
         self.last_sync_timing.wal_read_us = crate::host::telemetry_us().saturating_sub(phase);
         self.last_sync_timing.wal_read_bytes = wal.read_bytes;
         self.last_sync_timing.wal_len_bytes = wal.file_len;
