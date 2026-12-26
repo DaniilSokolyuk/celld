@@ -129,10 +129,14 @@ export class Room extends DurableObject {
       await facet.put(params.get("facet"));
     }
     if (params.has("delete")) this.ctx.facets.delete("f");
-    // One transaction of so many megabytes.
+    // One transaction of so many megabytes, which goes on computing before its commit.
     if (params.has("mb")) {
+      const megabytes = Number(params.get("mb"));
+      const steps = Number(params.get("steps") ?? 0);
       this.sql.exec(`INSERT INTO kept WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL
-        SELECT i + 1 FROM n WHERE i < ?) SELECT hex(randomblob(500000)) FROM n`, Number(params.get("mb")));
+        SELECT i + 1 FROM n WHERE i < ?) SELECT CASE WHEN i <= ? THEN hex(randomblob(500000))
+        ELSE (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000 + i)
+        SELECT max(x) FROM c) END FROM n`, megabytes + steps, megabytes);
     }
     const value = params.get("put");
     if (params.has("socket")) {
@@ -1952,10 +1956,14 @@ fn a_new_pod_is_not_ready_while_a_dead_log_needs_another_pod() {
 
 /// Two nodes of which the first packs a large transaction for as long as the test wants. Each
 /// cell has the row "a" from before it, and "b" from meanwhile, all confirmed.
-async fn writes_beside_a_long_packing(root: &Path) -> (Node, Node) {
+async fn writes_beside_a_long_packing(
+    root: &Path,
+    large: &str,
+    env: &[(&str, &str)],
+) -> (Node, Node) {
     let barrier = root.join("packed");
     let held = [("CELLD_TEST_PACKING_BARRIER", barrier.to_str().unwrap())];
-    let env = [&POD[..], &held[..]].concat();
+    let env = [&POD[..], &held[..], env].concat();
     let (first, second) = tokio::join!(
         Node::start_with(root, "first", &env),
         Node::start_with(root, "second", &POD)
@@ -1966,23 +1974,41 @@ async fn writes_beside_a_long_packing(root: &Path) -> (Node, Node) {
         let reply = first.get(&format!("/{cell}?put=a")).await.unwrap();
         assert_eq!(reply, (200, "a".into()));
     }
-    let url = format!("http://{}/large?mb=8", first.address);
+    let url = format!("http://{}/{large}", first.address);
     drop(tokio::spawn(first.client.get(url).send()));
     let began = Instant::now();
     while !barrier.with_extension("held").exists() {
         assert!(
             began.elapsed() < Duration::from_secs(20),
-            "nothing is packed"
+            "nothing is packed: {}",
+            first.log.lock().unwrap()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let mut slowest = Duration::ZERO;
     for cell in 0..CELLS {
+        let asked = Instant::now();
         let path = format!("/{cell}?put=b");
         let reply = tokio::time::timeout(Duration::from_secs(5), first.get(&path)).await;
         let reply = reply.expect("a small write waits for the packing").unwrap();
         assert_eq!(reply, (200, "a,b".into()));
+        slowest = slowest.max(asked.elapsed());
     }
+    // Up to ds.6 all of them waited for the packing.
+    assert!(slowest < Duration::from_secs(3), "{slowest:?}");
     (first, second)
+}
+
+/// Both nodes die with their disks, and another one has what the bucket has.
+async fn assert_all_in_the_bucket(root: &Path, first: Node, second: Node) {
+    tokio::join!(first.kill(), second.kill());
+    for name in ["first", "second"] {
+        std::fs::remove_dir_all(root.join(name)).unwrap();
+    }
+    let third = Node::start_with(root, "third", &POD).await;
+    for cell in 0..CELLS {
+        third.assert_rows(cell, "a,b").await;
+    }
 }
 
 /// Both pods of a pair die at once, with their disks, while one packs a large transaction. A
@@ -1993,16 +2019,28 @@ fn a_pair_that_dies_beside_a_long_packing_loses_no_older_write() {
     run(async {
         let root = tempfile::tempdir().unwrap();
         let _store = deploy(root.path()).await;
-        let (first, second) = writes_beside_a_long_packing(root.path()).await;
+        let nodes = writes_beside_a_long_packing(root.path(), "large?mb=8", &[]).await;
         tokio::time::sleep(Duration::from_secs(8)).await;
-        tokio::join!(first.kill(), second.kill());
-        for name in ["first", "second"] {
-            std::fs::remove_dir_all(root.path().join(name)).unwrap();
-        }
-        let third = Node::start_with(root.path(), "third", &POD).await;
-        for cell in 0..CELLS {
-            third.assert_rows(cell, "a,b").await;
-        }
+        assert_all_in_the_bucket(root.path(), nodes.0, nodes.1).await;
+    });
+}
+
+/// The same when the bundle has begun with the cell of the large transaction before the
+/// commit, so that nothing showed that its packing would take long.
+#[test]
+fn a_bundle_that_has_begun_with_a_large_write_keeps_no_other_back() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let _store = deploy(root.path()).await;
+        let met = root.path().join("met");
+        let env = [("CELLD_TEST_BUNDLE_BEFORE_COMMIT", met.to_str().unwrap())];
+        // The statement lasts longer than two bundles are apart.
+        let large = "large?mb=8&steps=200";
+        let (first, second) = writes_beside_a_long_packing(root.path(), large, &env).await;
+        assert!(met.exists(), "no bundle came during the statement");
+        first.wait_for("bundle_leaves_a_cell").await;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_all_in_the_bucket(root.path(), first, second).await;
     });
 }
 
@@ -2035,7 +2073,8 @@ fn a_follower_that_stops_beside_a_long_packing_takes_no_write_along() {
         while !barrier.with_extension("held").exists() {
             assert!(
                 began.elapsed() < Duration::from_secs(20),
-                "nothing is packed"
+                "nothing is packed: {}",
+                first.log.lock().unwrap()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

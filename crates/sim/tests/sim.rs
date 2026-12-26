@@ -831,7 +831,9 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
             &["dropped-before-the-bucket"]
         }
         Mutation::UploadCountsEarly => &["ack-before-durable"],
-        Mutation::BundleWaitsForThePacking => &["only-on-the-nodes"],
+        Mutation::BundleWaitsForThePacking | Mutation::BundleKeepsASlowCell => {
+            &["only-on-the-nodes"]
+        }
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -1217,6 +1219,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         | Mutation::LaterWritesCredited
         | Mutation::CoveredWithPassedOver
         | Mutation::BundleWaitsForThePacking
+        | Mutation::BundleKeepsASlowCell
         | Mutation::PassedOverCounts => packings(),
         // Without the known failure, which is about alarms.
         Mutation::IdleClockAhead => SimConfig {

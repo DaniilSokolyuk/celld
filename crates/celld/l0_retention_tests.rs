@@ -5,6 +5,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use super::bundling::{Bundling, Patience};
 use super::*;
 use celld_ltx::object_store::{self, memory::InMemory, path::Path as ObjPath};
 use futures_util::{stream::BoxStream, TryStreamExt};
@@ -1436,62 +1437,205 @@ fn a_bundle_that_does_not_reach_a_ticket_starts_no_budget() {
         // The background loop must not upload the cell first.
         handle.syncing.store(true, Ordering::SeqCst);
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let bundling = bundling(&node.ltx, WAITS);
         let capture = |max_bytes| {
             let work = vec![((node.cell.clone(), node.epoch), handle.clone())];
-            capture_bundle(work, max_bytes, &node.ltx.direct, true)
+            bundling.capture(work, max_bytes, true)
         };
-        let first = capture(1);
+        let first = capture(1).await;
         assert_eq!((first.entries.len(), first.credits[0].1), (1, None));
         assert!(first.full.is_some());
         assert!(handle.capture_seq.load(Ordering::SeqCst) < ticket);
 
-        let all = capture(usize::MAX);
+        let all = capture(usize::MAX).await;
         assert_eq!((all.credits[0].1, all.credits[0].2), (Some(ticket), top));
         assert!(all.full.is_none());
         assert_eq!(handle.capture_seq.load(Ordering::SeqCst), ticket);
     });
 }
 
+/// A bundle that waits for each cell for as long as it takes.
+const WAITS: Patience = Patience {
+    cell_ms: 0,
+    all_ms: 0,
+};
+
+fn bundling(ltx: &LtxRepl, patience: Patience) -> Bundling {
+    Bundling::new(patience, ltx.direct.clone(), ltx.dirty_ship.clone())
+}
+
+fn all_cells(ltx: &LtxRepl) -> Vec<((String, u64), CellHandle)> {
+    let cells = ltx.cells.lock().unwrap();
+    let all = cells.iter().map(|(key, cell)| (key.clone(), cell.clone()));
+    all.collect()
+}
+
+/// The cells of the rows in the bundle, and how many it credits.
+fn named(bundle: &BundleCapture) -> (Vec<&str>, usize) {
+    let mut rows: Vec<_> = bundle.entries.iter().map(|row| row.cell.as_str()).collect();
+    rows.dedup();
+    (rows, bundle.credits.len())
+}
+
+const SMALL: &str = "Room:b";
+
+async fn with_a_small_cell() -> Node {
+    let node = Node::start_large().await;
+    activate(&node.ltx, SMALL, 1, true, false).await;
+    let small = rusqlite::Connection::open(node.ltx.db_path(SMALL, 1)).unwrap();
+    small.execute_batch("CREATE TABLE t (value)").unwrap();
+    node.write(1..=3);
+    node
+}
+
 /// A bundle does not wait for a cell that is packed, and says nothing of it: the next owner
 /// and the followers go by what the bucket has. After the packing the cell is in the bundle.
 #[test]
-#[allow(clippy::await_holding_lock)] // This is what holds the packing up.
 fn a_bundle_passes_over_a_cell_that_is_packed() {
-    const SMALL: &str = "Room:b";
+    run(async {
+        let node = with_a_small_cell().await;
+        let bundling = bundling(&node.ltx, WAITS);
+        let packing = node.ltx.hold_packing(CELL, node.epoch);
+        let first = bundling.capture(all_cells(&node.ltx), usize::MAX, true);
+        let first = asyncrt::timeout(Duration::from_secs(10), first).await;
+        let first = first.expect("the bundle waits for the packing");
+        assert_eq!(named(&first), (vec![SMALL], 1));
+        drop(packing);
+        let next = loop {
+            let next = bundling
+                .capture(all_cells(&node.ltx), usize::MAX, true)
+                .await;
+            // The thread that held the cell may still be about to let it go.
+            if next.credits.len() == 2 {
+                break next;
+            }
+        };
+        assert_eq!(named(&next), (vec![CELL, SMALL], 2));
+    });
+}
+
+const SHORT: Patience = Patience {
+    cell_ms: 100,
+    all_ms: 0,
+};
+
+/// The next capture of this cell for a bundle lasts until the sender goes.
+fn hold_capture(ltx: &LtxRepl, cell: &str) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    let handle = ltx.cells.lock().unwrap()[&(cell.to_string(), 1)].clone();
+    *handle.packing.held.lock().unwrap() = Some(held);
+    release
+}
+
+/// A capture that takes long keeps only its own cell out of the bundle, also when nothing
+/// showed before that it would. It says nothing to the bucket or to the followers, and the
+/// next round sends what it packed.
+#[test]
+fn a_bundle_leaves_a_slow_cell_behind() {
+    use packing::Way;
+    run(async {
+        let node = with_a_small_cell().await;
+        let handle = node.handle();
+        let durable = handle.durable_txid.load(Ordering::SeqCst);
+        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let bundling = bundling(&node.ltx, SHORT);
+        let capture = || bundling.capture(all_cells(&node.ltx), usize::MAX, true);
+        let release = hold_capture(&node.ltx, CELL);
+        for _ in 0..2 {
+            // The second one does not begin with the cell again.
+            let bundle = asyncrt::timeout(Duration::from_secs(10), capture()).await;
+            let bundle = bundle.expect("the bundle waits for the slow cell");
+            assert_eq!(named(&bundle), (vec![SMALL], 1));
+        }
+        let places = Arc::new(Semaphore::new(1));
+        assert!(matches!(handle.packing.way(0, &places), Way::Wait));
+        assert_eq!(handle.durable_txid.load(Ordering::SeqCst), durable);
+
+        drop(release);
+        let tickets = loop {
+            match handle.packing.way(0, &places) {
+                Way::Wait => asyncrt::sleep(Duration::from_millis(5)).await,
+                Way::Round(tickets) => break tickets,
+                Way::Beside(_) => panic!("nothing large was written"),
+            }
+        };
+        assert_eq!(tickets, Some(ticket));
+        assert_eq!(handle.durable_txid.load(Ordering::SeqCst), durable);
+        assert_eq!(named(&capture().await), (vec![CELL, SMALL], 2));
+    });
+}
+
+/// A cell that closes waits for the worker that a bundle left behind with it, and all its
+/// rows are in the bucket then.
+#[test]
+fn a_cell_that_was_left_behind_closes_after_its_capture() {
+    run(async {
+        let node = with_a_small_cell().await;
+        let bundling = bundling(&node.ltx, SHORT);
+        let image = node.image();
+        let release = hold_capture(&node.ltx, CELL);
+        let bundle = bundling.capture(all_cells(&node.ltx), usize::MAX, true);
+        assert_eq!(named(&bundle.await), (vec![SMALL], 1));
+        {
+            let mut evicted = Box::pin(node.evict());
+            let early = asyncrt::timeout(Duration::from_millis(300), &mut evicted).await;
+            assert!(early.is_err(), "the cell closed under its capture");
+            drop(release);
+            evicted.await;
+        }
+        assert_eq!(node.restored().await, image);
+    });
+}
+
+/// A node leaves only so many workers behind. With one more the bundle waits for its cell.
+#[test]
+fn a_bundle_waits_when_too_many_are_left_behind() {
     run(async {
         let node = Node::start(CELL).await;
-        activate(&node.ltx, SMALL, 1, true, false).await;
-        let small = rusqlite::Connection::open(node.ltx.db_path(SMALL, 1)).unwrap();
-        small.execute_batch("CREATE TABLE t (value)").unwrap();
-        node.write(1..=3);
-        let cells = node.ltx.cells.clone();
-        let (sent, bundles) = std::sync::mpsc::channel();
-        let bundle = || {
-            let cells = cells.lock().unwrap();
-            let work = cells.iter().map(|(key, cell)| (key.clone(), cell.clone()));
-            let (work, direct, sent) = (work.collect(), node.ltx.direct.clone(), sent.clone());
-            std::thread::spawn(move || {
-                let _ = sent.send(capture_bundle(work, usize::MAX, &direct, true));
-            });
-        };
-        let named = |bundle: &BundleCapture| {
-            let rows = bundle.entries.iter().map(|entry| entry.cell.clone());
-            let rows: std::collections::BTreeSet<_> = rows.collect();
-            (rows, bundle.credits.len())
-        };
-        let handle = node.handle();
-        let packing = handle.replica.lock().unwrap();
-        bundle();
-        let first = bundles.recv_timeout(Duration::from_secs(10));
-        let first = first.expect("the bundle waits for the packing");
-        assert_eq!(named(&first), ([SMALL.to_string()].into(), 1));
-        drop(packing);
-        bundle();
-        let next = bundles.recv_timeout(Duration::from_secs(10)).unwrap();
+        let slow: Vec<_> = (0..=bundling::LEFT_BEHIND)
+            .map(|n| format!("Room:slow{n}"))
+            .collect();
+        let mut held = Vec::new();
+        for cell in &slow {
+            activate(&node.ltx, cell, 1, true, false).await;
+            let writer = rusqlite::Connection::open(node.ltx.db_path(cell, 1)).unwrap();
+            writer.execute_batch("CREATE TABLE t (value)").unwrap();
+            held.push(hold_capture(&node.ltx, cell));
+        }
+        let bundling = bundling(&node.ltx, SHORT);
+        let mut cells = all_cells(&node.ltx);
+        cells.retain(|((cell, _), _)| slow.contains(cell));
+        let mut bundle = Box::pin(bundling.capture(cells, usize::MAX, true));
+        let early = asyncrt::timeout(Duration::from_secs(2), &mut bundle).await;
+        assert!(early.is_err(), "a worker more was left behind");
+        drop(held.pop());
         assert_eq!(
-            named(&next),
-            ([CELL.to_string(), SMALL.to_string()].into(), 2)
+            named(&bundle.await),
+            (vec![slow.last().unwrap().as_str()], 1)
         );
+    });
+}
+
+/// Many cells that are each a little slow do not hold a bundle up either. The next one
+/// begins with those that this one did not come to.
+#[test]
+fn a_bundle_ends_after_its_time() {
+    run(async {
+        let node = with_a_small_cell().await;
+        let patience = Patience {
+            cell_ms: 60_000,
+            all_ms: 100,
+        };
+        let bundling = bundling(&node.ltx, patience);
+        let release = hold_capture(&node.ltx, CELL);
+        let bundle = bundling.capture(all_cells(&node.ltx), usize::MAX, true);
+        let later = async {
+            asyncrt::sleep(Duration::from_millis(500)).await;
+            drop(release);
+        };
+        let (bundle, ()) = futures_util::join!(bundle, later);
+        assert_eq!(named(&bundle), (vec![CELL], 1));
+        assert_eq!(bundle.cut, Some((CELL.to_string(), 1)));
     });
 }
 

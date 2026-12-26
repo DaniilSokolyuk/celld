@@ -64,6 +64,7 @@ use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use celld_logic::durability::{Furthest, ProofProgress, ProofWait};
 
+pub(crate) mod bundling;
 mod packing;
 use packing::Way;
 
@@ -686,6 +687,8 @@ pub(crate) struct LtxConfig {
     /// The size of a transaction, in bytes, from which it goes to the bucket from the
     /// disk also beside a follower, 0 for never (`CELLD_LOG_DIRECT_MB`).
     pub(crate) direct_bytes: u64,
+    /// How long a bundle for the bucket waits for its cells.
+    pub(crate) bundle_patience: bundling::Patience,
     /// How long the core lets an operation take (`CELLD_OPERATION_DEADLINE_MS`).
     pub(crate) operation_deadline_ms: u64,
     /// The memory that the process may use, if it is known.
@@ -720,6 +723,14 @@ impl LtxConfig {
                 .ok()
                 .flatten()
                 .unwrap_or(1_000),
+            bundle_patience: bundling::Patience {
+                cell_ms: optional_u64("CELLD_LOG_BUNDLE_CELL_MS")
+                    .unwrap_or(None)
+                    .unwrap_or(250),
+                all_ms: optional_u64("CELLD_LOG_BUNDLE_MAX_MS")
+                    .unwrap_or(None)
+                    .unwrap_or(1_000),
+            },
             operation_deadline_ms: optional_u64("CELLD_OPERATION_DEADLINE_MS")
                 .unwrap_or(None)
                 .unwrap_or(crate::actor::DEFAULT_OPERATION_DEADLINE_MS),
@@ -972,6 +983,9 @@ struct Cell {
     awaited_seq: AtomicU64,
     commits: Arc<CommitSignal>,
     packing: packing::Packing,
+    /// The first transaction that a follower confirmed and the bucket lacked, and when that
+    /// was.
+    confirmed: Mutex<Option<(u64, u64)>>,
     /// When a failed upload that nobody waits for is tried again, on the monotonic
     /// clock, and the pause before that.
     background_retry_ms: AtomicU64,
@@ -1214,6 +1228,19 @@ impl Cell {
     /// predecessor is nowhere, and the next owner could not open the database with it.
     fn waits_for_bucket(&self) -> bool {
         self.durable_txid.load(Ordering::SeqCst) < self.direct_txid.load(Ordering::SeqCst)
+    }
+
+    /// For how long a row of this cell has been on the nodes alone after a follower
+    /// confirmed it. When the bucket gets that row and not the ones after it, their time
+    /// counts from now, so the answer can be too small by one bundle.
+    fn confirmed_alone_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut confirmed = self.confirmed.lock().unwrap();
+        let durable = self.durable_txid.load(Ordering::SeqCst);
+        if confirmed.is_none_or(|(txid, _)| txid <= durable) {
+            let shipped = self.shipped_txid.load(Ordering::SeqCst);
+            *confirmed = (shipped > durable).then_some((shipped, now_ms));
+        }
+        confirmed.map(|(_, since_ms)| now_ms.saturating_sub(since_ms))
     }
 
     /// Whether the replica is gone. While a capture has it, it is not.
@@ -2216,7 +2243,7 @@ impl LtxRepl {
                 registration.clone(),
                 stop.clone(),
                 flush_ms,
-                direct.clone(),
+                bundling::Bundling::new(config.bundle_patience, direct.clone(), dirty_ship.clone()),
             ),
         );
         let compaction_queue =
@@ -2440,6 +2467,12 @@ impl LtxRepl {
                             .max(tail.shipped_txid.load(Ordering::SeqCst))
                 })
             })
+    }
+
+    /// For how long the oldest row that a follower confirmed has been missing in the bucket,
+    /// over the open cells.
+    pub(crate) fn oldest_confirmed_alone_ms(&self) -> Option<u64> {
+        oldest_confirmed_alone(&self.cells).map(|(_, ms)| ms)
     }
 
     /// How many rows a follower acknowledged and the bucket lacks, of open cells and
@@ -3686,6 +3719,7 @@ impl LtxRepl {
             awaited_seq: AtomicU64::new(0),
             commits: Arc::default(),
             packing: Default::default(),
+            confirmed: Default::default(),
             background_retry_ms: AtomicU64::new(0),
             background_pause_ms: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
@@ -6667,6 +6701,24 @@ async fn sync_loop(
     }
 }
 
+/// The cell with the row that a follower confirmed first and the bucket still lacks, and for
+/// how long.
+fn oldest_confirmed_alone(
+    cells: &Mutex<BTreeMap<(String, u64), CellHandle>>,
+) -> Option<(String, u64)> {
+    let now_ms = asyncrt::mono_ms();
+    let cells = cells.lock().unwrap();
+    let alone = (cells.iter())
+        .filter_map(|((cell, _), handle)| Some((cell, handle.confirmed_alone_ms(now_ms)?)));
+    alone
+        .max_by_key(|(_, ms)| *ms)
+        .map(|(cell, ms)| (cell.clone(), ms))
+}
+
+/// A row that a follower confirmed goes to the bucket within some bundles. After this time
+/// something holds it up, and the log says so once.
+const CONFIRMED_ALONE_MS: u64 = 30_000;
+
 /// The rows that one bundle holds, in bytes. The one that reaches this size is
 /// still in it, so a larger transaction is a bundle of its own. The flush needs
 /// two copies for a moment.
@@ -6680,100 +6732,8 @@ struct BundleCapture {
     credits: Vec<(CellHandle, Option<u64>, u64)>,
     /// The cell with which a full bundle ends.
     full: Option<(String, u64)>,
-}
-
-/// Capture these cells and read the rows that the bucket does not have, up to
-/// the one that brings them to `max_bytes`.
-///
-/// A row for the bucket alone ends the rows of its cell. The upload of the cell takes it.
-///
-/// No cell is waited for: one that is packed or busy comes with the next bundle.
-fn capture_bundle(
-    work: Vec<((String, u64), CellHandle)>,
-    max_bytes: usize,
-    direct: &Direct,
-    rounds_run: bool,
-) -> BundleCapture {
-    let mut entries = Vec::new();
-    let mut credits = Vec::new();
-    let mut full = None;
-    let mut held = 0;
-    for ((cell, epoch), handle) in work {
-        if full.is_some() {
-            break;
-        }
-        let tickets = handle.req_seq.load(Ordering::SeqCst);
-        let began_ms = asyncrt::mono_ms();
-        if (handle.packing).is_left_to_the_rounds(handle.commits.new_pages(), rounds_run) {
-            handle.packing.pass_over();
-            continue;
-        }
-        let mut replica = match handle.replica.try_lock() {
-            Err(std::sync::TryLockError::WouldBlock) => {
-                handle.packing.pass_over();
-                continue;
-            }
-            replica => replica.unwrap(),
-        };
-        let Some(db) = managed_db_mut(&mut replica) else {
-            continue;
-        };
-        handle.packing.went_up();
-        let synced = handle.capture(db);
-        let pos = synced.and_then(|_| db.pos());
-        let Ok(pos) = pos else {
-            note_capture_at(&handle, tickets, began_ms);
-            continue;
-        };
-        let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
-        let mut complete = true;
-        let mut through = pos.txid.0;
-        for txid in from..=pos.txid.0 {
-            match handle.read_row(db, txid, direct) {
-                Ok(None) => {
-                    through = txid - 1;
-                    complete = txid > from;
-                    break;
-                }
-                Ok(Some(bytes)) => {
-                    held += bytes.len();
-                    entries.push(celld_ltx::bundle::BundleEntry {
-                        cell: cell.clone(),
-                        cell_epoch: epoch,
-                        txid,
-                        bytes,
-                    });
-                    if held >= max_bytes {
-                        full = Some((cell.clone(), epoch));
-                        through = txid;
-                        break;
-                    }
-                }
-                Err(error) => {
-                    warn!(%error, txid, "read staged l0 for bundle failed");
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        drop(replica);
-        let tickets = (through == pos.txid.0).then_some(tickets);
-        // The budget of a proof runs from the capture that covers
-        // its ticket. The newest rows of a long backlog are not in
-        // this bundle, and their cell waits for its turn.
-        if let Some(tickets) = tickets {
-            note_capture_at(&handle, tickets, began_ms);
-            note_packed(&handle, tickets);
-        }
-        if complete {
-            credits.push((handle, tickets, through));
-        }
-    }
-    BundleCapture {
-        entries,
-        credits,
-        full,
-    }
+    /// The cell after which the time of the bundle was over. Others are left.
+    cut: Option<(String, u64)>,
 }
 
 /// The bundle loop: paced like the per-cell tiering it replaces, but the
@@ -6794,7 +6754,7 @@ async fn bundle_loop(
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     flush_ms: u64,
-    direct: Arc<Direct>,
+    bundling: bundling::Bundling,
 ) {
     if flush_ms == 0 {
         return;
@@ -6805,6 +6765,9 @@ async fn bundle_loop(
     // next one follows at once and begins behind it, so that a cell with a long
     // backlog does not hold up the others.
     let mut full_at: Option<(String, u64)> = None;
+    // The cell after which the time of the last one was over. The next one, at the tick,
+    // begins behind it for the same reason.
+    let mut cut_at: Option<(String, u64)> = None;
     // A bucket that refused a bundle is asked again at the tick.
     let mut refused = false;
     loop {
@@ -6825,7 +6788,7 @@ async fn bundle_loop(
         } else if stop.is_stopped() {
             break;
         }
-        let behind = full_at.take();
+        let behind = full_at.take().or(cut_at.take());
         let Some(targets) = registered_durability(&registration) else {
             continue;
         };
@@ -6854,12 +6817,9 @@ async fn bundle_loop(
             entries,
             credits,
             full,
-        } = asyncrt::blocking({
-            let direct = direct.clone();
-            move || capture_bundle(work, BUNDLE_BYTES, &direct, rounds_run)
-        })
-        .await
-        .unwrap_or_default();
+            cut,
+        } = bundling.capture(work, BUNDLE_BYTES, rounds_run).await;
+        cut_at = cut;
         if credits.is_empty() {
             continue;
         }
@@ -6947,8 +6907,21 @@ async fn ship_loop(
     let (mut group_us, mut capture_us, mut submit_us) = (0_u64, 0_u64, 0_u64);
     let mut loop_rounds = 0_u64;
     let mut ledger_emit = asyncrt::mono_us();
+    let mut said_alone = false;
     'shipping: loop {
         if asyncrt::mono_us().saturating_sub(ledger_emit) >= 1_000_000 {
+            // A bucket that takes nothing has warnings of its own.
+            let alone = oldest_confirmed_alone(&cells)
+                .filter(|(_, ms)| *ms >= CONFIRMED_ALONE_MS && !direct.is_refused());
+            if let Some((cell, ms)) = alone.as_ref().filter(|_| !said_alone) {
+                warn!(
+                    event = "confirmed_rows_not_in_the_bucket",
+                    cell,
+                    ms,
+                    "rows that a follower confirmed are still on the nodes alone, and the bucket answers"
+                );
+            }
+            said_alone = alone.is_some();
             info!(
                 event = "log_ship_loop",
                 wall_us = asyncrt::mono_us().saturating_sub(ledger_emit),
@@ -7525,6 +7498,7 @@ fn apply_round(
         handle.record_fleet_credit_for_world(tickets, position, proof_last_seq);
         handle.shipped_txid.fetch_max(position, Ordering::SeqCst);
         handle.shipped_seq.fetch_max(tickets, Ordering::SeqCst);
+        handle.confirmed_alone_ms(asyncrt::mono_ms());
         note_proof(&handle);
         handle.ready.notify_waiters();
     }

@@ -50,6 +50,11 @@ pub(super) struct Packing {
     state: Mutex<State>,
     /// The bundles in a row that went without the cell.
     passed_over: AtomicU32,
+    /// A bundle has left a worker behind that still captures the cell.
+    left_behind: AtomicBool,
+    /// A capture for a bundle waits here until the sender goes.
+    #[cfg(test)]
+    pub(super) held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 /// What a round does with a cell.
@@ -66,6 +71,7 @@ impl Packing {
         let mut state = self.state.lock().unwrap();
         match *state {
             State::Runs => Way::Wait,
+            _ if self.left_behind.load(Ordering::SeqCst) => Way::Wait,
             State::Packed(tickets) => {
                 *state = State::Idle;
                 Way::Round(Some(tickets))
@@ -87,10 +93,29 @@ impl Packing {
         }
     }
 
-    /// Whether a bundle goes without the cell, because a round has it packed or will. Without
-    /// rounds nobody else packs it.
+    /// Whether a bundle goes without the cell from the beginning, because it is packed now or
+    /// a round will pack it. Without rounds nobody else packs it. What this does not see
+    /// costs the bundle its patience ([`bundling`]).
     pub(super) fn is_left_to_the_rounds(&self, new_pages: u32, rounds_run: bool) -> bool {
-        *self.state.lock().unwrap() == State::Runs || (rounds_run && new_pages >= LARGE_PAGES)
+        *self.state.lock().unwrap() == State::Runs
+            || self.left_behind.load(Ordering::SeqCst)
+            || (rounds_run && new_pages >= LARGE_PAGES)
+    }
+
+    /// A bundle goes on without the cell, whose capture has not ended.
+    pub(super) fn is_left_behind(&self) {
+        self.left_behind.store(true, Ordering::SeqCst);
+        self.pass_over();
+    }
+
+    /// The capture that was left behind has ended. With the tickets that it covers the next
+    /// round only sends what is packed. A packing that has begun or ended meanwhile says more.
+    pub(super) fn comes_back(&self, packed: Option<u64>) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, State::Idle | State::Failed) {
+            *state = packed.map_or(State::Failed, State::Packed);
+        }
+        self.left_behind.store(false, Ordering::SeqCst);
     }
 
     /// What is passed over is not in the bucket, and nothing may say so.

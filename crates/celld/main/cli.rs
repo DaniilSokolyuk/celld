@@ -478,6 +478,10 @@ TUNING:
   CELLD_LOG_FLUSH_MS              Fleet durability: how often a node uploads the new
                                   rows of its objects together (default: 2000; 0:
                                   each object by itself, without a pause)
+  CELLD_LOG_BUNDLE_CELL_MS        How long that upload waits for one object that is slow
+                                  (default: 250; 0: as long as it takes)
+  CELLD_LOG_BUNDLE_MAX_MS         How long it waits for all of them (default: 1000;
+                                  0: as long as it takes)
   CELLD_LTX_TRUNCATE_PAGES        WAL pages before a checkpoint (default: 128; 0: 1000 pages, as for Queues)
   CELLD_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
   CELLD_LTX_BACKGROUND_SYNC_MS    How long a write that no answer waits for may be on
