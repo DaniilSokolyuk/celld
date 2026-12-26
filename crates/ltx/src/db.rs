@@ -383,6 +383,11 @@ pub struct Db {
     /// kept counting, so a Queue owner paid a writer barrier, a sealing
     /// write, and a fresh LTX per round until a restart succeeded.
     checkpointed_wal_offset: i64,
+    /// The size of the WAL when a TRUNCATE of the policy was last refused, until the WAL
+    /// begins anew. The next one waits until the WAL has grown by its threshold again.
+    refused_truncate_at: Option<i64>,
+    /// Whether a RESTART or TRUNCATE waits for the reads that are open.
+    waits_for_readers: bool,
     /// The schema version `ensure_control_tables` last verified. The
     /// self-heal exists for a swept `sqlite_schema`, and any sweep bumps
     /// SQLite's schema version, so an unchanged version proves the tables
@@ -598,6 +603,8 @@ impl Db {
             last_synced_wal_offset: 0,
             last_db_pages: 0,
             checkpointed_wal_offset: 0,
+            refused_truncate_at: None,
+            waits_for_readers: true,
             verified_schema_version: None,
             last_l0_header: None,
             pos_cache: None,
@@ -1559,6 +1566,7 @@ impl Db {
         // WAL would grow past that offset before its first checkpoint.
         if info.offset == WAL_HEADER_SIZE as i64 {
             self.checkpointed_wal_offset = WAL_HEADER_SIZE as i64;
+            self.refused_truncate_at = None;
         }
         let pos = self.pos()?;
         let tx_id = TXID(pos.txid.0 + 1);
@@ -1957,12 +1965,24 @@ impl Db {
         // every write of a large database pay an image, and the cells of a node
         // that fill their WALs at one pace pay theirs in the same second.
         // Below, a PASSIVE checkpoint restarts the WAL without an image.
-        if self.truncate_page_n > 0 {
+        //
+        // A read that stays open refuses it. The reader can be the object itself, whose next
+        // write waits for the lock of this checkpoint, so waiting for it here ends nothing,
+        // and it holds up all that wait for this capture. The PASSIVE below goes on
+        // meanwhile, and once the read has ended it lets the next write begin the WAL anew.
+        if self.truncate_page_n > 0 && self.checkpointed_wal_offset < new_wal_size {
             let threshold = (self.truncate_page_n)
                 .max(MIN_TRUNCATE_PAGES)
                 .max(self.last_db_pages);
-            if orig_wal_size >= calc_wal_size(self.page_size, threshold) {
-                return self.checkpoint_unless_busy(CheckpointMode::Truncate);
+            let threshold = calc_wal_size(self.page_size, threshold);
+            let due_at = self.refused_truncate_at.map_or(0, |at| at + threshold);
+            if orig_wal_size.min(new_wal_size) >= threshold.max(due_at) {
+                self.checkpoint_unless_busy(CheckpointMode::Truncate)?;
+                let took = &self.last_sync_timing;
+                if took.checkpoint_busy + took.checkpoint_busy_errors > 0 {
+                    self.refused_truncate_at = Some(new_wal_size);
+                }
+                return Ok(());
             }
         }
 
@@ -1999,8 +2019,14 @@ impl Db {
     /// long transaction has the write lock (db.go:1118-1124). The capture before it is
     /// complete, and its rows must not wait for the lock. Litestream gives the error of
     /// a TRUNCATE to its caller, whose capture then counts as failed.
+    ///
+    /// A TRUNCATE waits for no reader here. SQLite says so in the row of the PRAGMA and
+    /// gives no error, and has moved what it could.
     fn checkpoint_unless_busy(&mut self, mode: CheckpointMode) -> Result<()> {
-        match self.checkpoint(mode) {
+        self.waits_for_readers = false;
+        let checkpoint = self.checkpoint(mode);
+        self.waits_for_readers = true;
+        match checkpoint {
             Ok(()) => Ok(()),
             Err(e) if is_sqlite_busy_error(&e) => {
                 self.last_sync_timing.checkpoint_runs = 1;
@@ -2210,7 +2236,15 @@ impl Db {
         self.whole_wal = None;
         self.release_read_lock()?;
 
-        let result = self.run_checkpoint_pragma(mode);
+        let result = if self.waits_for_readers {
+            self.run_checkpoint_pragma(mode)
+        } else {
+            // The other statements of this connection wait for a writer, which is short.
+            let at_once = self.conn.busy_timeout(Duration::ZERO).map_err(sql_err);
+            let result = at_once.and_then(|()| self.run_checkpoint_pragma(mode));
+            let waits = self.conn.busy_timeout(self.busy_timeout).map_err(sql_err);
+            result.and_then(|pragma| waits.map(|()| pragma))
+        };
 
         // Re-acquire the read lock immediately after the checkpoint (the deferred
         // re-acquire in Go). If the pragma succeeded, propagate any re-acquire

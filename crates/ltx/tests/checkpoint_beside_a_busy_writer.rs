@@ -281,3 +281,51 @@ fn a_read_lock_that_was_lost_loses_no_page() {
     drop(object);
     fixture.check();
 }
+
+/// A read that stays open refuses the TRUNCATE that a long WAL asks for. No capture waits
+/// for it, and not each one asks again. The WAL begins anew once the read has ended.
+#[test]
+fn a_capture_waits_for_no_reader() {
+    let mut fixture = Fixture::new();
+    let object = object(&fixture.path());
+    let reader = Connection::open(fixture.path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM kept;")
+        .unwrap();
+    let write = |rows| {
+        let rows = format!("UPDATE kept SET value = randomblob(4000) WHERE id <= {rows};");
+        object.execute_batch(&rows).unwrap();
+    };
+    let wal = fixture.path().display().to_string() + "-wal";
+    let wal_bytes = || std::fs::metadata(&wal).unwrap().len();
+    for _ in 0..3 {
+        write(1500);
+        fixture.db.sync().unwrap();
+    }
+    let mut refused = 0;
+    for _ in 0..20 {
+        write(1);
+        let began = std::time::Instant::now();
+        fixture.db.sync().unwrap();
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(700), "{took:?}");
+        refused += fixture.db.last_sync_timing().checkpoint_busy;
+    }
+    assert!(refused <= 1, "{refused} of 20 captures tried a TRUNCATE");
+
+    reader.execute_batch("COMMIT").unwrap();
+    let mut restarts = 0;
+    for _ in 0..3 {
+        write(1);
+        fixture.db.sync().unwrap();
+        restarts += fixture.db.last_sync_timing().checkpoint_restarts;
+    }
+    assert!(restarts > 0, "the WAL goes on after the read");
+    // SQLite keeps the length of the file and writes over it.
+    let long = wal_bytes();
+    write(1500);
+    fixture.db.sync().unwrap();
+    assert_eq!(wal_bytes(), long, "the WAL grows on after the read");
+    drop((object, reader));
+    fixture.check();
+}

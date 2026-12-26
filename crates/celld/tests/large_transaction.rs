@@ -32,6 +32,7 @@ const CONFIG: &str = r#"{
 }"#;
 
 /// `?put=<name>&mb=<n>` writes `n` rows of a megabyte in one statement, or one small row.
+/// `?again` writes all rows anew.
 /// The answer is what is kept: each name with its number of rows.
 const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
@@ -46,6 +47,7 @@ export class Room extends DurableObject {
     const sql = this.ctx.storage.sql;
     sql.exec("CREATE TABLE IF NOT EXISTS kept (id INTEGER PRIMARY KEY, name TEXT, fill BLOB)");
     const params = new URL(request.url).searchParams;
+    if (params.has("again")) sql.exec("UPDATE kept SET fill = randomblob(length(fill))");
     const name = params.get("put");
     if (name) {
       const rows = Number(params.get("mb") ?? 1);
@@ -385,6 +387,63 @@ fn a_small_write_behind_a_large_one_waits_for_it() {
             () = small => {}
         }
         assert_eq!(pair.after_a_kill().await, "a:1");
+    });
+}
+
+/// The open database of the only object of a node that keeps large rows.
+fn database_with_large_rows(node: &Path) -> rusqlite::Connection {
+    let cells = std::fs::read_dir(node).unwrap();
+    let mut databases = cells.filter_map(|cell| {
+        let path = cell.unwrap().path().join("ltx/e1/db.sqlite");
+        let connection = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        );
+        let connection = connection.ok()?;
+        let large = "SELECT count(*) FROM kept WHERE length(fill) > 100000";
+        let large: i64 = connection.query_row(large, [], |row| row.get(0)).ok()?;
+        (large > 0).then_some(connection)
+    });
+    databases.next().expect("no object has large rows")
+}
+
+/// A read of another connection, as an export is one, keeps the WAL of its object long. Each capture then wants to end
+/// the WAL, which it cannot, and it does not wait for the read: neither the object nor
+/// another one of the node writes slower for that.
+#[test]
+fn an_open_read_holds_no_write_up() {
+    run(async {
+        let pair = Pair::start(&[]).await;
+        let first = &pair.first;
+        let slowest = async |room: &str| {
+            let mut slowest = Duration::ZERO;
+            for _ in 0..12 {
+                let started = Instant::now();
+                first.get(&format!("/{room}?put=x")).await.unwrap();
+                slowest = slowest.max(started.elapsed());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            slowest
+        };
+        first.get("/room?put=b&mb=3").await.unwrap();
+        first.get("/other?put=b").await.unwrap();
+        let before = tokio::join!(slowest("room"), slowest("other"));
+        let read = database_with_large_rows(&pair.root.path().join("first"));
+        read.execute_batch("BEGIN; SELECT count(*) FROM kept;")
+            .unwrap();
+        for _ in 0..4 {
+            first.get("/room?again").await.unwrap();
+        }
+        let beside = tokio::join!(slowest("room"), slowest("other"));
+        read.execute_batch("COMMIT").unwrap();
+        let limit = Duration::from_millis(700);
+        assert!(
+            beside.0.max(beside.1) < limit,
+            "before the read {before:?}, beside it {beside:?}"
+        );
+        // The WAL ends behind the read, and nothing is slow then either.
+        let after = tokio::join!(slowest("room"), slowest("other"));
+        assert!(after.0.max(after.1) < limit, "{after:?}");
     });
 }
 
