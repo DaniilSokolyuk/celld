@@ -260,6 +260,23 @@ The `tail` and `email` handlers are unavailable.
   and says so. `get()` with the same id calls its callback again. Cloudflare can call the
   callback of the old stub; here it belongs to a request that has ended.
 
+### [Workflows](https://developers.cloudflare.com/api/resources/workflows/subresources/instances/)
+
+The [requests for instances](data-api.md#workflows) have the fields and limits of Cloudflare's
+REST API. The differences:
+
+- The steps are a request of their own, in pages with their whole output, and not a part of
+  the instance with cut outputs. All results of an instance can be larger than the memory
+  of a node.
+- There is no `total_count`, because the list would have to count all its rows for each page.
+  `complete_since` says since when the list has every instance.
+- `code` is Cloudflare's name of an error and not its number, because it has published no
+  numbers for a wrong state.
+- `version_id` is absent. An instance goes on with the code that is deployed.
+- `rollbackOptions` and `terminate` with `rollback` are not there, so no instance is
+  `rollingBack`.
+- A step shows its last 100 attempts, because they are in one record that each attempt writes.
+
 ### [Memory](https://developers.cloudflare.com/workers/platform/limits/#memory)
 
 JavaScript that takes the V8 heap of its isolate over twice `CELLD_V8_HEAP_LIMIT_MB` ends,

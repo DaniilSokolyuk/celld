@@ -64,6 +64,9 @@ That `timeout` is the only limit of a step, as on Cloudflare:
 deployment can end a step that runs, and the step then starts again from its
 beginning. The attempt that was ended does not count.
 
+A control plane can [list, inspect and drive the instances](../data-api.md#workflows) from
+outside.
+
 celld sets no limit on the number of concurrent instances. Fleet memory and the
 resident-cell cap bound it.
 
@@ -80,8 +83,10 @@ resident-cell cap bound it.
   unavailable.
 - A `workflows` entry cannot carry `schedules`, `limits`, or a `script_name`
   that names another script.
-- The Workflows REST API and the `wrangler workflows` commands are
-  unavailable. Drive an instance through the binding.
+- The `wrangler workflows` commands are unavailable, because they need the API of an
+  account. The internal listener has [its requests for
+  instances](../data-api.md#workflows), with the differences
+  [here](../cloudflare-compat.md#workflows).
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page lists
 the runtime APIs and the unsupported services.

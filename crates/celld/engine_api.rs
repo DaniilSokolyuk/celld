@@ -777,6 +777,19 @@ pub fn queue_cell_scope(queue: &str) -> String {
     )
 }
 
+/// The scope and the name of the object of one run of a Workflow, or without an `id` of the
+/// list of its runs.
+pub fn workflow_cell(script_name: &str, workflow: &str, id: Option<&str>) -> (String, String) {
+    let class = crate::deploy::workflow_class(script_name);
+    let namespace = namespace_key(script_name, &class);
+    let name = match id {
+        Some(id) => format!("{workflow}/{id}"),
+        None => workflow.to_owned(),
+    };
+    let hash = durable_object_id_for_name(&namespace, &name);
+    (format!("{class}:{}", durable_object_id_hex(&hash)), name)
+}
+
 #[cfg(celld_internal_tests)]
 #[doc(hidden)]
 pub fn workflow_cell_scope_for_test(
@@ -784,11 +797,7 @@ pub fn workflow_cell_scope_for_test(
     workflow_name: &str,
     instance_id: &str,
 ) -> String {
-    let class = crate::deploy::workflow_class(script_name);
-    let namespace = namespace_key(script_name, &class);
-    let name = format!("{workflow_name}/{instance_id}");
-    let id = durable_object_id_for_name(&namespace, &name);
-    format!("{class}:{}", durable_object_id_hex(&id))
+    workflow_cell(script_name, workflow_name, Some(instance_id)).0
 }
 
 pub(crate) fn durable_object_id_hex(bytes: &[u8; 32]) -> String {

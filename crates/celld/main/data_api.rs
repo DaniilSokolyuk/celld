@@ -23,6 +23,9 @@ pub(crate) mod leave;
 #[path = "data_api/services.rs"]
 mod services;
 
+#[path = "data_api/workflows.rs"]
+mod workflows;
+
 const TOKEN_FILE: &str = "CELLD_DATA_TOKEN_FILE";
 
 struct Api {
@@ -146,13 +149,18 @@ enum State {
     Unknown,
 }
 
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 fn refuse(status: StatusCode, state: State, error: impl std::fmt::Display) -> HttpReply {
-    let state = match state {
-        State::NotRun => "not_run",
-        State::Failed => "failed",
-        State::Unknown => "unknown",
-    };
-    let body = serde_json::json!({"error": error.to_string(), "state": state});
+    let body = serde_json::json!({"error": error.to_string(), "state": state.name()});
     response(status, body.to_string())
 }
 
@@ -221,7 +229,13 @@ pub(crate) async fn handle(request: Request<Incoming>, app: AppHandle) -> HttpRe
         Err(refusal) => return *refusal,
     };
     body.unread = u64::MAX;
-    if services::has(request.uri.path().strip_prefix("/data/").unwrap_or("")) {
+    let path = request.uri.path().strip_prefix("/data/").unwrap_or("");
+    if let Some(path) = path.strip_prefix("workflows/") {
+        let path = path.to_owned();
+        let body = body.body.take().expect("nobody has read it");
+        return workflows::handle(api, Request::from_parts(request, body), app, path).await;
+    }
+    if services::has(path) {
         let body = body.body.take().expect("nobody has read it");
         return services::handle(Request::from_parts(request, body), app).await;
     }
