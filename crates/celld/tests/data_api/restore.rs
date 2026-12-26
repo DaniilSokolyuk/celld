@@ -329,11 +329,13 @@ async fn an_alarm_of_the_closed_time_rings_once_after_it() {
     let node = fleet.node_with("a", &env).await;
     let (scope, built) = fleet.visit(&node).await;
     assert_eq!(built, 1);
+    let before = fleet.epoch(&scope).await;
     let once = fleet.http.get(format!("{}/once", node.public)).send().await;
     assert_eq!(once.unwrap().status(), 200);
+    // From here to the phase no program starts, and no client of the bucket opens: on macOS
+    // that asks the system for its certificates.
     let armed = Instant::now();
     let to = fleet.point_now(&scope);
-    let before = fleet.epoch(&scope).await;
     let opens = format!("/e{}/", before + 1);
     fleet.s3.misbehave(
         move |call| match is_snapshot(call) && call.key.contains(&opens) {
@@ -343,8 +345,13 @@ async fn an_alarm_of_the_closed_time_rings_once_after_it() {
     );
     let restore = fleet.restore_seen(&node, &scope, "one", &to, &to);
     let looks = async {
+        let begun = armed.elapsed();
         let seen = fleet.until_writing(&node, &scope, "one").await;
-        assert!(armed.elapsed() < Duration::from_millis(2500), "{seen:?}");
+        let late = armed.elapsed() >= Duration::from_millis(2500);
+        assert!(
+            !late,
+            "asked {begun:?} after the alarm was set, then {seen:?}"
+        );
         tokio::time::sleep(Duration::from_secs(4).saturating_sub(armed.elapsed())).await;
         assert_eq!(fleet.epoch(&scope).await, before + 1);
         fleet.s3.behave();
