@@ -148,6 +148,7 @@ async fn a_paged_epoch_keeps_the_epoch_it_paged_in() {
     // pass decides nothing until the owner's background fill completes.
     write(&paged, 4).await;
     let ltx = paged.ltx();
+    ltx.await_durable(CELL, 4, 0).await.unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let pass = ltx.gc_superseded_epochs(CELL, 4, 0, || async { Ok(true) });

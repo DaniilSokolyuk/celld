@@ -407,6 +407,20 @@ pub struct Db {
     wal_file: Option<crate::HostFile>,
     /// Last L0 `FileInfo` (db.go:99-102; only L0 is tracked in the one-shot).
     max_l0_file_info: Option<ltx::FileInfo>,
+    /// The database is as the caller opened it ([`Db::open_unwritten`]), and what its
+    /// first commit goes on from.
+    unwritten: Option<Option<Continuation>>,
+}
+
+/// The chain that a database goes on with, once somebody writes to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Continuation {
+    /// The transaction of the marker, the one after the last of the chain.
+    pub txid: TXID,
+    /// The pages of the database at the end of the chain.
+    pub commit: u32,
+    /// The epoch whose objects end there.
+    pub source: u64,
 }
 
 /// DDL for the replication control tables managed inside each database:
@@ -462,7 +476,31 @@ impl Db {
     /// This call must succeed before another writer opens the database.
     /// See [`Db::open`] for the startup ordering requirement.
     pub fn open_with_host(path: impl AsRef<Path>, host: crate::LtxHost) -> Result<Db> {
-        Self::open_with_host_and_optional_vfs(path, host, None)
+        Self::open_with_host_and_optional_vfs(path, host, None, None)
+    }
+
+    /// Opens a database whose content the replica has already. As long as nobody
+    /// commits to it, a capture finds nothing and the position stays 0.
+    ///
+    /// [`Self::open`] writes to `_litestream_seq` when there is no WAL, as Litestream
+    /// does (`ensureWALExists`, db.go): its `verify` reads the salts of a WAL header. So
+    /// each open was a transaction, and in an epoch of its own an image of the whole
+    /// database. Here the WAL is empty until the first commit, and that begins it.
+    ///
+    /// The first capture after a commit is an image, or with `goes_on` a marker and the
+    /// changes ([`Self::seed_continuation`]).
+    ///
+    /// This is safe because the read lock is taken here, before anybody else can write.
+    /// Under a reader of an empty WAL, SQLite moves no frame into the database and does
+    /// not begin the WAL anew (`WAL_READ_LOCK(0)`, wal.c). So a commit stays visible in
+    /// the WAL until a capture has seen it.
+    pub fn open_unwritten(
+        path: impl AsRef<Path>,
+        host: crate::LtxHost,
+        vfs: Option<&str>,
+        goes_on: Option<Continuation>,
+    ) -> Result<Db> {
+        Self::open_with_host_and_optional_vfs(path, host, vfs, Some(goes_on))
     }
 
     /// Opens both managed connections through a named SQLite VFS. Used by the
@@ -475,13 +513,14 @@ impl Db {
         host: crate::LtxHost,
         vfs: &str,
     ) -> Result<Db> {
-        Self::open_with_host_and_optional_vfs(path, host, Some(vfs))
+        Self::open_with_host_and_optional_vfs(path, host, Some(vfs), None)
     }
 
     fn open_with_host_and_optional_vfs(
         path: impl AsRef<Path>,
         host: crate::LtxHost,
         vfs: Option<&str>,
+        unwritten: Option<Option<Continuation>>,
     ) -> Result<Db> {
         let path = path.as_ref().to_path_buf();
         let meta_path = Self::meta_path_for(&path);
@@ -565,6 +604,7 @@ impl Db {
             l0_dir_ready: false,
             wal_file: None,
             max_l0_file_info: None,
+            unwritten,
         };
 
         // Recover before any DDL can rewrite a torn header with reused salts,
@@ -594,8 +634,14 @@ impl Db {
         // Clear crash-leftover temp files (db.go:576).
         remove_tmp_files(&db.host, &db.meta_path)?;
 
+        // An earlier transaction here is no database that nobody wrote to.
+        if db.unwritten.is_some() && db.pos()?.txid != TXID(0) {
+            db.unwritten = None;
+        }
         // Ensure the WAL has at least one frame (db.go:886-888).
-        db.ensure_wal_exists()?;
+        if !db.is_unwritten()? {
+            db.ensure_wal_exists()?;
+        }
 
         Ok(db)
     }
@@ -898,6 +944,26 @@ impl Db {
         Ok(())
     }
 
+    /// Has nobody committed to this database since [`Self::open_unwritten`]? The first
+    /// time that somebody has, the chain goes on here, before the commit is captured.
+    pub fn is_unwritten(&mut self) -> Result<bool> {
+        let Some(goes_on) = self.unwritten else {
+            return Ok(false);
+        };
+        // The frames that SQLite counts have a commit. Those that a large transaction
+        // leaves when it is rolled back do not count, and the next one writes over them.
+        if self.wal_index()?.is_some_and(|index| index.frames == 0) {
+            return Ok(true);
+        }
+        // Of a VFS without an index nobody knows, and the marker needs a WAL.
+        self.ensure_wal_exists()?;
+        if let Some(goes_on) = goes_on {
+            self.seed_continuation(goes_on.txid, goes_on.commit, goes_on.source)?;
+        }
+        self.unwritten = None;
+        Ok(false)
+    }
+
     /// Size of the WAL file in bytes, 0 if absent. Ported from `walFileSize`
     /// (db.go:1183-1191).
     fn wal_file_size(&mut self) -> Result<i64> {
@@ -928,6 +994,16 @@ impl Db {
     }
 
     fn end_of_capture(&mut self) -> Result<Option<(TXID, SyncInfo)>> {
+        if self.is_unwritten()? {
+            // The file that stays open tells the close of a commit that comes after this.
+            self.wal_file_size()?;
+            let pages = self.database_size()? / u64::from(self.page_size);
+            let info = SyncInfo {
+                prev_commit: pages as u32,
+                ..Default::default()
+            };
+            return Ok(Some((TXID(0), info)));
+        }
         let txid = self.pos()?.txid;
         if txid == TXID(0) {
             return Ok(None);
@@ -1094,10 +1170,11 @@ impl Db {
     /// next sync captures a delta at `txid + 1`, not the whole database. A
     /// zero-page L0 at `txid` is the local baseline verify reads back; its
     /// WAL fields name the start of the WAL as it stands, so the first
-    /// capture begins at the WAL header. The WAL must exist: an activation
-    /// writes the control tables before this runs. Returns the baseline's
-    /// bytes: the caller uploads the same object as the epoch's marker, so
-    /// the epoch is never empty (CelldPersistencePaged.tla, `BreakNoMarker`).
+    /// capture begins at the WAL header. The WAL must exist, so this runs when the
+    /// first commit is there ([`Self::is_unwritten`]). The baseline is a row like the
+    /// ones after it, and goes with them to the followers and to the bucket: rows
+    /// without it would say nothing of the chain below
+    /// (CelldPersistencePaged.tla, `BreakNoMarker`).
     /// A whole-database opener is what a paged cell cannot afford: on the
     /// 2 GB fleet whale it took minutes through the fault path, the
     /// durability gate timed out, and every re-activation started it over.
@@ -1106,7 +1183,7 @@ impl Db {
     /// in its header's `node_id`, which celld uses for nothing else. A
     /// restore links only that epoch below this one: a fenced owner's late
     /// snapshot can end at the same txid with other writes.
-    pub fn seed_continuation(&mut self, txid: TXID, commit: u32, source: u64) -> Result<Vec<u8>> {
+    fn seed_continuation(&mut self, txid: TXID, commit: u32, source: u64) -> Result<()> {
         let wal = self.wal_header_bytes()?;
         let header = ltx::Header {
             version: ltx::VERSION,
@@ -1124,8 +1201,7 @@ impl Db {
             node_id: source,
         };
         let baseline = ltx::encode_file(&header, &[], 0)?;
-        self.seed_l0_baseline(txid, txid, &baseline)?;
-        Ok(baseline)
+        self.seed_l0_baseline(txid, txid, &baseline)
     }
 
     // ── Capture loop ───────────────────────────────────────────────────────
@@ -1188,6 +1264,9 @@ impl Db {
         // what was in it, is for `verify` to find.
         self.acquire_read_lock()?;
 
+        if self.is_unwritten()? {
+            return Ok(());
+        }
         // Ensure the WAL has at least one frame (db.go:1017-1020).
         self.ensure_wal_exists()?;
         self.last_sync_timing.wal_exists_us =
@@ -1958,6 +2037,9 @@ impl Db {
         // invariant is that the tables exist before any control-table
         // statement — not only before a capture.
         self.ensure_control_tables()?;
+        if self.is_unwritten()? {
+            return Ok(());
+        }
 
         // Read the WAL header before the checkpoint to detect a restart.
         let hdr = self.wal_header_bytes()?;
@@ -2276,6 +2358,13 @@ impl Db {
         let (wal, page_size) = (self.wal_file.take(), self.page_size);
         let (host, path) = (self.host.clone(), self.wal_path());
         let closed = self.close();
+        if let Some((TXID(0), info)) = &end {
+            // A commit that came after the look is in the file that stayed open.
+            let moved = host.metadata(&path).map_or(true, |wal| wal.len == 0);
+            let whole =
+                moved && wal.is_some_and(|mut wal| matches!(has_commit(&mut wal), Ok(false)));
+            return (whole.then_some((TXID(0), info.prev_commit)), closed);
+        }
         let end = end.zip(wal).and_then(|((txid, info), mut wal)| {
             let moved = host.metadata(&path).map_or(true, |wal| wal.len == 0);
             let whole = moved && matches!(commit_after(&mut wal, &info, page_size), Ok(false));
@@ -2315,6 +2404,15 @@ fn wal_page_numbers(page_size: u32, wal: &WalPages, prev_commit: u32, commit: u3
     let mut pgnos: Vec<u32> = wal.numbers().chain(grown).collect();
     pgnos.sort_unstable();
     pgnos
+}
+
+/// Does this WAL, from its beginning, have a commit? One without a frame has none.
+fn has_commit(file: &mut crate::HostFile) -> Result<bool> {
+    if file.file_len()? < WAL_HEADER_SIZE as u64 {
+        return Ok(false);
+    }
+    let wal = WalPages::scan(file, None, None, &|_| ())?.map_err(Error::from)?;
+    Ok(wal.commit != 0)
 }
 
 /// Is there a commit in the WAL past the capture that ended at `info`? A WAL that

@@ -295,7 +295,8 @@ fn main() {
     );
     println!(
         "crashes {}, pauses {}, partitions {}, bucket failures {}, restores from the bucket {} \
-         ({} paged, {} epochs passed by a marker's source), from an eviction snapshot {}\n\
+         ({} paged, {} epochs passed by a marker's source), from an eviction snapshot {} \
+         ({} went on with their chain)\n\
          clean stop retries {}, evictions abandoned {}, memory surges {}\n\
          drain token claims {}, bypassed {}, processes ready {}",
         stats.crashes,
@@ -306,6 +307,7 @@ fn main() {
         stats.paged,
         stats.passed_by_source,
         stats.reused,
+        stats.went_on,
         stats.stop_retries,
         stats.stops_abandoned,
         stats.surges,

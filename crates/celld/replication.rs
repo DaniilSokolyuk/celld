@@ -30,6 +30,8 @@ pub enum EvictionRestoreArtifact {
     Snapshot,
     /// The proven additive L0 chain remains the restore path.
     L0Chain,
+    /// Nobody wrote in this epoch, so the chain of the epochs before it is the database.
+    Unwritten,
 }
 
 /// The one bit that lets a revocable eviction give the cell back.

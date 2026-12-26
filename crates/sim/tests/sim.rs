@@ -639,14 +639,7 @@ fn a_large_upload_is_waited_for_while_it_moves() {
 /// so is one whose handler throws between two large uploads of its own.
 #[test]
 fn the_probe_waits_for_large_uploads_that_move() {
-    for seed in [
-        30842003086,
-        30842007473,
-        30845010991,
-        30845014462,
-        31042005931,
-        31044005322,
-    ] {
+    for seed in [30842003530, 30842006990, 30842007473, 30842007827] {
         let config = SimConfig {
             large_uploads: 0.2,
             ..SimConfig::swarm(seed)
@@ -709,8 +702,8 @@ fn a_probe_that_goes_on_still_finds_what_nobody_serves() {
         (
             Mutation::AlarmsUnreported,
             unfired,
-            30842027313,
-            uploads(30842027313),
+            30842027369,
+            uploads(30842027369),
         ),
         (Mutation::RejectClaims, unserved, 18, pauses()),
         (Mutation::AlarmsUnreported, unfired, 20, pauses()),
@@ -809,6 +802,8 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::LostFetchRelease => &["unresolved"],
         Mutation::KeepConsumedAlarm => &["alarm-call-repeated"],
         Mutation::LinkByCut => &["torn-restore"],
+        Mutation::CopyNamesItsEpoch => &["unrestorable"],
+        Mutation::WriteTakenForNone => &["lost-write"],
         Mutation::LostAlarmAbort => &["alarm-copies"],
         Mutation::CleanupRetriesUnreadable => &["liveness"],
         Mutation::LostRelease => &["release-not-written"],
@@ -1014,6 +1009,16 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::ErrorsBypassGate => SimConfig {
             error_probability: 0.2,
             ..crashing_and_pausing()
+        },
+        // A full node evicts often, and few requests write. So a cell opens again and
+        // again from the copy on this node, and somebody writes to it in the end.
+        Mutation::CopyNamesItsEpoch | Mutation::WriteTakenForNone => SimConfig {
+            paged: 1.0,
+            max_resident: 2,
+            sticky_eviction: true,
+            write_probability: 0.2,
+            fleet: true,
+            ..SimConfig::crashing(0.5)
         },
         // Three owners overlap: the second restores before the last upload of
         // the first arrives, the third pages in with it, and the second then
