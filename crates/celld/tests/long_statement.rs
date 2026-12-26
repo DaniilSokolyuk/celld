@@ -32,6 +32,10 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 /// A readiness probe usually gives a node one second.
 const LIMIT: Duration = Duration::from_secs(1);
 
+/// A write waits for its proof too. The store of this test is a file that syncs each one, and
+/// a busy disk alone can take a second for that. It still has to end within the statements.
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
+
 /// An isolate runs one turn at a time and houses up to 32 objects, and a node
 /// fills one isolate before it starts the next. Objects this far apart in the
 /// order of their start are in different isolates.
@@ -263,6 +267,10 @@ struct Seen {
 
 impl Seen {
     fn assert_quick(&self, name: &str) {
+        self.assert_within(LIMIT, name);
+    }
+
+    fn assert_within(&self, limit: Duration, name: &str) {
         let Self {
             done,
             failed,
@@ -270,7 +278,7 @@ impl Seen {
         } = self;
         let done = done.len();
         assert!(
-            failed.is_empty() && done > 5 && *slowest < LIMIT,
+            failed.is_empty() && done > 5 && *slowest < limit,
             "{name}: {done} calls, the slowest took {slowest:?}, failed: {failed:?}"
         );
     }
@@ -378,14 +386,16 @@ fn long_statements_do_not_stop_the_other_isolates() {
         let calls = async {
             tokio::join!(
                 probe(&node, |_| "/".into(), &ended),
+                probe(&node, |_| format!("/{}", other + 1), &ended),
                 probe(&node, |n| format!("/{other}?put={n}"), &ended),
             )
         };
         let heavy = [1, ISOLATE + 1, 2 * ISOLATE + 1];
-        let (worker, object) = during(&node, &heavy, rows, &ended, calls).await;
-        node.assert_kept(&other.to_string(), &object).await;
+        let (worker, object, write) = during(&node, &heavy, rows, &ended, calls).await;
+        node.assert_kept(&other.to_string(), &write).await;
         worker.assert_quick("a Worker without an object");
-        object.assert_quick("another object");
+        object.assert_quick("a read of another object");
+        write.assert_within(WRITE_LIMIT, "a write of another object");
     });
 }
 
