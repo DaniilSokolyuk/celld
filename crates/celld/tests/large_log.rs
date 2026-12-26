@@ -59,8 +59,10 @@ export class Room extends DurableObject {
 const CEILING_MB: &str = "204";
 const ROW: usize = 1_000_000;
 const CELLS: usize = 4;
+/// What the leader may take more than before the outage, for 160 MB of rows. With one bundle
+/// of them in memory a debug build took 160 to 290 MB, and with all of them 700 to 1000.
+const LEADER_GROWS_MB: u64 = 450;
 /// An idle node of a debug build has about 100 MB.
-const LEADER_MB: u64 = 350;
 const FOLLOWER_MB: u64 = 350;
 
 type Log = Arc<Mutex<String>>;
@@ -79,6 +81,7 @@ struct Node {
     address: String,
     log: Log,
     peak_mb: Arc<AtomicU64>,
+    before_mb: u64,
 }
 
 impl Node {
@@ -118,6 +121,7 @@ impl Node {
             address: String::new(),
             log,
             peak_mb,
+            before_mb: 0,
         };
         node.wait_for("celld listening on ").await;
         let log = node.log();
@@ -190,15 +194,18 @@ fn run(test: impl std::future::Future<Output = ()>) {
 }
 
 /// A pair in an outage of the store: the digest of every acknowledged row, by
-/// cell, while the follower has the only copy of them.
+/// cell, while the follower has the only copy of them. The most that the leader took of the
+/// memory before is in `before_mb`.
 async fn write_in_an_outage(root: &Path, rows: usize) -> (Node, Node, Vec<Vec<String>>) {
     deploy(root).await;
-    let (leader, follower) = tokio::join!(Node::start(root, "first"), Node::start(root, "second"));
+    let (mut leader, follower) =
+        tokio::join!(Node::start(root, "first"), Node::start(root, "second"));
     leader.wait_for("fleet acks enabled").await;
     let mut kept = vec![Vec::new(); CELLS];
     for (cell, digests) in kept.iter_mut().enumerate() {
         digests.push(leader.get(&format!("/{cell}?put=10")).await.unwrap());
     }
+    leader.before_mb = leader.peak_mb.load(Ordering::SeqCst);
     sql(
         root,
         "CREATE TRIGGER refuse BEFORE INSERT ON objects WHEN NEW.key LIKE '%.ltx%'
@@ -245,14 +252,18 @@ fn a_log_larger_than_the_memory_is_written_and_recovered() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let (mut leader, follower, kept) = write_in_an_outage(root, 160).await;
-        let leading = leader.peak_mb.load(Ordering::SeqCst);
+        let leading = leader.peak_mb.load(Ordering::SeqCst) - leader.before_mb;
         leader.child.kill().await.unwrap();
         sql(root, "DROP TRIGGER refuse;");
         follower.wait_for(RECOVERED).await;
         let recovering = follower.peak_mb.load(Ordering::SeqCst);
-        eprintln!("the leader held {leading} MB, and the follower {recovering} MB");
+        let before = leader.before_mb;
+        eprintln!("the leader took {leading} MB over {before}, and the follower {recovering} MB");
         assert_kept(&follower, &kept).await;
-        assert!(leading < LEADER_MB, "the leader held {leading} MB");
+        assert!(
+            leading < LEADER_GROWS_MB,
+            "the leader took {leading} MB over {before}"
+        );
         assert!(
             recovering < FOLLOWER_MB,
             "the follower held {recovering} MB"
