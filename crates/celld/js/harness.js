@@ -9583,6 +9583,9 @@ const __wfMakeStep = (driver) => {
         // arrival order -- the zero-padded sequence key makes list order
         // arrival order -- so an event sent before the step is reached is
         // buffered, not lost.
+        // Before the look at the events: one that comes just after it can be in time,
+        // and the step then looks again at the deadline.
+        const over = record.deadline <= Date.now();
         const consumed = storage.transactionSync(() => {
           const current = __wfKindCheck(storage.kv.get(key), "event", name);
           if (current !== undefined && current.status === "completed") {
@@ -9619,7 +9622,7 @@ const __wfMakeStep = (driver) => {
           }
         });
         if (consumed !== undefined) return consumed;
-        if (record.deadline <= Date.now()) {
+        if (over) {
           const error = new Error(
             `waitForEvent ${JSON.stringify(name)} timed out waiting for an event ` +
               `of type ${JSON.stringify(record.type)}`,
