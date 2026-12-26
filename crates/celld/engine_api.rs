@@ -465,6 +465,7 @@ pub struct QueueBinding {
     pub delivery_delay: u32,
 }
 
+#[derive(Default)]
 pub struct WorkerConfigOptions {
     pub src: String,
     pub script_name: String,

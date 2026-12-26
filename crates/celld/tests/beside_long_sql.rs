@@ -217,7 +217,8 @@ async fn a_database_and_an_object_in_memory_do_not_wait() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_forty_databases_few_wait_for_a_long_one() {
     let fleet = Fleet::deployed().await;
-    let node = fleet.node("node", &[]).await;
+    // As many as a node of 256 MiB has.
+    let node = fleet.node("node", &[("CELLD_D1_ISOLATES", "10")]).await;
     for n in 0..DATABASES {
         assert_eq!(fleet.ok(&node, &format!("/short/{n}")).await, "1");
     }

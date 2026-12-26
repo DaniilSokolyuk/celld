@@ -120,6 +120,12 @@ pub struct PoolLimits {
     /// single OOM taking every cell in it down together. Spreading is the
     /// whole point, so the bound has to be per-isolate.
     pub max_cells: usize,
+    /// Isolates that the pool may have before two cells share one. Zero packs the cells.
+    ///
+    /// The cells of an isolate also share its thread, and a long statement of one holds
+    /// the others. An isolate has a cost of its own, though, and a node that is short of
+    /// memory packs its new cells however few isolates there are.
+    pub cells_apart: usize,
 }
 
 /// The pool as the shell sees it. Indexed by [`IsolateId`].
@@ -127,6 +133,8 @@ pub struct PoolLimits {
 pub struct PoolLoad {
     pub isolates: Vec<IsolateLoad>,
     pub limits: PoolLimits,
+    /// The node gives memory back, so a cell goes where there is an isolate already.
+    pub short_of_memory: bool,
 }
 
 /// Why a request was refused. The shell maps this to a status; a refusal is
@@ -284,7 +292,19 @@ pub fn place(load: &PoolLoad) -> Placement {
 /// limits decide whether this node can host another cell. Once ownership has
 /// admitted the cell, placement always provides enough isolates to preserve
 /// the per-isolate limit.
+///
+/// A pool with [`PoolLimits::cells_apart`] gives each cell an isolate of its own until it has
+/// that many. Cells that share one by then stay together.
 pub fn place_cell(load: &PoolLoad) -> Placement {
+    if load.limits.cells_apart > 0 && !load.short_of_memory {
+        let empty = load.live().find(|(_, l)| l.cells == 0);
+        if let Some((id, _)) = empty {
+            return Placement::Existing(id);
+        }
+        if load.live().count() < load.limits.cells_apart {
+            return Placement::Grow;
+        }
+    }
     // The fullest isolate that still has room, not the emptiest.
     //
     // Packing is what makes a heap reclaimable. The walk down evicts from the

@@ -470,7 +470,33 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
         // This is an engine blast-radius policy. The resident-cell and RSS
         // limits are the operator controls for node memory.
         max_cells: MAX_CELLS_PER_ISOLATE,
+        cells_apart: 0,
     }
+}
+
+/// The limits of the isolates that hold D1 databases and nothing else.
+///
+/// A statement of a database holds the thread of its isolate, so each one has its own while
+/// the node has room, and few share one then. `CELLD_D1_ISOLATES` and
+/// `CELLD_D1_PER_ISOLATE` change both numbers.
+fn database_pool_limits() -> celld_logic::isolate::PoolLimits {
+    const TOGETHER: usize = 4;
+    celld_logic::isolate::PoolLimits {
+        max_cells: env_usize("CELLD_D1_PER_ISOLATE").unwrap_or(TOGETHER),
+        cells_apart: crate::env_vars::optional("CELLD_D1_ISOLATES")
+            .expect("validated CELLD_D1_ISOLATES")
+            .unwrap_or_else(|| isolates_apart(crate::memory::limit_bytes())),
+        ..pool_limits()
+    }
+}
+
+/// How many isolates of one database take an eighth of the memory of a node.
+fn isolates_apart(memory: Option<u64>) -> usize {
+    /// What one takes with a database in it, on Linux and without an application.
+    const ISOLATE: u64 = 3_200 << 10;
+    const MOST: u64 = 64;
+    let isolates = memory.map_or(MOST, |bytes| bytes / 8 / ISOLATE);
+    isolates.clamp(1, MOST) as usize
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -649,7 +675,10 @@ pub(crate) fn init_engine() {
 /// The isolates a script's cells live in, built from the script's config.
 pub(crate) fn cell_pool(config: Arc<WorkerConfig>) -> Arc<crate::pool::Pool> {
     Arc::new(crate::pool::Pool::new(
-        pool_limits(),
+        match config.script_name == crate::deploy::D1_CLASS {
+            true => database_pool_limits(),
+            false => pool_limits(),
+        },
         admission_wait(),
         Box::new(move || load_cell_isolate(config.clone())),
     ))
@@ -3898,5 +3927,23 @@ mod alarm_request_tests {
         let early = 20_001;
         assert_eq!(alarms.aborting(cell, early), None);
         assert!(alarms.begin(cell.into(), early, js::next_request_id()));
+    }
+}
+
+#[cfg(test)]
+mod database_isolate_tests {
+    use super::isolates_apart;
+
+    #[test]
+    fn databases_get_an_eighth_of_the_memory_for_isolates_of_their_own() {
+        for (memory, isolates) in [
+            (Some(0), 1),
+            (Some(256 << 20), 10),
+            (Some(1 << 30), 40),
+            (Some(8 << 30), 64),
+            (None, 64),
+        ] {
+            assert_eq!(isolates_apart(memory), isolates, "{memory:?}");
+        }
     }
 }

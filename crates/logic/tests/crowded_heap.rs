@@ -13,7 +13,9 @@ fn pool(isolates: Vec<IsolateLoad>) -> PoolLoad {
             max_stateless: 2,
             max_requests: None,
             max_cells: 32,
+            cells_apart: 0,
         },
+        short_of_memory: false,
     }
 }
 
@@ -62,4 +64,40 @@ fn a_request_takes_a_crowded_heap_last() {
 fn a_shedding_node_does_not_grow_past_a_crowded_heap() {
     let load = pool(vec![requests(0, true)]);
     assert_eq!(admit(&load, true), Ok(Placement::Existing(0)));
+}
+
+fn apart(isolates: Vec<IsolateLoad>, short_of_memory: bool) -> PoolLoad {
+    let mut load = pool(isolates);
+    load.limits.max_cells = 4;
+    load.limits.cells_apart = 3;
+    load.short_of_memory = short_of_memory;
+    load
+}
+
+#[test]
+fn cells_have_isolates_of_their_own_while_there_is_room() {
+    let one = || cells(1, false);
+    assert_eq!(place_cell(&apart(vec![], false)), Placement::Grow);
+    assert_eq!(
+        place_cell(&apart(vec![one(), one()], false)),
+        Placement::Grow
+    );
+    // One that has become empty comes first, also when there are many.
+    let load = apart(vec![one(), cells(0, false), one(), one()], false);
+    assert_eq!(place_cell(&load), Placement::Existing(1));
+    // Then they share, up to the limit of one isolate.
+    let load = apart(vec![cells(4, false), cells(2, false), one()], false);
+    assert_eq!(place_cell(&load), Placement::Existing(1));
+    let load = apart(vec![cells(4, false); 3], false);
+    assert_eq!(place_cell(&load), Placement::Grow);
+}
+
+#[test]
+fn cells_share_at_once_on_a_node_that_is_short_of_memory() {
+    let load = apart(vec![cells(1, false)], true);
+    assert_eq!(place_cell(&load), Placement::Existing(0));
+    assert_eq!(
+        place_cell(&apart(vec![cells(4, false)], true)),
+        Placement::Grow
+    );
 }

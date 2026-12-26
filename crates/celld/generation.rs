@@ -748,7 +748,20 @@ impl Generation {
         // A workflow class is script-scoped (`deploy::workflow_class`), so two
         // scripts produce two distinct names and never reach this branch. If
         // one ever did, it would be a real collision and must still be refused.
+        //
+        // It has a config of its own for that, with a module that does nothing: its
+        // isolates hold databases only, and the code of an application is memory that
+        // none of them uses.
         let mut cell_configs: HashMap<String, Arc<WorkerConfig>> = HashMap::new();
+        let databases = crate::engine_api::WorkerConfigOptions {
+            src: "export default { fetch: () => new Response(null, { status: 404 }) };".into(),
+            script_name: crate::deploy::D1_CLASS.to_owned(),
+            do_classes: vec![crate::deploy::D1_CLASS.to_owned()],
+            node: node.to_string(),
+            compat: primary.options.compat,
+            ..Default::default()
+        };
+        let databases = Arc::new(WorkerConfig::new(databases).with_generation(id));
         let mut service_pools = HashMap::new();
         let mut assets = HashMap::new();
         // Primary first: shared reserved classes retain the first script's
@@ -793,7 +806,11 @@ impl Generation {
                 return Err(anyhow!("duplicate co-hosted Worker script {script}"));
             }
             for class in classes {
-                register_cell_class(&mut cell_configs, class, config.clone(), &|class| {
+                let config = match class == crate::deploy::D1_CLASS {
+                    true => databases.clone(),
+                    false => config.clone(),
+                };
+                register_cell_class(&mut cell_configs, class, config, &|class| {
                     if is_primary {
                         anyhow!("duplicate Durable Object class {class}")
                     } else {

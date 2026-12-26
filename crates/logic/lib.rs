@@ -1020,6 +1020,10 @@ pub struct State {
     shed_reason: Option<&'static str>,
 }
 
+/// A cell that finished a request less than this ago is in use, for the order in which a
+/// node gives cells back.
+const IN_USE_MS: u64 = 10_000;
+
 impl State {
     pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
         assert!(config.max_evictions > 0, "max_evictions must be positive");
@@ -7051,7 +7055,7 @@ impl State {
     fn shed_candidates_where<'a>(
         &'a self,
         keep: impl Fn(&Cell) -> bool + 'a,
-    ) -> impl Iterator<Item = (usize, Option<u64>, u64, CellId)> + 'a {
+    ) -> impl Iterator<Item = (bool, usize, Option<u64>, u64, CellId)> + 'a {
         let evictable = move |id: &CellId, cell: &Cell| {
             self.is_hibernatable(id)
                 && !self.in_busy_heap(cell)
@@ -7075,6 +7079,13 @@ impl State {
         self.cells
             .iter()
             .filter(move |(id, cell)| evictable(id, cell))
+            // A cell in use goes last, wherever it lives. Alone in its isolate it would
+            // go before every idle cell that has neighbours, and start again with its
+            // next request. When the idle cells are all in full isolates, their cuts
+            // give little back until one of these isolates is empty; the walk down stays
+            // with the emptiest one until then, and takes cells in use only when no idle
+            // one is left.
+            //
             // Within an isolate the order is unchanged: never-refused first,
             // then by how long ago the refusal was, then least recently used,
             // with the id as a tiebreak so the choice is a function of the
@@ -7088,7 +7099,9 @@ impl State {
                     .isolate
                     .and_then(|isolate| occupancy.get(&isolate).copied())
                     .unwrap_or(usize::MAX);
+                let since = self.now_mono_ms.saturating_sub(cell.last_used_mono_ms);
                 (
+                    since < IN_USE_MS,
                     emptiest,
                     cell.eviction_refused_mono_ms,
                     cell.last_used_mono_ms,
