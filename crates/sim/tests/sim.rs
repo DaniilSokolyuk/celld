@@ -639,6 +639,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::RoundWaitsForTheLargest => &["refused-beside-a-packing"],
         Mutation::LaterWritesCredited => &["fleet-proof-unbacked"],
         Mutation::PassedOverCounts => &["bundle-credit-unheld"],
+        Mutation::BundleWaitsForThePacking => &["only-on-the-nodes"],
     };
     let base = match mutation {
         // Only a drain closes a socket and then evicts its cell.
@@ -962,6 +963,7 @@ fn uncaught(mutation: Mutation) -> Vec<&'static str> {
         Mutation::RepeatedPartMoves | Mutation::LaterWriteMoves => large_uploads(),
         Mutation::RoundWaitsForTheLargest
         | Mutation::LaterWritesCredited
+        | Mutation::BundleWaitsForThePacking
         | Mutation::PassedOverCounts => packings(),
         // Without the known failure, which is about alarms.
         Mutation::IdleClockAhead => SimConfig {

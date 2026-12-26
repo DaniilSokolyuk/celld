@@ -448,14 +448,18 @@ impl World {
         if self.closing(node) && !flushes_on {
             return;
         }
+        self.judge_brought(node);
         let rows = self.flush_rows(node);
         let log = self.machines[node].proc().log.as_ref();
         if rows.is_empty() || log.is_none_or(|log| log.bundling) {
             return;
         }
-        // The planted bug is all that celld did up to ds.6: a bundle took one cell after the
+        // The planted bugs are what celld did up to ds.6: a bundle took one cell after the
         // other, and waited for the one that was packed.
-        let waits = self.config.mutation == Some(Mutation::RoundWaitsForTheLargest);
+        let waits = matches!(
+            self.config.mutation,
+            Some(Mutation::RoundWaitsForTheLargest | Mutation::BundleWaitsForThePacking)
+        );
         if waits && self.is_packed_now(node, None) {
             return;
         }
@@ -574,11 +578,20 @@ impl World {
     pub(super) fn upload_due(&self, node: usize, why: Upload) -> bool {
         self.machines[node].proc().log.is_none()
             || (self.closing(node) && self.config.mutation != Some(Mutation::FlushWhileClosing))
+            || self.uploads_alone(node)
             || match why {
                 Upload::Commit => false,
                 Upload::Wait { evict } => evict,
                 Upload::Landed { stopping } => stopping,
             }
+    }
+
+    /// The log has no follower that takes what is written, so each cell goes to the bucket by
+    /// itself and at once, beside the bundles (`sync_loop` when it is not `paced`). Runs
+    /// without rounds leave this to the bundles, so a leader brings its rows later there than
+    /// in celld.
+    pub(super) fn uploads_alone(&self, node: usize) -> bool {
+        self.packs_in_rounds() && !self.closing(node) && !self.log_ships(node)
     }
 
     /// The process stops and closes its log.

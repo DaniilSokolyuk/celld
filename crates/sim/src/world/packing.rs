@@ -16,6 +16,8 @@
 //!
 //! - `refused-beside-a-packing`: nothing is wrong with the fleet, and a small write is
 //!   refused because the node packs a large one of another cell.
+//! - `only-on-the-nodes`: a small write is not in the bucket long after the bundle that
+//!   should have taken it. If all nodes with it die at once, it is lost.
 //! - `fleet-proof-unbacked` judges that a round credits no more than was packed, and
 //!   `bundle-credit-unheld` that a bundle credits no cell that it passed over.
 
@@ -37,6 +39,9 @@ const STEP_MS: u64 = 1_000;
 /// free, so that a smaller one does not wait for huge ones alone.
 const PLACES: usize = 3;
 const HUGE_MS: u64 = 4_000;
+/// In a fleet without a fault a small write is in the bucket after this time: the next
+/// bundle takes it, or the one after a flush that was on its way.
+const BROUGHT_MS: u64 = 8_000;
 /// So many bundles in a row can pass a cell over.
 const PASSED_OVER: u32 = 5;
 /// How often the packing of a large write fails. The round takes the cell then, so that its
@@ -75,6 +80,8 @@ pub(super) struct ProcPacks {
     in_round: bool,
     /// When a large write of a cell was last being packed, on the monotonic clock.
     large_at: BTreeMap<Key, u64>,
+    /// The oldest write of each cell that the bucket does not have, and since when.
+    behind: BTreeMap<Key, (usize, u64)>,
     /// What the bundle on its way passed over. Only a planted bug looks at it.
     passed_over: Vec<(String, Epoch, usize)>,
 }
@@ -159,6 +166,42 @@ impl World {
             state.state == State::Runs
                 && cell.is_none_or(|(cell, epoch)| of == cell && *at == epoch)
         })
+    }
+
+    /// The tick of the bundles: what do only the nodes have for too long?
+    pub(super) fn judge_brought(&mut self, node: usize) {
+        if !self.packs_in_rounds() || self.config.chaos_ms > 0 {
+            return;
+        }
+        let mono = self.mono(node);
+        let brought = self.brought(node);
+        let packs = &mut self.machines[node].proc_mut().packs;
+        let mut late = Vec::new();
+        for (key, len, held) in brought {
+            // A large write comes to the bucket when it is packed and its upload is over.
+            let large = packs.cells.get(&key).is_some_and(|c| c.large.is_some())
+                || packs
+                    .large_at
+                    .get(&key)
+                    .is_some_and(|at| mono < at + BROUGHT_MS);
+            match packs.behind.get(&key).copied() {
+                Some((at, since)) if held < at && !large => {
+                    if mono >= since + BROUGHT_MS {
+                        late.push((key.0, mono - since));
+                    }
+                }
+                _ if len > held && !large => {
+                    packs.behind.insert(key, (held + 1, mono));
+                }
+                _ => {
+                    packs.behind.remove(&key);
+                }
+            }
+        }
+        let who = self.who(node);
+        for (cell, ms) in late {
+            self.checker.only_on_the_nodes(self.t, &who, &cell, ms);
+        }
     }
 
     /// The rows of a bundle without those of the cells that are packed now.

@@ -992,6 +992,15 @@ impl World {
         (replicas.get(&(cell.to_string(), epoch))).map_or(0, |r| r.uploaded.max(r.bundled))
     }
 
+    /// Each open database: how many writes it has, and how many of them are in the bucket.
+    pub(super) fn brought(&self, node: usize) -> Vec<((String, Epoch), usize, usize)> {
+        let replicas = self.machines[node].proc().replicas.iter();
+        let brought = |(key, r): (&(String, Epoch), &Replica)| {
+            (key.clone(), r.content.len(), r.uploaded.max(r.bundled))
+        };
+        replicas.map(brought).collect()
+    }
+
     /// The rows the next bundle flush carries: each open database with
     /// writes past what the bucket covers (`req_seq > synced_seq`).
     pub(super) fn flush_rows(&self, node: usize) -> Vec<Row> {

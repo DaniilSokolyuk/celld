@@ -424,6 +424,9 @@ pub enum Mutation {
     /// The round that sends a write which was packed beside it credits what the cell wrote
     /// since. Caught by `fleet-proof-unbacked`.
     LaterWritesCredited,
+    /// A bundle waits for a cell that is packed beside the round, and brings no row of the
+    /// others meanwhile. Caught by `only-on-the-nodes`.
+    BundleWaitsForThePacking,
     /// A bundle passed over a cell that was packed, and counts its rows as brought to the
     /// bucket. Caught by `bundle-credit-unheld`.
     PassedOverCounts,
@@ -438,7 +441,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 67] = [
+    pub const ALL: [Mutation; 68] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -503,6 +506,7 @@ impl Mutation {
         Mutation::IdleForgotten,
         Mutation::RoundWaitsForTheLargest,
         Mutation::LaterWritesCredited,
+        Mutation::BundleWaitsForThePacking,
         Mutation::PassedOverCounts,
         Mutation::RepeatedPartMoves,
         Mutation::LaterWriteMoves,
