@@ -350,7 +350,7 @@ fn long_statements_on_every_worker_do_not_stop_the_node() {
         );
         first.wait_for("fleet acks enabled").await;
         second.wait_for("fleet acks enabled").await;
-        let rows = first.fill_isolates(3).await;
+        let rows = first.fill_isolates(4).await;
         assert_eq!(second.get("/remote?put=x").await.0, 200);
 
         let heavy = [1, ISOLATE + 1, 2 * ISOLATE + 1];
@@ -358,17 +358,20 @@ fn long_statements_on_every_worker_do_not_stop_the_node() {
         let calls = async {
             tokio::join!(
                 probe(&first, |_| HEALTH.into(), &ended),
+                probe(&first, |_| format!("/{}", 3 * ISOLATE), &ended),
                 probe(&second, |n| format!("/remote?put={n}"), &ended),
             )
         };
-        let (health, neighbour) = during(&first, &heavy, rows, &ended, calls).await;
+        let (health, read, neighbour) = during(&first, &heavy, rows, &ended, calls).await;
         // Each object did its work in order, and no confirmed write is lost.
         for room in heavy {
             assert_eq!(first.get(&format!("/{room}")).await.1, "before,after");
         }
         second.assert_kept("remote", &neighbour).await;
         health.assert_quick("the health check");
-        neighbour.assert_quick("a write of the neighbour");
+        read.assert_quick("a read of another object");
+        // It waits for the first node to take it, and for the store.
+        neighbour.assert_within(WRITE_LIMIT, "a write of the neighbour");
     });
 }
 
