@@ -53,8 +53,10 @@ impl World {
     /// Place `cell`'s realm on a heap of the process's current generation.
     pub(super) fn place_cell(&mut self, node: usize, cell: &str) -> HeapId {
         let max_cells = self.config.cells_per_heap;
+        let cells_apart = self.config.heaps_apart;
         let p = self.machines[node].proc_mut();
         let generation = p.generation;
+        let short_of_memory = p.state.shedding();
         let pool = &mut p.isolates;
         pool.unplace(cell);
         let candidates: Vec<HeapId> = (pool.heaps.iter())
@@ -74,7 +76,9 @@ impl World {
                 max_stateless: 1,
                 max_requests: None,
                 max_cells,
+                cells_apart,
             },
+            short_of_memory,
         };
         let heap = match isolate::place_cell(&load) {
             Placement::Existing(index) => candidates[index],

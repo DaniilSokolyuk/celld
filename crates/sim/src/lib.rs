@@ -130,6 +130,9 @@ pub struct SimConfig {
     /// `runtime.rs`, 32). A fleet this small fills more than one heap only
     /// with a lower limit.
     pub cells_per_heap: usize,
+    /// Heaps before two cells share one (`cells_apart`), as for D1 databases. Zero for
+    /// objects.
+    pub heaps_apart: usize,
     /// The memory each process holds, and the machine it has. `None`
     /// reports no memory, so the core never sheds on pressure.
     pub memory: Option<Memory>,
@@ -757,6 +760,7 @@ impl SimConfig {
             lossless: false,
             fleet: false,
             cells_per_heap: 32,
+            heaps_apart: 0,
             memory: None,
             epoch_gc_grace_ms: None,
             paged: 0.0,
@@ -1053,6 +1057,7 @@ impl SimConfig {
             error_probability: *r.pick(&[0.0, 0.05, 0.2]).unwrap(),
             epoch_gc_grace_ms: r.chance(0.5).then(|| *r.pick(&[0, 2_000, 10_000]).unwrap()),
             cells_per_heap: *r.pick(&[1, 2, 3, 32]).unwrap(),
+            heaps_apart: *r.pick(&[0, 0, 2]).unwrap(),
             paged,
             // The same 20 s of faults and 25 s of calm as `crashing`.
             ..Self::crashing(0.0)

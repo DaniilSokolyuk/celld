@@ -164,6 +164,16 @@ fn cgroup_limit_bytes() -> Option<u64> {
     None
 }
 
+/// What the node may use: the limit of its container or `CELLD_MAX_RSS_MB`, the smaller
+/// one. `None` without either.
+pub(crate) fn limit_bytes() -> Option<u64> {
+    let configured = crate::env_vars::optional::<u64>("CELLD_MAX_RSS_MB")
+        .expect("validated CELLD_MAX_RSS_MB")
+        .filter(|megabytes| *megabytes > 0)
+        .map(|megabytes| megabytes.saturating_mul(1 << 20));
+    cgroup_limit_bytes().into_iter().chain(configured).min()
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::disallowed_methods)] // `/proc` is host telemetry, not node storage.
 pub fn resident_bytes() -> u64 {

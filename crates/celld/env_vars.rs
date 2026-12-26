@@ -275,6 +275,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ALARM_RESIDENT_MS",
         "CELLD_ASSET_CACHE_BYTES",
         "CELLD_BUCKET_WAIT_S",
+        "CELLD_D1_ISOLATES",
         "CELLD_DEPLOY_MAX_AGE_S",
         "CELLD_FETCH_WRITE_TIMEOUT_S",
         "CELLD_FOLLOWER_GRACE_S",

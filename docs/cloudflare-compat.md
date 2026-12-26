@@ -222,6 +222,12 @@ The `tail` and `email` handlers are unavailable.
 
 ### [Lifecycle of a Durable Object](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)
 
+- The objects of one application share isolates, up to 32 in each, also when their classes
+  differ, and Workflow instances, KV namespaces and queues are with them. Synchronous work of one, for example a long
+  SQL statement, holds the others until it ends. On Cloudflare
+  [objects of one class can share an isolate](https://developers.cloudflare.com/durable-objects/best-practices/architecture-guidance/#shared-isolates),
+  with the same effect. D1 databases never share one with objects, and with each other only
+  on a node [that has many of them](README.md#environment-variables).
 - An idle object leaves memory only with `CELLD_IDLE_EVICT_S`, under memory pressure, or
   at the residency cap. A request, an alarm, and the close of an ordinary WebSocket
   begin the idle time again.

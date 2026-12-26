@@ -872,6 +872,7 @@ impl Pool {
         PoolLoad {
             isolates: slots.iter().map(|s| s.observe()).collect(),
             limits: self.limits,
+            short_of_memory: false,
         }
     }
 
@@ -1044,6 +1045,7 @@ impl Pool {
     pub fn place_cell(&self) -> Result<Residency> {
         let _maintenance = self.maintenance.write().expect("pool poisoned");
         let mut load = self.load();
+        load.short_of_memory = crate::ownership_store::node_is_shedding();
         for (isolate, slot) in
             (load.isolates.iter_mut()).zip(&*self.slots.read().expect("pool poisoned"))
         {
@@ -1395,6 +1397,7 @@ mod reap_tests {
                     max_stateless: 4,
                     max_requests: None,
                     max_cells: 32,
+                    cells_apart: 0,
                 };
                 let cycle = std::time::Duration::from_millis(10);
                 let build = Box::new(move || worker_that_holds(held));
@@ -1460,6 +1463,7 @@ mod reap_tests {
                 max_stateless: 4,
                 max_requests: None,
                 max_cells: 32,
+                cells_apart: 0,
             };
             let pool = Pool::new(
                 limits,
@@ -1489,6 +1493,7 @@ mod reap_tests {
                 max_stateless: 4,
                 max_requests: None,
                 max_cells: 32,
+                cells_apart: 0,
             };
             let pool = Pool::new(
                 limits,
