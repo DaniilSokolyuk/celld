@@ -56,10 +56,15 @@ impl Piece {
 /// Taken for damage, it makes a fragment incomplete that is whole, and a recovery
 /// then records a loss and lets the last copy go.
 pub(super) fn is_short_of_resources(error: &std::io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EAGAIN | libc::EINTR)
-    )
+    use std::io::ErrorKind;
+    // The standard library has no errno when it finds no room for the bytes itself.
+    let kinds = [
+        ErrorKind::OutOfMemory,
+        ErrorKind::WouldBlock,
+        ErrorKind::Interrupted,
+    ];
+    kinds.contains(&error.kind())
+        || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
 }
 
 /// What of a fragment a read was for. Each has a time of its own, because the
@@ -714,5 +719,32 @@ impl FollowerStore {
         // The pieces, and soon the answer.
         crate::memory::large_buffers_freed(2 * out.len());
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_short_of_resources;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn a_process_without_memory_says_nothing_of_its_disk() {
+        // As `std::fs::read` does it.
+        let no_room = Vec::<u8>::new().try_reserve_exact(isize::MAX as usize);
+        let no_room = Error::from(no_room.unwrap_err());
+        assert_eq!(no_room.raw_os_error(), None);
+        assert!(is_short_of_resources(&no_room));
+
+        use libc::{EAGAIN, EINTR, EMFILE, ENFILE, ENOMEM};
+        for errno in [EAGAIN, EINTR, EMFILE, ENFILE, ENOMEM] {
+            assert!(is_short_of_resources(&Error::from_raw_os_error(errno)));
+        }
+        for damage in [
+            Error::from_raw_os_error(libc::EIO),
+            Error::from(ErrorKind::UnexpectedEof),
+            Error::from(ErrorKind::NotFound),
+        ] {
+            assert!(!is_short_of_resources(&damage), "{damage}");
+        }
     }
 }
