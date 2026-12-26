@@ -1287,13 +1287,7 @@ fn authorize_read(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks:
         } => match pragma_name.to_ascii_lowercase().as_str() {
             "optimize" => false,
             // Without a value these say how the connection is set.
-            "case_sensitive_like"
-            | "foreign_keys"
-            | "defer_foreign_keys"
-            | "ignore_check_constraints"
-            | "legacy_alter_table"
-            | "recursive_triggers"
-            | "reverse_unordered_selects" => pragma_value.is_none(),
+            name if SQL_SETTINGS.contains(&name) => pragma_value.is_none(),
             _ => true,
         },
         _ => false,
