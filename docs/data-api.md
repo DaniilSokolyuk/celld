@@ -336,6 +336,9 @@ database is as before, when:
 SQLite cannot be interrupted while it sorts for a `CREATE INDEX`, so such a statement ends
 before a limit is seen.
 
+For each GB of new rows the node holds about 10 MB of memory more until they are in the
+bucket.
+
 ## Put a cell back to a point
 
 `POST /data/<cell>/restore?id=<id>&bookmark=<bookmark>&seen=<bookmark>` puts a D1
