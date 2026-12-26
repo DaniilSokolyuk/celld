@@ -129,6 +129,13 @@ An unsupported feature that does not cause an error is a defect.
   for a second (`CELLD_UPLOAD_GRACE_MS`) before it closes the connection, so that
   the client gets the answer. workerd has the same time, and stops at 64 KiB as
   well. celld has no such limit, because a larger upload would lose its answer.
+  celld says `connection: close` in such an answer. workerd does not, and a client can
+  then lose the next request that it sends on the connection. When no more than 64 KiB
+  of the body are left and have arrived, the connection stays open, as in workerd. While the
+  Worker still holds the body after its answer, for example in `waitUntil()`, the answer
+  does not say `close`. When the Worker lets go of it, the node reads the rest and throws it
+  away, for `CELLD_UPLOAD_GRACE_MS` at most. A longer rest ends the connection without a
+  word, as in workerd.
 
 ### [Bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/)
 

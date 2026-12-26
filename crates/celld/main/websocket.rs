@@ -1320,7 +1320,10 @@ fn forwards_worker_websocket_header(name: &str) -> bool {
         )
 }
 
-pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> HttpReply {
+pub(crate) async fn handle_websocket(
+    mut request: Request<ClientBody>,
+    app: AppHandle,
+) -> HttpReply {
     let started = Instant::now();
     let cancellation = celld::runtime::RequestCancellationLifetime::stateless();
     let request_id = cancellation.request_id();
