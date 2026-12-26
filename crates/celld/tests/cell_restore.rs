@@ -218,6 +218,14 @@ fn a_cell_goes_back_to_a_transaction_and_returns() {
             point
         };
         let back = restore(&bucket, &scope, earlier).await.unwrap();
+        // The answer names the object that it wrote, and where the cell is now.
+        let epoch = format!("cells/{scope}/ltx/e{}/", back.now.epoch);
+        assert_eq!(
+            keys(&bucket, &epoch).await,
+            std::slice::from_ref(&back.snapshot)
+        );
+        let end = format!("{:016x}.ltx", back.now.txid);
+        assert!(back.snapshot.ends_with(&end), "{}", back.snapshot);
         assert_eq!(said(&address, "").await.0, "a,b");
         assert_eq!(said(&address, "?say=d").await.0, "a,b,d");
 
