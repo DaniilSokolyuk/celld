@@ -202,3 +202,58 @@ fn a_burst_of_new_cells_evicts_nobody() {
     shell.request("late");
     assert_eq!(evictions(&mut shell), 1);
 }
+
+/// The walk down goes on until a fifth is free. A cell that came at its beginning gets in
+/// as soon as it has room below the line, and as many as fit there, but not above it.
+#[test]
+fn a_walk_down_lets_a_cell_in_that_has_room() {
+    let mib = |bytes: u64| bytes << 20;
+    let mut shell = Shell::new(Config {
+        max_resident: 1_000,
+        max_evictions: 1,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        // It begins at 204 MiB and ends at 163.
+        pressure: PressureConfig::from_limits(Some(mib(256)), None),
+        ..config()
+    });
+    let sample = |shell: &mut Shell, used: u64| {
+        shell.tick(1_000);
+        let load = Load {
+            resident_cells: shell.state.occupied(),
+            rss_bytes: mib(used),
+            in_use_bytes: mib(used),
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: Some(mib(used)),
+            cgroup_unreclaimable_bytes: Some(mib(used)),
+            container_reserved_bytes: 0,
+            grown_bytes: 0,
+        };
+        let now_mono_ms = shell.now;
+        shell.send(Event::LoadSampled { load, now_mono_ms });
+        shell.settle();
+    };
+    for n in 0..100 {
+        used(&mut shell, &format!("c{n}"));
+    }
+    sample(&mut shell, 206);
+    assert!(shell.state.shedding());
+    for n in 0..10 {
+        shell.request(&format!("new-{n}"));
+    }
+    let came = |shell: &Shell| {
+        let new = (0..10).map(|n| shell.state.phase(&format!("new-{n}")));
+        new.filter(|phase| matches!(phase, Some(Phase::Resident { .. })))
+            .count()
+    };
+    sample(&mut shell, 202);
+    assert_eq!(came(&shell), 0, "no room yet");
+    // Four megabytes for each, below 204.8.
+    sample(&mut shell, 195);
+    assert_eq!(came(&shell), 2);
+    sample(&mut shell, 194);
+    assert_eq!(came(&shell), 4);
+    assert!(shell.state.shedding(), "the walk goes on");
+    sample(&mut shell, 160);
+    assert_eq!(came(&shell), 10);
+    assert!(!shell.state.shedding());
+}

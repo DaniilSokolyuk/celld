@@ -251,6 +251,18 @@ impl PressureConfig {
             })
     }
 
+    /// Whether one more cell has room below the lines at which a walk down begins, beside
+    /// those that no sample shows yet. The walk goes on until a fifth is free, and that can
+    /// take longer than a cell waits: a request that came at its beginning was refused,
+    /// though its room was there after a few seconds.
+    pub fn has_room_in_a_walk(self, sample: Load, unseen_cells: usize) -> bool {
+        let needs = NEW_CELL_BYTES.saturating_mul(unseen_cells as u64 + 1);
+        let fits = |line: Option<u64>, metric| {
+            line.is_none_or(|line| self.metric_bytes(sample, metric).saturating_add(needs) < line)
+        };
+        fits(self.high_bytes, Metric::InUse) && fits(self.rss_hard_bytes, Metric::Rss)
+    }
+
     /// Whether the room for one more cell went since `before`, the sample that
     /// the core decides by. It must not wait for the next regular one then.
     pub fn ran_out(self, before: Load, now: Load) -> bool {

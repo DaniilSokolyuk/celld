@@ -1985,10 +1985,17 @@ impl State {
         // more and holds what it has, rather than shedding a live cell it must
         // then place again elsewhere. The only sampled fact that refuses
         // admission is genuine memory pressure, which a cell count
-        // cannot see.
+        // cannot see. A walk down lets a cell in as soon as its room is there, and goes on.
         self.occupied_below(self.config.max_resident)
-            && !self.shedding
+            && (!self.shedding || self.has_room_in_the_walk())
             && self.has_memory_for_a_cell()
+    }
+
+    fn has_room_in_the_walk(&self) -> bool {
+        self.last_load.is_some_and(|load| {
+            let pressure = self.config.pressure;
+            pressure.has_room_in_a_walk(load, self.unseen_cells)
+        })
     }
 
     pub fn pressure(&self) -> pressure::PressureConfig {
@@ -7335,6 +7342,7 @@ impl State {
             self.evict_idle(now_mono_ms, effects);
             return;
         }
+        self.pump_capacity(effects);
         // Evicting only helps if it can finish the job. Without a stopping
         // condition, a ceiling below the process's memory floor cuts a
         // proportion of whatever remains on every sample and walks the node to
