@@ -61,10 +61,17 @@ passed by small ones.
 | WebSocket messages | Nobody. The node [closes a socket](cloudflare-compat.md#websockets) that holds too much | 51 MB |
 
 A body of at most 4 KiB never waits. Calls between objects and Workers never wait either,
-because the caller can have room already: two that wait for each other would never end. So a
-Worker that holds many large values itself can still fill a node. A Worker that holds a
-large body and sends another one to its own public address can wait for itself: that request
-gets the 503.
+because the caller can have room already: two that wait for each other would never end. A
+Worker that holds a large body and sends another one to its own public address can wait for
+itself: that request gets the 503.
+
+**One application can still end a node of 256 MiB.** Cloudflare ends an isolate that has more
+than 128 MB of heap and buffers together. celld ends it when the heap alone has twice
+`CELLD_V8_HEAP_LIMIT_MB`, and buffers have no limit. In a small container the kernel ends the
+node before that, and all objects on it start again. Each of these is enough: a loop that
+keeps objects, 12 requests at once that each hold a buffer of 25 MiB, or a Worker that keeps
+many large results. An application that stays within 128 MB for all that it holds at once
+does not come there. Give the node more memory if it does not.
 
 Buffers that nobody uses any more wait for a collection of V8. See `CELLD_BUFFER_GARBAGE_MB`.
 

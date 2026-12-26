@@ -345,7 +345,8 @@ Differences from Cloudflare:
   against its retries. workerd counts it.
 - V8 cannot end a single call, such as one `JSON.parse()` or a very large array. Such a
   call can take up to 1 GiB more before its isolate ends. The kernel kills a node in a
-  container that does not have this memory. A loop never comes near it.
+  container that does not have this memory. In a container of 256 MiB a loop comes there
+  too: see [large values](limitations.md#large-values-share-the-memory).
 
 ### [Storage limits of a Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/)
 
