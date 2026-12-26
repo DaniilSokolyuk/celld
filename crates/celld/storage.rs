@@ -419,6 +419,11 @@ impl Drop for SqlCursor {
     }
 }
 
+/// A WAL grows while a cursor of the application is open, and SQLite does not make its
+/// file smaller by itself. The checkpoints of the replicator keep an ordinary WAL below
+/// this, so that it is not cut and grown again each time.
+const WAL_KEEPS_BYTES: u64 = 4 << 20;
+
 #[doc(hidden)]
 pub fn schema(c: &Connection) -> anyhow::Result<()> {
     // OFF while schema() runs, then NORMAL for the steady state. schema()
@@ -431,6 +436,12 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
     // CPU while warm cells ran at 22k (engine/pathological-load.md).
     c.pragma_update(None, "synchronous", "OFF")?;
     c.pragma_update(None, "journal_mode", "WAL")?;
+    // SQLite cuts the file to this size when the next write begins the WAL anew.
+    c.query_row(
+        &format!("PRAGMA journal_size_limit={WAL_KEEPS_BYTES}"),
+        [],
+        |_| Ok(()),
+    )?;
     // celld shipped these as `kv`, `alarms` and `cell_metadata` until
     // 2026-08-06 -- names a userland table can collide with, and which a
     // library that drops everything except `_cf_*` will happily delete
@@ -4808,6 +4819,9 @@ pub fn get_actor_name(scope: &str) -> anyhow::Result<Option<String>> {
 /// ActorCache exposes this distinction internally; compatibility flags decide
 /// which form the public JS deleteAll() operation selects.
 pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<()> {
+    // SQLite drops no table while a statement of its connection still reads. As in
+    // workerd, a cursor from before fails when it is read on.
+    close_sql_cursors(scope);
     let result = with_application_storage_write(scope, |c| -> anyhow::Result<()> {
         let mut statement = c.prepare(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",

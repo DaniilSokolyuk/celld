@@ -179,6 +179,8 @@ fn beside_two_transactions(mode: CheckpointMode) {
             // It can have the lock in between, and then there is nothing to lose.
             given_up += usize::from(checkpoint.join().unwrap().is_err());
         });
+        // SQLite answers a forced one that it refuses, without an error.
+        given_up += fixture.db.last_sync_timing().checkpoint_busy as usize;
         object.execute_batch("COMMIT").unwrap();
         fixture.db.sync().unwrap();
     }
@@ -247,7 +249,7 @@ fn a_checkpoint_that_has_to_wait_does_not_fail_the_capture() {
     for _ in 0..2 {
         fixture.db.sync().unwrap();
     }
-    assert_eq!(fixture.db.last_sync_timing().checkpoint_busy_errors, 1);
+    assert_eq!(fixture.db.last_sync_timing().checkpoint_busy, 1);
     assert!(fixture.db.captured_to_the_end().unwrap().is_some());
     object.execute_batch("COMMIT").unwrap();
     drop((object, reader));
@@ -314,13 +316,16 @@ fn a_capture_waits_for_no_reader() {
     assert!(refused <= 1, "{refused} of 20 captures tried a TRUNCATE");
 
     reader.execute_batch("COMMIT").unwrap();
-    let mut restarts = 0;
+    let before = fixture.wal_salts();
     for _ in 0..3 {
         write(1);
         fixture.db.sync().unwrap();
-        restarts += fixture.db.last_sync_timing().checkpoint_restarts;
     }
-    assert!(restarts > 0, "the WAL goes on after the read");
+    assert_ne!(
+        fixture.wal_salts(),
+        before,
+        "the WAL goes on after the read"
+    );
     // SQLite keeps the length of the file and writes over it.
     let long = wal_bytes();
     write(1500);

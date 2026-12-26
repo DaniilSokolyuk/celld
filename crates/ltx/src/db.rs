@@ -1871,6 +1871,9 @@ impl Db {
         // write waits for the lock of this checkpoint, so waiting for it here ends nothing,
         // and it holds up all that wait for this capture. The PASSIVE below goes on
         // meanwhile, and once the read has ended it lets the next write begin the WAL anew.
+        //
+        // After one that moved everything the WAL keeps its size until the next write
+        // begins it anew, so there must be something left to move.
         if self.truncate_page_n > 0 && self.checkpointed_wal_offset < new_wal_size {
             let threshold = (self.truncate_page_n)
                 .max(MIN_TRUNCATE_PAGES)
@@ -1949,7 +1952,7 @@ impl Db {
     /// the synchronous `Db`. `&mut self` serializes `sync`, `checkpoint`, and
     /// `snapshot`, and one blocking thread owns the `Db`.
     pub fn checkpoint(&mut self, mode: CheckpointMode) -> Result<()> {
-        self.checkpoint_with_passive_hooks(mode, None, None, None)
+        self.checkpoint_with_passive_hooks(mode, None, None)
     }
 
     fn checkpoint_with_passive_hooks(
@@ -1957,7 +1960,6 @@ impl Db {
         mode: CheckpointMode,
         passive_hook: Option<Box<dyn FnOnce() + Send>>,
         passive_unlocked_hook: Option<Box<dyn FnOnce() + Send>>,
-        post_barrier_hook: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<()> {
         // Self-heal, as in `sync`: `checkpoint` writes to both control tables
         // and re-acquires the read lock through `_litestream_seq`, and the
@@ -2010,8 +2012,16 @@ impl Db {
                 offset: self.last_synced_wal_offset,
             });
         }
-        if let Some(hook) = post_barrier_hook {
-            hook();
+        // Litestream writes to its own table here after every checkpoint. An object that
+        // has not read a cursor to its end keeps the state of the database that the cursor
+        // began with, and SQLite refuses each later write of a connection that is behind a
+        // commit of another one. So there is a commit only where the WAL went to nothing.
+        // The next writer can begin it anew only when all of it was moved, and `whole_wal`
+        // says whether the last capture had that. A TRUNCATE that is refused moved a part
+        // at most, or a reader keeps the WAL as it is.
+        if mode == CheckpointMode::Passive || pragma.busy != 0 {
+            self.synced_since_checkpoint = false;
+            return Ok(());
         }
 
         // Force a write so a restarted WAL has a new header and at least one
@@ -2672,24 +2682,14 @@ pub mod internal {
         db: &mut Db,
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, Some(hook), None, None)
+        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, Some(hook), None)
     }
 
     pub fn checkpoint_passive_with_unlocked_hook(
         db: &mut Db,
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, Some(hook), None)
-    }
-
-    /// Run a passive checkpoint with `hook` invoked after the writer barrier
-    /// dropped and before the sealing write: the window in which another
-    /// writer can take the lock and restart the WAL itself.
-    pub fn checkpoint_passive_with_post_barrier_hook(
-        db: &mut Db,
-        hook: Box<dyn FnOnce() + Send>,
-    ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, None, Some(hook))
+        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, Some(hook))
     }
 
     pub fn be_u32(bytes: &[u8]) -> u32 {
