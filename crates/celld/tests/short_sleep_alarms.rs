@@ -1110,9 +1110,11 @@ fn an_object_that_wakes_slowly_rings_once_and_wakes_once() {
             assert_eq!(rings.len(), 5, "{rings:?}");
             assert!(rings.iter().all(|ring| (0..12_000).contains(&ring.late())));
         }
-        // One for each ring, and at most one to arm it and one for a scan ahead.
+        // One for each ring, and at most one to arm it and one for a scan ahead. An alarm that
+        // came late leaves less than the usual pause until the next one, and an object may
+        // stay in memory over that.
         assert!(
-            starts.values().all(|starts| (4..=7).contains(starts)),
+            starts.values().all(|starts| (3..=7).contains(starts)),
             "{starts:?}"
         );
     });
