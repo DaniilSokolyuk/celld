@@ -53,10 +53,13 @@ const atTheEnd = (probe, run) => {
 export class Room extends DurableObject {
   born = crypto.randomUUID();
   one(sql) {
-    try { return values(this.ctx.storage.sql.exec(sql).toArray()); }
-    catch (error) {
+    const rows = [];
+    try {
+      for (const row of this.ctx.storage.sql.exec(sql)) rows.push(row);
+      return values(rows);
+    } catch (error) {
       if (error instanceof RangeError) throw error;
-      return `error: ${error.message}`;
+      return `error: ${error.message}` + (rows.length ? ` after ${rows.length}` : "");
     }
   }
   async fetch(request) {
@@ -248,48 +251,83 @@ async fn nested_statements_end_with_an_error_and_leave_nothing() {
     }
 }
 
+/// Runs `falls` between two writes of a transaction whose application catches the error, at
+/// twenty depths of the call, and says where something of the transaction is left or the
+/// object went on. The depth decides which statement of the circle finds the stack short,
+/// one that writes or one that reads.
+async fn transactions(dev: &Dev, name: &str, case: &Case, falls: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for step in 0..20 {
+        let path = format!("transaction-{name}-{}-{step}", case.name);
+        let mut schema = texts(&["CREATE TABLE kept (value)"]);
+        schema.extend(case.schema.clone());
+        let made = run(dev, &path, &schema).await;
+        let before = run(dev, &path, std::slice::from_ref(&case.look)).await;
+        let way = if step % 2 == 0 { "" } else { "&async" };
+        let failed = ask(
+            dev,
+            &format!("{path}?depth={}{way}", step * 13),
+            &[
+                "INSERT INTO kept VALUES (1)".to_owned(),
+                falls.to_owned(),
+                "INSERT INTO kept VALUES (2)".to_owned(),
+            ],
+        )
+        .await;
+        assert!(failed.to_string().contains(TOO_DEEP), "{path}: {failed}");
+        let after = run(
+            dev,
+            &path,
+            &[case.look.clone(), "SELECT count(*) FROM kept".to_owned()],
+        )
+        .await;
+        if after["answers"] != json!([before["answers"][0], ["0"]]) {
+            wrong.push(format!("{path}: {} is left", after["answers"]));
+        }
+        if after["born"] == made["born"] {
+            wrong.push(format!("{path}: the object went on"));
+        }
+    }
+    wrong
+}
+
 /// In a transaction of the application the whole of it is undone and the object starts
-/// again, as after a statement that ran out of time. The depth of the call decides which
-/// statement of the circle finds the stack short, one that writes or one that reads, so
-/// it is asked at many.
+/// again, as after a statement that ran out of time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nested_statements_in_a_transaction_reset_the_object() {
     let dev = Dev::start(CONFIG, WORKER, &[]).await;
     let mut wrong = Vec::new();
     for case in cases() {
-        for step in 0..20 {
-            let path = format!("transaction-{}-{step}", case.name);
-            let mut schema = texts(&["CREATE TABLE kept (value)"]);
-            schema.extend(case.schema.clone());
-            let made = run(&dev, &path, &schema).await;
-            let before = run(&dev, &path, std::slice::from_ref(&case.look)).await;
-            let way = if step % 2 == 0 { "" } else { "&async" };
-            let failed = ask(
-                &dev,
-                &format!("{path}?depth={}{way}", step * 13),
-                &[
-                    "INSERT INTO kept VALUES (1)".to_owned(),
-                    case.falls.clone(),
-                    "INSERT INTO kept VALUES (2)".to_owned(),
-                ],
-            )
-            .await;
-            assert!(failed.to_string().contains(TOO_DEEP), "{path}: {failed}");
-            let after = run(
-                &dev,
-                &path,
-                &[case.look.clone(), "SELECT count(*) FROM kept".to_owned()],
-            )
-            .await;
-            if after["answers"] != json!([before["answers"][0], ["0"]]) {
-                wrong.push(format!("{path}: {} is left", after["answers"]));
-            }
-            if after["born"] == made["born"] {
-                wrong.push(format!("{path}: the object went on"));
-            }
-        }
+        wrong.extend(transactions(&dev, "one", &case, &case.falls).await);
     }
     assert!(wrong.is_empty(), "{} of 160: {wrong:#?}", wrong.len());
+}
+
+/// A cursor that has given a row is cut at a later one, and one call has statements before
+/// and after the one that is cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_after_a_row_or_between_statements_leaves_nothing() {
+    let dev = Dev::start(CONFIG, WORKER, &[]).await;
+    let mut wrong = Vec::new();
+    let view = cases().pop().unwrap();
+    let later = "SELECT 0 UNION ALL SELECT rowid FROM v";
+    // Outside of a transaction, to see that the row is out before the error.
+    let made = run(&dev, "object-later", &view.schema).await;
+    let reply = run(&dev, "object-later", &texts(&[later])).await;
+    let error = reply["answers"][0].as_str().unwrap();
+    assert!(
+        error.contains(TOO_DEEP) && error.ends_with("after 1"),
+        "{reply}"
+    );
+    assert_eq!(reply["born"], made["born"]);
+    wrong.extend(transactions(&dev, "later", &view, later).await);
+
+    for case in cases() {
+        let falls = &case.falls;
+        let many = format!("INSERT INTO kept VALUES (3); {falls}; INSERT INTO kept VALUES (4)");
+        wrong.extend(transactions(&dev, "many", &case, &many).await);
+    }
+    assert!(wrong.is_empty(), "{} of 200: {wrong:#?}", wrong.len());
 }
 
 /// SQLite keeps an interrupt for as long as any cursor is open. The guard takes it
