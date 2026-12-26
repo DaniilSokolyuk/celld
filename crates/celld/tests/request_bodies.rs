@@ -117,6 +117,25 @@ async fn a_long_handler_keeps_the_room_of_one_body_and_not_of_two() {
     assert_eq!(long.await.unwrap().0, 200);
 }
 
+/// The room is for bytes, and not for the length that a client says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_that_only_announce_a_large_body_take_no_room() {
+    let dev = Dev::start(CONFIG, WORKER, &[("CELLD_MAX_RSS_MB", "500")]).await;
+    let address = dev.url.trim_start_matches("http://").to_string();
+    let mut slow = Vec::new();
+    for _ in 0..20 {
+        let mut client = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let head = "POST /?ms=0 HTTP/1.1\r\nhost: x\r\ncontent-length: 100000000\r\n\r\n";
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&[7; 1000]).await.unwrap();
+        slow.push(client);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (status, body, took) = post(dev.url.clone(), 70 * KIB * KIB, 0).await;
+    assert_eq!((status, body.as_str()), (200, "73400320"));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
 /// A client that goes away gives up its place, and what it held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_goes_away_holds_no_place() {

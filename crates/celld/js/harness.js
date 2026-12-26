@@ -197,26 +197,46 @@ function __iterableBody(body) {
 const __transferBuffer = ArrayBuffer.prototype.transfer;
 // Read a stream to one `Uint8Array`. With the length that somebody has told, the bytes go
 // to their place at once. The length can be wrong.
-async function __readWhole(stream, length = __remainingLength(stream) ?? 0) {
+// `room` waits for the memory of a large body, as soon as a part of it is there.
+async function __readWhole(stream, length = __remainingLength(stream), room = undefined) {
   // The host gives each chunk away. An application can fill its buffer again for
   // the next one, so a chunk of its own is copied at the read, as in workerd.
   const fromHost = stream instanceof CelldHttpBodyStream;
   const own = fromHost || stream instanceof CelldBodyStream;
-  const bytes = new Uint8Array(length);
+  // The other side says the length, and can say anything. A wrong one is no length, and a
+  // large one gets its buffer only when an eighth of the bytes is there.
+  const known = Number.isInteger(length) && length > 0 && length <= 128 << 20;
+  const enough = !known ? 4 << 20 : length <= 1 << 20 ? 0 : length / 8;
+  let bytes = null;
   let filled = 0;
-  const rest = [];
+  let rest = [];
   let restLength = 0;
+  const put = (target, chunk) => {
+    target.set(chunk, filled);
+    filled += chunk.byteLength;
+    // Nobody else has it, so its memory goes now and not with a collection.
+    if (fromHost) __transferBuffer.call(chunk.buffer, 0);
+  };
   const reader = stream.getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       const chunk = __streamChunkBytes(value);
-      if (rest.length === 0 && filled + chunk.byteLength <= length) {
-        bytes.set(chunk, filled);
-        filled += chunk.byteLength;
-        // Nobody else has it, so its memory goes now and not with a collection.
-        if (fromHost) __transferBuffer.call(chunk.buffer, 0);
+      const there = filled + restLength + chunk.byteLength;
+      if (room !== undefined && there >= enough) {
+        const wait = room;
+        room = undefined;
+        await wait();
+      }
+      if (known && bytes === null && there >= enough && there <= length) {
+        bytes = new Uint8Array(length);
+        for (const before of rest) put(bytes, before);
+        rest = [];
+        restLength = 0;
+      }
+      if (bytes !== null && rest.length === 0 && there <= length) {
+        put(bytes, chunk);
       } else {
         rest.push(own ? chunk : chunk.slice());
         restLength += chunk.byteLength;
@@ -226,14 +246,10 @@ async function __readWhole(stream, length = __remainingLength(stream) ?? 0) {
     reader.cancel(error).catch(() => {});
     throw error;
   }
-  if (filled === length && rest.length === 0) return bytes;
+  if (bytes !== null && filled === length && rest.length === 0) return bytes;
   const whole = new Uint8Array(filled + restLength);
-  whole.set(bytes.subarray(0, filled));
-  for (const chunk of rest) {
-    whole.set(chunk, filled);
-    filled += chunk.byteLength;
-    if (fromHost) __transferBuffer.call(chunk.buffer, 0);
-  }
+  if (bytes !== null) whole.set(bytes.subarray(0, filled));
+  for (const chunk of rest) put(whole, chunk);
   return whole;
 }
 // The words and the types are workerd's (api/http.c++, api/js-readable-stream.c++).
@@ -287,18 +303,17 @@ const __streamAsBody = (stream) => {
 async function __drainBody(target) {
   const { body } = target;
   let length = __remainingLength(body);
-  // A request says its length in a header. A large number there costs nothing: memory
-  // that nobody has written to is not there yet.
+  // A request says its length in a header.
   if (length === undefined && body instanceof CelldHttpBodyStream) {
     const told = Number(target.headers.get("content-length"));
     if (told > 0 && told <= 128 << 20) length = told;
   }
-  // The body of a public request waits here for the memory that it takes. One without a
-  // length counts as a large one.
+  // The body of a public request waits for the memory that it takes. One without a length
+  // counts as a large one. Who only says that a large body comes takes no room.
   const id = CelldHttpBodyStream.idOf(body);
   const waits = id !== undefined && !(length < 1 << 20);
-  if (waits) await __body_room(id, length ?? 32 << 20);
-  const bytes = await __readWhole(body, length);
+  const room = waits ? () => __body_room(id, length ?? 32 << 20) : undefined;
+  const bytes = await __readWhole(body, length, room);
   if (waits) __body_collected(id, bytes.byteLength);
   target._bodyBytes = bytes;
   target._sole = true;
