@@ -9,14 +9,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use celld_logic::log_tier::LogState;
 use futures_util::StreamExt as _;
 use tracing::{error, warn};
 
 use super::{bookmark, point_of, read, setting, Stored, PREFIX};
 use super::{Certainty, Event, Kind, Look, Reason, Row, Work, CLOCKS_MS, PAGE, TOGETHER};
 use crate::asyncrt::mono_ms;
+use crate::bucket::Bucket;
 use crate::cell_history::History;
-use crate::ownership_store::{now_ms, BucketOwnership};
+use crate::ownership_store::{load_node_lease, now_ms, BucketOwnership};
 
 /// How many cells that do not open a node keeps an eye on.
 const MOST: usize = 1000;
@@ -281,6 +283,16 @@ async fn look(
         }
         seen => seen,
     };
+    let seen = match (seen, &owner) {
+        // The log of the owner before can still have these rows. A node that stops writes
+        // some under the cell while earlier ones are only in a bundle.
+        (Ok(Some(_)), Look::Owned { node, .. })
+            if node != ownership.node() && has_open_log(bucket, node).await? =>
+        {
+            Ok(None)
+        }
+        (seen, _) => seen,
+    };
     let gap = seen.as_ref().ok().copied().flatten();
     let node = ownership.node();
     let lost = Event::loss(Reason::HistoryGap, cell.to_string(), node);
@@ -339,6 +351,13 @@ async fn look(
         }
     }
     Ok(has_case)
+}
+
+/// Whether the recovery of this node still has rows to put under its cells.
+async fn has_open_log(bucket: &Bucket, node: &str) -> anyhow::Result<bool> {
+    let lease = load_node_lease(bucket, node).await?;
+    let state = lease.and_then(|lease| lease.log_state);
+    Ok(state.is_some_and(|state| state != LogState::Sealed))
 }
 
 /// The case of an event of one cell, if it is open.
