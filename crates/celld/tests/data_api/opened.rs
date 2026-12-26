@@ -96,12 +96,12 @@ async fn a_caller_that_has_looked_may_restore(pair: bool) {
 
         // Somebody writes, and then the caller has to look again.
         fleet.exec_ok(&first, "INSERT INTO kept VALUES (3)").await;
-        let (status, refused) = fleet.restore_seen(&first, &scope, "again", &two, now).await;
-        assert_eq!(status, 409, "{name}: {refused}");
-        // A node waits until the bucket has the write, and the command alone may not see it.
+        // A node waits until the bucket has the write. Before that a caller cannot see it.
         let path = format!("/data/{scope}/history");
         let (_, looked) = fleet.get(&second, &path, Some("first")).await;
         let last = looked["point"]["bookmark"].as_str().unwrap();
+        let (status, refused) = fleet.restore_seen(&first, &scope, "again", &two, now).await;
+        assert_eq!(status, 409, "{name}: {refused}");
         let (_, undone) = fleet.restore_seen(&first, &scope, "undo", &two, last).await;
         assert_eq!(undone["done"], true, "{name}: {undone}");
         assert_eq!(fleet.numbers_soon(&second).await, [1, 2]);

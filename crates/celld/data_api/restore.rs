@@ -322,28 +322,19 @@ async fn has_snapshot(store: &Bucket, cell: &str, epoch: u64, txid: u64) -> anyh
     Ok(files.is_some_and(|files| files.iter().any(|file| file.max_txid.0 == txid)))
 }
 
-/// Whether the cell, which this node has open, has a write or a restore in an epoch after
-/// the one of `seen`.
-pub async fn went_on(
+/// The last point of the cell that this node has open, as a caller could have seen it.
+///
+/// A pair confirms a write before the bucket has it, and `celld cell history` reads the
+/// bucket alone. So a caller that has just looked can name a point before such a write, as
+/// it can within one epoch, and its restore is a right one: the point before the restore has
+/// the write. This counts only what the bucket shows.
+pub async fn last_point(
     runtime: &RuntimeManager,
     store: &Bucket,
     cell: &str,
-    seen: Point,
-) -> anyhow::Result<bool> {
-    let epoch = runtime.published_epoch(cell).context("the cell has gone")?;
-    if epoch <= seen.epoch {
-        return Ok(false);
-    }
-    // An epoch has nothing in the bucket before its first write, and in a pair not at once
-    // after it either. So this node says whether there was one.
-    if let Some(replication) = runtime.replication() {
-        if !replication.ltx().is_unwritten(cell, epoch).await {
-            return Ok(true);
-        }
-    }
+) -> anyhow::Result<Option<Point>> {
     let history = open_history(runtime, store, cell).await?;
-    let last = history.point(None).await?;
-    Ok(last.is_some_and(|last| last.point.epoch > seen.epoch))
+    Ok(history.point(None).await?.map(|found| found.point))
 }
 
 /// The history of the cell that this node has open, with what is in the bundles.
