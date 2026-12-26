@@ -2012,17 +2012,19 @@ async fn writes_beside_a_long_packing(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let mut slowest = Duration::ZERO;
     for cell in 0..CELLS {
-        let asked = Instant::now();
         let path = format!("/{cell}?put=b");
+        // Up to ds.6 it waited for the packing. Now it takes some 100 ms. When a round has
+        // begun with the large cell just before its commit, no round goes until the packing
+        // ends, and the next bundle proves the write, or the one after: 2 or 4 seconds.
         let reply = tokio::time::timeout(Duration::from_secs(5), first.get(&path)).await;
-        let reply = reply.expect("a small write waits for the packing").unwrap();
+        let Ok(reply) = reply else {
+            let log = first.log.lock().unwrap();
+            panic!("a small write waits for the packing: {log}");
+        };
+        let reply = reply.unwrap();
         assert_eq!(reply, (200, "a,b".into()));
-        slowest = slowest.max(asked.elapsed());
     }
-    // Up to ds.6 all of them waited for the packing.
-    assert!(slowest < Duration::from_secs(3), "{slowest:?}");
     (first, second)
 }
 
