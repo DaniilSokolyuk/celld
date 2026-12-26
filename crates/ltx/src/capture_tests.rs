@@ -16,6 +16,13 @@ thread_local! {
     static BESIDE_A_WRITER: Cell<bool> = const { Cell::new(false) };
     static BEFORE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BETWEEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static IN_VERIFY: RefCell<Option<(&'static str, Hook)>> = const { RefCell::new(None) };
+}
+
+pub(super) fn in_verify(db: &mut Db, here: &str) {
+    if let Some((_, hook)) = IN_VERIFY.with_borrow_mut(|hook| hook.take_if(|(at, _)| *at == here)) {
+        hook(db);
+    }
 }
 
 pub(super) fn before_the_first_pass(db: &mut Db) {
@@ -283,6 +290,34 @@ fn a_wal_that_starts_over_between_the_passes_is_captured_again() {
             assert!(overwritten == 1 || COMPARED.get() >= 1);
             fixture.check();
         }
+    }
+}
+
+/// Every frame is captured and in the database, so the next commit of the object begins
+/// the WAL anew, and SQLite cuts the file. That is no reason for an image or an error.
+#[test]
+fn a_wal_that_is_cut_while_a_capture_verifies_it_costs_no_image() {
+    for at in ["after the header", "after the size"] {
+        let mut fixture = Fixture::new(4096);
+        let app = Connection::open(fixture.directory.path().join("db.sqlite")).unwrap();
+        app.execute_batch(
+            "PRAGMA wal_autocheckpoint=0; PRAGMA journal_size_limit=20000;
+             INSERT INTO t (value) VALUES (randomblob(120000));",
+        )
+        .unwrap();
+        fixture.db().sync().unwrap();
+        fixture.db().checkpoint(CheckpointMode::Passive).unwrap();
+        let hook: Hook = Box::new(move |db| {
+            app.execute_batch("INSERT INTO t (value) VALUES (randomblob(100))")
+                .unwrap();
+            assert!(db.wal_file_size().unwrap() < 30_000);
+        });
+        IN_VERIFY.set(Some((at, hook)));
+        fixture.db().sync().unwrap();
+        assert!(IN_VERIFY.take().is_none(), "{at}");
+        let timing = fixture.db().last_sync_timing();
+        assert_eq!(timing.wal_read_kind, 2, "{at}: from the header, no image");
+        fixture.check();
     }
 }
 

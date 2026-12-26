@@ -1205,12 +1205,35 @@ impl Db {
         Ok((orig_wal_size, new_wal_size, synced))
     }
 
+    /// [`Self::verify_once`] beside an object that can begin the WAL anew at any moment and
+    /// cut its file. The header, the size and the last page then belong to different WALs:
+    /// the read fails, or a WAL that was captured to its end looks cut by somebody else,
+    /// which costs an image of the whole database. So look again when the header changed.
+    fn verify(&mut self) -> Result<SyncInfo> {
+        for _ in 0..CAPTURE_ATTEMPTS {
+            let mut header = None;
+            let verified = self.verify_once(&mut header);
+            let doubtful = match &verified {
+                Ok(info) => info.snapshotting,
+                Err(Error::Io(error)) => error.kind() == std::io::ErrorKind::UnexpectedEof,
+                Err(_) => false,
+            };
+            let Some(header) = header.filter(|_| doubtful) else {
+                return verified;
+            };
+            if self.wal_header_bytes()? == header {
+                return verified;
+            }
+        }
+        Err(wal_changed().into())
+    }
+
     /// Ensures the LTX state matches where it left off from the real WAL.
     ///
     /// Ported branch-for-branch from `DB.verify` (db.go:1296-1436).
     /// This is the snapshot-on-continuity-break brain — do not refactor for
     /// elegance on pass one.
-    fn verify(&mut self) -> Result<SyncInfo> {
+    fn verify_once(&mut self, header: &mut Option<[u8; WAL_HEADER_SIZE]>) -> Result<SyncInfo> {
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let mut info = SyncInfo {
             snapshotting: true,
@@ -1267,7 +1290,9 @@ impl Db {
 
         // SQLite counts the first salt up when it begins a WAL anew, so a WAL that came
         // and went in between shows.
-        let wal_hdr = self.wal_header_bytes()?;
+        let wal_hdr = *header.insert(self.wal_header_bytes()?);
+        #[cfg(test)]
+        capture_tests::in_verify(self, "after the header");
         let salt1 = be_u32(&wal_hdr[16..]);
         let salt2 = be_u32(&wal_hdr[20..]);
         let salt_match = salt1 == hdr.wal_salt1 && salt2 == hdr.wal_salt2;
@@ -1291,6 +1316,9 @@ impl Db {
             info.salt2 = salt2;
             return Ok(info);
         }
+
+        #[cfg(test)]
+        capture_tests::in_verify(self, "after the size");
 
         // Edge case: LTX represents the start of the WAL (WALOffset=32, WALSize=0).
         // Handle this before computing prev_wal_offset to avoid underflow
@@ -1831,8 +1859,10 @@ impl Db {
     /// could not write any more. A PASSIVE moves the same frames as soon as the reader is
     /// gone, the next write begins the WAL anew, and the object cuts the file then.
     ///
-    /// So a WAL is as long as what was written during the longest chain of reads that
-    /// overlap. TRUNCATE did not bound it either: it too needs a moment without a reader.
+    /// A WAL begins anew when a checkpoint has moved all of it and the next write comes from
+    /// a connection that had no read open before that. An object that writes only beside its
+    /// cursors, one request after the other, gives such a moment only now and then. Its WAL
+    /// went up to 130 MB in a loop at full speed, and down again.
     fn checkpoint_if_needed(&mut self, new_wal_size: i64) -> Result<()> {
         if self.page_size == 0 {
             return Ok(());

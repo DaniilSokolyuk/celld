@@ -23,7 +23,7 @@ fn a_cursor_that_opens_while_a_long_wal_ends_stops_no_write() {
         let connection = Connection::open(&path).unwrap();
         connection.busy_timeout(Duration::from_secs(20)).unwrap();
         connection
-            .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=OFF;")
+            .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=OFF; PRAGMA journal_size_limit=4194304;")
             .unwrap();
         connection
     };
@@ -95,6 +95,14 @@ fn a_cursor_that_opens_while_a_long_wal_ends_stops_no_write() {
         refused.len()
     );
     assert_eq!(refused.first(), None, "{} of {tries}", refused.len());
+    // It got long, and begins anew with the first writes that have no cursor beside them.
+    let object = connect();
+    for _ in 0..3 {
+        object
+            .execute("UPDATE big SET value = randomblob(600000)", [])
+            .unwrap();
+        db.sync().unwrap();
+    }
     let wal = std::fs::metadata(path.with_extension("sqlite-wal")).unwrap();
-    assert!(wal.len() < 16 << 20, "{} bytes", wal.len());
+    assert!(wal.len() <= 4 << 20, "{} bytes", wal.len());
 }
