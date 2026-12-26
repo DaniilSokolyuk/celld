@@ -222,6 +222,42 @@ async function __readWhole(stream) {
   }
   return bytes;
 }
+// The words and the types are workerd's (api/http.c++, api/js-readable-stream.c++).
+const __BODY_IS_USED = "Body has already been used. " +
+  "It can only be used once. Use tee() first if you need to read it twice.";
+const __bodyIsUsed = (owner) =>
+  owner._used || (owner.body !== null && owner.body._disturbed === true);
+// The body of a Request, a Response or an R2 object is read once. One that never was
+// there is empty as often as somebody asks.
+const __useBody = (owner) => {
+  if (owner._none) return;
+  if (__bodyIsUsed(owner)) throw new TypeError(__BODY_IS_USED);
+  const { body } = owner;
+  if (body === null) return;
+  if (body.locked)
+    throw new TypeError("This ReadableStream is currently locked to a reader.");
+  owner._used = true;
+};
+// The bytes of a body in memory, for its one reader. Its stream gives none any more.
+const __useBodyBytes = (owner) => {
+  if (owner.body !== null && !owner._none)
+    owner.body._disturbed = owner.body._locked = true;
+  return owner._bodyBytes;
+};
+const __consumeBody = async (owner) => {
+  __useBody(owner);
+  return owner._bodyBytes !== null ? __useBodyBytes(owner) : __drainBody(owner);
+};
+// A stream becomes the body of a Request or a Response.
+const __streamAsBody = (stream) => {
+  if (stream._disturbed === true)
+    throw new TypeError("This ReadableStream is disturbed (has already been read from), " +
+      "and cannot be used as a body.");
+  if (stream.locked)
+    throw new TypeError("This ReadableStream is locked to a reader, " +
+      "and cannot be used as a body.");
+  return stream;
+};
 // Drain a Request/Response body stream, caching the result on the
 // instance so later consumers see the materialized bytes.
 async function __drainBody(target) {
@@ -404,7 +440,7 @@ const __callResponseBody = (r, signal, length = undefined) => {
 // clone, and the words are workerd's.
 const __cloneBody = (owner) => {
   const { body } = owner;
-  if (owner.bodyUsed || body?.locked || body?._disturbed === true)
+  if (__bodyIsUsed(owner) || body?.locked)
     throw new TypeError("This ReadableStream is currently locked to a reader,");
   if (body === null) return null;
   if (owner._bodyBytes !== null) return owner._bodyBytes;
@@ -430,7 +466,7 @@ globalThis.Response = class Response {
     let stream = null;
     let typed = null;
     if (body !== null && typeof body === "object") {
-      if (body instanceof ReadableStream) stream = body;
+      if (body instanceof ReadableStream) stream = __streamAsBody(body);
       else if ((typed = __typedBody(body)) !== null) { /* bytes and type */ }
       else {
         const iterable = __iterableBody(body);
@@ -474,7 +510,7 @@ globalThis.Response = class Response {
     this.redirected = false;
     this.type = "default";
     this.url = "";
-    this.bodyUsed = false;
+    this._used = false;
     if (init.cf !== undefined) this.cf = init.cf;
   }
   static json(data, init = {}) {
@@ -508,32 +544,18 @@ globalThis.Response = class Response {
     response.type = "error";
     return response;
   }
-  async _consume() {
-    if (this._bodyBytes !== null) {
-      if (this.body !== null && this.body._cancelled)
-        throw new TypeError(
-          "Body has already been used. It can only be used once. " +
-          "Use tee() first if you need to read it multiple times.");
-      return this._bodyBytes;
-    }
-    return __drainBody(this);
-  }
-  async text() {
-    this.bodyUsed = true;
-    return new TextDecoder().decode(await this._consume());
-  }
+  get bodyUsed() { return __bodyIsUsed(this); }
+  async text() { return new TextDecoder().decode(await __consumeBody(this)); }
   async json() { return JSON.parse(await this.text()); }
   async formData() {
     // The undecoded bytes, not `text()`: a UTF-8 decode replaces each invalid
     // sequence in a binary file part with one U+FFFD, so both the bytes and
     // the length change.
-    this.bodyUsed = true;
     return __celld.__parseFormData(
-      await this._consume(), this.headers.get('content-type'));
+      await __consumeBody(this), this.headers.get('content-type'));
   }
   async arrayBuffer() {
-    this.bodyUsed = true;
-    return (await this._consume()).slice().buffer;
+    return (await __consumeBody(this)).slice().buffer;
   }
   async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
@@ -586,7 +608,7 @@ globalThis.Request = class Request {
     let stream = null;
     let typed = null;
     if (hasBody && body !== null && typeof body === "object") {
-      if (body instanceof ReadableStream) stream = body;
+      if (body instanceof ReadableStream) stream = __streamAsBody(body);
       else if ((typed = __typedBody(body)) !== null) { /* bytes and type */ }
       else {
         const iterable = __iterableBody(body);
@@ -594,17 +616,23 @@ globalThis.Request = class Request {
         else if (iterable !== null) body = iterable;
       }
     }
-    if (!hasBody && prior && prior._bodyBytes === null) {
-      // Adopt the prior request's stream; per spec the prior body
-      // is disturbed by the new request.
-      stream = prior.body;
-      prior.bodyUsed = true;
+    // Per spec the new request takes the body of the prior one. A clone does not.
+    if (!hasBody && prior && !init.__clones && prior.body !== null && !prior._none) {
+      if (__bodyIsUsed(prior))
+        throw new TypeError("Cannot reconstruct a Request with a used body.");
+      if (prior._bodyBytes === null) stream = __streamAsBody(prior.body);
+      else __useBodyBytes(prior);
+      prior._used = true;
     }
     this._bodyBytes = stream !== null
       ? null
       : hasBody
         ? (typed ? typed.bytes : __bodyBytes(body))
         : (prior ? prior._bodyBytes.slice() : new Uint8Array());
+    // `body` is a stream all the same, but nobody has given one.
+    this._none = stream === null && (hasBody
+      ? body == null || (init.__headersJson !== undefined && this._bodyBytes.byteLength === 0)
+      : !prior || prior.body === null || prior._none);
     // Body text is decoded on the first text()/json(), not here: a request
     // whose body is never read never pays the decode.
     this._body = undefined;
@@ -636,7 +664,7 @@ globalThis.Request = class Request {
       if (type && !this.headers.has("content-type"))
         this.headers.set("content-type", type);
     }
-    this.bodyUsed = false;
+    this._used = false;
     // The body stream and the signal stay eager, own properties: the RPC and
     // storage serializers fall back to the lift-into-marker path only when a
     // value is not directly structured-cloneable, and a Request's un-cloneable
@@ -681,27 +709,18 @@ globalThis.Request = class Request {
     this._headersJson = undefined;
     this._headersInit = undefined;
   }
-  async _consume() {
-    if (this._bodyBytes !== null) return this._bodyBytes;
-    return __drainBody(this);
-  }
-  async text() {
-    this.bodyUsed = true;
-    const bytes = await this._consume();
-    return this._body ??= new TextDecoder().decode(bytes);
-  }
+  get bodyUsed() { return __bodyIsUsed(this); }
+  async text() { return new TextDecoder().decode(await __consumeBody(this)); }
   async json() { return JSON.parse(await this.text()); }
   async formData() {
     // The undecoded bytes, not `text()`: a UTF-8 decode replaces each invalid
     // sequence in a binary file part with one U+FFFD, so both the bytes and
     // the length change.
-    this.bodyUsed = true;
     return __celld.__parseFormData(
-      await this._consume(), this.headers.get('content-type'));
+      await __consumeBody(this), this.headers.get('content-type'));
   }
   async arrayBuffer() {
-    this.bodyUsed = true;
-    return (await this._consume()).slice().buffer;
+    return (await __consumeBody(this)).slice().buffer;
   }
   async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
@@ -710,8 +729,7 @@ globalThis.Request = class Request {
   }
   clone() {
     const body = __cloneBody(this);
-    return body instanceof ReadableStream
-      ? new Request(this, { body }) : new Request(this);
+    return new Request(this, body instanceof ReadableStream ? { body } : { __clones: true });
   }
 };
 const __makeRequest = __celld.__makeRequest = (
@@ -893,22 +911,20 @@ const __headOfBody = async (body) => {
 // that is there at once.
 const __subrequestBody = async (req, absent = false, length = undefined, again = false) => {
   if (absent) return { body: undefined, streamId: undefined };
+  __useBody(req);
   if (req._bodyBytes !== null)
-    return { body: req._bodyBytes, streamId: undefined };
+    return { body: __useBodyBytes(req), streamId: undefined };
   const streamId = CelldHttpBodyStream.idOf(req.body);
   if (streamId === undefined) {
-    req.bodyUsed = true;
     if (req.body.__celldBodyBytes !== undefined)
-      return { body: await req._consume(), streamId: undefined };
+      return { body: await __drainBody(req), streamId: undefined };
     const head = again ? await __headOfBody(req.body) : undefined;
     if (head?.bytes !== undefined) return { body: head.bytes, streamId: undefined };
     const upload = __uploadBody(req.body, length, head);
     return { body: new Uint8Array(), streamId: upload.streamId, upload };
   }
   // The receiver now owns the one host source. Lock the wrapper so a later
-  // read fails instead of racing the receiver, and expose the transfer through
-  // the standard Body flag.
-  req.bodyUsed = true;
+  // read fails instead of racing the receiver.
   req.body.getReader();
   return { body: new Uint8Array(), streamId };
 };
@@ -1333,11 +1349,13 @@ const __r2Object = (object, body) => {
   };
   if (object.range) r2.range = { ...object.range };
   if (!body) return r2;
-  const drain = () => __readWhole(body);
+  const owner = { body, _used: false };
+  const drain = async () => {
+    __useBody(owner);
+    return __readWhole(body);
+  };
   r2.body = body;
-  Object.defineProperty(r2, "bodyUsed", {
-    get: () => body.locked || body._disturbed === true,
-  });
+  Object.defineProperty(r2, "bodyUsed", { get: () => __bodyIsUsed(owner) });
   r2.arrayBuffer = async () => (await drain()).buffer;
   r2.bytes = drain;
   r2.text = async () => new TextDecoder().decode(await drain());
@@ -4957,6 +4975,7 @@ const __reviveBlob = (marker, bytes) => {
 };
 const __adoptBody = (target, bytes) => {
   target._bodyBytes = bytes;
+  target._none = false;
   target._body = undefined; // decoded lazily on the first text()/json()
   const body = target.body;
   if (body !== null) {
@@ -13279,6 +13298,7 @@ __celld.__readResponse = (r) => {
   // only a generic invalid status instead of the Worker contract failure.
   if (r.type === "error" || r.status === 0)
     return { error: __ERROR_RESPONSE_MESSAGE };
+  if (__bodyIsUsed(r)) return { error: __BODY_IS_USED };
   if (r.status === 101 && r.webSocket?._fromUpgrade) {
     // Its client would get a socket on which nobody ever says anything.
     if (r.webSocket._accepted) {
