@@ -2271,9 +2271,9 @@ fn a_fold_opens_no_cell_over_an_unexplained_hole() {
     });
 }
 
-/// A process died before it opened a log. While the garbage collector retires its
-/// lease, the next process of the same node installs its own at the same key and gets
-/// writes confirmed. Its lease is the only thing that names the followers with them.
+/// A process died before it opened a log, and the next one of the same node installs its
+/// lease at the same key. A store can carry out a delete long after it was asked for.
+/// The new lease is the only thing that names the followers with confirmed writes.
 #[test]
 fn the_lease_of_a_new_process_outlives_the_end_of_the_old_one() {
     run(async {
@@ -2281,27 +2281,28 @@ fn the_lease_of_a_new_process_outlives_the_end_of_the_old_one() {
         let follower = fleet.listen("f1", "f1", "f1:1");
         fleet.dead_lease("f1/g1", "f1:1", &[]).await;
         fleet.expire("f1", u64::MAX / 2).await;
-        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
-        let (next, _) = fleet.bucket.get(&lease_key("n0")).await.unwrap().unwrap();
-        // A follower asks for the record of a leader at its first batch only.
-        acknowledge(&follower, &[1]).await;
         fleet.dead_lease("n0/g0", "n0:1", &[]).await;
 
-        // The new lease lands right after the write that fences the old one.
+        // The store takes each delete of the collector, and carries it out later.
         let sql = rusqlite::Connection::open(fleet.disk("bucket.sqlite")).unwrap();
-        sql.execute_batch("CREATE TABLE next (body BLOB)").unwrap();
-        sql.execute("INSERT INTO next VALUES (?1)", [&next[..]])
-            .unwrap();
         sql.execute_batch(
-            "CREATE TRIGGER restart AFTER UPDATE OF body ON objects
-             WHEN NEW.key = 'nodes/n0.json' AND instr(CAST(NEW.body AS TEXT), '\"g0\"') > 0
-             BEGIN UPDATE objects SET body = (SELECT body FROM next) WHERE key = NEW.key; END;",
+            "CREATE TABLE late (key TEXT);
+             CREATE TRIGGER hold BEFORE DELETE ON objects
+             BEGIN INSERT INTO late VALUES (OLD.key); SELECT RAISE(IGNORE); END;",
         )
         .unwrap();
-        crate::dead_node_gc::DeadNodeGc::default()
-            .run_elected_pass(&fleet.bucket, "n2", 1_000)
-            .await
-            .unwrap();
+        let mut gc = crate::dead_node_gc::DeadNodeGc::default();
+        for _ in 0..2 {
+            gc.run_elected_pass(&fleet.bucket, "n2", 1_000)
+                .await
+                .unwrap();
+        }
+        fleet.dead_lease("n0/g1", "n0:1", &["f1"]).await;
+        acknowledge(&follower, &[1]).await;
+        sql.execute_batch(
+            "DROP TRIGGER hold; DELETE FROM objects WHERE key IN (SELECT key FROM late);",
+        )
+        .unwrap();
 
         // It dies, and another node takes the cell.
         let taker = fleet.manager("n2/g1");
@@ -2364,6 +2365,12 @@ fn a_record_that_is_over_is_not_read_again() {
         write("n0", &open, 1, false).await;
         peer.sweep_dead_leaders().await.unwrap();
         assert_eq!(log("n0").await.0, "sealed");
+        // One that died before it opened a log is over as well.
+        fleet.dead_lease("n3/g1", "n3:1", &[]).await;
+        peer.sweep_dead_leaders().await.unwrap();
+        write("n3", &open, 1, true).await;
+        peer.sweep_dead_leaders().await.unwrap();
+        assert_eq!(log("n3").await.0, "open", "it was read again");
 
         let sealed = NodeLogWire {
             state: "sealed".into(),

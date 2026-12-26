@@ -886,8 +886,7 @@ pub(crate) async fn write_dead_record(
 /// Settle a node whose lease record is gone before its cells are claimed or
 /// its successor installs a lease.
 ///
-/// The dead-node sweep deletes the record of a session that never logged
-/// anything, which leaves nothing behind. A record that an operator deleted
+/// No node deletes the record of another one. A record that an operator deleted
 /// leaves the session's bundles and recovery checkpoints under `log/<node>/`,
 /// and no record says whether they were recovered. Each such generation gets
 /// a loss record, `log/<node>/<generation>.loss.json`, and keeps its objects.
@@ -5769,8 +5768,8 @@ impl NodeLogManager {
             // the maintenance loop.
             //
             // A member without a lease record has no expiry to count from:
-            // the dead-node sweep deletes the record of a node that never
-            // opened a log, and a replaced pod never writes it again. Its
+            // an operator can delete it, as an older celld did for a node that
+            // never opened a log, and a replaced pod never writes it again. Its
             // grace counts from the expiry of the dead session itself. That
             // instant is in the bucket and no recovery write moves it, so a
             // takeover of the claim by another node does not move it.
@@ -7705,8 +7704,20 @@ impl NodeLogManager {
             }
             // One unreadable record must not end the sweep for every node
             // sorted after it.
-            let Ok(Some(folded)) = read_record(&self.bucket, &node).await else {
-                continue;
+            let folded = match read_record(&self.bucket, &node).await {
+                Ok(Some(folded)) => folded,
+                // It died before it opened a log, and its record stays.
+                Ok(None) => {
+                    let lease = self.ownership.read_node_lease(&node).await;
+                    let died = lease.is_ok_and(|lease| {
+                        lease.is_some_and(|lease| {
+                            lease.log_state.is_none() && lease.expires_ms <= now
+                        })
+                    });
+                    still_over.extend(meta.e_tag.filter(|_| died).map(|etag| (node, etag)));
+                    continue;
+                }
+                Err(_) => continue,
             };
             let session = format!("{node}/{}", folded.wire.generation);
             let record = folded.record;
