@@ -339,14 +339,23 @@ the next request gets a new isolate:
 
 Differences from Cloudflare:
 
-- Cloudflare's limit is 128 MB for the heap and all buffers together. celld limits the
-  heap alone. Between one and two times the limit a turn can still end well.
+- Cloudflare's limit is
+  [128 MB for each isolate](https://developers.cloudflare.com/workers/platform/limits/#memory),
+  "including the JavaScript heap and WebAssembly allocations" (read on 26 December 2026). The
+  page does not name buffers. The open source workerd
+  [adds the ArrayBuffers to the heap](https://github.com/cloudflare/workerd/blob/main/src/workerd/server/factory/single-tenant-policy.h),
+  and says that Cloudflare's own service has rules of its own. celld limits the heap alone, and
+  counts neither buffers nor WebAssembly, so an isolate can hold more here.
+- Above the limit Cloudflare lets the requests that run complete, and a new isolate takes the
+  next ones. In celld a turn can end well between one and two times the limit. An isolate that
+  went over the limit and still has three quarters of it after a collection is replaced. Above
+  twice the limit all that runs in it ends.
 - An alarm that ends because another object filled the heap comes again and does not count
   against its retries. workerd counts it.
 - V8 cannot end a single call, such as one `JSON.parse()` or a very large array. Such a
   call can take up to 1 GiB more before its isolate ends. The kernel kills a node in a
   container that does not have this memory. In a container of 256 MiB a loop comes there
-  too: see [large values](limitations.md#large-values-share-the-memory).
+  too: see [what to do about it](limitations.md#large-values-share-the-memory).
 
 ### [Storage limits of a Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/)
 
