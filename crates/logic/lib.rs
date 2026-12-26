@@ -7223,8 +7223,15 @@ impl State {
     /// reaches a watermark -- paying to keep runtimes alive for traffic that
     /// stopped hours ago.
     fn evict_idle(&mut self, now_mono_ms: u64, effects: &mut Vec<Effect>) {
-        let Some(idle_ms) = self.config.idle_evict_ms else {
-            return;
+        // Near the limit of its memory a node does so without the setting too.
+        let near = (self.last_load).is_some_and(|load| self.config.pressure.nears_a_line(load));
+        let near = near.then_some(IN_USE_MS);
+        let idle_ms = match (self.config.idle_evict_ms, near) {
+            (Some(configured), Some(near)) => configured.min(near),
+            (configured, near) => match configured.or(near) {
+                Some(idle_ms) => idle_ms,
+                None => return,
+            },
         };
         // A latched node is already walking down on its own schedule, and
         // `shed_toward_floor` prefers the same cold cells. This is reached

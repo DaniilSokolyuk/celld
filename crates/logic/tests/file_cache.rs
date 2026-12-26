@@ -150,3 +150,32 @@ fn a_burst_between_two_samples_is_seen_once() {
     // The core knows already that there is no room.
     assert!(!config.ran_out(pod(256, 210).1, pod(256, 230).1));
 }
+
+/// Idle cells begin to leave before each line at which a node walks down, on any size, with
+/// a file cache that fills the container and without one.
+#[test]
+fn a_node_is_near_a_line_before_it_walks_down() {
+    for total in [128_u64, 256, 512, 1024, 8192] {
+        for full in [false, true] {
+            let config = PressureConfig::from_limits(Some(total * MIB), None);
+            let (mut near, mut down) = (None, None);
+            for used in 1..=total {
+                let mut sample = load(used * MIB, 0, total * MIB);
+                sample.cgroup_unreclaimable_bytes = Some(used * MIB);
+                sample.cgroup_current_bytes = Some(if full { total } else { used } * MIB);
+                if near.is_none() && config.nears_a_line(sample) {
+                    near = Some(used);
+                }
+                if down.is_none() && config.classify(sample, Default::default()).1.is_some() {
+                    down = Some(used);
+                }
+            }
+            let (near, down) = (near.unwrap(), down.unwrap());
+            let room = down - near;
+            assert!(
+                room.abs_diff(total / 16) <= 1,
+                "{total} {full}: {near} {down}"
+            );
+        }
+    }
+}

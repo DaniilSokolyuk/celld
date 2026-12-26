@@ -251,9 +251,9 @@ The `tail` and `email` handlers are unavailable.
   [objects of one class can share an isolate](https://developers.cloudflare.com/durable-objects/best-practices/architecture-guidance/#shared-isolates),
   with the same effect. D1 databases never share one with objects, and with each other only
   on a node [that has many of them](README.md#environment-variables).
-- An idle object leaves memory only with `CELLD_IDLE_EVICT_S`, under memory pressure, or
-  at the residency cap. A request, an alarm, and the close of an ordinary WebSocket
-  begin the idle time again.
+- An idle object leaves memory only with `CELLD_IDLE_EVICT_S`, near the limit of the memory
+  of the node (after 10 seconds then, as on Cloudflare), or at the residency cap. A request,
+  an alarm, and the close of an ordinary WebSocket begin the idle time again.
 - An alarm within the next hour keeps the object in memory, because its next start costs
   requests to the bucket. `CELLD_ALARM_RESIDENT_MS=0` lets it sleep, as on Cloudflare.
 

@@ -268,6 +268,24 @@ impl PressureConfig {
         !self.admits(sample, 0) || self.classify(sample, was).1.is_some()
     }
 
+    /// Whether the node comes near a line at which it walks down: a 16th of its memory is
+    /// left. A walk down lets nobody in until a fifth is free again, which can take longer
+    /// than a new cell waits. Idle cells that leave here, one after the other, spare it.
+    ///
+    /// The reserve of [`PressureConfig::admits`] is no help there: in a small container
+    /// both lines come before it.
+    pub fn nears_a_line(self, sample: Load) -> bool {
+        let Some(limit) = self.limit_bytes else {
+            return false;
+        };
+        let near = |line: Option<u64>, metric| {
+            line.is_some_and(|line| {
+                self.metric_bytes(sample, metric).saturating_add(limit / 16) >= line
+            })
+        };
+        near(self.high_bytes, Metric::InUse) || near(self.rss_hard_bytes, Metric::Rss)
+    }
+
     /// Does the ceiling sit at or above the absolute cap?
     ///
     /// Then the cap is the effective limit and the node decides on its complete

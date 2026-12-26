@@ -202,3 +202,70 @@ fn a_burst_of_new_cells_evicts_nobody() {
     shell.request("late");
     assert_eq!(evictions(&mut shell), 1);
 }
+
+/// Finished cells gather, as the runs of a Workflow do, and new ones go on to come. Those
+/// that nobody uses leave one by one before the node has to walk down.
+#[test]
+fn a_node_that_fills_with_idle_cells_never_walks_down() {
+    let mib = |bytes: u64| bytes << 20;
+    let mut shell = Shell::new(Config {
+        max_resident: 10_000,
+        max_evictions: 4,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        pressure: PressureConfig::from_limits(Some(mib(256)), None),
+        ..config()
+    });
+    // A node of 40 MiB, of which each cell takes a third of one.
+    let resident = |shell: &Shell| shell.state.occupied();
+    let (mut peak, mut evicted) = (0, 0);
+    for second in 0..220_u64 {
+        for n in 0..3 {
+            let request = shell.request(&format!("run-{second}-{n}"));
+            shell.finish(request);
+        }
+        // One that is asked all the time stays.
+        let busy = shell.request("busy");
+        shell.finish(busy);
+        while let Some(op) = shell.take(|effect| match effect {
+            Effect::EnsureDurable { op, .. } => Some(*op),
+            _ => None,
+        }) {
+            shell.send(Event::DurabilityChecked { op, result: Ok(()) });
+            let (op, cell) = shell.expect("a stop", |effect| match effect {
+                Effect::StopRuntime { op, cell, .. } => Some((*op, cell.clone())),
+                _ => None,
+            });
+            assert_ne!(cell, "busy");
+            shell.send(Event::RuntimeStopped { op });
+            shell.settle();
+            evicted += 1;
+            if evicted % 12 == 0 {
+                break;
+            }
+        }
+        shell.tick(1_000);
+        let used = mib(40) + resident(&shell) as u64 * mib(1) / 3;
+        let load = Load {
+            resident_cells: resident(&shell),
+            rss_bytes: used,
+            in_use_bytes: used,
+            cgroup_working_set_bytes: None,
+            // The file cache fills the container.
+            cgroup_current_bytes: Some(mib(256)),
+            cgroup_unreclaimable_bytes: Some(used),
+            container_reserved_bytes: 0,
+            grown_bytes: 0,
+        };
+        let now_mono_ms = shell.now;
+        shell.send(Event::LoadSampled { load, now_mono_ms });
+        assert!(
+            !shell.state.shedding(),
+            "second {second}: {} MiB",
+            used >> 20
+        );
+        shell.settle();
+        peak = peak.max(used >> 20);
+    }
+    assert!((170..203).contains(&peak), "{peak} MiB");
+    assert!(evicted > 100, "{evicted}");
+}
