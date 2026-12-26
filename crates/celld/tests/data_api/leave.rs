@@ -42,6 +42,7 @@ export class Room {
         return new Response(null, { status: 101, webSocket: client });
       }
       case "alarm": await this.storage.setAlarm(Date.now() + n); break;
+      case "rings": return new Response(String(this.rings === true));
       case "slow-alarm":
         await this.storage.put("slow", true);
         await this.storage.setAlarm(Date.now());
@@ -51,7 +52,9 @@ export class Room {
     return new Response(String(rows));
   }
   async alarm() {
+    this.rings = true;
     if (await this.storage.get("slow")) await new Promise(done => setTimeout(done, 3000));
+    this.rings = false;
     this.sql.exec("INSERT INTO rows VALUES (-1)");
   }
 }"#;
@@ -353,7 +356,12 @@ async fn a_stop_takes_over_from_each_step() {
         match step {
             "an alarm runs" => {
                 fleet.act_on(&a, "slow/slow-alarm").await;
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                // It rings for three seconds.
+                let begun = Instant::now();
+                while fleet.act_on(&a, "slow/rings").await != "true" {
+                    assert!(begun.elapsed() < Duration::from_secs(20), "no alarm");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             }
             "cells and" => refuse("cells/"),
             // The rows of the partner stay on the disk of this node.
