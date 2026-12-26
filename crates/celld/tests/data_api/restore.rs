@@ -42,6 +42,19 @@ impl Fleet {
         found["point"]["bookmark"].as_str().unwrap().to_owned()
     }
 
+    /// The same from the names of the objects, for a test that is in a hurry: it starts no
+    /// program. Every write is in the bucket as an object of the lowest level.
+    fn point_now(&self, scope: &str) -> String {
+        let last = |key: &String| {
+            let (epoch, file) = key.split_once("/ltx/e")?.1.split_once("/0000/")?;
+            let last = file.strip_suffix(".ltx")?.split_once('-')?.1;
+            Some((epoch.parse::<u64>().ok()?, last.to_owned()))
+        };
+        let keys = self.s3.keys(&format!("cells/{scope}/ltx/"));
+        let (epoch, last) = keys.iter().filter_map(last).max().expect("no object");
+        format!("{epoch:016x}-{last}")
+    }
+
     /// The status and the last line of a restore, by a caller that has just looked.
     async fn restore(&self, node: &Node, scope: &str, id: &str, to: &str) -> (u16, Value) {
         let seen = self.point(scope).await;
@@ -73,15 +86,21 @@ impl Fleet {
         end
     }
 
-    /// The answer once the restore writes its snapshot, which `misbehave` holds up.
-    async fn until_writing(&self, node: &Node, scope: &str, id: &str) {
+    /// The answer once the restore writes its snapshot, which `misbehave` holds up. Gives
+    /// each phase and when it was seen.
+    async fn until_writing(&self, node: &Node, scope: &str, id: &str) -> Vec<(String, Duration)> {
         let begun = Instant::now();
+        let mut seen: Vec<(String, Duration)> = Vec::new();
         loop {
             let asked = Instant::now();
             let now = self.ended(node, scope, id).await;
+            let phase = now["phase"].to_string();
+            if seen.last().is_none_or(|(last, _)| *last != phase) {
+                seen.push((phase, begun.elapsed()));
+            }
             assert!(asked.elapsed() < Duration::from_secs(1), "{now}");
             if now["phase"] == "writing" {
-                return;
+                return seen;
             }
             assert!(begun.elapsed().as_secs() < 20, "{now}");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -96,6 +115,20 @@ impl Fleet {
                 false => s3::Fault::None,
             },
         );
+    }
+
+    /// The first write of the held record is in the bucket. The phase says "building"
+    /// before that.
+    async fn until_recorded(&self, scope: &str) {
+        let begun = Instant::now();
+        while self
+            .s3
+            .keys(&format!("cells/{scope}/restore.json"))
+            .is_empty()
+        {
+            assert!(begun.elapsed().as_secs() < 20, "no record");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// The epoch in the record of a cell.
@@ -299,7 +332,7 @@ async fn an_alarm_of_the_closed_time_rings_once_after_it() {
     let once = fleet.http.get(format!("{}/once", node.public)).send().await;
     assert_eq!(once.unwrap().status(), 200);
     let armed = Instant::now();
-    let to = fleet.point(&scope).await;
+    let to = fleet.point_now(&scope);
     let before = fleet.epoch(&scope).await;
     let opens = format!("/e{}/", before + 1);
     fleet.s3.misbehave(
@@ -308,10 +341,10 @@ async fn an_alarm_of_the_closed_time_rings_once_after_it() {
             false => s3::Fault::None,
         },
     );
-    let restore = fleet.restore(&node, &scope, "one", &to);
+    let restore = fleet.restore_seen(&node, &scope, "one", &to, &to);
     let looks = async {
-        fleet.until_writing(&node, &scope, "one").await;
-        assert!(armed.elapsed() < Duration::from_millis(2500), "too slow");
+        let seen = fleet.until_writing(&node, &scope, "one").await;
+        assert!(armed.elapsed() < Duration::from_millis(2500), "{seen:?}");
         tokio::time::sleep(Duration::from_secs(4).saturating_sub(armed.elapsed())).await;
         assert_eq!(fleet.epoch(&scope).await, before + 1);
         fleet.s3.behave();
@@ -551,6 +584,7 @@ async fn a_node_that_goes_on_after_its_lease_restores_nothing() {
         assert!(begun.elapsed().as_secs() < 20);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    fleet.until_recorded(&scope).await;
     // It reads the answer to its first write only when it goes on.
     send("-STOP");
     fleet.s3.behave();
@@ -592,6 +626,7 @@ async fn the_next_owner_is_not_taken_for_a_restore() {
         assert!(begun.elapsed().as_secs() < 20);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    fleet.until_recorded(&scope).await;
     node.process.kill().await.unwrap();
     fleet.s3.behave();
     let _ = request.await;
