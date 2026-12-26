@@ -156,8 +156,17 @@ async fn deploy(root: &Path) -> celld::bucket::Bucket {
 }
 
 /// What the room has heard, and its cell's scope.
+/// One for all tests. A new client asks macOS for its certificates, up to a second each time
+/// beside other tests, and an alarm of a test does not wait.
+static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    let client = reqwest::Client::builder().tls_built_in_root_certs(false);
+    client.build().unwrap()
+});
+
 async fn said(address: &str, say: &str) -> (String, String) {
-    let body = reqwest::get(format!("http://{address}/{say}"))
+    let body = HTTP
+        .get(format!("http://{address}/{say}"))
+        .send()
         .await
         .unwrap()
         .text()
@@ -169,7 +178,7 @@ async fn said(address: &str, say: &str) -> (String, String) {
 
 async fn evict(internal: &str, scope: &str, query: &str) {
     let url = format!("http://{internal}/evict/{scope}{query}");
-    let answer = reqwest::Client::new().post(url).send().await.unwrap();
+    let answer = HTTP.post(url).send().await.unwrap();
     assert!(
         answer.status().is_success(),
         "{}",
@@ -360,7 +369,7 @@ fn a_large_facet_is_paged_in() {
 
         // A reload in place keeps the files, and this facet has only a part.
         let url = format!("http://{internal}/shutdown?handoff=preserve");
-        let answer = reqwest::Client::new().post(url).send().await.unwrap();
+        let answer = HTTP.post(url).send().await.unwrap();
         assert!(answer.status().is_success());
         second.wait().await.unwrap();
         let (_second, address, _) = node_with(root, "second", "bucket", &env).await;
@@ -399,7 +408,7 @@ fn a_clean_reload_opens_the_facets_that_went_on_with_a_chain() {
                     assert_eq!(now, rows, "{path} {large_root} {large_facet}");
                 }
                 let url = format!("http://{internal}/shutdown?handoff=preserve");
-                let answer = reqwest::Client::new().post(url).send().await.unwrap();
+                let answer = HTTP.post(url).send().await.unwrap();
                 assert!(answer.status().is_success());
                 first.wait().await.unwrap();
                 let certificate = root.join("node/.clean-reload.json");
@@ -502,9 +511,15 @@ fn a_released_cell_rings_its_near_alarm_once() {
                     record["epoch"].as_u64(),
                 )
             };
+            let asked = armed.elapsed();
             evict(&internal, &scope, "?release").await;
+            let evicted = armed.elapsed();
             while owner().await != (String::new(), Some(1)) {
-                assert!(armed.elapsed().as_secs() < 4, "{:?}", owner().await);
+                let now = armed.elapsed();
+                assert!(
+                    now.as_secs() < 4,
+                    "asked after {asked:?}, evicted after {evicted:?}, not released after {now:?}"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             let mut other = None;
