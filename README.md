@@ -159,7 +159,8 @@ then looks unrelated to the change. Use `celld dev --clean` to delete
 
 The local object store is one file, and it waits for the disk at each write.
 On a slow disk, large writes can keep the node from renewing its lease in time.
-The node then stops with `node lease not renewed within TTL`, and the data stays.
+The node then stops with `node lease not renewed within TTL`. Each write that it
+confirmed is there when you start it again.
 Use a node with an S3 server for load tests and large imports.
 
 The default display highlights the application URL and hides the node
