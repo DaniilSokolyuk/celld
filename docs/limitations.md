@@ -65,13 +65,36 @@ because the caller can have room already: two that wait for each other would nev
 Worker that holds a large body and sends another one to its own public address can wait for
 itself: that request gets the 503.
 
-**One application can still end a node of 256 MiB.** Cloudflare ends an isolate that has more
-than 128 MB of heap and buffers together. celld ends it when the heap alone has twice
-`CELLD_V8_HEAP_LIMIT_MB`, and buffers have no limit. In a small container the kernel ends the
-node before that, and all objects on it start again. Each of these is enough: a loop that
-keeps objects, 12 requests at once that each hold a buffer of 25 MiB, or a Worker that keeps
-many large results. An application that stays within 128 MB for all that it holds at once
-does not come there. Give the node more memory if it does not.
+**One application can still end a node of 256 MiB.** celld ends an isolate when its heap alone
+has twice `CELLD_V8_HEAP_LIMIT_MB`, and buffers have no limit
+([Cloudflare](cloudflare-compat.md#memory) replaces an isolate above 128 MB). In a small
+container the kernel ends the node before that, and all objects on it start again. Each of these
+is enough: a loop that keeps objects, 12 requests at once that each hold a buffer of 25 MiB, or
+a Worker that keeps many large results.
+
+What to do about it on such a node:
+
+- **Hold less.** An application that stays within 128 MB for all that it holds at once does not
+  come there. The [advice of Cloudflare](https://developers.cloudflare.com/workers/platform/limits/#memory)
+  is right here too: stream a body and do not collect it, and keep large data in KV, R2 or D1.
+- **Give the node more memory** if the application needs it.
+- **Set `CELLD_V8_HEAP_LIMIT_MB=64`** if you know that the application keeps less than about
+  48 MB of heap. One turn can take twice the limit: twice 128 does not fit into 256 MiB beside
+  the node, and twice 64 does. The default stays 128.
+
+Measured in a container of 256 MiB, ten rounds each:
+
+| What the application does | 128 | 96 | 64 |
+| --- | --- | --- | --- |
+| Its heap grows in a loop | The node ends in the first round | The same | The node lives, 10 of 10. The request gets a 503, and an object beside it goes on |
+| 12 KV values of 25 MiB at once | The node ends in the first round | The same | The same |
+| It encrypts 20 MB again and again, and keeps the results | The node ends in the first round | The same | The same |
+
+So 64 helps against the heap and not against buffers. An isolate that went over the limit and
+still has three quarters of it after a collection is replaced, and its objects start again. An
+application that keeps more than that, 48 MB with 64, can start again and again. That was not
+measured. With 64 each of these passed five times of five: two KV values of 25 MiB at once,
+50 MB into R2, an answer of 30 MB from D1, and a body of 50 MB.
 
 Buffers that nobody uses any more wait for a collection of V8. See `CELLD_BUFFER_GARBAGE_MB`.
 
