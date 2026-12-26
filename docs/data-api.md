@@ -137,7 +137,8 @@ export beside many writes celld can shorten the WAL, which uploads an image of t
 database ([guarantees](guarantees.md)).
 
 No write waits for the export. After it the object writes over the WAL from its start. The file
-keeps its length on the disk until the object sleeps, or until celld shortens it.
+keeps its length, so up to `CELLD_DATA_READ_WAL_MB` more of the disk, until the object
+sleeps or celld shortens it.
 
 The cell stays open meanwhile, so it is not evicted for being idle. A new deployment takes
 it after `CELLD_DEPLOY_MAX_AGE_S`, as it does with a cell that has a long request. A node
