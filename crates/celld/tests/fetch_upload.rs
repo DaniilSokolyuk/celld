@@ -298,7 +298,12 @@ async fn a_stream_goes_out_as_it_is_read() {
         ("stream", "chunked, got 262144"),
         ("large", "chunked, got 268435456"),
         ("fixed", "length 131072, got 131072"),
-        ("partly-read", "chunked, got 65536"),
+        // As in workerd: a body is given whole or not at all.
+        (
+            "partly-read",
+            "TypeError: This ReadableStream is disturbed (has already been read from), and \
+             cannot be used as a body.",
+        ),
         ("pass", "length 100000, got 100000"),
         (
             "pass-tee",

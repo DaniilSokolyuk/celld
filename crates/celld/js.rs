@@ -1975,13 +1975,14 @@ fn reject_reason(tc: &mut v8::PinScope, p: v8::Local<v8::Promise>) -> String {
         })
         .map(|s| s.to_rust_string_lossy(tc))
         .unwrap_or_default();
-    let tail = stk
-        .lines()
-        .skip(1)
-        .take(3)
-        .map(|l| l.trim())
-        .collect::<Vec<_>>()
-        .join(" <- ");
+    let frames = || stk.lines().skip(1).map(str::trim);
+    // The harness has no name. Its frames would hide the line of the application.
+    let own = |frame: &&str| !frame.contains("<anonymous>:");
+    let mut tail: Vec<_> = frames().filter(own).take(3).collect();
+    if tail.is_empty() {
+        tail = frames().take(3).collect();
+    }
+    let tail = tail.join(" <- ");
     if tail.is_empty() {
         msg
     } else {
