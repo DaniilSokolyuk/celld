@@ -22,6 +22,13 @@ their addresses. An image has celld as its entry point and is named by its tag:
     scripts/pods.py <run> killed new <seconds>|never [times]
     scripts/pods.py <run> third new [times]
     scripts/pods.py <run> update old,new term|kill keep|empty
+    scripts/pods.py <run> beside new <MiB> [times] [CPUs]
+
+`beside` makes an index over a column of so many MiB in a D1 database of a pair, drops it
+and makes it again, while a client writes one row at a time to other objects, and three
+more write to the same database. No write of the first client may be refused. The table is
+filled with four CPUs, and the rest has a quarter of one, or as much as the last word says:
+the index has to take half a minute, as on a small node, and a fast machine needs less.
 
 The last three keep the volume of a container that ends, as an emptyDir does.
 `killed` kills the pair at one moment under writes. The first is back at once, and
@@ -56,9 +63,11 @@ def docker(*a, check=True, input=None):
 
 WORKER = r'''
 import { DurableObject } from "cloudflare:workers";
-export default { fetch(request, env) {
+export default { async fetch(request, env) {
   const url = new URL(request.url);
   if (url.pathname === "/plain") return new Response("plain");
+  if (url.pathname === "/d1") try { return Response.json(await env.DB.exec(url.searchParams.get("sql"))); }
+    catch (error) { return new Response(error.message, { status: 409 }); }
   return env.ROOM.get(env.ROOM.idFromName(url.searchParams.get("cell"))).fetch(request);
 } };
 export class Room extends DurableObject {
@@ -72,7 +81,8 @@ export class Room extends DurableObject {
 }'''
 CONFIG = json.dumps({"name":"pods","main":"index.js","no_bundle":True,"compatibility_date":"2026-01-01",
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
-  "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]})
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}],
+  **({"d1_databases":[{"binding":"DB","database_name":"db","database_id":"db"}]} if SCENARIO == "beside" else {})})
 
 # ---- the way to S3: one write of a key at a time, a latency, and a switch
 class S3(http.server.BaseHTTPRequestHandler):
@@ -543,6 +553,51 @@ def lease():
         b.stop()
     report("lease", version=version, case=case, outcomes=dict(outcomes), held=S3.held, stops=stops, lost=lost)
 
+# ---- small writes beside a large transaction of another object
+def beside():
+    version, size, times = ARGS[0], int(ARGS[1]), int(ARGS[2]) if len(ARGS) > 2 else 1; cpus = ARGS[3] if len(ARGS) > 3 else "0.25"
+    def sql(text, timeout=900): return get(a.ip, "/d1?" + urllib.parse.urlencode({"sql": text}), timeout)
+    def must(text):
+        status, body = sql(text)
+        if status != 200: raise RuntimeError(f"{text[:60]}: {status} {body}")
+    a = Pod(version); a.wait_ready(); docker("update", "--cpus", "4", a.name)
+    # The neighbours are there before the second node, so that they stay on the first.
+    for n in range(10): get(a.ip, f"/?cell=c{n}&put=first")
+    must("CREATE TABLE load (id INTEGER PRIMARY KEY, body TEXT)"); must("CREATE TABLE small (x)")
+    # 180 characters in a row, and about 190 bytes for it in the index.
+    rows, part = size * 2**20 // 190, 50_000
+    for at in range(0, rows, part): must(f"INSERT INTO load WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {min(part, rows - at)}) SELECT {at} + i, hex(randomblob(90)) FROM n")
+    b = Pod(version); in_fleet(a, b); time.sleep(20)
+    [docker("update", "--cpus", cpus, p.name) for p in (a, b)]; time.sleep(5)
+    results = []
+    def client(kind, ask, pause):
+        while on[0]:
+            at = time.time()
+            try: status, body = ask()
+            except (OSError, http.client.HTTPException) as e: status, body = 0, type(e).__name__
+            asked[kind].append((time.time() - at, status, body[:160])); time.sleep(pause)
+    def said(kind):
+        waits = sorted(w for w, _, _ in asked[kind]); bad = [(round(w, 1), s, t) for w, s, t in asked[kind] if s != 200]
+        return dict(asked=len(waits), refused=len(bad), median_ms=round(1000 * waits[len(waits) // 2]), longest_ms=round(1000 * waits[-1]), said=bad[:4])
+    for turn in range(times):
+        for what in ("first", "again"):
+            on, asked = [True], collections.defaultdict(list); n = iter(range(10**9))
+            threads = [threading.Thread(target=client, args=("neighbour", lambda: get(a.ip, f"/?cell=c{(k := next(n)) % 10}&put={turn}-{what}-{k}", 60), 0.1))]
+            for t in threads: t.start()
+            time.sleep(5); began = time.time()
+            # These come while the index is made, and go on as soon as it is there.
+            for _ in range(3): threads.append(threading.Thread(target=client, args=("same database", lambda: sql("INSERT INTO small VALUES (1)", 120), 0.5)))
+            def later():
+                time.sleep(1)
+                for t in threads[1:]: t.start()
+            late = threading.Thread(target=later); late.start()
+            end = sql("CREATE INDEX load_body ON load (body)"); took = time.time() - began
+            time.sleep(15); on[0] = False; late.join()
+            for t in threads: t.join()
+            results.append(dict(turn=turn, index=what, took=round(took, 1), end=[end[0], end[1][:160]], neighbour=said("neighbour"), same=said("same database"))); say(results[-1])
+            must("DROP INDEX IF EXISTS load_body"); time.sleep(20)
+    report("beside", version=version, mib=size, cpus=cpus, refused=sum(r["neighbour"]["refused"] for r in results), rounds=results)
+
 # ---- a network, S3 and the deployment
 resource.setrlimit(resource.RLIMIT_NOFILE, (65536, 65536))
 NET = f"10.{90 + sum(RUN.encode()) % 100}.{sum(b * (i + 7) for i, b in enumerate(RUN.encode())) % 250}"
@@ -575,7 +630,7 @@ try:
         if r.returncode == 0: break
         say("deploy", r.stdout[-300:], r.stderr[-600:]); time.sleep(2)
     else: raise RuntimeError("no deployment")
-    {"rows24": rows24, "rolling": rolling, "oom": oom, "files": files, "lease": lease, "killed": killed, "third": third, "update": update}[SCENARIO]()
+    {"rows24": rows24, "rolling": rolling, "oom": oom, "files": files, "lease": lease, "killed": killed, "third": third, "update": update, "beside": beside}[SCENARIO]()
 finally:
     for p in pods:
         if not p.gone:
