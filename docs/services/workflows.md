@@ -22,8 +22,12 @@ the result of a durable step.
 - `step.sleep(name, duration)` and `step.sleepUntil(name, timestamp)` stop the
   instance until a deadline.
 - `step.waitForEvent(name, options)` stops the instance until a matching event.
-- `env.MY_WORKFLOW.create()`, `createBatch()`, and `get(id)` return an
-  instance. `deleteBatch()` deletes several instances.
+- `env.MY_WORKFLOW.create()` and `get(id)` return an instance. An error of
+  `create()` begins with `(instance.already_exists)`, `(instance.invalid_id)`
+  or `(body)`.
+- `createBatch({ instances })` and `createBatch({ count })` return `created` and
+  `errors`. The older form with an array returns the created instances only.
+  `deleteBatch()` deletes several instances.
 - An instance has `status()`, `sendEvent()`, `pause()`, `resume()`,
   `restart()`, `terminate()`, and `delete()`.
 
@@ -73,7 +77,9 @@ resident-cell cap bound it.
 ## Differences from Cloudflare
 
 - celld retains a successful or failed instance for 30 days by default. Each
-  duration in the `retention` option can be at most 30 days.
+  duration in the `retention` option can be at most 30 days. On Cloudflare the
+  default is 3 days on the free plan and 7 days on the paid one, with
+  [the same maximum](https://developers.cloudflare.com/workflows/reference/limits/).
 - `locationHint` accepts the Cloudflare values, but fleet ownership selects the
   cell location.
 - Non-step work cannot remain pending for more than 60 seconds.
