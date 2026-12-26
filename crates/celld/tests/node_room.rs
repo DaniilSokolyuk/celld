@@ -8,17 +8,20 @@
 
 mod support;
 
+use std::time::Duration;
+
 use support::Dev;
 
 const CONFIG: &str = r#"{
   "name":"greedy", "main":"index.js", "no_bundle":true,
-  "compatibility_date":"2026-01-01",
+  "compatibility_date":"2026-01-01", "compatibility_flags":["nodejs_compat"],
   "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
   "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}]
 }"#;
 
 const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
+import { gunzipSync, gzipSync } from "node:zlib";
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const full = (mib) => new Uint8Array(mib << 20).fill(1);
 const room = (env) => env.ROOM.get(env.ROOM.idFromName("a"));
@@ -45,6 +48,22 @@ export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
     if (pathname === "/heap") for (const kept = []; ; ) kept.push({ n: kept.length });
+    if (pathname === "/keep") {
+      // Results of the host, and copies that V8 makes for it, until nothing is left.
+      const data = full(20);
+      const key = await crypto.subtle.generateKey({ name: "AES-CTR", length: 256 }, true, ["encrypt"]);
+      const how = { name: "AES-CTR", counter: new Uint8Array(16), length: 64 };
+      const make = {
+        encrypt: () => crypto.subtle.encrypt(how, key, data),
+        clone: () => structuredClone(data),
+        slice: () => data.slice(),
+        gunzip: () => gunzipSync(zipped),
+      }[new URL(request.url).searchParams.get("by")];
+      const zipped = gzipSync(data);
+      const kept = [];
+      try { for (;;) kept.push(await make()); }
+      catch (error) { return new Response(`${error.name}: ${error.message}`); }
+    }
     if (pathname === "/large") {
       try { return new Response(String(full(2_000).length)); }
       catch (error) { return new Response(`${error.name}: ${error.message}`); }
@@ -126,6 +145,35 @@ async fn a_buffer_larger_than_the_node_is_refused() {
         assert_eq!(dev.get("/large").await, (200, refused.clone()));
     }
     assert_eq!(ended(&dev), 0, "{}", dev.log());
+}
+
+/// V8 ends the process when the host asks it for a buffer that it cannot have. So the host
+/// makes its own, and what V8 copies fails in JavaScript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn results_of_the_host_do_not_end_the_node() {
+    let dev = start().await;
+    // A program that is not optimized encrypts a few MB in a second.
+    let patient = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(200))
+        .build()
+        .unwrap();
+    for by in ["clone", "slice", "encrypt", "gunzip", "clone", "slice"] {
+        let answer = patient.get(format!("{}/keep?by={by}", dev.url)).send();
+        let answer = answer
+            .await
+            .unwrap_or_else(|error| panic!("{by}: {error}\n{}", dev.log()));
+        let answer = (answer.status().as_u16(), answer.text().await.unwrap());
+        let refused = "RangeError: Array buffer allocation failed";
+        let answers = [(200, refused), (503, "Worker exceeded resource limits")];
+        assert!(
+            answers.contains(&(answer.0, &answer.1)),
+            "{by}: {answer:?}\n{}",
+            dev.log()
+        );
+        assert_eq!(dev.get("/").await, (200, "ok".into()), "{by}");
+    }
+    assert!(ended(&dev) > 0, "{}", dev.log());
 }
 
 /// The object starts again with what it has stored.

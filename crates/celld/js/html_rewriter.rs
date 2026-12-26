@@ -666,7 +666,7 @@ pub(super) fn op_hr_take(
             output.drain(..).collect::<Vec<u8>>()
         })
         .unwrap_or_default();
-    webcrypto_return_bytes(scope, rv, &bytes);
+    webcrypto_return_bytes(scope, rv, bytes);
 }
 
 /// Free one rewriter: drop its channel ends so the parser thread

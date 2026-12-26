@@ -1701,11 +1701,22 @@ fn is_cut_by_stop(tc: &mut v8::PinScope, error: v8::Local<v8::Value>) -> bool {
     error.is_ok_and(|error| error.has_private(tc, key).unwrap_or(false))
 }
 
+/// V8 does not ask [`crate::node_room`] for a buffer that the host has made.
+fn look_after_a_large_buffer(scope: &mut v8::PinScope, bytes: usize) {
+    if !crate::node_room::is_short_with(bytes) {
+        return;
+    }
+    if let Some(heap) = scope.get_slot::<Arc<HeapLimitState>>() {
+        heap.look_soon();
+    }
+}
+
 /// Move `bytes` into a `Uint8Array` without copying.
 fn bytes_value<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
     #[cfg(celld_internal_tests)]
     let input = bytes.as_ptr() as usize;
     let len = bytes.len();
+    look_after_a_large_buffer(scope, len);
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
     #[cfg(celld_internal_tests)]
@@ -12279,6 +12290,7 @@ fn shared_bytes_value<'s>(
         drop(unsafe { Box::from_raw(owner.cast::<bytes::Bytes>()) });
     }
     let length = bytes.len();
+    look_after_a_large_buffer(scope, length);
     let data = bytes.as_ptr().cast_mut().cast();
     let owner = Box::into_raw(Box::new(bytes)).cast();
     // SAFETY: the bytes do not move with their owner, which `free` drops.
@@ -12299,18 +12311,10 @@ fn view_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
 fn webcrypto_return_bytes(
     scope: &mut v8::PinScope,
     mut rv: v8::ReturnValue<v8::Value>,
-    bytes: &[u8],
+    bytes: Vec<u8>,
 ) {
-    let buffer = v8::ArrayBuffer::new(scope, bytes.len());
-    if !bytes.is_empty() {
-        let store = buffer.get_backing_store();
-        let destination = unsafe {
-            std::slice::from_raw_parts_mut(store.data().unwrap().as_ptr() as *mut u8, bytes.len())
-        };
-        destination.copy_from_slice(bytes);
-    }
-    let view = v8::Uint8Array::new(scope, buffer, 0, bytes.len()).unwrap();
-    rv.set(view.into());
+    // `v8::ArrayBuffer::new` ends the process when there is no memory for it.
+    rv.set(bytes_value(scope, bytes));
 }
 
 mod container;

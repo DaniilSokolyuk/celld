@@ -16,8 +16,9 @@
 //!   ([`heap_may_grow`]).
 //! - The sampler of the node looks for one that holds too much and does nothing.
 //!
-//! The host makes its own buffers in another way, so none of them is refused: V8 ends the
-//! process for that.
+//! The host has the memory of its own buffers already, so none of them is refused, but the
+//! isolate looks after a large one too ([`is_short_with`]). The host never calls
+//! `v8::ArrayBuffer::new` for a length from outside: V8 ends the process when it gets none.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -120,6 +121,18 @@ impl Drop for Arriving {
     }
 }
 
+/// Whether the node is short with a large buffer that the host has just made for an isolate.
+pub(crate) fn is_short_with(bytes: usize) -> bool {
+    let Some(limit) = LIMIT.filter(|_| bytes >= LARGE_BYTES) else {
+        return false;
+    };
+    // The sampler comes a few times a second, and a loop can make many until then.
+    USED.fetch_add(bytes as u64, Ordering::Relaxed);
+    Arriving::new(0)
+        .left(limit)
+        .is_some_and(|(left, near)| left < near)
+}
+
 /// The buffers of one isolate.
 pub(crate) struct Guard {
     /// The state of the isolate, which lives as long as the isolate does.
@@ -146,12 +159,10 @@ impl Guard {
     }
 
     fn look_soon(&self) {
-        if self.asked.swap(true, Ordering::Relaxed) {
-            return;
-        }
         // SAFETY: V8 asks for memory only while the isolate is there, and the state goes
-        // after it.
-        if let Some(heap) = unsafe { self.heap.load(Ordering::Acquire).as_ref() } {
+        // after it. There is none yet while the isolate starts.
+        let heap = unsafe { self.heap.load(Ordering::Acquire).as_ref() };
+        if let Some(heap) = heap.filter(|_| !self.asked.swap(true, Ordering::Relaxed)) {
             heap.look_soon();
         }
     }

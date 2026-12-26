@@ -1531,7 +1531,7 @@ pub(super) fn op_webcrypto_digest(
         "SHA-512" => sha2::Sha512::digest(bytes).to_vec(),
         _ => return,
     };
-    webcrypto_return_bytes(scope, rv, &digest);
+    webcrypto_return_bytes(scope, rv, digest);
 }
 
 /// The hash of an input that still comes: of a `DigestStream`, or of a `Hash` or `Hmac`
@@ -1658,7 +1658,7 @@ pub(super) fn op_digest_finish(
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     if let Some(digest) = running_digests(scope).open.remove(&id) {
-        webcrypto_return_bytes(scope, rv, &digest.finish());
+        webcrypto_return_bytes(scope, rv, digest.finish().to_vec());
     }
 }
 
@@ -1712,7 +1712,7 @@ pub(super) fn op_webcrypto_hmac_sign(
         }};
     }
     let signature = dispatch_hmac_digest!(algorithm.as_str(), sign);
-    webcrypto_return_bytes(scope, rv, &signature);
+    webcrypto_return_bytes(scope, rv, signature);
 }
 
 /// The digest bound `hmac::Hmac` carries: a digest whose core exposes the
@@ -1853,7 +1853,7 @@ pub(super) fn op_node_pbkdf2(
         (&password, &salt, iterations, keylen)
     );
     if let Some(out) = out {
-        webcrypto_return_bytes(scope, rv, &out);
+        webcrypto_return_bytes(scope, rv, out);
     }
 }
 
@@ -1879,7 +1879,7 @@ pub(super) fn op_node_hkdf(
     // other reject in these ops does.
     let out = dispatch_digest!(algorithm.as_str(), hkdf_kdf, (&ikm, &salt, &info, length));
     if let Some(Some(out)) = out {
-        webcrypto_return_bytes(scope, rv, &out);
+        webcrypto_return_bytes(scope, rv, out);
     }
 }
 
@@ -2128,12 +2128,12 @@ fn op_webcrypto_aes(
             if let Some(out) =
                 webcrypto_aes_gcm(&key, &iv, &additional_data, &data, tag_size, encrypting)
             {
-                webcrypto_return_bytes(scope, rv, &out);
+                webcrypto_return_bytes(scope, rv, out);
             }
         }
         AesMode::Block(block) => {
             match webcrypto_aes_block_mode(block, &key, &iv, &data, encrypting) {
-                Ok(out) => webcrypto_return_bytes(scope, rv, &out),
+                Ok(out) => webcrypto_return_bytes(scope, rv, out),
                 Err(error) => throw(scope, error),
             }
         }

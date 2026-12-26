@@ -57,7 +57,7 @@ pub(super) fn op_zlib(
         }
     })();
     match result {
-        Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
+        Ok(bytes) => webcrypto_return_bytes(scope, rv, bytes),
         Err(error) => {
             let message = v8::String::new(scope, &format!("zlib: {error}")).unwrap();
             let exception = v8::Exception::error(scope, message);
@@ -177,7 +177,7 @@ fn zlib_stream_return(
     result: Result<Vec<u8>>,
 ) {
     match result {
-        Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
+        Ok(bytes) => webcrypto_return_bytes(scope, rv, bytes),
         Err(error) => {
             let message = v8::String::new(scope, &error.to_string()).unwrap();
             let exception = v8::Exception::type_error(scope, message);
