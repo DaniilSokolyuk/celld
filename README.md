@@ -399,7 +399,7 @@ refuses to reacquire new unowned cells. It does not shed a cell with active
 work or a live host WebSocket. A spare node receives no assignment; it
 acquires a released cell through the same bucket protocol when normal
 traffic reaches it. Each limit releases separately. The threshold releases at
-80% of its value, and the cap releases at 80% of its value. Therefore, a
+80% of its value, and the cap releases at 90% of its value. Therefore, a
 crossing of one limit does not hold the node against the other.
 
 Each isolate also has a V8 heap limit, separate from the memory of the node.

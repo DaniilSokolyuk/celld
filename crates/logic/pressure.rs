@@ -331,20 +331,15 @@ impl PressureConfig {
     /// holds the node on a resident-set watermark it did not cross,
     /// and a hard-cap crossing then holds it on a ceiling it never crossed.
     pub fn classify(self, s: Load, was: Latches) -> (Latches, Option<&'static str>) {
-        let over = |ceiling: Option<u64>, sample: u64, latched: bool| {
-            ceiling.is_some_and(|c| sample >= c || (latched && sample > Self::low_watermark(c)))
+        let over = |ceiling: Option<u64>, metric, latched: bool| {
+            let sample = self.metric_bytes(s, metric);
+            let resume = self.resume_line(metric);
+            ceiling.is_some_and(|c| sample >= c)
+                || (latched && resume.is_some_and(|line| sample > line))
         };
         let latches = Latches {
-            memory: over(
-                self.high_bytes,
-                self.metric_bytes(s, Metric::InUse),
-                was.memory,
-            ),
-            rss_hard: over(
-                self.rss_hard_bytes,
-                self.metric_bytes(s, Metric::Rss),
-                was.rss_hard,
-            ),
+            memory: over(self.high_bytes, Metric::InUse, was.memory),
+            rss_hard: over(self.rss_hard_bytes, Metric::Rss, was.rss_hard),
         };
         let reason = if latches.rss_hard {
             Some(SHED_RSS_HARD)
@@ -356,13 +351,7 @@ impl PressureConfig {
         (latches, reason)
     }
 
-    /// The sample a latched ceiling releases at: 80% of the ceiling.
-    ///
-    /// One definition, because two callers read it. `classify` decides whether
-    /// the latch still holds, and the walk down's stopping condition asks
-    /// whether shedding can still get the sample down here. Two copies of the
-    /// arithmetic drift, and a walk down that aims at the wrong number either
-    /// stops above the line it could have reached or never stops at all.
+    /// 80% of the ceiling, where a node has room again.
     fn low_watermark(ceiling: u64) -> u64 {
         ceiling.saturating_mul(4) / 5
     }
@@ -384,16 +373,26 @@ impl PressureConfig {
             && below(self.rss_hard_bytes, sample.used_bytes())
     }
 
-    /// Where the walk down against `metric` has to get the sample to.
+    /// The sample a latched ceiling releases at, and where the walk down against `metric`
+    /// has to get it to: 80% of the memory threshold, 90% of the absolute cap.
+    ///
+    /// One definition, because two callers read it. `classify` decides whether
+    /// the latch still holds, and the walk down's stopping condition asks
+    /// whether shedding can still get the sample down here. Two copies of the
+    /// arithmetic drift, and a walk down that aims at the wrong number either
+    /// stops above the line it could have reached or never stops at all.
+    ///
+    /// The cap counts a sixth of itself for the file cache, and an eviction gives nothing of
+    /// that back. At 80% the cells had to free a quarter of what they hold, and no new one
+    /// came in for up to 26 seconds in a container of 256 MiB.
     ///
     /// `None` means no ceiling is configured for that measurement, so nothing
     /// can latch on it and no walk down works against it.
     pub fn resume_line(self, metric: Metric) -> Option<u64> {
-        let ceiling = match metric {
-            Metric::InUse => self.high_bytes,
-            Metric::Rss => self.rss_hard_bytes,
-        };
-        ceiling.map(Self::low_watermark)
+        match metric {
+            Metric::InUse => self.high_bytes.map(Self::low_watermark),
+            Metric::Rss => self.rss_hard_bytes.map(|cap| cap / 10 * 9),
+        }
     }
 
     /// Which measurement the walk down must work against, given the latches.

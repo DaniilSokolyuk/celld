@@ -58,13 +58,13 @@ fn a_node_sheds_while_the_kernel_can_still_take_cache_back() {
     // With room below the limit the slack is no reason.
     assert_eq!(reason(load(80_000, 40_000, 90_000), none), None);
     assert_eq!(reason(load(80_000, 0, 90_000), none), Some(SHED_MEMORY));
-    // It holds until the memory is well below the ceiling.
+    // It holds until the memory is well below the ceiling: at 90% of the cap with the cache.
     let latched = config().classify(load(80_000, 40_000, 100_000), none).0;
     assert_eq!(
-        reason(load(65_000, 30_000, 100_000), latched),
+        reason(load(70_000, 30_000, 100_000), latched),
         Some(SHED_RSS_HARD)
     );
-    assert_eq!(reason(load(59_000, 30_000, 100_000), latched), None);
+    assert_eq!(reason(load(69_000, 30_000, 100_000), latched), None);
 }
 
 #[test]
