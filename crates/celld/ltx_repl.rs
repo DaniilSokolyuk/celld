@@ -7358,6 +7358,11 @@ async fn ship_loop(
                 handle.begin_fleet_capture_for_world(*tickets, *position, count, capture_epoch)
             })
             .collect::<Vec<_>>();
+        // Before the round goes: a cell that stops at this moment must know of it.
+        for (handle, tickets, position) in &credits {
+            handle.submitted_txid.fetch_max(*position, Ordering::SeqCst);
+            handle.submitted_seq.fetch_max(*tickets, Ordering::SeqCst);
+        }
         let append = if entries.is_empty() {
             None
         } else {
@@ -7367,10 +7372,6 @@ async fn ship_loop(
             // future is queued, so pipelined rounds stay ordered per member.
             Some(active.ship_at_epoch(capture_epoch, entries, covered_seq))
         };
-        for (handle, tickets, position) in &credits {
-            handle.submitted_txid.fetch_max(*position, Ordering::SeqCst);
-            handle.submitted_seq.fetch_max(*tickets, Ordering::SeqCst);
-        }
         let submitted = asyncrt::mono_ms();
         inflight.push_back(Box::pin(async move {
             ShipRound {
