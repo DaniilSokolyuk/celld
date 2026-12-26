@@ -7,7 +7,7 @@
 //! an upload that nobody ends, so the client has to abort it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use celld_ltx::client::ReplicaClient;
@@ -33,6 +33,9 @@ struct Counts {
     /// Parts that landed after the abort, which the store would keep.
     late: AtomicUsize,
     parts: AtomicUsize,
+    completed: AtomicUsize,
+    /// The error of a completion.
+    refuses: Mutex<Option<&'static str>>,
 }
 
 #[derive(Debug)]
@@ -58,7 +61,18 @@ impl MultipartUpload for Upload {
     }
 
     async fn complete(&mut self) -> Result<PutResult> {
-        unreachable!("the upload is cancelled before")
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.0.completed.fetch_add(1, Ordering::SeqCst);
+        match *self.0.refuses.lock().unwrap() {
+            None => Ok(PutResult {
+                e_tag: None,
+                version: None,
+            }),
+            Some(why) => Err(object_store::Error::Generic {
+                store: "test",
+                source: why.into(),
+            }),
+        }
     }
 
     async fn abort(&mut self) -> Result<()> {
@@ -113,20 +127,56 @@ impl ObjectStore for Store {
     }
 }
 
+fn twelve_mib() -> Vec<u8> {
+    let header = celld_ltx::ltx::Header {
+        min_txid: TXID(1),
+        max_txid: TXID(1),
+        ..Default::default()
+    };
+    let mut data = header.marshal().to_vec();
+    data.resize(12 << 20, 0);
+    data
+}
+
+/// The store puts the object together when the deadline comes. An abort would take the
+/// parts away that it is reading, so the completion goes on to its end. Only one that the
+/// store refused is aborted, and not one that it did not answer.
+#[tokio::test]
+async fn a_completion_that_a_deadline_cuts_goes_on() {
+    let no_answer = celld_ltx::client::object_store::NO_ANSWER_TO_A_COMPLETION;
+    for (cut, refuses, aborts) in [
+        (true, None, 0),
+        (true, Some("no space"), 1),
+        (false, Some("no space"), 1),
+        (true, Some(no_answer), 0),
+        (false, Some(no_answer), 0),
+    ] {
+        let store = Store::default();
+        let counts = store.counts.clone();
+        *counts.refuses.lock().unwrap() = refuses;
+        let client = ObjectStoreClient::with_store(ObjectStoreConfig::default(), Arc::new(store));
+        let data = twelve_mib();
+        let upload = client.write_ltx_file(0, TXID(1), TXID(1), &data);
+        // The slow part takes 200 ms, and so does the completion after it.
+        let limit = Duration::from_millis(if cut { 300 } else { 10_000 });
+        let ended = tokio::time::timeout(limit, upload).await;
+        assert_eq!(ended.is_err(), cut, "{refuses:?}");
+        if let Ok(ended) = ended {
+            assert!(ended.is_err());
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let seen = |count: &AtomicUsize| count.load(Ordering::SeqCst);
+        assert_eq!(seen(&counts.completed), 1, "{cut} {refuses:?}");
+        assert_eq!(seen(&counts.aborted), aborts, "{cut} {refuses:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_upload_that_a_deadline_cuts_is_aborted_after_its_part() {
     let store = Store::default();
     let counts = store.counts.clone();
     let client = ObjectStoreClient::with_store(ObjectStoreConfig::default(), Arc::new(store));
-    let mut data = celld_ltx::ltx::Header {
-        min_txid: TXID(1),
-        max_txid: TXID(1),
-        ..Default::default()
-    }
-    .marshal()
-    .to_vec();
-    data.resize(12 << 20, 0);
-
+    let data = twelve_mib();
     let upload = client.write_ltx_file(0, TXID(1), TXID(1), &data);
     let cut = tokio::time::timeout(Duration::from_millis(100), upload).await;
     assert!(cut.is_err());

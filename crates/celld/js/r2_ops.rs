@@ -44,6 +44,7 @@ pub(crate) use crate::r2_store::PutRequest;
 use crate::r2_upload::part_ids;
 use crate::r2_upload::UploadName;
 use crate::r2_upload::UploadedPart;
+use celld_ltx::client::object_store::NO_ANSWER_TO_A_COMPLETION;
 
 /// How long an untouched multipart upload or streaming write is kept
 /// before the host abandons it. A push that streams a multi-gigabyte pack
@@ -713,27 +714,71 @@ pub(crate) async fn complete_in_store(
     parts: Vec<UploadedPart>,
 ) -> Result<String, String> {
     let store = store()?;
-    let uploads = store.uploads.as_ref().expect("checked by the caller");
+    let uploads = store.uploads.clone().expect("checked by the caller");
     let upload = UploadName::parse(upload_id)?;
     // A wrong list is wrong for a file that is there already, too.
+    let mut claimed = parts.clone();
+    claimed.sort_by_key(|part| part.part_number);
     let parts = part_ids(parts)?;
     let blob = blob_key(bucket_name, key);
-    let done = store
-        .complete_upload(uploads.as_ref(), &blob, &upload, parts)
-        .await;
-    let found = store.head_blob(&blob).await;
-    let ours = |meta: &BlobMeta| Envelope::read(&meta.attributes).upload == Some(upload.mark);
-    match (done, found) {
-        (Ok(()), Ok(Some(meta))) => Ok(object_json(key, &meta, None).to_string()),
-        (Err(_), Ok(Some(meta))) if ours(&meta) => Ok(object_json(key, &meta, None).to_string()),
-        (Err(error), _) => Err(error),
-        (Ok(()), Ok(None)) => Err(format!(
-            "R2 multipart complete: {key} was deleted right after"
-        )),
-        (Ok(()), Err(error)) => Err(format!(
-            "R2 multipart complete: {key} is written, and its record cannot be read: {error:#}"
-        )),
-    }
+    let key = key.to_owned();
+    crate::r2_upload::completion(
+        &blob.clone(),
+        upload_id,
+        &claimed,
+        move |unanswered| async move {
+            let ours = |meta: &BlobMeta| {
+                Envelope::read(&meta.attributes).upload.as_ref() == Some(&upload.mark)
+            };
+            let record = |meta: &BlobMeta| Ok(object_json(&key, meta, None).to_string());
+            if unanswered {
+                // The store can have ended the earlier one since.
+                if let Ok(Some(meta)) = store.head_blob(&blob).await {
+                    if ours(&meta) {
+                        return (record(&meta), true);
+                    }
+                }
+            }
+            let done = store
+                .complete_upload(uploads.as_ref(), &blob, &upload, parts)
+                .await;
+            let found = store.head_blob(&blob).await;
+            let silent = |error: &String| error.contains(NO_ANSWER_TO_A_COMPLETION);
+            // After one without an answer the store can say that there is no such upload, and
+            // still make the object of it.
+            let open = done.as_ref().is_err_and(|error| {
+                silent(error) || unanswered && error == crate::r2_upload::NO_SUCH_UPLOAD
+            });
+            match (done, found) {
+                (Ok(()), Ok(Some(meta))) => (record(&meta), true),
+                (Err(_), Ok(Some(meta))) if ours(&meta) => (record(&meta), true),
+                (Err(error), _) if open => {
+                    let error = format!(
+                    "R2 multipart complete of {key}: the object store may still be putting the \
+                     object together; call complete() again with the same parts, or look with \
+                     head(). {error}"
+                );
+                    (Err(error), false)
+                }
+                (Err(error), _) => (Err(error), true),
+                (Ok(()), Ok(None)) => {
+                    let error = format!(
+                    "R2 multipart complete: the object store has completed {key}, and does not \
+                     have it; somebody deleted it since, or the store shows it later"
+                );
+                    (Err(error), true)
+                }
+                (Ok(()), Err(error)) => {
+                    let error = format!(
+                        "R2 multipart complete: {key} is written, and its record cannot be read: \
+                     {error:#}"
+                    );
+                    (Err(error), true)
+                }
+            }
+        },
+    )
+    .await
 }
 
 /// The body of [`op_r2_mp_complete`], split out so a failure can abort the

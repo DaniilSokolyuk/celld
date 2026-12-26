@@ -480,6 +480,8 @@ TUNING:
   CELLD_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
   CELLD_LTX_BACKGROUND_SYNC_MS    How long a write that no answer waits for may be on
                                   one node alone (default: 1000)
+  CELLD_BUCKET_COMPLETE_TIMEOUT_SECS  How long the bucket may put an object together
+                                  that was uploaded in parts (default: 300)
   CELLD_LTX_DURABILITY_TIMEOUT_SECS  How long a durability proof may stand still
                                   (default: 10)
   CELLD_LTX_COMPACTION            Merge small uploads for a faster takeover

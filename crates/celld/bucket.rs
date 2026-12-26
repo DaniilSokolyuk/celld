@@ -26,7 +26,7 @@
 //! that carries no CAS token is an error, never an empty token a later
 //! conditional write would trust.
 
-use crate::r2_upload::ReadUploadId;
+use crate::r2_upload::Uploads;
 use anyhow::anyhow;
 use anyhow::Context;
 use bytes::Bytes;
@@ -868,6 +868,11 @@ impl Bucket {
             retry_timeout: Duration::from_secs(30),
             ..RetryConfig::default()
         };
+        let complete_within =
+            crate::env_vars::positive_or("CELLD_BUCKET_COMPLETE_TIMEOUT_SECS", 300)?;
+        let uploads_in_parts = || Uploads {
+            complete_within: Duration::from_secs(complete_within),
+        };
         let (store, paginated, uploads, cas_store, credentials): Clients = match backend {
             StorageBackend::S3 => {
                 // An endpoint can also arrive through the environment:
@@ -884,7 +889,7 @@ impl Bucket {
                 let mut builder = AmazonS3Builder::from_env()
                     .with_bucket_name(bucket)
                     .with_region(region)
-                    .with_http_connector(ReadUploadId)
+                    .with_http_connector(uploads_in_parts())
                     .with_conditional_put(S3ConditionalPut::ETagMatch)
                     .with_retry(retry)
                     .with_client_options(options);
@@ -937,7 +942,7 @@ impl Bucket {
                 }
                 let builder = gcs_builder
                     .with_bucket_name(bucket)
-                    .with_http_connector(ReadUploadId)
+                    .with_http_connector(uploads_in_parts())
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);

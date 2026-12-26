@@ -12,12 +12,16 @@
 use crate::bucket::{BlobAttributes, Bucket};
 use anyhow::{anyhow, Context as _};
 use async_trait::async_trait;
+use celld_ltx::client::object_store::NO_ANSWER_TO_A_COMPLETION;
 use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+    ReqwestConnector,
 };
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::{ClientOptions, Error, PutMultipartOptions, PutPayload};
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Goes with the request that opens an upload, and comes back with the id.
 #[derive(Clone, Debug, Default)]
@@ -29,26 +33,102 @@ impl UploadIdSlot {
     }
 }
 
-/// The default HTTP client of `object_store` with the same options. It looks only at the
-/// answer to a request that carries an [`UploadIdSlot`].
+/// The default HTTP client of `object_store` with the same options. It looks at the
+/// answer to a request that carries an [`UploadIdSlot`], and has another time for the
+/// request that completes an upload.
+///
+/// A store can need minutes to make one object of the parts. AWS says so, and sends white
+/// space meanwhile (`CompleteMultipartUpload` in the API reference). The other requests
+/// keep their short time, on which the lease of the node stands.
 #[derive(Debug)]
-pub(crate) struct ReadUploadId;
+pub(crate) struct Uploads {
+    pub(crate) complete_within: Duration,
+}
 
-impl HttpConnector for ReadUploadId {
+impl HttpConnector for Uploads {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let client = ReqwestConnector::default().connect(options)?;
-        Ok(HttpClient::new(ReadingClient(client)))
+        let patient = options.clone().with_timeout(self.complete_within);
+        Ok(HttpClient::new(UploadClient {
+            client: ReqwestConnector::default().connect(options)?,
+            patient: ReqwestConnector::default().connect(&patient)?,
+            complete_within: self.complete_within,
+        }))
     }
 }
 
 #[derive(Debug)]
-struct ReadingClient(HttpClient);
+struct UploadClient {
+    client: HttpClient,
+    patient: HttpClient,
+    complete_within: Duration,
+}
+
+/// S3 and GCS complete an upload with a POST that names it. The one that opens an upload
+/// has `uploads` instead.
+fn completes(request: &HttpRequest) -> bool {
+    let mut query = request.uri().query().unwrap_or_default().split('&');
+    request.method() == "POST" && query.any(|pair| pair.starts_with("uploadId="))
+}
+
+#[derive(Debug)]
+struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+impl UploadClient {
+    /// `object_store` sends a request again after a timeout or a lost connection. The store
+    /// can still be at work on the first one then, so here that is the end of it.
+    fn no_answer(&self, why: impl std::fmt::Display) -> HttpError {
+        let within = self.complete_within.as_secs_f32();
+        let error = format!("{NO_ANSWER_TO_A_COMPLETION} (limit {within} s): {why}");
+        HttpError::new(HttpErrorKind::Unknown, NoAnswer(error))
+    }
+
+    async fn complete(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let answer = self.patient.execute(request).await;
+        let response = match answer {
+            // It was not sent.
+            Err(error) if error.kind() == HttpErrorKind::Connect => return Err(error),
+            Err(error) => return Err(self.no_answer(error)),
+            Ok(response) => response,
+        };
+        // A proxy that did not wait for the store.
+        if [502, 504].contains(&response.status().as_u16()) {
+            return Err(self.no_answer(response.status()));
+        }
+        if !response.status().is_success() {
+            return Ok(response);
+        }
+        let (mut head, body) = response.into_parts();
+        let body = body.bytes().await.map_err(|error| self.no_answer(error))?;
+        // The status was sent before the store began, so an error comes in the body.
+        let text = String::from_utf8_lossy(&body);
+        if text.contains("<Error>") {
+            let again = ["InternalError", "SlowDown", "ServiceUnavailable"];
+            let again = (again.iter()).any(|code| text.contains(&format!("<Code>{code}</Code>")));
+            head.status = match again {
+                true => hyper::StatusCode::SERVICE_UNAVAILABLE,
+                false => hyper::StatusCode::BAD_REQUEST,
+            };
+        }
+        Ok(HttpResponse::from_parts(head, body.into()))
+    }
+}
 
 #[async_trait]
-impl HttpService for ReadingClient {
+impl HttpService for UploadClient {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        if completes(&request) {
+            return self.complete(request).await;
+        }
         let slot = request.extensions().get::<UploadIdSlot>().cloned();
-        let response = self.0.execute(request).await?;
+        let response = self.client.execute(request).await?;
         let Some(slot) = slot.filter(|_| response.status().is_success()) else {
             return Ok(response);
         };
@@ -133,8 +213,96 @@ fn refusal(upload: &UploadName, error: object_store::Error) -> String {
     }
 }
 
+/// The completions of this node, by the key of the object and the name of the upload.
+static COMPLETIONS: Mutex<BTreeMap<(String, String), Completion>> = Mutex::new(BTreeMap::new());
+
+type Answer = futures_util::future::Shared<futures_util::future::BoxFuture<'static, Ended>>;
+pub(crate) type Ended = Result<String, String>;
+
+enum Completion {
+    Runs {
+        parts: Vec<UploadedPart>,
+        answer: Answer,
+    },
+    /// The store gave no answer, at this time, so it can still be at work.
+    Open { since_ms: u64 },
+}
+
+/// How long a completion without an answer is remembered.
+const REMEMBERED_MS: u64 = 3_600_000;
+
+/// Run `complete` for an upload, or wait for the one that runs already: a second request
+/// beside the first finds no upload, or makes the store begin anew. It ends also when its
+/// caller goes away. `complete` hears whether an earlier one had no answer, and says
+/// whether it had one itself.
+pub(crate) async fn completion<F>(
+    key: &str,
+    upload: &str,
+    parts: &[UploadedPart],
+    complete: impl FnOnce(bool) -> F,
+) -> Ended
+where
+    F: std::future::Future<Output = (Ended, bool)> + Send + 'static,
+{
+    use futures_util::FutureExt as _;
+    let name = (key.to_owned(), upload.to_owned());
+    let answer = {
+        let mut completions = COMPLETIONS.lock().unwrap();
+        let now = crate::asyncrt::mono_ms();
+        completions.retain(|_, completion| match completion {
+            Completion::Runs { .. } => true,
+            Completion::Open { since_ms } => now.saturating_sub(*since_ms) < REMEMBERED_MS,
+        });
+        match completions.get(&name) {
+            Some(Completion::Runs {
+                parts: running,
+                answer,
+            }) => {
+                if running != parts {
+                    return Err(
+                        "R2 multipart complete: this upload is being completed with another \
+                         list of parts"
+                            .into(),
+                    );
+                }
+                answer.clone()
+            }
+            earlier => {
+                let work = complete(earlier.is_some());
+                let (ended, waits) = tokio::sync::oneshot::channel();
+                let answer = async move {
+                    let stopped = || Err("R2 multipart complete: the node stops".to_owned());
+                    waits.await.unwrap_or_else(|_| stopped())
+                };
+                let answer = answer.boxed().shared();
+                let running = Completion::Runs {
+                    parts: parts.to_vec(),
+                    answer: answer.clone(),
+                };
+                completions.insert(name.clone(), running);
+                crate::asyncrt::spawn(async move {
+                    let (result, answered) = work.await;
+                    let mut completions = COMPLETIONS.lock().unwrap();
+                    match answered {
+                        true => completions.remove(&name),
+                        false => {
+                            let since_ms = crate::asyncrt::mono_ms();
+                            completions.insert(name, Completion::Open { since_ms })
+                        }
+                    };
+                    drop(completions);
+                    let _ = ended.send(result);
+                })
+                .detach();
+                answer
+            }
+        }
+    };
+    answer.await
+}
+
 /// One entry of the list that `complete` takes.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UploadedPart {
     pub(crate) part_number: usize,
