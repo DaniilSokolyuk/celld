@@ -1985,7 +1985,10 @@ enum BodyReadError {
     Invalid(String),
 }
 
-async fn collect_limited_body(body: Incoming, limit: usize) -> Result<Bytes, BodyReadError> {
+async fn collect_limited_body<B>(body: B, limit: usize) -> Result<Bytes, BodyReadError>
+where
+    B: hyper::body::Body<Data = Bytes, Error = hyper::Error>,
+{
     if body.size_hint().lower() > limit as u64 {
         return Err(BodyReadError::TooLarge);
     }
@@ -2147,7 +2150,7 @@ fn internal_do_worker_error(error: anyhow::Error) -> HttpReply {
 /// can read. The function streams the body if one copy of the body costs
 /// more than the operations that read it in parts.
 async fn ingress_payload(
-    request: Request<Incoming>,
+    request: Request<ClientBody>,
     trust_forwarded_headers: bool,
     max_body_bytes: usize,
 ) -> Result<
@@ -2198,11 +2201,11 @@ type IngressPayloadParts = (
     String,
     celld::js::RequestBody,
     Vec<(String, String)>,
-    Option<Incoming>,
+    Option<ClientBody>,
 );
 
 fn ingress_payload_parts(
-    request: Request<Incoming>,
+    request: Request<ClientBody>,
     trust_forwarded_headers: bool,
     max_body_bytes: usize,
 ) -> Result<IngressPayloadParts, String> {
@@ -2796,10 +2799,13 @@ pub(crate) async fn dispatch_forwarded_rpc(
     }
 }
 
+#[path = "main/client_body.rs"]
+mod client_body;
 #[path = "main/data_api.rs"]
 mod data_api;
 #[path = "main/peer_tunnel.rs"]
 mod peer_tunnel;
+use client_body::ClientBody;
 #[path = "main/websocket.rs"]
 mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};
@@ -2808,7 +2814,7 @@ use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade
 /// then answer it. A node that stops serves those that wait as well: they are among
 /// its public requests in flight.
 async fn handle_ingress(
-    request: Request<Incoming>,
+    request: Request<ClientBody>,
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> HttpReply {
@@ -2840,7 +2846,7 @@ async fn handle_ingress(
 }
 
 async fn answer_ingress(
-    request: Request<Incoming>,
+    request: Request<ClientBody>,
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> HttpReply {
@@ -3405,7 +3411,7 @@ const NOT_RUN_HEADER: hyper::header::HeaderName =
 /// Answer a public request. One that still runs when a stop has no more time gets an
 /// error: a connection that only breaks says less.
 async fn handle_public(
-    request: Request<Incoming>,
+    request: Request<ClientBody>,
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> Result<HttpReply, Infallible> {
@@ -3440,7 +3446,7 @@ fn of_application(mut answer: HttpReply) -> HttpReply {
 }
 
 async fn answer_public(
-    request: Request<Incoming>,
+    request: Request<ClientBody>,
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> Result<HttpReply, Infallible> {
@@ -3670,7 +3676,7 @@ async fn handle_internal(
                 ));
             }
             let (url, method, body, headers) = match ingress_payload(
-                request,
+                request.map(ClientBody::from),
                 app.trust_forwarded_headers,
                 app.max_request_body_bytes,
             )
@@ -4091,13 +4097,18 @@ fn serve_http_connection(
         let served = tokio::spawn(async move {
             let connection_requests = ConnectionWorkerRequests::default();
             let service_requests = connection_requests.clone();
+            let stop = connection_drain.clone();
             let service = service_fn(move |request| {
                 let app = app.clone();
                 let shutdown = shutdown.clone();
                 let service_requests = service_requests.clone();
+                let stop = stop.clone();
                 async move {
                     match surface {
-                        HttpSurface::Public => handle_public(request, app, service_requests).await,
+                        HttpSurface::Public => {
+                            let handle = |request| handle_public(request, app, service_requests);
+                            client_body::answer(request, stop, handle).await
+                        }
                         HttpSurface::Internal => handle_internal(request, app, shutdown).await,
                         HttpSurface::Recovery => {
                             let path = request.uri().path().to_string();
