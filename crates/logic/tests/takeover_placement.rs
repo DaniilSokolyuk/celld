@@ -251,6 +251,65 @@ fn a_takeover_does_not_go_round_between_two_full_nodes() {
     }
 }
 
+/// A node in a walk down that already has room for a cell again. It lets its own cells go,
+/// so it draws none from a peer. A cell of its own clients goes to a peer with room, and
+/// comes in here when there is none.
+#[test]
+fn a_walk_down_with_room_draws_no_cell_from_a_peer() {
+    let walking = |name: &str| {
+        let mut shell = node(
+            name,
+            Config {
+                max_resident: usize::MAX,
+                pressure: PressureConfig::from_limits(Some(256 << 20), None),
+                ..config()
+            },
+        );
+        for mib in [206_u64, 190] {
+            let used = mib << 20;
+            let now_mono_ms = shell.now;
+            shell.send(Event::LoadSampled {
+                load: Load {
+                    resident_cells: 100,
+                    rss_bytes: used,
+                    in_use_bytes: used,
+                    cgroup_working_set_bytes: None,
+                    cgroup_current_bytes: Some(used),
+                    cgroup_unreclaimable_bytes: Some(used),
+                    container_reserved_bytes: 0,
+                    grown_bytes: 0,
+                },
+                now_mono_ms,
+            });
+            assert!(shell.state.shedding());
+        }
+        shell
+    };
+    let claims = |shell: &Shell| {
+        let claim = |effect: &&Effect| matches!(effect, Effect::CasOwner { .. });
+        shell.inbox.iter().filter(claim).count()
+    };
+
+    let mut shell = walking("b");
+    let event = from_peer(&shell);
+    ask(&mut shell, event, LogState::Sealed);
+    let refused = Some(Err(RequestError::CapacityExhausted));
+    assert_eq!(answer(&mut shell), refused);
+    assert_eq!(claims(&shell), 0);
+
+    let mut shell = walking("a");
+    let event = from_client(&shell);
+    ask(&mut shell, event, LogState::Sealed);
+    let peers = vec![peer("b", shell.now)];
+    assert_eq!(placed_on(&mut shell, peers).as_deref(), Some("b"));
+
+    let mut shell = walking("a");
+    let event = from_client(&shell);
+    ask(&mut shell, event, LogState::Sealed);
+    assert_eq!(placed_on(&mut shell, vec![]), None);
+    assert_eq!(claims(&shell), 1);
+}
+
 /// A peer that drains refuses every new cell, so it is no place for one,
 /// however empty it looks.
 #[test]

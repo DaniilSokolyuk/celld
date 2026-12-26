@@ -257,3 +257,47 @@ fn a_walk_down_lets_a_cell_in_that_has_room() {
     assert_eq!(came(&shell), 10);
     assert!(!shell.state.shedding());
 }
+
+/// Each cell takes 40 MiB. One that came in below the line would bring the node back over
+/// it, and so would the next: the walk ends first, and then it comes in.
+#[test]
+fn a_walk_down_of_large_cells_lets_none_in_before_its_end() {
+    let mib = |bytes: u64| bytes << 20;
+    let mut shell = Shell::new(Config {
+        max_resident: 1_000,
+        max_evictions: 1,
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        pressure: PressureConfig::from_limits(Some(mib(256)), None),
+        ..config()
+    });
+    for n in 0..5 {
+        used(&mut shell, &format!("c{n}"));
+    }
+    let sample = |shell: &mut Shell, cells: usize, used: u64| {
+        shell.tick(1_000);
+        let load = Load {
+            resident_cells: cells,
+            rss_bytes: mib(used),
+            in_use_bytes: mib(used),
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: Some(mib(used)),
+            cgroup_unreclaimable_bytes: Some(mib(used)),
+            container_reserved_bytes: 0,
+            grown_bytes: 0,
+        };
+        let now_mono_ms = shell.now;
+        shell.send(Event::LoadSampled { load, now_mono_ms });
+        shell.settle();
+    };
+    sample(&mut shell, 5, 206);
+    shell.request("new");
+    sample(&mut shell, 4, 170);
+    assert!(shell.state.shedding());
+    assert_eq!(shell.state.phase("new"), Some(&Phase::WaitingCapacity));
+    sample(&mut shell, 3, 130);
+    assert!(!shell.state.shedding());
+    assert!(matches!(
+        shell.state.phase("new"),
+        Some(Phase::Resident { .. })
+    ));
+}

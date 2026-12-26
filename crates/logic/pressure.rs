@@ -255,8 +255,13 @@ impl PressureConfig {
     /// those that no sample shows yet. The walk goes on until a fifth is free, and that can
     /// take longer than a cell waits: a request that came at its beginning was refused,
     /// though its room was there after a few seconds.
+    ///
+    /// A cell counts here with what those that are open take on average, the base of the
+    /// process with it. Cells larger than the room below the line would bring the node back
+    /// over it one after the other, and the walk would never end.
     pub fn has_room_in_a_walk(self, sample: Load, unseen_cells: usize) -> bool {
-        let needs = NEW_CELL_BYTES.saturating_mul(unseen_cells as u64 + 1);
+        let average = sample.used_bytes() / sample.resident_cells.max(1) as u64;
+        let needs = (NEW_CELL_BYTES.max(average)).saturating_mul(unseen_cells as u64 + 1);
         let fits = |line: Option<u64>, metric| {
             line.is_none_or(|line| self.metric_bytes(sample, metric).saturating_add(needs) < line)
         };

@@ -4520,7 +4520,9 @@ impl State {
         if self.pass_on_during_drain(id, cell, &claim, effects) {
             return;
         }
-        if self.has_capacity() {
+        // The room that a walk down makes is for the cells that wait here. A node that lets
+        // its own cells go takes none from a peer, and asks for a place elsewhere first.
+        if !self.shedding && self.has_capacity() {
             self.activate_or_wait(
                 id,
                 cell,
