@@ -1259,7 +1259,8 @@ async fn run_restore(
     let runtime = app.runtime.as_ref().context("no cell runtime")?;
     // The id can be one of a restore that nobody remembers, and its request a late one. It
     // would throw away what was written since. Each restore begins an epoch.
-    if restore::went_on(runtime, &store, cell, seen).await? {
+    let last = restore::last_point(runtime, &store, cell).await?;
+    if last.is_some_and(|last| last.epoch > seen.epoch) {
         let error = "the cell has gone on since the bookmark in seen=; look at its history";
         return refuse(StatusCode::CONFLICT, error.into());
     }

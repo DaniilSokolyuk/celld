@@ -4283,7 +4283,7 @@ impl LtxRepl {
     }
 
     /// Is the database of this activation still what the bucket had when it opened?
-    pub(crate) async fn is_unwritten(&self, cell: &str, epoch: u64) -> bool {
+    async fn is_unwritten(&self, cell: &str, epoch: u64) -> bool {
         let Some(handle) = self.handle(cell, epoch) else {
             return false;
         };
